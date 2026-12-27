@@ -5341,6 +5341,18 @@ fn fee_bound_for_admission_payload(
             "failed to encode transaction for fee metering: {err}"
         ))
     })?;
+    let declared_gas_limit = || {
+        payload
+            .fee_payment
+            .gas_limit()
+            .map(core::num::NonZeroU64::get)
+            .ok_or_else(|| {
+                NexusFeeAdmissionError::rejected(
+                    FeeRejectionCode::InvalidGasLimit,
+                    "missing gas limit in fee payment intent",
+                )
+            })
+    };
     let (instruction_count, gas_used) = match &payload.instructions {
         Executable::Instructions(instructions) => (
             instructions.len(),
@@ -5348,60 +5360,22 @@ fn fee_bound_for_admission_payload(
                 crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
             })?,
         ),
-        Executable::ContractCall(_) | Executable::Ivm(_) => {
-            let gas_limit = payload
-                .fee_payment
-                .gas_limit()
-                .map(core::num::NonZeroU64::get)
-                .ok_or_else(|| {
-                    NexusFeeAdmissionError::rejected(
-                        FeeRejectionCode::InvalidGasLimit,
-                        "missing gas limit in fee payment intent",
-                    )
-                })?;
-            (0, gas_limit)
-        }
-        Executable::IvmProved(proved) => {
-            let gas_limit = payload
-                .fee_payment
-                .gas_limit()
-                .map(core::num::NonZeroU64::get)
-                .ok_or_else(|| {
-                    NexusFeeAdmissionError::rejected(
-                        FeeRejectionCode::InvalidGasLimit,
-                        "missing gas limit in fee payment intent",
-                    )
-                })?;
-            (proved.overlay.len(), gas_limit)
-        }
+        Executable::ContractCall(_) | Executable::Ivm(_) => (0, declared_gas_limit()?),
+        Executable::IvmProved(proved) => (proved.overlay.len(), declared_gas_limit()?),
         Executable::Batch(items) => {
-            let instructions: Vec<_> = items
-                .iter()
-                .filter_map(|item| match item {
-                    ExecutableBatchItem::Instruction(instruction) => Some(instruction.clone()),
-                    ExecutableBatchItem::ContractCall(_) => None,
-                })
-                .collect();
-            let contains_contract_call = items
-                .iter()
-                .any(|item| matches!(item, ExecutableBatchItem::ContractCall(_)));
-            let gas_used = if contains_contract_call {
-                payload
-                    .fee_payment
-                    .gas_limit()
-                    .map(core::num::NonZeroU64::get)
-                    .ok_or_else(|| {
-                        NexusFeeAdmissionError::rejected(
-                            FeeRejectionCode::InvalidGasLimit,
-                            "missing gas limit in fee payment intent",
-                        )
-                    })?
+            let instructions = payload.instructions.explicit_instructions();
+            if payload.instructions.requires_transaction_gas_limit() {
+                // A call prices the whole batch at the signed limit. Only direct
+                // instructions contribute to the per-instruction charge.
+                let limit = declared_gas_limit()?;
+                (instructions.count(), limit)
             } else {
-                isi_gas::meter_instructions(&instructions, zk_gas).map_err(|original| {
-                    crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
-                })?
-            };
-            (instructions.len(), gas_used)
+                let gas =
+                    isi_gas::meter_instruction_iter(instructions, zk_gas).map_err(|original| {
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
+                    })?;
+                (items.len(), gas)
+            }
         }
     };
     Ok((tx_bytes_len, instruction_count, gas_used))

@@ -2559,17 +2559,14 @@ impl Queue {
                 .map_err(|original| {
                     crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
                 }),
-            Executable::Batch(items) => {
-                let instructions = items
-                    .iter()
-                    .filter_map(|item| match item {
-                        ExecutableBatchItem::Instruction(instruction) => Some(instruction.clone()),
-                        ExecutableBatchItem::ContractCall(_) => None,
-                    })
-                    .collect::<Vec<_>>();
-                gas::meter_instructions(&instructions, zk_gas).map_err(|original| {
-                    crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
-                })
+            // A batch containing a call already took the signed-limit path.
+            // Meter the remaining instructions in order without cloning their payloads.
+            Executable::Batch(_) => {
+                gas::meter_instruction_iter(executable.explicit_instructions(), zk_gas).map_err(
+                    |original| {
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
+                    },
+                )
             }
             Executable::ContractCall(_) | Executable::Ivm(_) | Executable::IvmProved(_) => {
                 Err(ProposalGasCostError::MissingSignedGasLimit.into())
@@ -11838,6 +11835,13 @@ pub mod tests {
             ),
         ];
         for executable in runtime_executables {
+            let missing = build_unchecked(executable.clone(), None);
+            assert!(matches!(
+                Queue::compute_proposal_gas_cost(&missing, &gas::DEFAULT_ZK_GAS),
+                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
+                    ProposalGasCostError::MissingSignedGasLimit
+                ))
+            ));
             let accepted = build_unchecked(executable, Some(signed_limit));
             assert_eq!(
                 Queue::compute_proposal_gas_cost(&accepted, &gas::DEFAULT_ZK_GAS)
@@ -11849,6 +11853,21 @@ pub mod tests {
         let native_instruction = sample_unregister_instruction();
         let native_expected = gas::meter_instruction(&native_instruction, &gas::DEFAULT_ZK_GAS)
             .expect("native gas quote");
+        let batch = build_unchecked(
+            Executable::Batch(
+                vec![
+                    ExecutableBatchItem::Instruction(native_instruction.clone()),
+                    ExecutableBatchItem::Instruction(native_instruction.clone()),
+                ]
+                .into(),
+            ),
+            None,
+        );
+        assert_eq!(
+            Queue::compute_proposal_gas_cost(&batch, &gas::DEFAULT_ZK_GAS)
+                .expect("instruction-only batch needs no signed limit"),
+            native_expected.saturating_mul(2),
+        );
         let native = build_unchecked(
             Executable::Instructions(vec![native_instruction].into()),
             Some(NonZeroU64::new(999).expect("non-zero ignored native limit")),

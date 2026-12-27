@@ -1102,6 +1102,90 @@ fn authority_fee_limits_keep_reserved_xor_out_of_distinct_asset_capacity() {
     assert_eq!(error.code(), FeeRejectionCode::AuthorityPayerInsufficient);
 }
 
+#[test]
+fn fee_bound_meters_empty_and_instruction_only_batches() {
+    let witness = AuthorityWitness::try_from_key(ALICE_KEYPAIR.public_key()).unwrap();
+    let gas = &crate::gas::DEFAULT_ZK_GAS;
+    for instructions in [
+        Vec::new(),
+        vec![
+            InstructionBox::from(Log::new(Level::INFO, "first".to_owned())),
+            InstructionBox::from(Log::new(Level::INFO, "second".to_owned())),
+        ],
+    ] {
+        let count = instructions.len();
+        let expected_gas = isi_gas::meter_instructions(&instructions, gas).unwrap();
+        let items = instructions
+            .into_iter()
+            .map(ExecutableBatchItem::Instruction)
+            .collect::<Vec<_>>();
+        let payload = TransactionBuilder::new(
+            executor_test_network_id(b"batch-fee"),
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_executable(Executable::Batch(items.into()))
+        .into_payload()
+        .unwrap();
+        let subject = FeeQuoteSubject::Draft {
+            payload: &payload,
+            witness: &witness,
+        };
+        assert_eq!(
+            fee_bound_for_admission_payload(subject, gas).unwrap(),
+            (subject.metered_bytes().unwrap(), count, expected_gas)
+        );
+    }
+}
+
+#[test]
+fn fee_bound_for_mixed_batch_counts_direct_instructions_and_requires_signed_limit() {
+    let network = executor_test_network_id(b"mixed-batch-fee");
+    let call = ContractInvocation {
+        contract_address: ContractAddress::derive(&network, &ALICE_ID, 31, DataSpaceId::UNIVERSAL)
+            .unwrap(),
+        expected_code_hash: Hash::new(b"mixed-batch-fee"),
+        entrypoint: "main".to_owned(),
+        arguments: None,
+    };
+    let items = vec![
+        ExecutableBatchItem::Instruction(Log::new(Level::INFO, "first".to_owned()).into()),
+        ExecutableBatchItem::ContractCall(call),
+        ExecutableBatchItem::Instruction(Log::new(Level::INFO, "second".to_owned()).into()),
+    ];
+    let limit = nonzero!(9_876_u64);
+    let mut payload = TransactionBuilder::new(
+        network,
+        ALICE_ID.clone(),
+        FeePaymentIntent::authority(Vec::new(), Some(limit)),
+    )
+    .with_executable(Executable::Batch(items.into()))
+    .into_payload()
+    .unwrap();
+    let witness = AuthorityWitness::try_from_key(ALICE_KEYPAIR.public_key()).unwrap();
+    let bound = |payload: &TransactionPayload| {
+        fee_bound_for_admission_payload(
+            FeeQuoteSubject::Draft {
+                payload,
+                witness: &witness,
+            },
+            &crate::gas::DEFAULT_ZK_GAS,
+        )
+    };
+    assert_eq!(
+        bound(&payload).unwrap(),
+        (
+            fee_metered_draft_bytes(&payload, &witness).unwrap(),
+            2,
+            limit.get()
+        )
+    );
+    payload.fee_payment = FeePaymentIntent::authority(Vec::new(), None);
+    let error = crate::execution_attempt::expect_completed_rejection(bound(&payload).unwrap_err());
+    assert_eq!(error.code(), FeeRejectionCode::InvalidGasLimit);
+    assert_eq!(error.reason(), "missing gas limit in fee payment intent");
+}
+
 /// The proof uses the committed ZK gas schedule. Both quotes also charge the
 /// authority's first controller write independently of the proof schedule.
 #[test]

@@ -320,7 +320,7 @@ pub struct LiveQueryStore {
     capacity: NonZeroUsize,
     // The maximum number of queries in the store per user
     capacity_per_user: NonZeroUsize,
-    // Queries older then this time will be automatically removed from the store
+    // Maximum idle interval between successful batches.
     idle_time: Duration,
     shutdown_signal: ShutdownSignal,
 }
@@ -332,6 +332,22 @@ struct QueryInfo {
     expected_cursor: NonZeroU64,
     revalidation_request: Option<Arc<[u8]>>,
     ordinary_cursor_memory: Option<OrdinaryQueryCursorMemory>,
+}
+impl QueryInfo {
+    fn expired_at(&self, now: Instant, idle_time: Duration) -> bool {
+        now.saturating_duration_since(self.last_access_time) > idle_time
+    }
+
+    fn check_access(
+        &self,
+        authority: &AccountId,
+        idle_time: Duration,
+    ) -> Result<(), QueryExecutionFail> {
+        if &self.authority != authority || self.expired_at(Instant::now(), idle_time) {
+            return Err(QueryExecutionFail::Expired);
+        }
+        Ok(())
+    }
 }
 impl LiveQueryStore {
     /// Construct [`LiveQueryStore`] from configuration.
@@ -399,27 +415,28 @@ impl LiveQueryStore {
             }
         })
     }
-    fn prune_expired_queries(&self) -> Vec<QueryId> {
+    fn prune_expired_queries(&self) {
+        let now = Instant::now();
         let mut expired = Vec::new();
-        self.queries.retain(|key, query| {
-            if query.last_access_time.elapsed() <= self.idle_time {
-                true
-            } else {
-                expired.push((key.clone(), query.authority.clone()));
-                false
+        self.queries.retain(|_, query| {
+            if query.expired_at(now, self.idle_time) {
+                expired.push(query.authority.clone());
+                return false;
             }
+            true
         });
-        for (_, authority) in &expired {
-            self.decrease_queries_per_user(authority.clone());
+        // Account outside the query shard locks. Only the authorities are needed.
+        let count = expired.len();
+        for authority in expired {
+            self.decrease_queries_per_user(authority);
         }
-        self.release_query_slots(expired.len());
-        expired.into_iter().map(|(query_id, _)| query_id).collect()
+        self.release_query_slots(count);
     }
-    fn remove(&self, query_id: &str) -> Option<QueryInfo> {
-        let (_, query_info) = self.queries.remove(query_id)?;
-        self.decrease_queries_per_user(query_info.authority.clone());
-        self.release_query_slots(1);
-        Some(query_info)
+    fn release_removed_query(&self, removed: Option<(QueryId, QueryInfo)>) {
+        if let Some((_, query)) = removed {
+            self.decrease_queries_per_user(query.authority);
+            self.release_query_slots(1);
+        }
     }
     fn try_reserve_query_slot(&self) -> bool {
         self.query_slots
@@ -532,8 +549,6 @@ impl LiveQueryStore {
         );
         Err(QueryExecutionFail::CapacityLimit)
     }
-    // For the existing query, takes and returns the first batch.
-    // If query becomes depleted, it will be removed from the store.
     fn get_query_next_batch(
         &self,
         query_id: &QueryId,
@@ -543,48 +558,39 @@ impl LiveQueryStore {
     ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<NonZeroU64>), QueryExecutionFail>
     {
         trace!(%query_id, "Advancing existing query");
-        let next = {
-            let mut entry = self
-                .queries
-                .get_mut(query_id)
-                .ok_or(QueryExecutionFail::Expired)?;
-            // Return the same error as an absent/expired cursor so callers cannot
-            // use continuation attempts to probe another authority's live-query IDs.
-            // Do not advance the iterator or refresh its idle timeout on mismatch.
+        // Advance and retire under the same shard lock. A concurrent request must
+        // never see a terminal cursor between its last batch and removal.
+        let mut result = Err(QueryExecutionFail::Expired);
+        let removed = self.queries.remove_if_mut(query_id, |_, entry| {
+            // Foreign IDs look absent and cannot evict or refresh a cursor.
             if &entry.authority != authority {
-                return Err(QueryExecutionFail::Expired);
+                return false;
+            }
+            if entry.expired_at(Instant::now(), self.idle_time) {
+                return true;
             }
             if entry.expected_cursor != cursor {
-                return Err(QueryExecutionFail::CursorMismatch);
+                result = Err(QueryExecutionFail::CursorMismatch);
+                return false;
             }
-            let (next_batch, next_cursor) =
-                match entry.live_query.next_batch(cursor.get(), gas_budget) {
-                    Ok(next) => next,
-                    Err(err) => {
-                        return if matches!(
-                            err,
-                            QueryExecutionFail::Expired | QueryExecutionFail::CursorDone
-                        ) {
-                            drop(entry);
-                            self.remove(query_id);
-                            Err(err)
-                        } else {
-                            Err(err)
-                        };
+            result = entry
+                .live_query
+                .next_batch(cursor.get(), gas_budget)
+                .map(|(batch, next)| {
+                    if let Some(next_cursor) = next {
+                        entry.expected_cursor = next_cursor;
+                        entry.last_access_time = Instant::now();
                     }
-                };
-            let remaining = entry.live_query.remaining();
-            if let Some(next_cursor) = next_cursor {
-                entry.expected_cursor = next_cursor;
-            }
-            entry.last_access_time = Instant::now();
-            (next_batch, remaining, next_cursor)
-        };
-        let (next_batch, remaining, next_cursor) = next;
-        if next_cursor.is_none() {
-            self.remove(query_id);
-        }
-        Ok((next_batch, remaining, next_cursor))
+                    (batch, entry.live_query.remaining(), next)
+                });
+            matches!(
+                &result,
+                Ok((_, _, None))
+                    | Err(QueryExecutionFail::Expired | QueryExecutionFail::CursorDone)
+            )
+        });
+        self.release_removed_query(removed);
+        result
     }
     fn bind_revalidation_request(
         &self,
@@ -596,9 +602,7 @@ impl LiveQueryStore {
             .queries
             .get_mut(query_id)
             .ok_or(QueryExecutionFail::Expired)?;
-        if &entry.authority != authority {
-            return Err(QueryExecutionFail::Expired);
-        }
+        entry.check_access(authority, self.idle_time)?;
         if let Some(existing) = &entry.revalidation_request {
             return if existing.as_ref() == archive.as_ref() {
                 Ok(())
@@ -618,34 +622,10 @@ impl LiveQueryStore {
             .queries
             .get(query_id)
             .ok_or(QueryExecutionFail::Expired)?;
-        if &entry.authority != authority {
-            return Err(QueryExecutionFail::Expired);
-        }
+        entry.check_access(authority, self.idle_time)?;
         entry
             .revalidation_request
             .clone()
-            .ok_or(QueryExecutionFail::Expired)
-    }
-    #[cfg(any(test, feature = "iroha-core-tests"))]
-    fn ordinary_cursor_retained_bytes(
-        &self,
-        cursor: &ForwardCursor,
-        authority: &AccountId,
-    ) -> Result<u64, QueryExecutionFail> {
-        let entry = self
-            .queries
-            .get(&cursor.query)
-            .ok_or(QueryExecutionFail::Expired)?;
-        if &entry.authority != authority
-            || entry.expected_cursor != cursor.cursor
-            || entry.revalidation_request.is_none()
-        {
-            return Err(QueryExecutionFail::Expired);
-        }
-        entry
-            .ordinary_cursor_memory
-            .as_ref()
-            .map(|memory| memory.binding().retained_bytes())
             .ok_or(QueryExecutionFail::Expired)
     }
     fn ordinary_cursor_binding(
@@ -657,10 +637,8 @@ impl LiveQueryStore {
             .queries
             .get(&cursor.query)
             .ok_or(QueryExecutionFail::Expired)?;
-        if &entry.authority != authority
-            || entry.expected_cursor != cursor.cursor
-            || entry.revalidation_request.is_none()
-        {
+        entry.check_access(authority, self.idle_time)?;
+        if entry.expected_cursor != cursor.cursor || entry.revalidation_request.is_none() {
             return Err(QueryExecutionFail::Expired);
         }
         entry
@@ -863,7 +841,7 @@ impl LiveQueryStoreHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`QueryExecutionFail::Expired`] when the cursor is absent or
+    /// Returns [`QueryExecutionFail::Expired`] when the cursor is absent, expired, or
     /// belongs to another authority, and [`QueryExecutionFail::CursorMismatch`]
     /// when a different request is already bound.
     pub(crate) fn bind_revalidation_request(
@@ -890,13 +868,7 @@ impl LiveQueryStoreHandle {
         let archive = self.store.revalidation_request(&cursor.query, authority)?;
         let request: QueryRequest =
             norito::decode_from_bytes(archive.as_ref()).map_err(|_| QueryExecutionFail::Expired)?;
-        if !matches!(request, QueryRequest::Start(_))
-            || norito::to_bytes(&request).map_err(|_| QueryExecutionFail::Expired)?
-                != archive.as_ref()
-        {
-            return Err(QueryExecutionFail::Expired);
-        }
-        Ok(request)
+        Self::verify_archived_start(request, &archive)
     }
     /// Decode an ordinary cursor's archived Start under explicit schema limits
     /// and verify that it re-encodes to exactly the retained canonical bytes.
@@ -924,14 +896,18 @@ impl LiveQueryStoreHandle {
         let request: QueryRequest =
             norito::decode_from_bytes_with_limits(archive.as_ref(), decode_limits)
                 .map_err(|_| QueryExecutionFail::Expired)?;
+        Self::verify_archived_start(request, &archive)
+    }
+    fn verify_archived_start(
+        request: QueryRequest,
+        archive: &[u8],
+    ) -> Result<QueryRequest, QueryExecutionFail> {
         if !matches!(request, QueryRequest::Start(_)) {
             return Err(QueryExecutionFail::Expired);
         }
-        // Stream the canonical V1 re-encoding over the retained bytes instead of
-        // materializing a second frame. Any differing byte, a longer or shorter
-        // canonical frame, or a suffix fails exactly as the byte comparison did;
-        // the length ceiling was enforced on the archive above.
-        norito::verify_exact_canonical_frame(&request, archive.as_ref())
+        // Both Start encoders use the canonical layout. Compare in place so
+        // ambient flags cannot select a different layout or require a second frame.
+        norito::verify_exact_canonical_frame(&request, archive)
             .map_err(|_| QueryExecutionFail::Expired)?;
         Ok(request)
     }
@@ -950,7 +926,8 @@ impl LiveQueryStoreHandle {
         cursor: &ForwardCursor,
         authority: &AccountId,
     ) -> Result<u64, QueryExecutionFail> {
-        self.store.ordinary_cursor_retained_bytes(cursor, authority)
+        self.ordinary_cursor_binding(cursor, authority)
+            .map(OrdinaryQueryCursorBinding::retained_bytes)
     }
     /// Return the retained-memory and archived-policy binding for a cursor.
     ///
@@ -986,7 +963,8 @@ impl LiveQueryStoreHandle {
     }
     /// Remove query from the storage if there is any.
     pub fn drop_query(&self, query_id: &QueryId) {
-        self.store.remove(query_id);
+        self.store
+            .release_removed_query(self.store.queries.remove(query_id));
     }
     fn construct_query_response(
         batch: QueryOutputBatchBoxTuple,
@@ -1349,6 +1327,17 @@ mod tests {
             } else {
                 assert_eq!(streamed, Err(QueryExecutionFail::Expired), "{label}");
             }
+            // The other stored path has no ordinary archive ceiling, but must
+            // enforce the same canonical layout even inside another codec scope.
+            let unbounded = {
+                let _layout = norito::core::WireLayoutGuard::enter(norito::core::WireLayout::Fixed);
+                canonical_revalidation_outcome(handle.revalidation_request(&cursor, &ALICE_ID))
+            };
+            if archive == canonical {
+                assert_eq!(unbounded.as_deref(), Ok(canonical.as_slice()), "{label}");
+            } else {
+                assert_eq!(unbounded, Err(QueryExecutionFail::Expired), "{label}");
+            }
             let next = handle
                 .handle_iter_continue(cursor, &ALICE_ID)
                 .expect("revalidation must not consume the cursor");
@@ -1470,11 +1459,136 @@ mod tests {
             entry.last_access_time = now.checked_sub(drift).unwrap_or(now);
         }
         store.prune_expired_queries();
+        assert!(store.queries.is_empty());
+        assert!(store.queries_per_user.is_empty());
+        assert_eq!(store.query_slots.load(Ordering::Acquire), 0);
         cursor.gas_budget = Some(10);
         let err = handle
             .handle_iter_continue(cursor, &ALICE_ID)
             .expect_err("expired");
         assert_eq!(err, QueryExecutionFail::Expired);
+    }
+    #[test]
+    fn idle_cursor_expires_before_pruning_without_replay_or_renewal() {
+        let config = Config {
+            idle_time: Duration::from_secs(5),
+            capacity: nonzero!(1_usize),
+            capacity_per_user: nonzero!(1_usize),
+        };
+        let handle = LiveQueryStore::from_config(config, ShutdownSignal::new()).into_inert_handle();
+        let released = Arc::new(AtomicU64::new(0));
+        let (admission, retained, total) = ordinary_test_admission(&released);
+        let scoped = handle.with_ordinary_memory_admission(admission);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cursor = scoped
+            .handle_iter_start_paged_prepared(
+                prepared_failing_paged_permission_query(
+                    "idle",
+                    QueryExecutionFail::GasBudgetExceeded,
+                    Arc::clone(&calls),
+                ),
+                &ALICE_ID,
+                None,
+            )
+            .expect("start")
+            .continue_cursor
+            .expect("stored cursor");
+        handle
+            .bind_revalidation_request(&cursor, &ALICE_ID, vec![1])
+            .unwrap();
+        let now = Instant::now();
+        {
+            let mut entry = handle.store.queries.get_mut(&cursor.query).unwrap();
+            entry.last_access_time = now.checked_sub(config.idle_time).unwrap();
+            assert!(
+                !entry.expired_at(now, config.idle_time),
+                "exact boundary is live"
+            );
+            entry.last_access_time = entry
+                .last_access_time
+                .checked_sub(Duration::from_secs(1))
+                .unwrap();
+        }
+        assert_eq!(
+            handle.store.revalidation_request(&cursor.query, &ALICE_ID),
+            Err(QueryExecutionFail::Expired)
+        );
+        assert_eq!(
+            handle.bind_revalidation_request(&cursor, &ALICE_ID, vec![1]),
+            Err(QueryExecutionFail::Expired)
+        );
+        assert_eq!(
+            handle.ordinary_cursor_execution_limits(&cursor, &ALICE_ID),
+            Err(QueryExecutionFail::Expired)
+        );
+        assert_eq!(
+            handle
+                .handle_iter_continue(cursor.clone(), &BOB_ID)
+                .unwrap_err(),
+            QueryExecutionFail::Expired
+        );
+        assert_eq!(handle.store.query_slots.load(Ordering::Acquire), 1);
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            handle
+                .handle_iter_continue(cursor.clone(), &ALICE_ID)
+                .unwrap_err(),
+            QueryExecutionFail::Expired
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(released.load(Ordering::SeqCst), retained);
+        assert_eq!(handle.store.query_slots.load(Ordering::Acquire), 0);
+        assert!(handle.store.queries_per_user.is_empty());
+        handle.drop_query(&cursor.query);
+        drop(scoped);
+        assert_eq!(released.load(Ordering::SeqCst), total);
+        handle
+            .handle_iter_start(two_item_permission_iterator(), &ALICE_ID, None)
+            .expect("slot and authority quota are reusable before the next sweep");
+    }
+    #[test]
+    fn concurrent_terminal_continuations_evaluate_the_last_page_once() {
+        const CALLERS: usize = 8;
+        let handle = LiveQueryStore::start_test();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let prepared = PreparedPagedQueryStart {
+            first_batch: permission_batch(["first"]),
+            paged_continuation: Some(PagedQueryContinuation::new(nonzero!(1_u64), move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok((permission_batch(["last"]), None))
+            })),
+        };
+        let cursor = handle
+            .handle_iter_start_paged_prepared(prepared, &ALICE_ID, None)
+            .unwrap()
+            .continue_cursor
+            .unwrap();
+        let start = Arc::new(Barrier::new(CALLERS));
+        std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        handle.handle_iter_continue(cursor.clone(), &ALICE_ID)
+                    })
+                })
+                .collect();
+            let mut completed = 0;
+            for caller in callers {
+                match caller.join().expect("caller") {
+                    Ok(output) => {
+                        assert!(output.continue_cursor.is_none());
+                        completed += 1;
+                    }
+                    Err(err) => assert_eq!(err, QueryExecutionFail::Expired),
+                }
+            }
+            assert_eq!(completed, 1);
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(handle.store.query_slots.load(Ordering::Acquire), 0);
+        assert!(handle.store.queries_per_user.is_empty());
     }
     #[test]
     fn revalidation_binding_is_authority_bound_immutable_and_non_consuming() {

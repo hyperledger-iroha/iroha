@@ -999,10 +999,21 @@ fn kaigi_relay_manifest_gas(manifest: &iroha_data_model::kaigi::KaigiRelayManife
 /// # Errors
 /// Returns the original local refusal from any instruction before producing a total.
 pub fn meter_instructions(
-    is: &[InstructionBox],
+    instructions: &[InstructionBox],
     zk_gas: &ActualConfidentialGas,
 ) -> Result<u64, VerificationRefusal> {
-    is.iter().try_fold(0_u64, |total, instruction| {
+    meter_instruction_iter(instructions.iter(), zk_gas)
+}
+
+/// Meter borrowed instructions in source order without collecting a batch.
+///
+/// # Errors
+/// Returns the first local refusal, even if the running total already saturated.
+pub(crate) fn meter_instruction_iter<'a>(
+    mut instructions: impl Iterator<Item = &'a InstructionBox>,
+    zk_gas: &ActualConfidentialGas,
+) -> Result<u64, VerificationRefusal> {
+    instructions.try_fold(0_u64, |total, instruction| {
         Ok(total.saturating_add(meter_instruction(instruction, zk_gas)?))
     })
 }
@@ -1554,6 +1565,15 @@ mod tests {
             sum_inline,
             meter_instructions(&v, &DEFAULT_ZK_GAS)
                 .expect("gas attempt must complete in this fixture")
+        );
+        let borrowed = [Some(&v[0]), None, Some(&v[1])].into_iter().flatten();
+        assert_eq!(
+            meter_instruction_iter(borrowed, &DEFAULT_ZK_GAS).unwrap(),
+            sum_inline
+        );
+        assert_eq!(
+            meter_instruction_iter(std::iter::empty(), &DEFAULT_ZK_GAS).unwrap(),
+            0
         );
     }
     #[test]
@@ -3008,6 +3028,10 @@ mod original_refusal_tests {
         let original = refused.decode_refusal().unwrap().clone();
         norito::with_decode_limits_scope(limits, || {
             assert_eq!(refused.decode_refusal(), Some(&original));
+            let mut pending = [&instruction, &instruction].into_iter();
+            let refusal = meter_instruction_iter(&mut pending, &DEFAULT_ZK_GAS).unwrap_err();
+            assert_eq!(refusal.decode_refusal(), Some(&original));
+            assert_eq!(pending.len(), 1, "stop at the first refusal");
             assert!(
                 meter_instructions(std::slice::from_ref(&instruction), &DEFAULT_ZK_GAS)
                     .unwrap_err()
