@@ -7503,8 +7503,19 @@ mod tests {
         config: &ChaosConfig,
     ) -> Result<Option<(Network, AccountRecord)>> {
         let PreparedChaos { state, genesis, .. } = test_prepared_chaos(config)?;
+        // Nexus funds the generated workload users. Permissioned genesis funds Bob
+        // with the fee asset and gives the generated users only the workload asset.
+        let user = if config.nexus.is_some() {
+            state.first_user().clone()
+        } else {
+            AccountRecord {
+                id: iroha_test_samples::BOB_ID.clone(),
+                key_pair: iroha_test_samples::BOB_KEYPAIR.clone(),
+                uaid: None,
+            }
+        };
         match make_network_builder(config, genesis)?.start().await {
-            Ok(network) => Ok(Some((network, state.first_user().clone()))),
+            Ok(network) => Ok(Some((network, user))),
             Err(err) => skip_refused_network(err).map(|()| None),
         }
     }

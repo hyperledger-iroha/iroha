@@ -2,10 +2,9 @@
 
 use super::*;
 use iroha_fs::PrivateDirectory;
-use std::{
-    io::{Read, Write},
-    time::Instant,
-};
+#[cfg(any(unix, test))]
+use std::io::{Read, Write};
+use std::time::Instant;
 
 /// Ordinary observation gets one total I/O budget, including connection admission.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -84,6 +83,7 @@ impl From<std::io::Error> for RequestFailure {
     }
 }
 
+#[cfg(any(unix, test))]
 fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
     if bytes.len() > MAX_METADATA {
         return Err(Error::Invalid(
@@ -98,6 +98,7 @@ fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(unix, test))]
 fn read_frame(stream: &mut impl Read) -> Result<Vec<u8>> {
     let mut header = [0_u8; 4];
     stream.read_exact(&mut header)?;

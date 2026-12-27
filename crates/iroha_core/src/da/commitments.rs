@@ -307,7 +307,7 @@ fn non_utf8_artifact_name_matches(name: &std::ffi::OsStr, prefix: &[u8], suffix:
     let bytes = name.as_bytes();
     bytes.starts_with(prefix) && bytes.ends_with(suffix)
 }
-#[cfg(not(unix))]
+#[cfg(all(test, not(unix)))]
 fn non_utf8_artifact_name_matches(_name: &std::ffi::OsStr, _prefix: &[u8], _suffix: &[u8]) -> bool {
     false
 }

@@ -6291,13 +6291,16 @@ struct GovernancePublicationPlannedFileRemoval {
     directory: governance_rooted_fs::RootedDirectory,
     binding: governance_rooted_fs::FileBinding,
     rollback_rank: usize,
+    #[cfg(not(windows))]
     expected_bytes: Vec<u8>,
+    #[cfg(not(windows))]
     quarantine_slot: OsString,
 }
 #[derive(Debug)]
 struct GovernancePublicationPlannedDirectoryRemoval {
     parent: governance_rooted_fs::RootedDirectory,
     retained: governance_rooted_fs::RootedDirectory,
+    #[cfg(not(windows))]
     quarantine_slot: OsString,
 }
 #[derive(Debug, Default)]
@@ -6332,7 +6335,7 @@ fn plan_governance_publication_file_removal(
     max_bytes: usize,
     expected_bytes: Option<&[u8]>,
     rollback_rank: usize,
-    quarantine_slot: OsString,
+    #[cfg(not(windows))] quarantine_slot: OsString,
 ) -> Result<GovernancePublicationPlannedFileRemoval, GovernancePublishError> {
     let snapshot = directory.read_file(name, max_bytes)?;
     if let Some(expected_bytes) = expected_bytes {
@@ -6343,6 +6346,7 @@ fn plan_governance_publication_file_removal(
         }
     }
     let expected_identity = snapshot.binding().identity();
+    #[cfg(not(windows))]
     let expected_bytes = snapshot.bytes().to_vec();
     let binding = directory
         .removal_file_binding(name, max_bytes)?
@@ -6360,7 +6364,9 @@ fn plan_governance_publication_file_removal(
         directory: directory.clone(),
         binding,
         rollback_rank,
+        #[cfg(not(windows))]
         expected_bytes,
+        #[cfg(not(windows))]
         quarantine_slot,
     })
 }
@@ -6671,6 +6677,7 @@ fn plan_governance_publication_source_artifacts(
                             max_bytes,
                             None,
                             rollback_rank,
+                            #[cfg(not(windows))]
                             OsString::from(format!("source-file-{rollback_rank:02}")),
                         )?);
                 }
@@ -6707,6 +6714,7 @@ fn plan_governance_publication_source_artifacts(
                     .push(GovernancePublicationPlannedDirectoryRemoval {
                         parent: kind_directory.clone(),
                         retained: pair_directory,
+                        #[cfg(not(windows))]
                         quarantine_slot: OsString::from("source-pair"),
                     });
             }
@@ -6738,6 +6746,7 @@ fn plan_governance_publication_source_artifacts(
                 .push(GovernancePublicationPlannedDirectoryRemoval {
                     parent: sources.clone(),
                     retained: kind_directory,
+                    #[cfg(not(windows))]
                     quarantine_slot: OsString::from("source-kind"),
                 });
         }
@@ -6756,6 +6765,7 @@ fn plan_governance_publication_source_artifacts(
         plan.source_root = Some(GovernancePublicationPlannedDirectoryRemoval {
             parent: root_directory.clone(),
             retained: sources,
+            #[cfg(not(windows))]
             quarantine_slot: OsString::from("source-root"),
         });
     }
@@ -6948,6 +6958,7 @@ fn plan_governance_publication_car_artifacts(
                     max_bytes,
                     expected.as_deref(),
                     rollback_rank,
+                    #[cfg(not(windows))]
                     OsString::from(format!("car-file-{rollback_rank:02}")),
                 )?);
         }
@@ -6958,6 +6969,7 @@ fn plan_governance_publication_car_artifacts(
         plan.car_root = Some(GovernancePublicationPlannedDirectoryRemoval {
             parent: root_directory.clone(),
             retained: car_segments,
+            #[cfg(not(windows))]
             quarantine_slot: OsString::from("car-root"),
         });
     }
@@ -6997,11 +7009,7 @@ where
     };
     for removal in authority_files {
         let GovernancePublicationPlannedFileRemoval {
-            directory,
-            binding,
-            expected_bytes: _,
-            quarantine_slot: _,
-            ..
+            directory, binding, ..
         } = removal;
         directory.remove_file_binding(binding)?;
         record_step()?;
@@ -7011,31 +7019,21 @@ where
     // reverse order, and only then unwind the source prefix.
     for removal in car_files {
         let GovernancePublicationPlannedFileRemoval {
-            directory,
-            binding,
-            expected_bytes: _,
-            quarantine_slot: _,
-            ..
+            directory, binding, ..
         } = removal;
         directory.remove_file_binding(binding)?;
         record_step()?;
     }
     if let Some(removal) = car_root {
         let GovernancePublicationPlannedDirectoryRemoval {
-            parent,
-            retained,
-            quarantine_slot: _,
+            parent, retained, ..
         } = removal;
         parent.remove_empty_directory_binding(retained)?;
         record_step()?;
     }
     for removal in source_files {
         let GovernancePublicationPlannedFileRemoval {
-            directory,
-            binding,
-            expected_bytes: _,
-            quarantine_slot: _,
-            ..
+            directory, binding, ..
         } = removal;
         directory.remove_file_binding(binding)?;
         record_step()?;
@@ -7046,9 +7044,7 @@ where
         .chain(source_root)
     {
         let GovernancePublicationPlannedDirectoryRemoval {
-            parent,
-            retained,
-            quarantine_slot: _,
+            parent, retained, ..
         } = removal;
         parent.remove_empty_directory_binding(retained)?;
         record_step()?;

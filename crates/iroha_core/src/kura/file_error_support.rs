@@ -228,6 +228,7 @@ fn sync_indexed_sidecar_index(file: &std::fs::File) -> std::io::Result<()> {
     }
     file.sync_data()
 }
+#[cfg(not(windows))]
 fn sync_indexed_sidecar_dir(path: &Path) -> std::io::Result<()> {
     let file = std::fs::File::open(path)?;
     sync_indexed_sidecar_dir_handle(&file)
@@ -277,6 +278,7 @@ fn sync_progress_sidecar_ancestor(
     }
     sync()
 }
+#[cfg(not(windows))]
 fn sync_sidecar_promotion_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if FAIL_NEXT_SIDECAR_PROMOTION_DIR_SYNC.with(|flag| flag.replace(false)) {
@@ -286,6 +288,7 @@ fn sync_sidecar_promotion_dir(path: &Path) -> std::io::Result<()> {
     }
     sync_dir(path)
 }
+#[cfg(not(windows))]
 fn sync_sidecar_temp_marker_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if FAIL_NEXT_SIDECAR_TEMP_MARKER_DIR_SYNC.with(|flag| flag.replace(false)) {

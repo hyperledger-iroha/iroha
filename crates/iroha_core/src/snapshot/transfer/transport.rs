@@ -543,12 +543,14 @@ fn receive_checkpoint_with_clock(
         budget,
     )?;
     let mut manifest = bytes(MAX_TRANSFER_MARKER, budget)?;
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = builder;
         builder.mode(0o700);
-    }
+        builder
+    };
     check_deadline()?;
     builder.create(destination).map_err(io)?;
     let root = OwnerDirectory::open(destination).map_err(io)?;

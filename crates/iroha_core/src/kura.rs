@@ -3060,6 +3060,7 @@ impl Kura {
         }
         Ok(Some(file))
     }
+    #[cfg(not(windows))]
     fn open_direct_sidecar_file_in_namespace(
         path: &Path,
         create: bool,
@@ -3220,6 +3221,7 @@ impl Kura {
             Ok(file)
         }
     }
+    #[cfg(not(windows))]
     fn remove_bound_progress_temp_if_present(
         namespace: &BoundProgressNamespace,
         path: &Path,
@@ -3283,6 +3285,7 @@ impl Kura {
             }
         }
     }
+    #[cfg(not(windows))]
     fn remove_bound_progress_file_if_matches(
         namespace: &BoundProgressNamespace,
         path: &Path,
@@ -3353,6 +3356,7 @@ impl Kura {
             std::fs::remove_file(path)
         }
     }
+    #[cfg(not(windows))]
     fn create_new_bound_progress_temp(
         namespace: &BoundProgressNamespace,
         path: &Path,
@@ -3430,6 +3434,7 @@ impl Kura {
             Ok(file)
         }
     }
+    #[cfg(not(windows))]
     fn promote_bound_progress_temp(
         namespace: &BoundProgressNamespace,
         temp_path: &Path,
@@ -3579,6 +3584,7 @@ impl Kura {
         }
         Ok(())
     }
+    #[cfg(not(windows))]
     fn promote_bound_progress_temp_noreplace(
         namespace: &BoundProgressNamespace,
         temp_path: &Path,

@@ -56,12 +56,12 @@ const TWO_SLOT_COMMIT_MARKER_V1: [u8; 16] = *b"iroha-slot-v1-ok";
 const TWO_SLOT_ZERO_DIGEST: [u8; 32] = [0; 32];
 static TWO_SLOT_STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 const ATOMIC_RETAINED_SUFFIX_V1: &str = ".retained-v1-";
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// Number of canonical V1 predecessor slots reserved per atomic target.
 pub(super) const ATOMIC_RETAINED_SLOT_COUNT_V1: usize = 1_024;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ATOMIC_RETAINED_SLOT_WIDTH_V1: usize = 4;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// Aggregate retained-predecessor byte ceiling for one directory.
 pub(super) const ATOMIC_RETAINED_TOTAL_MAX_BYTES_V1: u64 = 1024 * 1024 * 1024;
 #[cfg(any(windows, test))]
@@ -715,7 +715,7 @@ fn atomic_retained_name(name: &OsStr, slot: usize) -> io::Result<OsString> {
     validate_component(&retained)?;
     Ok(retained)
 }
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn atomic_retained_target_and_slot(name: &str) -> Option<(&str, usize)> {
     let name = name.strip_prefix('.')?;
     let (target, slot) = name.rsplit_once(ATOMIC_RETAINED_SUFFIX_V1)?;
@@ -1392,7 +1392,7 @@ pub(crate) fn rename_path_exclusive(source: &Path, destination: &Path) -> io::Re
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn rename_path_exclusive(_source: &Path, _destination: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
