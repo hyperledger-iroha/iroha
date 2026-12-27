@@ -71,11 +71,28 @@ fn manifests(root: &Path) -> Vec<PathBuf> {
 
 /// The body of one TOML table of a manifest, up to the next table header.
 fn table<'a>(manifest: &'a str, header: &str) -> &'a str {
-    let Some(start) = manifest.find(&format!("\n{header}\n")) else {
-        return "";
-    };
-    let body = &manifest[start + header.len() + 2..];
-    body.find("\n[").map_or(body, |end| &body[..end])
+    let mut start = None;
+    let mut offset = 0;
+    for line in manifest.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(begin) = start {
+            if trimmed.starts_with('[') {
+                return &manifest[begin..offset];
+            }
+        } else if trimmed == header {
+            start = Some(offset + line.len());
+        }
+        offset += line.len();
+    }
+    start.map_or("", |begin| &manifest[begin..])
+}
+
+#[test]
+fn dependency_tables_accept_crlf_and_stop_at_the_next_header() {
+    let manifest = "[dev-dependencies]\r\nfirst = {}\r\n  [dependencies]\r\nsecond = {}\r\n";
+    assert_eq!(table(manifest, "[dev-dependencies]").trim(), "first = {}");
+    assert_eq!(table(manifest, "[dependencies]").trim(), "second = {}");
+    assert!(table(manifest, "[features]").is_empty());
 }
 
 fn bgv_sources() -> Vec<(String, String)> {
@@ -149,6 +166,7 @@ fn crypto_fixture_edge_requires_the_exact_test_dependency() {
 iroha_fhe = { path = "../iroha_fhe", default-features = false, features = ["bgv-test-fixtures"] }
 "#;
     assert!(has_crypto_fixture_edge(manifest));
+    assert!(has_crypto_fixture_edge(&manifest.replace('\n', "\r\n")));
     assert!(has_crypto_fixture_edge(&manifest.replace(
         r#"["bgv-test-fixtures"]"#,
         "[\n  \"bgv-test-fixtures\",\n]",
