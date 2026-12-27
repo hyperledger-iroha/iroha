@@ -159,28 +159,26 @@ impl std::fmt::Debug for ReleaseNotification {
 
 impl Default for ReleaseNotification {
     fn default() -> Self {
-        let state = ErasedShared::new(Mutex::new(State::default()), ());
-        // Some platforms allocate native mutex storage on first acquisition.
-        // Pay that construction cost here, before allocation-free observations
-        // or a release that may itself be returning exhausted capacity.
-        drop(state.lock().unwrap_or_else(PoisonError::into_inner));
-        Self { state }
+        Self::new_charged(())
     }
 }
 
 impl ReleaseNotification {
+    fn from_state(state: ErasedShared<Mutex<State>>) -> Self {
+        // Some platforms allocate native mutex storage on first acquisition.
+        // Pay that construction cost before observations or capacity refunds.
+        drop(state.lock().unwrap_or_else(PoisonError::into_inner));
+        Self { state }
+    }
+
     /// Construct the allocation pool's original source, including its immediate
     /// credit sequence. Only actual refunds or limit growth may advance it.
     pub(crate) fn for_capacity() -> Self {
-        let state = ErasedShared::new(
-            Mutex::new(State {
-                capacity_sequence: Some(0),
-                ..State::default()
-            }),
-            (),
-        );
-        drop(state.lock().unwrap_or_else(PoisonError::into_inner));
-        Self { state }
+        let state = State {
+            capacity_sequence: Some(0),
+            ..State::default()
+        };
+        Self::from_state(ErasedShared::new(Mutex::new(state), ()))
     }
 
     /// Record an actual return of usable credits without executing callbacks.
@@ -225,9 +223,7 @@ impl ReleaseNotification {
     /// Observations and deferred releases retain this same allocation and charge.
     /// This does not admit native mutex internals or future waiter allocations.
     pub fn new_charged<Charge: Send + Sync + 'static>(charge: Charge) -> Self {
-        let state = ErasedShared::new(Mutex::new(State::default()), charge);
-        drop(state.lock().unwrap_or_else(PoisonError::into_inner));
-        Self { state }
+        Self::from_state(ErasedShared::new(Mutex::new(State::default()), charge))
     }
 
     /// Fallibly construct the same prepaid notification control allocation.
@@ -241,8 +237,7 @@ impl ReleaseNotification {
     ) -> Result<Self, (Charge, crate::shared::ReservationError)> {
         let state = ErasedShared::try_new(Mutex::new(State::default()), charge)
             .map_err(|(_, charge, error)| (charge, error))?;
-        drop(state.lock().unwrap_or_else(PoisonError::into_inner));
-        Ok(Self { state })
+        Ok(Self::from_state(state))
     }
 
     /// Observe releases before probing this notification's physical lock.
@@ -263,9 +258,7 @@ impl ReleaseNotification {
     /// by its original guard; this constructor grants no authority to signal.
     pub fn deferred_batch(&self) -> DeferredReleaseBatch {
         DeferredReleaseBatch {
-            notification: ReleaseNotification {
-                state: self.state.clone(),
-            },
+            notification: self.clone(),
             released: false,
             poisoned: false,
         }
@@ -282,30 +275,26 @@ impl ReleaseNotification {
         ErasedShared::ptr_eq(&self.state, &wait.state)
     }
 
+    fn guard_with<'a, T>(&'a self, inner: T, poison: PoisonPolicy<'a>) -> ReleaseGuard<'a, T> {
+        SignalAfterRelease {
+            notification: self,
+            poison,
+        }
+        .bind(inner)
+    }
+
     /// Bind a physical guard to notification after its actual release.
     /// Read guards and locks without poisoning use this form: their unwind does
     /// not turn later ordinary contention into a poisoned-writer failure.
     pub fn guard<T>(&self, guard: T) -> ReleaseGuard<'_, T> {
-        ReleaseGuard {
-            inner: guard,
-            signal: SignalAfterRelease {
-                notification: self,
-                poison: PoisonPolicy::Never,
-            },
-        }
+        self.guard_with(guard, PoisonPolicy::Never)
     }
 
     /// Bind a guard whose underlying lock becomes poisoned when it unwinds.
     /// This retains that distinction for try-lock APIs that erase poison into
     /// the same absence result as ordinary contention.
     pub fn poisoning_guard<T>(&self, guard: T) -> ReleaseGuard<'_, T> {
-        ReleaseGuard {
-            inner: guard,
-            signal: SignalAfterRelease {
-                notification: self,
-                poison: PoisonPolicy::Unwind,
-            },
-        }
+        self.guard_with(guard, PoisonPolicy::Unwind)
     }
 
     /// Bind the native lock's permanent poison flag to its exact release.
@@ -316,13 +305,7 @@ impl ReleaseNotification {
         guard: T,
         poisoned: &'a AtomicBool,
     ) -> ReleaseGuard<'a, T> {
-        ReleaseGuard {
-            inner: guard,
-            signal: SignalAfterRelease {
-                notification: self,
-                poison: PoisonPolicy::Observed(poisoned),
-            },
-        }
+        self.guard_with(guard, PoisonPolicy::Observed(poisoned))
     }
 
     /// Cover acquisition that may panic after locking but before returning its
@@ -331,23 +314,9 @@ impl ReleaseNotification {
     /// physical guard. Unwinding signals only after the inner acquisition stack
     /// has released its raw lock, so an already-waiting retry learns of poison.
     pub fn with_acquisition_unwind_notification<T>(&self, acquire: impl FnOnce() -> T) -> T {
-        struct Acquisition<'a> {
-            notification: &'a ReleaseNotification,
-            armed: bool,
-        }
-        impl Drop for Acquisition<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.notification.released(true);
-                }
-            }
-        }
-        let mut acquisition = Acquisition {
-            notification: self,
-            armed: true,
-        };
+        let mut acquisition = NotifyOnDrop::new(|| self.released(true));
         let guard = acquire();
-        acquisition.armed = false;
+        acquisition.disarm();
         guard
     }
 
@@ -686,6 +655,34 @@ impl PoisonPolicy<'_> {
     }
 }
 
+// Keep the release action on the stack while a callback owns the physical
+// guard. Disarm only when the callback returns custody instead of releasing it.
+struct NotifyOnDrop<F: FnMut()> {
+    notify: F,
+    armed: bool,
+}
+
+impl<F: FnMut()> NotifyOnDrop<F> {
+    fn new(notify: F) -> Self {
+        Self {
+            notify,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<F: FnMut()> Drop for NotifyOnDrop<F> {
+    fn drop(&mut self) {
+        if self.armed {
+            (self.notify)();
+        }
+    }
+}
+
 /// Physical guard that signals only after its inner guard has been released.
 ///
 /// Drop covers abort/unwind as well as ordinary release. This wrapper deliberately
@@ -711,14 +708,30 @@ impl<'owner> SignalAfterRelease<'owner> {
         (signal.notification, signal.poison)
     }
 
+    fn bind<T>(self, inner: T) -> ReleaseGuard<'owner, T> {
+        ReleaseGuard {
+            inner,
+            signal: self,
+        }
+    }
+
+    // A normal phase change transfers the same signal to either returned owner.
+    fn bind_result<T, R, E>(
+        self,
+        result: Result<R, (T, E)>,
+    ) -> Result<ReleaseGuard<'owner, R>, (ReleaseGuard<'owner, T>, E)> {
+        match result {
+            Ok(inner) => Ok(self.bind(inner)),
+            Err((inner, error)) => Err((self.bind(inner), error)),
+        }
+    }
+
     // The physical owner is gone. Capture its verdict before returning any
     // cleanup to the caller, and keep delivery armed through the transfer.
     fn defer(self) -> DeferredRelease {
         let poisoned = self.poison.observe();
         let deferred = DeferredRelease {
-            notification: ReleaseNotification {
-                state: self.notification.state.clone(),
-            },
+            notification: self.notification.clone(),
             poisoned,
             armed: true,
         };
@@ -751,7 +764,7 @@ impl DeferredRelease {
     /// # Errors
     /// Returns this unchanged notice when the batch belongs to another notification source.
     pub fn try_merge_into(mut self, batch: &mut DeferredReleaseBatch) -> Result<(), Self> {
-        if !ErasedShared::ptr_eq(&self.notification.state, &batch.notification.state) {
+        if !self.notification.owns_batch(batch) {
             return Err(self);
         }
         batch.released = true;
@@ -771,6 +784,17 @@ pub struct DeferredReleaseBatch {
     notification: ReleaseNotification,
     released: bool,
     poisoned: bool,
+}
+
+impl DeferredReleaseBatch {
+    // Callback unwind releases the physical owner before this runs. Keep the
+    // batch in its caller's aggregate and snapshot poison at the actual release.
+    fn record_on_drop(&mut self, observe_poison: impl Fn() -> bool) -> NotifyOnDrop<impl FnMut()> {
+        NotifyOnDrop::new(move || {
+            self.released = true;
+            self.poisoned |= observe_poison();
+        })
+    }
 }
 
 impl Drop for DeferredReleaseBatch {
@@ -803,26 +827,8 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
         batch: &mut DeferredReleaseBatch,
         release: impl FnOnce(T) -> R,
     ) -> Result<R, Self> {
-        struct Record<'a> {
-            batch: &'a mut DeferredReleaseBatch,
-            poison: PoisonPolicy<'a>,
-        }
-        impl Drop for Record<'_> {
-            fn drop(&mut self) {
-                self.batch.released = true;
-                self.batch.poisoned |= self.poison.observe();
-            }
-        }
-        if !self.signal.notification.owns_batch(batch) {
-            return Err(self);
-        }
-        // On callback unwind the original physical owner drops before this
-        // record. The batch remains in its caller's aggregate throughout.
-        let (_, poison) = self.signal.into_parts();
-        let record = Record { batch, poison };
-        let result = release(self.inner);
-        drop(record);
-        Ok(result)
+        let poison = self.signal.poison;
+        self.try_release_into_observed(batch, release, move || poison.observe())
     }
 
     /// Release a physical owner now, retaining its original notification by value.
@@ -849,23 +855,10 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
         release: impl FnOnce(T) -> R,
         observe_poison: impl Fn() -> bool,
     ) -> Result<R, Self> {
-        struct Record<'a, F: Fn() -> bool> {
-            batch: &'a mut DeferredReleaseBatch,
-            observe_poison: F,
-        }
-        impl<F: Fn() -> bool> Drop for Record<'_, F> {
-            fn drop(&mut self) {
-                self.batch.released = true;
-                self.batch.poisoned |= (self.observe_poison)();
-            }
-        }
         if !self.signal.notification.owns_batch(batch) {
             return Err(self);
         }
-        let record = Record {
-            batch,
-            observe_poison,
-        };
+        let record = batch.record_on_drop(observe_poison);
         self.signal.into_parts();
         let result = release(self.inner);
         drop(record);
@@ -890,39 +883,19 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
         consume: impl FnOnce(T) -> Result<R, (T, E)>,
         observe_poison: impl Fn() -> bool,
     ) -> Result<Result<ReleaseGuard<'owner, R>, (Self, E)>, Self> {
-        struct Record<'a, F: Fn() -> bool> {
-            batch: &'a mut DeferredReleaseBatch,
-            observe_poison: F,
-            armed: bool,
-        }
-        impl<F: Fn() -> bool> Drop for Record<'_, F> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.batch.released = true;
-                    self.batch.poisoned |= (self.observe_poison)();
-                }
-            }
-        }
         if !self.signal.notification.owns_batch(batch) {
             return Err(self);
         }
-        let mut record = Record {
-            batch,
-            observe_poison,
-            armed: true,
-        };
+        let mut record = batch.record_on_drop(observe_poison);
         let (notification, poison) = self.signal.into_parts();
         let result = consume(self.inner);
-        record.armed = false;
+        record.disarm();
         drop(record);
-        let signal = SignalAfterRelease {
+        Ok(SignalAfterRelease {
             notification,
             poison,
-        };
-        Ok(match result {
-            Ok(inner) => Ok(ReleaseGuard { inner, signal }),
-            Err((inner, error)) => Err((Self { inner, signal }, error)),
-        })
+        }
+        .bind_result(result))
     }
 
     /// Attempt a phase change while retaining the original guard on refusal.
@@ -935,19 +908,8 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
         self,
         consume: impl FnOnce(T) -> Result<R, (T, E)>,
     ) -> Result<ReleaseGuard<'owner, R>, (Self, E)> {
-        match consume(self.inner) {
-            Ok(inner) => Ok(ReleaseGuard {
-                inner,
-                signal: self.signal,
-            }),
-            Err((inner, error)) => Err((
-                Self {
-                    inner,
-                    signal: self.signal,
-                },
-                error,
-            )),
-        }
+        let result = consume(self.inner);
+        self.signal.bind_result(result)
     }
 
     /// Transfer the original release notification across an ownership phase.
@@ -959,10 +921,7 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
     ) -> ReleaseGuard<'owner, R> {
         // A callback unwind still drops the signal left in self.
         let inner = consume(self.inner);
-        ReleaseGuard {
-            inner,
-            signal: self.signal,
-        }
+        self.signal.bind(inner)
     }
 
     /// Release the physical owner while retaining cleanup and its notification.
@@ -994,20 +953,8 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
         consume: impl FnOnce(T) -> R,
         observe_poison: impl Fn() -> bool,
     ) -> R {
-        struct Signal<'a, F: Fn() -> bool> {
-            notification: &'a ReleaseNotification,
-            observe_poison: F,
-        }
-        impl<F: Fn() -> bool> Drop for Signal<'_, F> {
-            fn drop(&mut self) {
-                self.notification.released((self.observe_poison)());
-            }
-        }
         let (notification, _) = self.signal.into_parts();
-        let signal = Signal {
-            notification,
-            observe_poison,
-        };
+        let signal = NotifyOnDrop::new(move || notification.released(observe_poison()));
         let result = consume(self.inner);
         drop(signal);
         result
@@ -1047,75 +994,29 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
         consume: impl FnOnce(T, S) -> Result<(A, B), E>,
         observe_poison: impl Fn() -> (bool, bool),
     ) -> Result<(ReleaseGuard<'owner, A>, ReleaseGuard<'other, B>), E> {
-        struct Signal<'a> {
-            notification: &'a ReleaseNotification,
-            poisoned: bool,
-        }
-        impl Drop for Signal<'_> {
-            fn drop(&mut self) {
-                self.notification.released(self.poisoned);
-            }
-        }
-        struct PairSignals<'a, 'b, F: Fn() -> (bool, bool)> {
-            first: &'a ReleaseNotification,
-            second: &'b ReleaseNotification,
-            observe_poison: F,
-            armed: bool,
-        }
-        impl<F: Fn() -> (bool, bool)> Drop for PairSignals<'_, '_, F> {
-            fn drop(&mut self) {
-                if !self.armed {
-                    return;
-                }
-                let (first, second) = (self.observe_poison)();
-                let first = Signal {
-                    notification: self.first,
-                    poisoned: first,
-                };
-                let second = Signal {
-                    notification: self.second,
-                    poisoned: second,
-                };
-                // Both verdicts are frozen before the first callback. Unwind
-                // must still deliver the other original release with its own
-                // physical verdict, not the callback's panic state.
-                drop(first);
-                drop(second);
-            }
-        }
         let (first, first_poison) = self.signal.into_parts();
         let (second, second_poison) = other.signal.into_parts();
-        let mut signals = PairSignals {
-            first,
-            second,
-            observe_poison,
-            armed: true,
-        };
-        match consume(self.inner, other.inner) {
-            Ok((a, b)) => {
-                signals.armed = false;
-                Ok((
-                    ReleaseGuard {
-                        inner: a,
-                        signal: SignalAfterRelease {
-                            notification: first,
-                            poison: first_poison,
-                        },
-                    },
-                    ReleaseGuard {
-                        inner: b,
-                        signal: SignalAfterRelease {
-                            notification: second,
-                            poison: second_poison,
-                        },
-                    },
-                ))
-            }
-            Err(error) => {
-                drop(signals);
-                Err(error)
-            }
-        }
+        let mut signals = NotifyOnDrop::new(move || {
+            // Freeze both verdicts before either callback. Array elements drop
+            // in order, including the second signal if the first wake panics.
+            let (a, b) = observe_poison();
+            drop([
+                SignalAfterRelease {
+                    notification: first,
+                    poison: PoisonPolicy::Fixed(a),
+                },
+                SignalAfterRelease {
+                    notification: second,
+                    poison: PoisonPolicy::Fixed(b),
+                },
+            ]);
+        });
+        let (a, b) = consume(self.inner, other.inner)?;
+        signals.disarm();
+        Ok((
+            first.guard_with(a, first_poison),
+            second.guard_with(b, second_poison),
+        ))
     }
 }
 

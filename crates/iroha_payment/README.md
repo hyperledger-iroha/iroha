@@ -18,9 +18,10 @@ Before either adapter probes the network, it verifies the signature, network,
 authority and both journal digests against the original signed bytes. A
 different binding returns `BindingMismatch`. Malformed bytes return
 `NonCanonicalEncoding` and local resource refusals remain retryable.
-The engine records
-dispatch intent durably before polling the prepared send. Dropping the send
-after a failed journal write leaves the transaction unsent. Recovery verifies
+The engine checks that the journal sequence can cover dispatch, cancellation,
+reconciliation and verified receipt storage. It persists dispatch intent before
+polling the prepared send. A failed intent write leaves the transaction unsent.
+Recovery verifies
 the candidate against an independently authenticated Global trust root.
 The same account, network, terms and fees yield the same workflow identity
 through either adapter.

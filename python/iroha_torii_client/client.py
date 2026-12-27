@@ -3709,6 +3709,7 @@ _ToriiClientAtomicPrivateSettlementMixin: type[Any] = (
 
 
 _ConnectPolicy = TypeVar("_ConnectPolicy", ConnectStatusPolicy, ConnectAppPolicyControls)
+_ResponseItem = TypeVar("_ResponseItem")
 
 
 class ToriiClient(
@@ -4349,8 +4350,9 @@ class ToriiClient(
     def _parse_runtime_release(record: Mapping[str, Any], *, context: str) -> RuntimeReleaseSupport:
         ToriiClient._validate_exact_fields(record, _RUNTIME_RELEASE_FIELDS, context)
         build_context = f"{context}.build"
-        build = ToriiClient._ensure_mapping(record.get("build"), build_context)
-        ToriiClient._validate_exact_fields(build, _RUNTIME_RELEASE_BUILD_FIELDS, build_context)
+        build = ToriiClient._require_exact_mapping(
+            record.get("build"), _RUNTIME_RELEASE_BUILD_FIELDS, build_context
+        )
         for name in _RUNTIME_RELEASE_BUILD_FIELDS:
             if not isinstance(build[name], str):
                 raise RuntimeError(f"{build_context}.{name} must be a string")
@@ -4360,8 +4362,9 @@ class ToriiClient(
         scheduled: List[RuntimeChangeSetSupport] = []
         for index, entry in enumerate(scheduled_value):
             entry_context = f"{context}.scheduled[{index}]"
-            item = ToriiClient._ensure_mapping(entry, entry_context)
-            ToriiClient._validate_exact_fields(item, _RUNTIME_CHANGE_SET_SUPPORT_FIELDS, entry_context)
+            item = ToriiClient._require_exact_mapping(
+                entry, _RUNTIME_CHANGE_SET_SUPPORT_FIELDS, entry_context
+            )
             height = item["effective_height"]
             if isinstance(height, bool) or not isinstance(height, int) or height < 1:
                 raise RuntimeError(f"{entry_context}.effective_height must be a positive integer")
@@ -4404,8 +4407,7 @@ class ToriiClient(
 
     @staticmethod
     def _parse_runtime_selection_support(value: Any, *, context: str) -> RuntimeSelectionSupport:
-        record = ToriiClient._ensure_mapping(value, context)
-        ToriiClient._validate_exact_fields(record, _RUNTIME_SELECTION_SUPPORT_FIELDS, context)
+        record = ToriiClient._require_exact_mapping(value, _RUNTIME_SELECTION_SUPPORT_FIELDS, context)
         supported = record["supported"]
         if not isinstance(supported, bool):
             raise RuntimeError(f"{context}.supported must be a boolean")
@@ -6458,8 +6460,7 @@ class ToriiClient(
 
     @staticmethod
     def _parse_vpn_tx_instruction(value: Any, *, context: str) -> TransactionInstruction:
-        record = ToriiClient._ensure_mapping(value, context)
-        ToriiClient._validate_exact_fields(record, _VPN_TX_INSTRUCTION_FIELDS, context)
+        record = ToriiClient._require_exact_mapping(value, _VPN_TX_INSTRUCTION_FIELDS, context)
         wire_id = ToriiClient._require_string(record.get("wire_id"), f"{context}.wire_id")
         payload_hex = ToriiClient._require_exact_lower_even_hex_string(
             record.get("payload_hex"),
@@ -6493,8 +6494,7 @@ class ToriiClient(
 
     @classmethod
     def _parse_vpn_profile(cls, payload: Mapping[str, Any], *, context: str) -> VpnProfile:
-        record = cls._ensure_mapping(payload, context)
-        cls._validate_exact_fields(record, _VPN_PROFILE_RESPONSE_FIELDS, context)
+        record = cls._require_exact_mapping(payload, _VPN_PROFILE_RESPONSE_FIELDS, context)
         available = record.get("available")
         if not isinstance(available, bool):
             raise RuntimeError(f"{context}.available must be a boolean")
@@ -6586,8 +6586,7 @@ class ToriiClient(
 
     @classmethod
     def _parse_vpn_quote(cls, payload: Mapping[str, Any], *, context: str) -> VpnQuote:
-        record = cls._ensure_mapping(payload, context)
-        cls._validate_exact_fields(record, _VPN_QUOTE_RESPONSE_FIELDS, context)
+        record = cls._require_exact_mapping(payload, _VPN_QUOTE_RESPONSE_FIELDS, context)
         trust_fields = cls._parse_vpn_trust_fields(record, context=context)
         lease_secs = cls._require_vpn_unsigned_range(
             record.get("lease_secs"),
@@ -6684,8 +6683,7 @@ class ToriiClient(
 
     @classmethod
     def _parse_vpn_session(cls, payload: Mapping[str, Any], *, context: str) -> VpnSession:
-        record = cls._ensure_mapping(payload, context)
-        cls._validate_exact_fields(record, _VPN_SESSION_RESPONSE_FIELDS, context)
+        record = cls._require_exact_mapping(payload, _VPN_SESSION_RESPONSE_FIELDS, context)
         trust_fields = cls._parse_vpn_trust_fields(record, context=context)
         lease_secs = cls._require_vpn_unsigned_range(
             record.get("lease_secs"),
@@ -6785,8 +6783,7 @@ class ToriiClient(
 
     @classmethod
     def _parse_vpn_receipt(cls, payload: Mapping[str, Any], *, context: str) -> VpnReceipt:
-        record = cls._ensure_mapping(payload, context)
-        cls._validate_exact_fields(record, _VPN_RECEIPT_RESPONSE_FIELDS, context)
+        record = cls._require_exact_mapping(payload, _VPN_RECEIPT_RESPONSE_FIELDS, context)
         return VpnReceipt(
             session_id=cls._require_exact_lower_hex_string(
                 record.get("session_id"),
@@ -6865,8 +6862,7 @@ class ToriiClient(
         *,
         context: str,
     ) -> VpnReceiptListResponse:
-        record = cls._ensure_mapping(payload, context)
-        cls._validate_exact_fields(record, _VPN_RECEIPT_LIST_RESPONSE_FIELDS, context)
+        record = cls._require_exact_mapping(payload, _VPN_RECEIPT_LIST_RESPONSE_FIELDS, context)
         items_payload = record.get("items")
         if not isinstance(items_payload, list):
             raise RuntimeError(f"{context}.items must be a list")
@@ -8545,6 +8541,24 @@ class ToriiClient(
                 f"{context} is missing required fields: {', '.join(sorted(missing))}"
             )
 
+    @classmethod
+    def _require_exact_mapping(
+        cls, value: Any, required_fields: Iterable[str], context: str
+    ) -> Mapping[str, Any]:
+        record = cls._ensure_mapping(value, context)
+        cls._validate_exact_fields(record, required_fields, context)
+        return record
+
+    @staticmethod
+    def _parse_list_field(
+        record: Mapping[str, Any], field: str, context: str, parse: Callable[..., _ResponseItem]
+    ) -> List[_ResponseItem]:
+        path = f"{context}.{field}"
+        values = record[field]
+        if not isinstance(values, list):
+            raise RuntimeError(f"{path} must be a list")
+        return [parse(value, context=f"{path}[{index}]") for index, value in enumerate(values)]
+
     @staticmethod
     def _require_vpn_enum(value: Any, allowed: Iterable[str], context: str) -> str:
         allowed_values = frozenset(allowed)
@@ -9146,49 +9160,31 @@ class ToriiClient(
 
     @staticmethod
     def _parse_uaid_portfolio_response(payload: Mapping[str, Any], *, context: str) -> UaidPortfolioResponse:
-        record = ToriiClient._ensure_mapping(payload, context)
-        ToriiClient._validate_exact_fields(record, {"uaid", "totals", "dataspaces"}, context)
+        record = ToriiClient._require_exact_mapping(
+            payload, {"uaid", "totals", "dataspaces"}, context
+        )
         uaid_literal = ToriiClient._normalize_uaid_literal(record.get("uaid"), context=f"{context}.uaid")
-        totals_record = ToriiClient._ensure_mapping(record["totals"], context=f"{context}.totals")
-        ToriiClient._validate_exact_fields(
-            totals_record,
-            {"accounts", "positions"},
-            f"{context}.totals",
+        totals_context = f"{context}.totals"
+        totals_record = ToriiClient._require_exact_mapping(
+            record["totals"], {"accounts", "positions"}, totals_context
         )
         totals = UaidPortfolioTotals(
-            accounts=_require_u64(
-                totals_record["accounts"],
-                f"{context}.totals.accounts",
-            ),
-            positions=_require_u64(
-                totals_record["positions"],
-                f"{context}.totals.positions",
-            ),
+            accounts=_require_u64(totals_record["accounts"], f"{totals_context}.accounts"),
+            positions=_require_u64(totals_record["positions"], f"{totals_context}.positions"),
         )
-        dataspaces_value = record["dataspaces"]
-        if not isinstance(dataspaces_value, list):
-            raise RuntimeError(f"{context}.dataspaces must be a list")
-        dataspaces = [
-            ToriiClient._parse_uaid_portfolio_dataspace(entry, context=f"{context}.dataspaces[{index}]")
-            for index, entry in enumerate(dataspaces_value)
-        ]
+        dataspaces = ToriiClient._parse_list_field(
+            record, "dataspaces", context, ToriiClient._parse_uaid_portfolio_dataspace
+        )
         return UaidPortfolioResponse(uaid=uaid_literal, totals=totals, dataspaces=dataspaces)
 
     @staticmethod
     def _parse_uaid_portfolio_dataspace(value: Any, *, context: str) -> UaidPortfolioDataspace:
-        record = ToriiClient._ensure_mapping(value, context)
-        ToriiClient._validate_exact_fields(
-            record,
-            {"dataspace_id", "dataspace_alias", "accounts"},
-            context,
+        record = ToriiClient._require_exact_mapping(
+            value, {"dataspace_id", "dataspace_alias", "accounts"}, context
         )
-        accounts_value = record["accounts"]
-        if not isinstance(accounts_value, list):
-            raise RuntimeError(f"{context}.accounts must be a list")
-        accounts = [
-            ToriiClient._parse_uaid_portfolio_account(entry, context=f"{context}.accounts[{index}]")
-            for index, entry in enumerate(accounts_value)
-        ]
+        accounts = ToriiClient._parse_list_field(
+            record, "accounts", context, ToriiClient._parse_uaid_portfolio_account
+        )
         return UaidPortfolioDataspace(
             dataspace_id=_require_u64(record["dataspace_id"], f"{context}.dataspace_id"),
             dataspace_alias=_require_optional_exact_string(
@@ -9200,19 +9196,12 @@ class ToriiClient(
 
     @staticmethod
     def _parse_uaid_portfolio_account(value: Any, *, context: str) -> UaidPortfolioAccount:
-        record = ToriiClient._ensure_mapping(value, context)
-        ToriiClient._validate_exact_fields(
-            record,
-            {"account_id", "label", "assets"},
-            context,
+        record = ToriiClient._require_exact_mapping(
+            value, {"account_id", "label", "assets"}, context
         )
-        assets_value = record["assets"]
-        if not isinstance(assets_value, list):
-            raise RuntimeError(f"{context}.assets must be a list")
-        assets = [
-            ToriiClient._parse_uaid_portfolio_asset(entry, context=f"{context}.assets[{index}]")
-            for index, entry in enumerate(assets_value)
-        ]
+        assets = ToriiClient._parse_list_field(
+            record, "assets", context, ToriiClient._parse_uaid_portfolio_asset
+        )
         return UaidPortfolioAccount(
             account_id=_require_exact_non_empty_string(record["account_id"], f"{context}.account_id"),
             label=_require_optional_exact_string(record["label"], f"{context}.label"),
@@ -9221,11 +9210,8 @@ class ToriiClient(
 
     @staticmethod
     def _parse_uaid_portfolio_asset(value: Any, *, context: str) -> UaidPortfolioAsset:
-        record = ToriiClient._ensure_mapping(value, context)
-        ToriiClient._validate_exact_fields(
-            record,
-            {"asset_id", "asset_definition_id", "quantity"},
-            context,
+        record = ToriiClient._require_exact_mapping(
+            value, {"asset_id", "asset_definition_id", "quantity"}, context
         )
         return UaidPortfolioAsset(
             asset_id=_require_exact_non_empty_string(record["asset_id"], f"{context}.asset_id"),
@@ -9238,25 +9224,17 @@ class ToriiClient(
 
     @staticmethod
     def _parse_uaid_bindings_response(payload: Mapping[str, Any], *, context: str) -> UaidBindingsResponse:
-        record = ToriiClient._ensure_mapping(payload, context)
-        ToriiClient._validate_exact_fields(record, {"uaid", "dataspaces"}, context)
+        record = ToriiClient._require_exact_mapping(payload, {"uaid", "dataspaces"}, context)
         uaid_literal = ToriiClient._normalize_uaid_literal(record.get("uaid"), context=f"{context}.uaid")
-        dataspaces_value = record["dataspaces"]
-        if not isinstance(dataspaces_value, list):
-            raise RuntimeError(f"{context}.dataspaces must be a list")
-        dataspaces = [
-            ToriiClient._parse_uaid_bindings_dataspace(entry, context=f"{context}.dataspaces[{index}]")
-            for index, entry in enumerate(dataspaces_value)
-        ]
+        dataspaces = ToriiClient._parse_list_field(
+            record, "dataspaces", context, ToriiClient._parse_uaid_bindings_dataspace
+        )
         return UaidBindingsResponse(uaid=uaid_literal, dataspaces=dataspaces)
 
     @staticmethod
     def _parse_uaid_bindings_dataspace(value: Any, *, context: str) -> UaidBindingsDataspace:
-        record = ToriiClient._ensure_mapping(value, context)
-        ToriiClient._validate_exact_fields(
-            record,
-            {"dataspace_id", "dataspace_alias", "accounts"},
-            context,
+        record = ToriiClient._require_exact_mapping(
+            value, {"dataspace_id", "dataspace_alias", "accounts"}, context
         )
         return UaidBindingsDataspace(
             dataspace_id=_require_u64(record["dataspace_id"], f"{context}.dataspace_id"),
@@ -9272,9 +9250,8 @@ class ToriiClient(
 
     @staticmethod
     def _parse_uaid_manifest_record(value: Any, *, context: str) -> UaidManifestRecord:
-        record = ToriiClient._ensure_mapping(value, context)
-        ToriiClient._validate_exact_fields(
-            record,
+        record = ToriiClient._require_exact_mapping(
+            value,
             {
                 "dataspace_id",
                 "dataspace_alias",
@@ -9316,11 +9293,8 @@ class ToriiClient(
 
     @staticmethod
     def _parse_uaid_manifest_lifecycle(value: Any, *, context: str) -> UaidManifestLifecycle:
-        record = ToriiClient._ensure_mapping(value, context)
-        ToriiClient._validate_exact_fields(
-            record,
-            {"activated_epoch", "expired_epoch", "revocation"},
-            context,
+        record = ToriiClient._require_exact_mapping(
+            value, {"activated_epoch", "expired_epoch", "revocation"}, context
         )
         revocation_value = record["revocation"]
         revocation = None
@@ -9340,8 +9314,7 @@ class ToriiClient(
 
     @staticmethod
     def _parse_uaid_manifest_revocation(value: Any, *, context: str) -> UaidManifestRevocation:
-        record = ToriiClient._ensure_mapping(value, context)
-        ToriiClient._validate_exact_fields(record, {"epoch", "reason"}, context)
+        record = ToriiClient._require_exact_mapping(value, {"epoch", "reason"}, context)
         return UaidManifestRevocation(
             epoch=_require_u64(record["epoch"], f"{context}.epoch"),
             reason=_require_optional_exact_string(record["reason"], f"{context}.reason"),
@@ -9380,13 +9353,9 @@ class ToriiClient(
             )
         else:
             expiry_epoch = None
-        entries_value = record["entries"]
-        if not isinstance(entries_value, list):
-            raise RuntimeError(f"{context}.entries must be a list")
-        entries = [
-            ToriiClient._parse_uaid_manifest_entry(entry, context=f"{context}.entries[{index}]")
-            for index, entry in enumerate(entries_value)
-        ]
+        entries = ToriiClient._parse_list_field(
+            record, "entries", context, ToriiClient._parse_uaid_manifest_entry
+        )
         return UaidManifest(
             version=version,
             uaid=ToriiClient._normalize_uaid_literal(record["uaid"], context=f"{context}.uaid"),
@@ -10837,11 +10806,8 @@ class ToriiClient(
         *,
         context: str,
     ) -> PipelineTransactionStatusResponse:
-        record = ToriiClient._ensure_mapping(payload, context)
-        ToriiClient._validate_exact_fields(
-            record,
-            {"hash", "status", "scope", "resolved_from"},
-            context,
+        record = ToriiClient._require_exact_mapping(
+            payload, {"hash", "status", "scope", "resolved_from"}, context
         )
         status_record = ToriiClient._ensure_mapping(record.get("status"), f"{context}.status")
         ToriiClient._reject_unknown_fields(
@@ -11575,15 +11541,13 @@ class ToriiClient(
 
     @staticmethod
     def _parse_runtime_metrics(payload: Mapping[str, Any], *, context: str) -> RuntimeMetricsSnapshot:
-        record = ToriiClient._ensure_mapping(payload, context)
-        ToriiClient._validate_exact_fields(record, _RUNTIME_METRICS_FIELDS, context)
+        record = ToriiClient._require_exact_mapping(payload, _RUNTIME_METRICS_FIELDS, context)
         abi_version = ToriiClient._require_wire_u64(record["abi_version"], f"{context}.abi_version")
         if not 1 <= abi_version <= 0xFFFF:
             raise RuntimeError(f"{context}.abi_version must be a non-zero u16")
         counters_context = f"{context}.upgrade_events_total"
-        counters = ToriiClient._ensure_mapping(record["upgrade_events_total"], counters_context)
-        ToriiClient._validate_exact_fields(
-            counters, _RUNTIME_UPGRADE_EVENT_COUNTER_FIELDS, counters_context
+        counters = ToriiClient._require_exact_mapping(
+            record["upgrade_events_total"], _RUNTIME_UPGRADE_EVENT_COUNTER_FIELDS, counters_context
         )
 
         def counter(field: str) -> int:
@@ -11603,8 +11567,7 @@ class ToriiClient(
     def _parse_runtime_upgrades_snapshot(
         payload: Mapping[str, Any], *, context: str
     ) -> RuntimeUpgradesSnapshot:
-        record = ToriiClient._ensure_mapping(payload, context)
-        ToriiClient._validate_exact_fields(record, _RUNTIME_UPGRADES_SNAPSHOT_FIELDS, context)
+        record = ToriiClient._require_exact_mapping(payload, _RUNTIME_UPGRADES_SNAPSHOT_FIELDS, context)
         selection_id_hex = ToriiClient._require_exact_lower_hex_string(
             record["selection_id_hex"],
             context=f"{context}.selection_id_hex",
@@ -11648,17 +11611,15 @@ class ToriiClient(
     @staticmethod
     def _parse_runtime_upgrade_item(value: Any, index: int, *, context: str) -> RuntimeUpgradeListItem:
         item_context = f"{context}[{index}]"
-        item = ToriiClient._ensure_mapping(value, item_context)
-        ToriiClient._validate_exact_fields(item, _RUNTIME_UPGRADE_ITEM_FIELDS, item_context)
+        item = ToriiClient._require_exact_mapping(value, _RUNTIME_UPGRADE_ITEM_FIELDS, item_context)
         identifier = ToriiClient._require_exact_lower_hex_string(
             item["id_hex"],
             context=f"{item_context}.id_hex",
             expected_length=64,
         )
         record_context = f"{item_context}.record"
-        record = ToriiClient._ensure_mapping(item["record"], record_context)
-        ToriiClient._validate_exact_fields(
-            record, _RUNTIME_CHANGE_SET_RECORD_FIELDS, record_context
+        record = ToriiClient._require_exact_mapping(
+            item["record"], _RUNTIME_CHANGE_SET_RECORD_FIELDS, record_context
         )
         change_set_context = f"{record_context}.change_set"
         change_set = ToriiClient._ensure_mapping(record["change_set"], change_set_context)
@@ -11725,8 +11686,7 @@ class ToriiClient(
 
     @staticmethod
     def _parse_runtime_notice(value: Any, *, context: str) -> RuntimeNotice:
-        record = ToriiClient._ensure_mapping(value, context)
-        ToriiClient._validate_exact_fields(record, _RUNTIME_NOTICE_FIELDS, context)
+        record = ToriiClient._require_exact_mapping(value, _RUNTIME_NOTICE_FIELDS, context)
         return RuntimeNotice(
             blocks=ToriiClient._require_wire_u64(record["blocks"], f"{context}.blocks"),
             ms=ToriiClient._require_wire_u64(record["ms"], f"{context}.ms"),

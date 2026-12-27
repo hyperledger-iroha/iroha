@@ -9,10 +9,12 @@ use iroha_macro::FromVariant;
 /// Parses an IPv4 or IPv6 socket address literal at compile time.
 pub use iroha_primitives_derive::socket_addr;
 use iroha_schema::IntoSchema;
-#[cfg(feature = "json")]
-use norito::json::{self, FastJsonWrite, JsonDeserialize};
 use norito::{Decode, Encode, literal};
-use std::{borrow::Cow, format, string::String, vec::Vec};
+use std::borrow::Cow;
+
+#[cfg(feature = "json")]
+mod json;
+
 /// Error when parsing an address
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
@@ -92,42 +94,17 @@ impl core::str::FromStr for Ipv4Addr {
         let mut bytes = [0u8; 4];
         let mut iter = s.split('.');
         for byte in &mut bytes {
-            let octet = iter
+            *byte = iter
                 .next()
                 .ok_or(Self::Err::NotEnoughSegments)?
                 .parse()
                 .map_err(|_| ParseError::InvalidSegment)?;
-            *byte = octet;
         }
         if iter.next().is_some() {
             Err(ParseError::TooManySegments)
         } else {
             Ok(Self(bytes))
         }
-    }
-}
-#[cfg(feature = "json")]
-impl FastJsonWrite for Ipv4Addr {
-    fn write_json(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        json::write_json_string_to(&self.to_string(), out)
-    }
-}
-#[cfg(feature = "json")]
-impl JsonDeserialize for Ipv4Addr {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = parser.parse_string()?;
-        value
-            .parse::<Ipv4Addr>()
-            .map_err(|err| json::Error::InvalidField {
-                field: "ipv4_addr".into(),
-                message: format!("invalid IPv4 address `{value}`: {err}"),
-            })
     }
 }
 impl Ipv4Addr {
@@ -171,10 +148,10 @@ impl IntoIterator for Ipv6Addr {
     }
 }
 impl Ipv6Addr {
-    /// The analogue of [`std::net::Ipv4Addr::LOCALHOST`], an address associated
+    /// The analogue of [`std::net::Ipv6Addr::LOCALHOST`], an address associated
     /// with the local machine.
     pub const LOOPBACK: Self = Self([0, 0, 0, 0_u16, 0, 0, 0, 1]);
-    /// The analogue of [`std::net::Ipv4Addr::UNSPECIFIED`], an address that usually resolves to the
+    /// The analogue of [`std::net::Ipv6Addr::UNSPECIFIED`], an address that usually resolves to the
     /// `LOCALHOST`, but might be configured to resolve to something else.
     pub const UNSPECIFIED: Self = Self([0, 0, 0, 0_u16, 0, 0, 0, 0]);
     /// Construct new [`Ipv6Addr`] from given segments
@@ -199,31 +176,19 @@ impl core::str::FromStr for Ipv6Addr {
         }
 
         if let Some(pos) = shorthand_pos {
-            let (head, tail) = s.split_at(pos);
-            let tail = &tail[2..];
-            let head_len = parse_ipv6_groups(head, &mut words)?;
-
-            let mut tail_words = [0u16; 8];
-            let tail_len = parse_ipv6_groups(tail, &mut tail_words)?;
-            let explicit_len = head_len
-                .checked_add(tail_len)
-                .ok_or(ParseError::TooManySegments)?;
-            if explicit_len >= words.len() {
-                // `::` must stand for at least one zero segment.
+            let head_len = parse_ipv6_groups(&s[..pos], &mut words)?;
+            let mut tail = [0; 8];
+            let tail_len = parse_ipv6_groups(&s[pos + 2..], &mut tail)?;
+            // Both lengths are bounded by eight and `::` must replace at least one word.
+            if head_len + tail_len >= words.len() {
                 return Err(ParseError::TooManySegments);
             }
-
             let tail_start = words.len() - tail_len;
-            words[tail_start..].copy_from_slice(&tail_words[..tail_len]);
-            Ok(Self(words))
-        } else {
-            let len = parse_ipv6_groups(s, &mut words)?;
-            if len < words.len() {
-                Err(ParseError::NotEnoughSegments)
-            } else {
-                Ok(Self(words))
-            }
+            words[tail_start..].copy_from_slice(&tail[..tail_len]);
+        } else if parse_ipv6_groups(s, &mut words)? < words.len() {
+            return Err(ParseError::NotEnoughSegments);
         }
+        Ok(Self(words))
     }
 }
 
@@ -250,82 +215,35 @@ fn parse_ipv6_groups(input: &str, output: &mut [u16; 8]) -> Result<usize, ParseE
 }
 impl core::fmt::Display for Ipv6Addr {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let segments = self.0;
-        // Find the longest run of zero segments. Only runs of length >= 2 are
-        // eligible for compression. In case of a tie the left-most run wins.
-        let mut best_start = None;
-        let mut best_len = 0;
-        let mut cur_start = None;
-        for (i, &seg) in segments.iter().enumerate() {
-            if seg == 0 {
-                if cur_start.is_none() {
-                    cur_start = Some(i);
+        fn write_groups(f: &mut core::fmt::Formatter<'_>, groups: &[u16]) -> core::fmt::Result {
+            for (index, group) in groups.iter().enumerate() {
+                if index != 0 {
+                    f.write_str(":")?;
                 }
-            } else if let Some(s) = cur_start {
-                let len = i - s;
-                if len > best_len {
-                    best_start = Some(s);
-                    best_len = len;
-                }
-                cur_start = None;
+                write!(f, "{group:x}")?;
+            }
+            Ok(())
+        }
+
+        // Grow the current run a word at a time. A tie keeps the leftmost run.
+        let mut longest = 0..0;
+        let mut start = 0;
+        for (index, &word) in self.0.iter().enumerate() {
+            if word != 0 {
+                start = index + 1;
+            } else if index + 1 - start > longest.len() {
+                longest = start..index + 1;
             }
         }
-        if let Some(s) = cur_start {
-            let len = 8 - s;
-            if len > best_len {
-                best_start = Some(s);
-                best_len = len;
-            }
+        if longest.len() < 2 {
+            return write_groups(f, &self.0);
         }
-        if best_len < 2 {
-            best_start = None;
-        }
-        let mut i = 0_usize;
-        let mut need_colon = false;
-        while i < 8 {
-            if Some(i) == best_start {
-                write!(f, "::")?;
-                need_colon = false;
-                i += best_len;
-                if i == 8 {
-                    break;
-                }
-            } else {
-                if need_colon {
-                    write!(f, ":")?;
-                }
-                write!(f, "{:x}", segments[i])?;
-                need_colon = true;
-                i += 1;
-            }
-        }
-        Ok(())
+        write_groups(f, &self.0[..longest.start])?;
+        f.write_str("::")?;
+        write_groups(f, &self.0[longest.end..])
     }
 }
-#[cfg(feature = "json")]
-impl FastJsonWrite for Ipv6Addr {
-    fn write_json(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        json::write_json_string_to(&self.to_string(), out)
-    }
-}
-#[cfg(feature = "json")]
-impl JsonDeserialize for Ipv6Addr {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = parser.parse_string()?;
-        value
-            .parse::<Ipv6Addr>()
-            .map_err(|err| json::Error::InvalidField {
-                field: "ipv6_addr".into(),
-                message: format!("invalid IPv6 address `{value}`: {err}"),
-            })
-    }
-}
+
 /// An Iroha-native version of [`std::net::IpAddr`] used for deterministic serialization.
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema, FromVariant, Hash,
@@ -345,46 +263,6 @@ impl core::fmt::Debug for IpAddr {
             Self::V4(addr) => fmt_debug_tuple(f, "V4", addr),
             Self::V6(addr) => fmt_debug_tuple(f, "V6", addr),
         }
-    }
-}
-#[cfg(feature = "json")]
-impl FastJsonWrite for IpAddr {
-    fn write_json(&self, out: &mut String) {
-        match self {
-            IpAddr::V4(addr) => addr.write_json(out),
-            IpAddr::V6(addr) => addr.write_json(out),
-        }
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        match self {
-            IpAddr::V4(addr) => addr.write_json_to(out),
-            IpAddr::V6(addr) => addr.write_json_to(out),
-        }
-    }
-}
-#[cfg(feature = "json")]
-impl JsonDeserialize for IpAddr {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = parser.parse_string()?;
-        let v4 = value.parse::<Ipv4Addr>();
-        if let Ok(addr) = v4 {
-            return Ok(IpAddr::V4(addr));
-        }
-        let v4_err = v4.err().unwrap();
-        let v6 = value.parse::<Ipv6Addr>();
-        if let Ok(addr) = v6 {
-            return Ok(IpAddr::V6(addr));
-        }
-        let v6_err = v6.err().unwrap();
-        Err(json::Error::InvalidField {
-            field: "ip_addr".into(),
-            message: format!(
-                "invalid IP address `{value}` (IPv4 error: {v4_err}; IPv6 error: {v6_err})"
-            ),
-        })
     }
 }
 /// This struct provides an Iroha-native version of [`std::net::SocketAddrV4`] used for deterministic serialization.
@@ -434,33 +312,6 @@ impl core::str::FromStr for SocketAddrV4 {
             ip: ip.parse()?,
             port: port.parse().map_err(|_| ParseError::InvalidPort)?,
         })
-    }
-}
-#[cfg(feature = "json")]
-impl FastJsonWrite for SocketAddrV4 {
-    fn write_json(&self, out: &mut String) {
-        let literal = format_addr_literal(&SocketAddr::Ipv4(*self));
-        json::write_json_string(&literal, out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        let literal = format_addr_literal(&SocketAddr::Ipv4(*self));
-        json::write_json_string_to(&literal, out)
-    }
-}
-#[cfg(feature = "json")]
-impl JsonDeserialize for SocketAddrV4 {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = parser.parse_string()?;
-        match parse_addr_literal(&value, "socket_addr_v4")? {
-            SocketAddr::Ipv4(addr) => Ok(addr),
-            _ => Err(json::Error::InvalidField {
-                field: "socket_addr_v4".into(),
-                message: format!("expected IPv4 socket address literal, got `{value}`"),
-            }),
-        }
     }
 }
 /// This struct provides an Iroha-native version of [`std::net::SocketAddrV6`] used for deterministic serialization.
@@ -513,33 +364,6 @@ impl core::str::FromStr for SocketAddrV6 {
         })
     }
 }
-#[cfg(feature = "json")]
-impl FastJsonWrite for SocketAddrV6 {
-    fn write_json(&self, out: &mut String) {
-        let literal = format_addr_literal(&SocketAddr::Ipv6(*self));
-        json::write_json_string(&literal, out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        let literal = format_addr_literal(&SocketAddr::Ipv6(*self));
-        json::write_json_string_to(&literal, out)
-    }
-}
-#[cfg(feature = "json")]
-impl JsonDeserialize for SocketAddrV6 {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = parser.parse_string()?;
-        match parse_addr_literal(&value, "socket_addr_v6")? {
-            SocketAddr::Ipv6(addr) => Ok(addr),
-            _ => Err(json::Error::InvalidField {
-                field: "socket_addr_v6".into(),
-                message: format!("expected IPv6 socket address literal, got `{value}`"),
-            }),
-        }
-    }
-}
 /// Socket address defined by hostname and port
 #[derive(
     Debug,
@@ -569,42 +393,20 @@ impl core::fmt::Display for SocketAddrHost {
 impl core::str::FromStr for SocketAddrHost {
     type Err = ParseError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (host, port) = s.split_once(':').ok_or(ParseError::NoPort)?;
-        let port = port.parse().map_err(|_| ParseError::InvalidPort)?;
+        let (host, port) = parse_host_port(s)?;
         Ok(Self {
             host: host.into(),
             port,
         })
     }
 }
-#[cfg(feature = "json")]
-impl FastJsonWrite for SocketAddrHost {
-    fn write_json(&self, out: &mut String) {
-        let literal = format_addr_literal(&SocketAddr::Host(self.clone()));
-        json::write_json_string(&literal, out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        let literal = format_addr_literal(&SocketAddr::Host(self.clone()));
-        json::write_json_string_to(&literal, out)
-    }
+
+fn parse_host_port(value: &str) -> Result<(&str, u16), ParseError> {
+    let (host, port) = value.split_once(':').ok_or(ParseError::NoPort)?;
+    let port = port.parse().map_err(|_| ParseError::InvalidPort)?;
+    Ok((host, port))
 }
-#[cfg(feature = "json")]
-impl JsonDeserialize for SocketAddrHost {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = parser.parse_string()?;
-        match parse_addr_literal(&value, "socket_addr_host")? {
-            SocketAddr::Host(addr) => Ok(addr),
-            _ => Err(json::Error::InvalidField {
-                field: "socket_addr_host".into(),
-                message: format!("expected hostname socket address literal, got `{value}`"),
-            }),
-        }
-    }
-}
-// Norito derives now implement DecodeFromSlice for these enums and structs.
+
 /// This enum provides an Iroha-native version of [`std::net::SocketAddr`] used for deterministic serialization.
 #[derive(
     Clone,
@@ -660,82 +462,26 @@ impl core::fmt::Display for SocketAddr {
         }
     }
 }
-#[cfg(feature = "json")]
-fn parse_socket_addr(input: &str) -> Option<SocketAddr> {
-    if let Ok(addr) = input.parse::<SocketAddrV4>() {
-        return Some(SocketAddr::Ipv4(addr));
-    }
-    if let Ok(addr) = input.parse::<SocketAddrV6>() {
-        return Some(SocketAddr::Ipv6(addr));
-    }
-    if let Ok(addr) = input.parse::<SocketAddrHost>() {
-        return Some(SocketAddr::Host(addr));
-    }
-    None
+
+fn canonical_addr_body(addr: &impl core::fmt::Display) -> String {
+    // Numeric addresses and ports already use lowercase ASCII. Only hostnames can change.
+    let mut body = addr.to_string();
+    body.make_ascii_lowercase();
+    body
 }
-fn canonicalize_socket_addr(mut addr: SocketAddr) -> SocketAddr {
-    if let SocketAddr::Host(ref mut host) = addr {
-        let lower = host.host.as_ref().to_ascii_lowercase();
-        if host.host.as_ref() != lower {
-            host.host = lower.into();
-        }
-    }
-    addr
+
+fn format_addr_literal(addr: &impl core::fmt::Display) -> String {
+    literal::format("addr", &canonical_addr_body(addr))
 }
-fn canonical_addr_body(addr: &SocketAddr) -> String {
-    match addr {
-        SocketAddr::Ipv4(inner) => format!("{}:{}", inner.ip, inner.port),
-        SocketAddr::Ipv6(inner) => format!("[{}]:{}", inner.ip, inner.port),
-        SocketAddr::Host(inner) => format!("{}:{}", inner.host.as_ref(), inner.port),
-    }
-}
-fn format_addr_literal(addr: &SocketAddr) -> String {
-    let canonical = canonicalize_socket_addr(addr.clone());
-    literal::format("addr", &canonical_addr_body(&canonical))
-}
-#[cfg(feature = "json")]
-fn parse_addr_literal(value: &str, field: &str) -> Result<SocketAddr, json::Error> {
-    let body = literal::parse("addr", value)?;
-    let addr = parse_socket_addr(body).ok_or_else(|| json::Error::InvalidField {
-        field: field.into(),
-        message: format!("invalid {field} literal body `{body}`"),
-    })?;
-    let canonical = canonicalize_socket_addr(addr);
-    let expected_body = canonical_addr_body(&canonical);
-    if expected_body != body {
-        let expected_literal = literal::format("addr", &expected_body);
-        return Err(json::Error::InvalidField {
-            field: field.into(),
-            message: format!(
-                "addr literal `{value}` is not canonical (expected `{expected_literal}`)"
-            ),
-        });
-    }
-    Ok(canonical)
-}
-#[cfg(feature = "json")]
-impl FastJsonWrite for SocketAddr {
-    fn write_json(&self, out: &mut String) {
-        json::write_json_string(&format_addr_literal(self), out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        json::write_json_string_to(&format_addr_literal(self), out)
-    }
-}
-#[cfg(feature = "json")]
-impl JsonDeserialize for SocketAddr {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = parser.parse_string()?;
-        parse_addr_literal(&value, "socket_addr")
-    }
-}
-// NOTE: `DecodeFromSlice` is now provided by Norito derives for enums as well,
-// so the explicit impls for `IpAddr` and `SocketAddr` are redundant and have
-// been removed to avoid conflicts.
+
 impl SocketAddr {
+    fn parse_numeric(value: &str) -> Option<Self> {
+        if let Ok(addr) = value.parse() {
+            return Some(Self::Ipv4(addr));
+        }
+        value.parse().ok().map(Self::Ipv6)
+    }
+
     /// Parse an address while charging an exact retained hostname allocation.
     ///
     /// Numeric IPv4 and IPv6 addresses remain allocation-free. Host addresses
@@ -748,18 +494,11 @@ impl SocketAddr {
     /// decode resource error for a retained hostname.
     #[doc(hidden)]
     pub fn from_str_for_decode(value: &str) -> Result<Self, norito::core::Error> {
-        if let Ok(address) = value.parse::<SocketAddrV4>() {
-            return Ok(Self::Ipv4(address));
+        if let Some(address) = Self::parse_numeric(value) {
+            return Ok(address);
         }
-        if let Ok(address) = value.parse::<SocketAddrV6>() {
-            return Ok(Self::Ipv6(address));
-        }
-        let (host, port) = value
-            .split_once(':')
-            .ok_or(norito::core::Error::LengthMismatch)?;
-        let port = port
-            .parse()
-            .map_err(|_| norito::core::Error::LengthMismatch)?;
+        let (host, port) =
+            parse_host_port(value).map_err(|_| norito::core::Error::LengthMismatch)?;
         let host = ConstString::try_from_str_for_decode(host)?;
         Ok(Self::Host(SocketAddrHost { host, port }))
     }
@@ -784,19 +523,13 @@ impl SocketAddr {
     pub fn payload(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         match self {
-            SocketAddr::Ipv4(addr) => {
-                bytes.extend(addr.ip);
-                bytes.extend(addr.port.to_le_bytes());
-            }
+            SocketAddr::Ipv4(addr) => bytes.extend(addr.ip),
             SocketAddr::Ipv6(addr) => {
-                bytes.extend(addr.ip.0.iter().copied().flat_map(u16::to_be_bytes));
-                bytes.extend(addr.port.to_le_bytes());
+                bytes.extend(addr.ip.0.into_iter().flat_map(u16::to_be_bytes))
             }
-            SocketAddr::Host(addr) => {
-                bytes.extend(addr.host.bytes());
-                bytes.extend(addr.port.to_le_bytes());
-            }
+            SocketAddr::Host(addr) => bytes.extend_from_slice(addr.host.as_bytes()),
         }
+        bytes.extend(self.port().to_le_bytes());
         bytes
     }
     /// Returns the canonical Norito literal form of this socket address (`addr:<body>#<crc16>`).
@@ -817,51 +550,7 @@ impl SocketAddr {
         }
     }
 }
-#[cfg(all(test, feature = "json"))]
-mod tests {
-    use super::*;
-    use norito::json::{self, FastJsonWrite};
-    #[test]
-    fn socket_addr_json_roundtrip() {
-        let addr: SocketAddr = "127.0.0.1:8080".parse::<SocketAddrV4>().unwrap().into();
-        let mut json_repr = String::new();
-        addr.write_json(&mut json_repr);
-        let expected_literal = format_addr_literal(&addr);
-        assert_eq!(json_repr, format!("\"{expected_literal}\""));
-        let decoded: SocketAddr = json::from_json(&json_repr).expect("roundtrip socket addr");
-        assert_eq!(decoded, addr);
-    }
-    #[test]
-    fn socket_addr_literal_rejects_bad_checksum() {
-        let json_literal = "\"addr:127.0.0.1:8080#0000\"";
-        let err = json::from_json::<SocketAddr>(json_literal).expect_err("checksum mismatch");
-        match err {
-            json::Error::InvalidField { .. } | json::Error::Message(_) => {}
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
-    #[test]
-    fn socket_addr_literal_requires_lowercase_host() {
-        let body = "Example.COM:8080";
-        let literal = literal::format("addr", body);
-        let json_literal = format!("\"{literal}\"");
-        let err =
-            json::from_json::<SocketAddr>(&json_literal).expect_err("non-canonical host must fail");
-        match err {
-            json::Error::InvalidField { .. } | json::Error::Message(_) => {}
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
-    #[test]
-    fn socket_addr_raw_literal_is_rejected() {
-        let err =
-            json::from_json::<SocketAddr>("\"127.0.0.1:8080\"").expect_err("raw literal must fail");
-        match err {
-            json::Error::InvalidField { .. } | json::Error::Message(_) => {}
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
-}
+
 #[cfg(test)]
 mod literal_tests {
     use super::*;
@@ -924,12 +613,9 @@ impl From<([u16; 8], u16)> for SocketAddr {
 impl core::str::FromStr for SocketAddr {
     type Err = ParseError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Ok(addr) = SocketAddrV4::from_str(s) {
-            Ok(Self::Ipv4(addr))
-        } else if let Ok(addr) = SocketAddrV6::from_str(s) {
-            Ok(Self::Ipv6(addr))
-        } else {
-            Ok(Self::Host(SocketAddrHost::from_str(s)?))
+        match Self::parse_numeric(s) {
+            Some(address) => Ok(address),
+            None => s.parse().map(Self::Host),
         }
     }
 }
@@ -939,9 +625,7 @@ mod std_compat {
     impl From<Ipv4Addr> for std::net::Ipv4Addr {
         #[inline]
         fn from(other: Ipv4Addr) -> Self {
-            let Ipv4Addr(octets) = other;
-            let [a, b, c, d] = octets;
-            std::net::Ipv4Addr::new(a, b, c, d)
+            Self::from(other.0)
         }
     }
     impl From<std::net::Ipv4Addr> for Ipv4Addr {
@@ -951,12 +635,9 @@ mod std_compat {
         }
     }
     impl From<Ipv6Addr> for std::net::Ipv6Addr {
-        #[allow(clippy::many_single_char_names)]
         #[inline]
         fn from(other: Ipv6Addr) -> Self {
-            let Ipv6Addr(segments) = other;
-            let [a, b, c, d, e, f, g, h] = segments;
-            std::net::Ipv6Addr::new(a, b, c, d, e, f, g, h)
+            Self::from(other.0)
         }
     }
     impl From<std::net::Ipv6Addr> for Ipv6Addr {
@@ -1185,6 +866,43 @@ mod test {
             ParseError::TooManySegments
         );
     }
+    #[test]
+    fn ipv6_compression_uses_the_first_longest_run_and_keeps_mapped_addresses_hex() {
+        for mask in 0..256 {
+            let words = core::array::from_fn(|i| if mask & (1 << i) == 0 { 0 } else { 0xabcd });
+            let addr = Ipv6Addr::new(words);
+            let text = addr.to_string();
+            assert_eq!(text, std::net::Ipv6Addr::from(words).to_string());
+            assert_eq!(text.parse::<Ipv6Addr>().unwrap(), addr);
+        }
+        let mapped = Ipv6Addr::new([0, 0, 0, 0, 0, 0xffff, 0xc000, 0x201]);
+        assert_eq!(mapped.to_string(), "::ffff:c000:201");
+    }
+
+    #[test]
+    fn socket_payload_keeps_network_octets_and_little_endian_port() {
+        for (text, mut expected) in [
+            ("192.0.2.1:4660", vec![192, 0, 2, 1]),
+            (
+                "[2001:db8::1]:4660",
+                "2001:db8::1"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets()
+                    .to_vec(),
+            ),
+            ("Example.COM:4660", b"Example.COM".to_vec()),
+        ] {
+            let addr: SocketAddr = text.parse().unwrap();
+            assert_eq!(addr, SocketAddr::from_str_for_decode(text).unwrap());
+            expected.extend([0x34, 0x12]);
+            assert_eq!(addr.payload(), expected);
+            if let Some(ip) = addr.ip() {
+                assert_eq!(IpAddr::from(std::net::IpAddr::from(ip)), ip);
+            }
+        }
+    }
+
     // Formatting should compress leading, trailing and internal zero groups.
     #[test]
     fn ipv6_display_leading_zero_compression() {
@@ -1237,68 +955,6 @@ mod test {
         assert_eq!(
             "[2001:0db8::]:FOO".parse::<SocketAddrV6>().unwrap_err(),
             ParseError::InvalidPort
-        );
-    }
-    // Parsing into the enum variant should cover IPv4, IPv6 and hostname forms.
-    #[cfg(feature = "json")]
-    #[test]
-    fn full_socket() {
-        let v4 = SocketAddr::Ipv4(SocketAddrV4 {
-            ip: Ipv4Addr([192, 168, 1, 0]),
-            port: 9019,
-        });
-        let v4_literal = format!("\"{}\"", format_addr_literal(&v4));
-        assert_eq!(
-            norito::json::from_json::<SocketAddr>(&v4_literal).unwrap(),
-            v4
-        );
-        let v6 = SocketAddr::Ipv6(SocketAddrV6 {
-            ip: Ipv6Addr([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0]),
-            port: 9019,
-        });
-        let v6_literal = format!("\"{}\"", format_addr_literal(&v6));
-        assert_eq!(
-            norito::json::from_json::<SocketAddr>(&v6_literal).unwrap(),
-            v6
-        );
-        let host = SocketAddr::Host(SocketAddrHost {
-            host: "localhost".into(),
-            port: 9019,
-        });
-        let host_literal = format!("\"{}\"", format_addr_literal(&host));
-        assert_eq!(
-            norito::json::from_json::<SocketAddr>(&host_literal).unwrap(),
-            host
-        );
-    }
-    // Serialising and deserialising addresses should round-trip without loss.
-    #[cfg(feature = "json")]
-    #[test]
-    fn json_roundtrip() {
-        let v4 = SocketAddr::Ipv4(SocketAddrV4 {
-            ip: Ipv4Addr([192, 168, 1, 0]),
-            port: 9019,
-        });
-        let serialized_v4 = norito::json::to_json(&v4).unwrap();
-        assert_eq!(
-            norito::json::from_json::<SocketAddr>(&serialized_v4).unwrap(),
-            v4
-        );
-        let v6 = SocketAddr::Ipv6(SocketAddrV6 {
-            ip: Ipv6Addr([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0]),
-            port: 9019,
-        });
-        let addr_str = norito::json::to_json(&v6).unwrap();
-        let addr = norito::json::from_json::<SocketAddr>(&addr_str).unwrap();
-        assert_eq!(addr, v6);
-        let host = SocketAddr::Host(SocketAddrHost {
-            host: "localhost".into(),
-            port: 9019,
-        });
-        let host_json = norito::json::to_json(&host).unwrap();
-        assert_eq!(
-            norito::json::from_json::<SocketAddr>(&host_json).unwrap(),
-            host
         );
     }
     // Host-style addresses should parse into `SocketAddrHost` correctly.

@@ -384,6 +384,8 @@
      "callers_exhaustive": true,
      "callers": {
       "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/toolbox.rs": ["add_mod"],
+      "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs": ["Equations::weights"],
+      "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs": ["Expansion::project"],
       "crates/iroha_crypto/src/fhe_bfv.rs": [
        "decrypt_bfv_full_bootstrap_raw_extracted_sample_scaled_v1",
        "encode_packed_plaintext_slots",
@@ -402,6 +404,7 @@
      "callers_exhaustive": true,
      "callers": {
       "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/toolbox.rs": ["sub_mod"],
+      "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs": ["Equations::weights"],
       "crates/iroha_crypto/src/fhe_bfv.rs": [
        "apply_bfv_full_bootstrap_sample_extraction_raw_lwe_v1",
        "bounded_noise_polynomial_from_scaled",
@@ -426,6 +429,8 @@
       "crates/fastpq_prover/src/gadgets/rns_chain_air.rs": ["Builder::reconstruct", "compile"],
       "crates/fastpq_prover/src/gadgets/rns_chain_air/centered_extension.rs": ["compile_extension"],
       "crates/iroha_core_privacy/src/privacy_engines/jindo/security.rs": ["check_prime_difference_classes_v1"],
+      "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs": ["Equations::weights"],
+      "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs": ["Expansion::project"],
       "crates/iroha_crypto/src/fhe_bfv.rs": [
        "add_plain_scalar_bounded_noise",
        "decrypt_bfv_full_bootstrap_raw_extracted_sample_scaled_v1",
@@ -477,6 +482,7 @@
      "callers": {
       "crates/iroha_core_privacy/src/privacy_engines/jindo/ring.rs": ["JindoRnsPolynomialV1::scale_power_of_two"],
       "crates/iroha_core_privacy/src/privacy_engines/jindo/security.rs": ["check_prime_difference_classes_v1"],
+      "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs": ["transpose"],
       "crates/iroha_core_zk/src/ram_lfe_proof/packing/transform.rs": ["encode"],
       "crates/iroha_crypto/src/fhe_bfv.rs": ["packed_plaintext_evaluation_points"],
       "crates/iroha_fhe/src/accel/avx2.rs": ["cyclic_ntt"],
@@ -810,7 +816,10 @@
      "symbol": "negacyclic_multiply_ntt",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {"crates/iroha_crypto/src/fhe_bfv.rs": ["try_multiply_rns_limb_negacyclic_ntt"]}
+     "callers": {
+      "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs": ["transpose"],
+      "crates/iroha_crypto/src/fhe_bfv.rs": ["try_multiply_rns_limb_negacyclic_ntt"]
+     }
     },
     {
      "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs",
@@ -2240,7 +2249,10 @@
      "symbol": "Natural::bit_len",
      "role": "canonical",
      "callers_exhaustive": false,
-     "callers": {"crates/iroha_fhe/src/bgv/plan.rs": ["CiphertextShape::bound_bits"]}
+     "callers": {
+      "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs": ["OpeningMaterial::equations"],
+      "crates/iroha_fhe/src/bgv/plan.rs": ["CiphertextShape::bound_bits"]
+     }
     },
     {
      "path": "crates/iroha_fhe/src/natural.rs",
@@ -2360,7 +2372,7 @@
      "callers": {"crates/iroha_fhe/src/bgv/keys/decryption_witness.rs": ["check_bound"]}
     },
     {"path": "crates/iroha_fhe/src/natural.rs", "symbol": "Natural::to_u128", "role": "canonical", "callers_exhaustive": true, "callers": {}},
-    {"path": "crates/iroha_fhe/src/natural.rs", "symbol": "Natural::to_u64", "role": "canonical", "callers_exhaustive": true, "callers": {}},
+    {"path": "crates/iroha_fhe/src/natural.rs", "symbol": "Natural::to_u64", "role": "canonical", "callers_exhaustive": true, "callers": {"crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs": ["OpeningMaterial::equations"]}},
     {
      "path": "crates/iroha_fhe/src/natural.rs",
      "symbol": "Natural::words_le",
@@ -3073,9 +3085,11 @@
    "id": "ram_lfe.affine_product_constraints",
    "owner": {"crate": "iroha_core_zk", "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs"},
    "tasks": ["R.3", "R.8"],
-   "reason": "The affine execution relation derives negacyclic weights from the public broadcasts and constrains each output residue over proof wires. Four linked partial sums bind one word to the same hidden packed columns used by the projection proofs. iroha_crypto builds each broadcast from the native BGV operations in iroha_fhe.",
+   "reason": "The affine execution relation transposes public negacyclic products and constrains six dense projections per retained prime. Four linked partial sums bind each projection to the hidden packed columns. iroha_crypto builds each broadcast from the native BGV operations in iroha_fhe.",
    "symbols": [
-    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs", "symbol": "Expansion::link"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs", "symbol": "transpose"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs", "symbol": "Expansion::project"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs", "symbol": "ProductBatch::link"},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/link.rs", "symbol": "Link::compute"},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/product.rs", "symbol": "accumulate"}
    ]
@@ -3084,13 +3098,14 @@
    "id": "ram_lfe.affine_decryption_constraints",
    "owner": {"crate": "iroha_core_zk", "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs"},
    "tasks": ["R.8"],
-   "reason": "The single-key BGV decryption relation constrains signed bounds, modular reduction and the negacyclic coefficient equations over proof wires. The prover and verifier use the same constraints for each public-key and output limb. Native key checks and decryption remain in iroha_fhe.",
+   "reason": "The single-key BGV decryption relation checks signed bounds and plaintext reduction for each coefficient. Linked partial sums over committed blocks check six projections of the key and ciphertext equations per prime. Native key checks and decryption remain in iroha_fhe.",
    "symbols": [
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/arithmetic.rs", "symbol": "remainder"},
-    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/arithmetic.rs", "symbol": "check"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs", "symbol": "Equations::weights"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/arithmetic.rs", "symbol": "accumulate"},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs", "symbol": "bounded"},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs", "symbol": "decoded"},
-    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs", "symbol": "Row::compute"}
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs", "symbol": "Block::compute"}
    ]
   },
   {
@@ -15662,13 +15677,14 @@
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof.rs", "patterns": ["bgv", "ram_lfe"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/backend.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs", "patterns": ["fhe", "negacyclic", "ntt", "ram_lfe"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs", "patterns": ["bgv", "ram_lfe"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/arithmetic.rs", "patterns": ["bgv", "fhe", "negacyclic", "ntt", "ram_lfe"]},
-    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs", "patterns": ["bgv", "ram_lfe", "rns"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs", "patterns": ["bgv", "ram_lfe"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/tests.rs", "patterns": ["bgv", "ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
-    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs", "patterns": ["bgv", "fhe", "negacyclic", "ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/initialize.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/link.rs", "patterns": ["ram_lfe"]},

@@ -290,10 +290,8 @@ export function buildCamt052Message(options) {
   const accountCurrency = opts.accountCurrency
     ? requireCurrency(opts.accountCurrency, "accountCurrency")
     : null;
-  const balances = (opts.balances ?? []).map((entry, index) =>
-    renderReportBalance(entry, index),
-  );
-  const entries = (opts.entries ?? []).map((entry, index) => renderReportEntry(entry, index));
+  const balances = (opts.balances ?? []).map(renderReportBalance);
+  const entries = (opts.entries ?? []).map(renderReportEntry);
   const summary = opts.summary ? renderReportSummary(opts.summary) : "";
 
   return [
@@ -308,10 +306,13 @@ export function buildCamt052Message(options) {
     pagination,
     sequenceNumber ? `      <ElctrncSeqNb>${sequenceNumber}</ElctrncSeqNb>` : "",
     range,
-    indentBlock(renderReportAccount(account, accountCurrency), "    "),
-    ...balances.map((block) => indentBlock(block, "    ")),
-    ...entries.map((block) => indentBlock(block, "    ")),
-    summary ? indentBlock(summary, "    ") : "",
+    renderReportBlock([
+      renderAccount("Acct", account),
+      accountCurrency ? `<Ccy>${accountCurrency}</Ccy>` : "",
+    ]),
+    ...balances,
+    ...entries,
+    summary,
     "    </Rpt>",
     "  </BkToCstmrAcctRpt>",
     "</Document>",
@@ -391,21 +392,13 @@ export function buildCamt056Message(options) {
     opts.originalMessageNameId,
     "originalMessageNameId",
   );
-  const originalInstructionId = opts.originalInstructionId
-    ? requireMax35Text(opts.originalInstructionId, "originalInstructionId")
-    : null;
-  const originalEndToEndId = opts.originalEndToEndId
-    ? requireMax35Text(opts.originalEndToEndId, "originalEndToEndId")
-    : null;
-  const originalTransactionId = opts.originalTransactionId
-    ? requireMax35Text(opts.originalTransactionId, "originalTransactionId")
-    : null;
-  const originalUetr = opts.originalUetr
-    ? requireId(opts.originalUetr, "originalUetr")
-    : null;
-  const serviceLevel = opts.serviceLevelCode
-    ? renderServiceLevel(opts.serviceLevelCode)
-    : "";
+  const originalIds = [
+    renderOriginalId(opts, "originalInstructionId", "OrgnlInstrId"),
+    renderOriginalId(opts, "originalEndToEndId", "OrgnlEndToEndId"),
+    renderOriginalId(opts, "originalTransactionId", "OrgnlTxId"),
+    renderOriginalId(opts, "originalUetr", "OrgnlUETR", requireId),
+  ];
+  const serviceLevel = opts.serviceLevelCode ? renderServiceLevel(opts.serviceLevelCode) : "";
   const amount = renderCurrencyAmountElement(
     "IntrBkSttlmAmt",
     opts.interbankSettlementAmount,
@@ -415,16 +408,8 @@ export function buildCamt056Message(options) {
     opts.interbankSettlementDate,
     "interbankSettlementDate",
   );
-  const debtorParty = opts.debtor ? renderParty("Dbtr", requireParty(opts.debtor, "debtor")) : "";
-  const debtorAccount = opts.debtorAccount
-    ? renderAccount("DbtrAcct", requireAccount(opts.debtorAccount, "debtorAccount"))
-    : "";
-  const creditorParty = opts.creditor
-    ? renderParty("Cdtr", requireParty(opts.creditor, "creditor"))
-    : "";
-  const creditorAccount = opts.creditorAccount
-    ? renderAccount("CdtrAcct", requireAccount(opts.creditorAccount, "creditorAccount"))
-    : "";
+  const debtor = renderCancellationParty(opts, "debtor", "Dbtr", debtorAgent);
+  const creditor = renderCancellationParty(opts, "creditor", "Cdtr", creditorAgent);
   const caseSection = renderOptionalCase(opts.caseId, opts.caseCreatorName);
 
   return [
@@ -444,22 +429,13 @@ export function buildCamt056Message(options) {
     `          <OrgnlMsgId>${escapeXml(originalMessageId)}</OrgnlMsgId>`,
     `          <OrgnlMsgNmId>${escapeXml(originalMessageNameId)}</OrgnlMsgNmId>`,
     "        </OrgnlGrpInf>",
-    originalInstructionId ? `        <OrgnlInstrId>${escapeXml(originalInstructionId)}</OrgnlInstrId>` : "",
-    originalEndToEndId ? `        <OrgnlEndToEndId>${escapeXml(originalEndToEndId)}</OrgnlEndToEndId>` : "",
-    originalTransactionId
-      ? `        <OrgnlTxId>${escapeXml(originalTransactionId)}</OrgnlTxId>`
-      : "",
-    originalUetr ? `        <OrgnlUETR>${escapeXml(originalUetr)}</OrgnlUETR>` : "",
+    ...originalIds,
     "        <OrgnlTxRef>",
     serviceLevel,
     `          ${amount}`,
     `          <IntrBkSttlmDt>${settlementDate}</IntrBkSttlmDt>`,
-    `          ${renderAgent("DbtrAgt", debtorAgent)}`,
-    debtorParty ? `          ${debtorParty}` : "",
-    debtorAccount ? `          ${debtorAccount}` : "",
-    `          ${renderAgent("CdtrAgt", creditorAgent)}`,
-    creditorParty ? `          ${creditorParty}` : "",
-    creditorAccount ? `          ${creditorAccount}` : "",
+    ...debtor,
+    ...creditor,
     "        </OrgnlTxRef>",
     "      </TxInf>",
     "    </Undrlyg>",
@@ -944,23 +920,16 @@ function requireAccount(value, label) {
     const iban = normalizeIban(account.iban, `${label}.iban`);
     return { iban, proxy };
   }
-  if (account.otherId) {
-    const other = requireMax35Text(account.otherId, `${label}.otherId`);
-    if (proxy) {
-      fail(
-        ValidationErrorCode.INVALID_OBJECT,
-        `${label}.proxy requires iban alongside proxy identifiers`,
-        `${label}.proxy`,
-      );
-    }
-    return { otherId: other };
-  }
+  const otherId = account.otherId ? requireMax35Text(account.otherId, `${label}.otherId`) : null;
   if (proxy) {
     fail(
       ValidationErrorCode.INVALID_OBJECT,
       `${label}.proxy requires iban alongside proxy identifiers`,
       `${label}.proxy`,
     );
+  }
+  if (otherId) {
+    return { otherId };
   }
   fail(
     ValidationErrorCode.INVALID_OBJECT,
@@ -1100,16 +1069,12 @@ function normalizeReportRange(from, to) {
   }
   const fromValue = from ? normalizeDateTime(from, "fromDateTime") : null;
   const toValue = to ? normalizeDateTime(to, "toDateTime") : null;
-  if (fromValue && toValue) {
-    const fromInstant = Date.parse(fromValue);
-    const toInstant = Date.parse(toValue);
-    if (toInstant < fromInstant) {
-      fail(
-        ValidationErrorCode.VALUE_OUT_OF_RANGE,
-        "fromDateTime must be on or before toDateTime",
-        "fromDateTime",
-      );
-    }
+  if (fromValue && toValue && Date.parse(fromValue) > Date.parse(toValue)) {
+    fail(
+      ValidationErrorCode.VALUE_OUT_OF_RANGE,
+      "fromDateTime must be on or before toDateTime",
+      "fromDateTime",
+    );
   }
   return [
     "      <FrToDt>",
@@ -1121,74 +1086,57 @@ function normalizeReportRange(from, to) {
     .join("\n");
 }
 
-function renderReportAccount(account, currency) {
-  const inner = renderAccount("Acct", account);
-  const currencyBlock = currency ? `<Ccy>${currency}</Ccy>` : "";
-  return [inner, currencyBlock].filter(Boolean).join("\n");
+// Indent embedded newlines as well as the literal XML lines.
+function renderReportBlock(lines) {
+  const block = lines.filter(Boolean).join("\n");
+  return `    ${block.replaceAll("\n", "\n    ")}`;
+}
+
+function renderReportAmount(data, path) {
+  const amount = renderCurrencyAmountElement("Amt", data.amount, `${path}.amount`);
+  const indicator = requireCreditDebitIndicator(
+    data.creditDebitIndicator ?? data.indicator,
+    `${path}.creditDebitIndicator`,
+  );
+  return `  ${amount}\n  <CdtDbtInd>${indicator}</CdtDbtInd>`;
 }
 
 function renderReportBalance(balance, index) {
-  const entry = requireObject(balance, `balances[${index}]`);
-  const typeCode = requireMax35Text(entry.typeCode ?? entry.code ?? entry.type ?? "ITBD", `balances[${index}].typeCode`);
-  const amount = renderCurrencyAmountElement(
-    "Amt",
-    entry.amount,
-    `balances[${index}].amount`,
-  );
-  const indicator = requireCreditDebitIndicator(
-    entry.creditDebitIndicator ?? entry.indicator,
-    `balances[${index}].creditDebitIndicator`,
-  );
-  const asOf = entry.asOfDateTime
-    ? normalizeDateTime(entry.asOfDateTime, `balances[${index}].asOfDateTime`)
-    : null;
-  return [
+  const path = `balances[${index}]`;
+  const data = requireObject(balance, path);
+  const typeCode = requireMax35Text(data.typeCode ?? data.code ?? data.type ?? "ITBD", `${path}.typeCode`);
+  const amount = renderReportAmount(data, path);
+  const asOf = data.asOfDateTime ? normalizeDateTime(data.asOfDateTime, `${path}.asOfDateTime`) : null;
+  return renderReportBlock([
     "<Bal>",
     "  <Tp>",
     "    <CdOrPrtry>",
     `      <Cd>${escapeXml(typeCode.toUpperCase())}</Cd>`,
     "    </CdOrPrtry>",
     "  </Tp>",
-    `  ${amount}`,
-    `  <CdtDbtInd>${indicator}</CdtDbtInd>`,
+    amount,
     asOf ? `  <Dt><DtTm>${asOf}</DtTm></Dt>` : "",
     "</Bal>",
-  ]
-    .filter(Boolean)
-    .join("\n");
+  ]);
 }
 
 function renderReportEntry(entry, index) {
-  const data = requireObject(entry, `entries[${index}]`);
-  const amount = renderCurrencyAmountElement("Amt", data.amount, `entries[${index}].amount`);
-  const indicator = requireCreditDebitIndicator(
-    data.creditDebitIndicator ?? data.indicator,
-    `entries[${index}].creditDebitIndicator`,
-  );
-  const status = data.status
-    ? requireReportStatus(data.status, `entries[${index}].status`)
-    : "BOOK";
-  const bookingDate = data.bookingDate
-    ? normalizeDate(data.bookingDate, `entries[${index}].bookingDate`)
-    : null;
-  const valueDate = data.valueDate
-    ? normalizeDate(data.valueDate, `entries[${index}].valueDate`)
-    : null;
-  const reference = data.reference
-    ? requireMax35Text(data.reference, `entries[${index}].reference`)
-    : null;
-  return [
+  const path = `entries[${index}]`;
+  const data = requireObject(entry, path);
+  const amount = renderReportAmount(data, path);
+  const status = data.status ? requireReportStatus(data.status, `${path}.status`) : "BOOK";
+  const bookingDate = data.bookingDate ? normalizeDate(data.bookingDate, `${path}.bookingDate`) : null;
+  const valueDate = data.valueDate ? normalizeDate(data.valueDate, `${path}.valueDate`) : null;
+  const reference = data.reference ? requireMax35Text(data.reference, `${path}.reference`) : null;
+  return renderReportBlock([
     "<Ntry>",
-    `  ${amount}`,
-    `  <CdtDbtInd>${indicator}</CdtDbtInd>`,
+    amount,
     `  <Sts>${status}</Sts>`,
     bookingDate ? `  <BookgDt><Dt>${bookingDate}</Dt></BookgDt>` : "",
     valueDate ? `  <ValDt><Dt>${valueDate}</Dt></ValDt>` : "",
     reference ? `  <AcctSvcrRef>${escapeXml(reference)}</AcctSvcrRef>` : "",
     "</Ntry>",
-  ]
-    .filter(Boolean)
-    .join("\n");
+  ]);
 }
 
 function renderReportSummary(summary) {
@@ -1199,7 +1147,7 @@ function renderReportSummary(summary) {
   const indicator = data.netCreditDebitIndicator
     ? requireCreditDebitIndicator(data.netCreditDebitIndicator, "summary.netCreditDebitIndicator")
     : null;
-  return [
+  return renderReportBlock([
     "      <TxsSummry>",
     "        <TtlNtries>",
     `          <NbOfNtries>${entryCount}</NbOfNtries>`,
@@ -1214,9 +1162,29 @@ function renderReportSummary(summary) {
       : "",
     "        </TtlNtries>",
     "      </TxsSummry>",
-  ]
-    .filter(Boolean)
-    .join("\n");
+  ]);
+}
+
+function renderOriginalId(opts, key, tag, validate = requireMax35Text) {
+  if (!opts[key]) {
+    return "";
+  }
+  const id = validate(opts[key], key);
+  return `        <${tag}>${escapeXml(id)}</${tag}>`;
+}
+
+function renderCancellationParty(opts, role, tag, agent) {
+  const lines = [`          ${renderAgent(`${tag}Agt`, agent)}`];
+  if (opts[role]) {
+    const party = requireParty(opts[role], role);
+    lines.push(`          ${renderParty(tag, party)}`);
+  }
+  const accountKey = `${role}Account`;
+  if (opts[accountKey]) {
+    const account = requireAccount(opts[accountKey], accountKey);
+    lines.push(`          ${renderAccount(`${tag}Acct`, account)}`);
+  }
+  return lines;
 }
 
 function renderOptionalCase(caseId, creatorName) {
@@ -1370,15 +1338,4 @@ function escapeXml(value) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;");
-}
-
-function indentBlock(block, indent) {
-  if (!block) {
-    return "";
-  }
-  const prefix = indent ?? "";
-  return block
-    .split("\n")
-    .map((line) => `${prefix}${line}`)
-    .join("\n");
 }

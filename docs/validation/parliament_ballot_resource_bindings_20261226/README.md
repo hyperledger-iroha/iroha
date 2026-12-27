@@ -1,6 +1,6 @@
 # Parliament ballot resource source review
 
-[The delta](source-delta.json) binds 42 changed files and three additions
+[The delta](source-delta.json) binds 43 changed files and three additions
 to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
 It supplies no new executable, measurement, external review or release approval.
 The historical inventories and their timings keep their original identities.
@@ -21,6 +21,16 @@ original layer order. A nested slice decoder gets its own payload frame. Its gua
 restores the prior flags and payload on success, refusal and unwind.
 These paths add no heap owner. See the
 [slice scope tests](../../../crates/norito/src/core/slice_field_scope_tests.rs).
+
+For a preallocated framed byte sink, the compact encoder can reserve
+three bytes for up to 16 prefixes. Each reservation requires at least
+16,387 spare bytes. A body shorter than 16,384 bytes fits with that
+temporary prefix. Longer bodies need at least three prefix bytes in
+the final frame. The encoder patches the actual minimal width before
+checksumming. Fixed lengths still occupy eight bytes. The reservation
+uses the existing buffer and adds no separate heap owner. The
+[encoder tests](../../../crates/norito/src/core/encoder_tests.rs)
+cover prefix widths, nesting and reuse of preallocated storage.
 
 The framing review covers canonical compact lengths, nested ballot and stamp
 records, fixed proof sizes, bounded decoding, diagnostic owners and refusal

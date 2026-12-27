@@ -145,7 +145,7 @@ def child(base: Path, header: dict, op: str, case: str, inputs: dict, part: list
     request = {"command": command, "cwd": str(base), "env": env, "inputs": inputs,
                "identity_sha256": probe.digest(sites.canonical(header)), "addresses": addresses, "ordinal": index}
     if collect:
-        timing.driver.idle()
+        timing.driver.wait_for_idle()
         require(not ({"DYLD_INSERT_LIBRARIES", "SITE_COUNTER_FILE"} & os.environ.keys())
                 and timing.hash_file(worker) == header["worker_sha256"]
                 and timing.hash_file(counter) == header["counter_sha256"]

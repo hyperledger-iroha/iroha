@@ -40,6 +40,20 @@ _UNLOCK_STATS_FIELDS = (
 _MOCK_ACCOUNT_ID = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 
 
+def _json_body(body: bytes, context: str) -> Any:
+    try:
+        return json.loads(body.decode("utf-8") or "{}")
+    except json.JSONDecodeError as err:
+        raise ValueError(f"invalid {context}: {err}") from err
+
+
+def _object_body(body: bytes, context: str) -> Dict[str, Any]:
+    payload = _json_body(body, context)
+    if not isinstance(payload, dict):
+        raise ValueError(f"{context} must be an object")
+    return payload
+
+
 def _artifact_fixture_key(value: str) -> str:
     """Fixture keys bind one canonical full-width dataspace and artifact digest."""
     match = re.fullmatch(r"(0|[1-9][0-9]*)/([0-9a-f]{64})", value)
@@ -377,10 +391,7 @@ class _MockState:
     # Governance endpoints
     # ------------------------------------------------------------------
     def _gov_config(self, body: bytes) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid governance config: {err}") from err
+        payload = _json_body(body, "governance config")
         referenda = payload.get("referenda", [])
         if not isinstance(referenda, list):
             raise ValueError("referenda must be a list")
@@ -471,12 +482,7 @@ class _MockState:
 
     def _gov_propose_deploy(self, body: bytes) -> _Response:
         if body:
-            try:
-                payload = json.loads(body.decode("utf-8") or "{}")
-            except json.JSONDecodeError as err:
-                raise ValueError(f"invalid propose-deploy payload: {err}") from err
-            if not isinstance(payload, dict):
-                raise ValueError("propose-deploy payload must be an object")
+            payload = _object_body(body, "propose-deploy payload")
             if ("contract_address" in payload) == ("contract_alias" in payload):
                 raise ValueError("propose-deploy payload must include exactly one of contract_address or contract_alias")
             allowed_fields = {
@@ -519,12 +525,7 @@ class _MockState:
         return _json_response(HTTPStatus.OK, response)
 
     def _gov_protected_set(self, body: bytes) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid protected-namespaces payload: {err}") from err
-        if not isinstance(payload, dict):
-            raise ValueError("protected-namespaces payload must be an object")
+        payload = _object_body(body, "protected-namespaces payload")
         unknown = set(payload) - {"namespaces", "authority"}
         if unknown:
             raise ValueError(f"protected-namespaces payload has unknown fields {sorted(unknown)}")
@@ -615,10 +616,7 @@ class _MockState:
         )
 
     def _gov_ballot_plain(self, body: bytes) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid plain ballot payload: {err}") from err
+        payload = _json_body(body, "plain ballot payload")
         referendum_id = payload.get("referendum_id")
         if not isinstance(referendum_id, str):
             raise ValueError("referendum_id must be provided")
@@ -631,12 +629,7 @@ class _MockState:
         return _json_response(HTTPStatus.OK, entry["ballot_plain"])
 
     def _gov_ballot_zk_v1(self, body: bytes) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid zk-v1 ballot payload: {err}") from err
-        if not isinstance(payload, dict):
-            raise ValueError("zk-v1 ballot payload must be an object")
+        payload = _object_body(body, "zk-v1 ballot payload")
         supported_fields = {
             "authority",
             "network_id",
@@ -735,12 +728,7 @@ class _MockState:
 
 
     def _contracts_call(self, body: bytes) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid contract call payload: {err}") from err
-        if not isinstance(payload, dict):
-            raise ValueError("contract call payload must be an object")
+        payload = _object_body(body, "contract call payload")
         if "private_key" in payload:
             raise ValueError("contract call payload must not contain private_key")
         for key in ("authority", "entrypoint"):
@@ -867,16 +855,9 @@ class _MockState:
         return _json_response(HTTPStatus.OK, payload)
 
     def _pipeline_config(self, body: bytes) -> _Response:
-        if body:
-            try:
-                raw = json.loads(body.decode("utf-8"))
-            except json.JSONDecodeError as err:  # pragma: no cover - defensive
-                raise ValueError(f"invalid JSON: {err}") from err
-            if not isinstance(raw, dict):
-                raise ValueError("pipeline config must be a JSON object")
-            payload: Dict[str, Any] = raw
-        else:
-            payload = {}
+        payload = _json_body(body, "JSON")
+        if not isinstance(payload, dict):
+            raise ValueError("pipeline config must be a JSON object")
 
         supported_fields = {"scenario", "hash", "statuses", "repeat_last", "submit_status"}
         unsupported_fields = sorted(set(payload) - supported_fields)
@@ -925,10 +906,7 @@ class _MockState:
         return _json_response(HTTPStatus.OK, {"configured": True, "scenario": self.pipeline_scenario})
 
     def _account_config(self, body: bytes) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid account config: {err}") from err
+        payload = _json_body(body, "account config")
         if not isinstance(payload, dict):
             raise ValueError("account config must be a JSON object")
         entries = payload.get("accounts", [])
@@ -1150,33 +1128,19 @@ class _MockState:
         self.sumeragi_status = {'protocol_version': 1, 'config_fingerprint': 'hash:0101010101010101010101010101010101010101010101010101010101010101#B86C', 'beacon_horizon': None, 'instance': '0000000000000000000000000000000000000000000000000000000000000000', 'height': 10, 'view': 2, 'stage': 0, 'leader': None, 'proxy_tail': None, 'high_qc_view': None, 'level': 0, 'start_level': 0, 't_retx_ms': 1, 'committed_height': 9, 'applied_height': 9, 'awaiting': False, 'signer': None, 'unanchored': True, 'abstaining': True, 'halted': None, 'footprint': {'votes': 0, 'timeouts': 0, 'blocks': 0, 'exec_entries': 0, 'wants': 0, 'pending_apply': 0, 'sync_entries': 0, 'sync_bytes': 0, 'peers': 0, 'recent_headers': 0, 'configs': 0, 'cert_cache': 0, 'evidence_keys': 0, 'probe': 0}}
 
     def _sumeragi_config(self, body: bytes) -> _Response:
-        try:
-            payload = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError as err:
-            raise ValueError(f"invalid sumeragi config: {err}") from err
-        if not isinstance(payload, dict):
-            raise ValueError("sumeragi config must be an object")
-
-        allowed_fields = {"status"}
-        unknown_fields = set(payload) - allowed_fields
+        payload = _object_body(body, "sumeragi config")
+        unknown_fields = set(payload) - {"status"}
         if unknown_fields:
             raise ValueError(
                 f"sumeragi config contains unknown field {sorted(unknown_fields)[0]}"
             )
 
-        updates: Dict[str, Dict[str, Any]] = {}
-        for name, attribute in (
-            ("status", "sumeragi_status"),
-        ):
-            value = payload.get(name)
-            if value is not None:
-                if not isinstance(value, dict):
-                    raise ValueError(f"{name} must be an object")
-                updates[attribute] = dict(value)
-
-        with self._lock:
-            for attribute, value in updates.items():
-                setattr(self, attribute, value)
+        status = payload.get("status")
+        if status is not None:
+            if not isinstance(status, dict):
+                raise ValueError("status must be an object")
+            with self._lock:
+                self.sumeragi_status = dict(status)
 
         return _json_response(HTTPStatus.OK, {"ok": True})
 

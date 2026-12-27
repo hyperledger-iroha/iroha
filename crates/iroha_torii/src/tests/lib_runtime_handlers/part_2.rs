@@ -1887,6 +1887,16 @@ fn iterable_target_domain_query_builders_capture_target_payload() {
 #[tokio::test]
 async fn global_asset_definition_and_own_balance_ignore_unrelated_restricted_routes() {
     use iroha_core::sumeragi::test_chain::TestChainConfig;
+    use iroha_data_model::{
+        account::AuthorityWitness,
+        transaction::{
+            FeeChargeKind, FeeChargeLimit, FeePaymentIntent, fee_metered_bytes,
+            fee_metered_draft_bytes,
+        },
+    };
+    use iroha_primitives::numeric::Numeric;
+
+    const GENESIS_TIME_MS: u64 = 1_000;
     let definition: iroha_data_model::asset::AssetDefinitionId = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
         .parse()
         .expect("canonical XOR id");
@@ -1905,10 +1915,49 @@ async fn global_asset_definition_and_own_balance_ignore_unrelated_restricted_rou
         "the configured sink is independent from the original payer"
     );
     nexus.fees.fee_sink_account_id = fee_sink.clone();
-    // Alice's first signature also records her controller. The default schedule
-    // charges 0.001 for one instruction plus (150 + 143) * 0.00005 for both writes.
-    // Check both the signed quote and the execution receipt below.
-    let original_fee: Quantity = "0.01565".parse().expect("exact original Mint fee");
+    let asset = AssetId::new(definition.clone(), ALICE_ID.clone());
+    let mint = iroha_data_model::isi::Mint::asset_quantity(77_u32, asset.clone());
+    // Fund exactly the default byte and gas charge before creating genesis.
+    // The network ID has fixed width. Only this unsigned sizing draft uses
+    // a placeholder, and we remeasure the actual signed Mint below.
+    let sizing_network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"global-asset-fee-sizing",
+    )));
+    let witness = AuthorityWitness::try_from_key(iroha_test_samples::ALICE_KEYPAIR.public_key())
+        .expect("original Mint witness");
+    assert!(nexus.fees.base_fee.is_zero() && nexus.fees.per_instruction_fee.is_zero());
+    // Alice's first Mint also records her controller (150 + 143 gas).
+    let work = nexus
+        .fees
+        .per_gas_unit_fee
+        .try_mul_decimal(&Numeric::from(293_u64))
+        .unwrap();
+    let mut cap = iroha_config::parameters::defaults::nexus::fees::transfer_equivalent_unit_fee();
+    // The cap is itself metered. Require an exact fixed point for this fixture.
+    let (original_fee, expected_bytes) = (0..32)
+        .find_map(|_| {
+            let limit = FeeChargeLimit::new(FeeChargeKind::Nexus, fee_asset.clone(), cap.clone());
+            let mut draft = TransactionBuilder::new(
+                sizing_network,
+                ALICE_ID.clone(),
+                FeePaymentIntent::authority(vec![limit], None),
+            )
+            .with_instructions([mint.clone()]);
+            draft.set_creation_time(Duration::from_millis(GENESIS_TIME_MS + 1));
+            let bytes =
+                u64::try_from(fee_metered_draft_bytes(draft.payload(), &witness).unwrap()).unwrap();
+            let storage = nexus
+                .fees
+                .per_byte_fee
+                .try_mul_decimal(&Numeric::from(bytes))
+                .unwrap();
+            assert!(!work.is_zero() && !storage.is_zero());
+            let charge = work.checked_add(&storage).unwrap();
+            let exact = cap == charge;
+            cap = charge;
+            exact.then(|| (cap.clone(), bytes))
+        })
+        .expect("the original Mint has an exact metered fee cap");
     assert!(!original_fee.is_zero());
     let world = World::with_assets(
         [Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&ALICE_ID)],
@@ -1930,7 +1979,6 @@ async fn global_asset_definition_and_own_balance_ignore_unrelated_restricted_rou
         )],
         [],
     );
-    let asset = iroha_data_model::asset::AssetId::new(definition.clone(), ALICE_ID.clone());
     let initial_supply = world
         .view()
         .asset_definitions()
@@ -1939,12 +1987,12 @@ async fn global_asset_definition_and_own_balance_ignore_unrelated_restricted_rou
         .total_quantity()
         .clone();
     assert_eq!(initial_supply, original_fee);
-    let mut config = TestChainConfig::new(world, 1_000);
+    let mut config = TestChainConfig::new(world, GENESIS_TIME_MS);
     config.nexus = Some(nexus);
     let (mut app, _funded_hash, chain) = executed_history_test_fixture(
         config,
         &iroha_test_samples::ALICE_KEYPAIR,
-        vec![iroha_data_model::isi::Mint::asset_quantity(77_u32, asset.clone()).into()],
+        vec![mint.into()],
         true,
     );
     assert_eq!(
@@ -1972,6 +2020,10 @@ async fn global_asset_definition_and_own_balance_ignore_unrelated_restricted_rou
     );
     assert_eq!(limits[0].asset_definition_id(), &fee_asset);
     assert_eq!(limits[0].max_amount(), &original_fee);
+    assert_eq!(
+        u64::try_from(fee_metered_bytes(input).unwrap()).unwrap(),
+        expected_bytes
+    );
     let receipt = committed
         .block()
         .network_output_at(0)
@@ -1981,6 +2033,7 @@ async fn global_asset_definition_and_own_balance_ignore_unrelated_restricted_rou
         .nexus_fee_receipt()
         .expect("the original Mint paid its fee");
     assert_eq!(receipt.schedule.instruction_count, 1);
+    assert_eq!(receipt.schedule.tx_bytes_len, expected_bytes);
     assert_eq!(receipt.schedule.gas_used, 293);
     assert_eq!(receipt.fee_amount, original_fee);
     let view = app.state.view();

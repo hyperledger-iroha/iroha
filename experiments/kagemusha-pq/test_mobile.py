@@ -230,7 +230,7 @@ class MobileTests(unittest.TestCase):
         for option in ("opening_study", "path_study", "direct_study", "tensor_study",
                        "joint_study", "fold_study", "mask_study", "packed_study", "cycle_study",
                        "padded_study", "functional_study", "sealed_study", "affine_study", "setup_study",
-                       "rank_two_study", "line_study", "power_study"):
+                       "rank_two_study", "line_study", "power_study", "power_sizing"):
             with self.assertRaisesRegex(ValueError, "only one"):
                 mobile.stage(self.out, hiding_study=True, **{option: True})
         tensor = self.exp / "mobile/tensor"
@@ -261,7 +261,8 @@ class MobileTests(unittest.TestCase):
         sealed.mkdir()
         power = self.exp / "mobile/power"
         power.mkdir()
-        parts = ("tree.rs", "sumcheck.rs", "transcript.rs", "tests.rs")
+        parts = ("tree.rs", "sumcheck.rs", "transcript.rs", "tests.rs",
+                 "matrix.rs", "matrix_tests.rs")
         for name in ("power.rs", *parts):
             (power / name).write_text(f"// Power {name}\n")
         line = self.exp / "mobile/line"
@@ -316,7 +317,7 @@ class MobileTests(unittest.TestCase):
                            ("functional/wallet", "scalar"), ("sealed/wallet", "commitment"),
                            ("affine/wallet", "affine"), ("setup/wallet", "setup"),
                            ("rank-two/wallet", "joint_opening"), ("line/wallet", "power_line"),
-                           ("power/wallet", "power_trace"),
+                           ("power/wallet", "power_trace"), ("power/sizing", "sizing"),
                            ("hiding/goldilocks", "field")):
             (self.exp / f"mobile/{kind}.patch").write_text(
                 f"--- /dev/null\n+++ b/src/{name}.rs\n@@ -0,0 +1 @@\n+// {name}\n"
@@ -544,7 +545,15 @@ class MobileTests(unittest.TestCase):
         self.assertFalse(trace.exists())
         power.unlink()
         moved.rename(power)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(trace, power_sizing=True, power_study=True)
+        sizing = self.base / "power-sizing"
+        sizing_wallet = mobile.stage(sizing, power_sizing=True)
+        self.assertTrue((sizing / "src/sizing.rs").is_file())
+        self.assertTrue((sizing_wallet / "src/power_trace.rs").is_file())
+        self.assertTrue((sizing_wallet / "src/recursive/packed/line/anchor/power/matrix.rs").is_file())
         checked = mobile.stage(trace, power_study=True)
+        self.assertFalse((trace / "src/sizing.rs").exists())
         self.assertTrue((checked / "src/power_trace.rs").is_file())
         self.assertTrue((checked / "src/power_line.rs").is_file())
         anchor = checked / "src/recursive/packed/line/anchor"

@@ -107,7 +107,7 @@ def request(root: Path, mode: str, folder: Path, case: dict, part: list[sites.Si
 
 def launch(req: dict, header: dict) -> None:
     """Record the raw child response before making any interpretation."""
-    timing.driver.idle()
+    timing.driver.wait_for_idle()
     require(not any(name in os.environ for name in req["env"]), "another observer is active")
     worker = Path(req["command"][0])
     library = Path(req["env"]["DYLD_INSERT_LIBRARIES"])
@@ -196,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     require(not root.is_relative_to(timing.ROOT) and root.stat().st_uid == os.geteuid()
             and not root.stat().st_mode & 0o077 and (root / args.mode).resolve() == root / args.mode,
             "requires private worker directory")
-    timing.driver.idle()
+    timing.driver.wait_for_idle()
     print(sites.canonical(campaign(root, args.mode, collect=True)).decode())
     return 0
 

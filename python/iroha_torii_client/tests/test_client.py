@@ -5176,6 +5176,7 @@ def test_runtime_metrics_parser_reads_change_set_counters() -> None:
 @pytest.mark.parametrize(
     ("counters", "message"),
     [
+        ([], r"runtime metrics response\.upgrade_events_total response must be a JSON object"),
         (
             {"proposed": 5, "activated": 3, "canceled": 1},
             "unsupported fields: proposed",
@@ -5191,7 +5192,7 @@ def test_runtime_metrics_parser_reads_change_set_counters() -> None:
     ],
 )
 def test_runtime_metrics_parser_rejects_retired_and_malformed_counters(
-    counters: Dict[str, Any], message: str
+    counters: Any, message: str
 ) -> None:
     with pytest.raises(RuntimeError, match=message):
         ToriiClient._parse_runtime_metrics(
@@ -5690,6 +5691,36 @@ def test_get_uaid_portfolio_parses_payload() -> None:
     assert response.dataspaces[0].accounts[0].assets[0].quantity == "42"
     expected_suffix = "/v1/accounts/uaid%3A" + "ab" * 32 + "/portfolio"
     assert session.calls[0]["url"].endswith(expected_suffix)
+
+
+@pytest.mark.parametrize(
+    ("accounts", "error"),
+    [
+        (None, "accounts must be a list"),
+        ([None], "accounts[0] response must be a JSON object"),
+        ([{"extra": 1}], "accounts[0] contains unsupported fields: extra"),
+        ([{}], "accounts[0] is missing required fields: account_id, assets, label"),
+        (
+            [{"account_id": "", "label": None, "assets": [None]}],
+            "accounts[0].assets[0] response must be a JSON object",
+        ),
+    ],
+)
+def test_get_uaid_portfolio_reports_nested_errors(accounts: Any, error: str) -> None:
+    uaid = "uaid:" + "ab" * 32
+    space = {"dataspace_id": 7, "dataspace_alias": None, "accounts": []}
+    payload = {
+        "uaid": uaid,
+        "totals": {"accounts": 0, "positions": 0},
+        "dataspaces": [space, {**space, "dataspace_id": 8, "accounts": accounts}],
+    }
+    session = RecordingSession()
+    session.queue(StubResponse(payload=payload))
+    client = ToriiClient("http://node.test", session=session)
+
+    with pytest.raises(RuntimeError) as failure:
+        client.get_uaid_portfolio(uaid)
+    assert str(failure.value) == f"uaid portfolio response.dataspaces[1].{error}"
 
 
 def test_get_uaid_portfolio_rejects_noncanonical_literal_before_dispatch() -> None:

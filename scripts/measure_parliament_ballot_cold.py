@@ -169,7 +169,7 @@ def build(root: Path) -> None:
         (str(contract.FIXTURES) + "/", "specs/", "scripts/check_", "scripts/tests/"))}
     binaries, hashes = {}, {}
     for label, mode, profile, names, command in build_plan():
-        driver.run(root / f"build-{label}", command)
+        driver.run_when_idle(root / f"build-{label}", command)
         for name, binary in standalone_artifacts(root, label, mode, profile, names, compiled).items():
             require(binary.resolve() == binary and binary.is_file() and binary.stat().st_size > 0,
                     f"{label}: invalid Cargo output {binary}")
@@ -285,8 +285,7 @@ def measure(root: Path) -> None:
     failed, captured = [], {"host.json": hash_file(root / "host.json")}
     for label, command in commands_for(root, source).items():
         try:
-            driver.wait_for_idle()
-            driver.run(root / label, command)
+            driver.run_when_idle(root / label, command)
             captured.update({name: hash_file(root / name) for name in raw_members(label)})
         except subprocess.CalledProcessError:
             failed.append(label)

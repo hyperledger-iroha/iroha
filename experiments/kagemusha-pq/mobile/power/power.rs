@@ -10,6 +10,7 @@ use rand::{
 use sha2::{Digest as _, Sha384};
 use sumcheck::{Cell, Gram, Prover};
 use transcript::{Coins, Query};
+mod matrix;
 mod sumcheck;
 mod transcript;
 mod tree;
@@ -29,6 +30,7 @@ const _: () =
 struct Blind {
     mask: [[E; 2]; ROUNDS],
     pad: [E; 2],
+    cross: [[E; 2]; 4],
     salt: [u8; 32],
 }
 impl Blind {
@@ -40,6 +42,7 @@ impl Blind {
         Ok(Self {
             mask: std::array::from_fn(|_| [E::sample(&mut rng), E::sample(&mut rng)]),
             pad: [E::sample(&mut rng), E::sample(&mut rng)],
+            cross: std::array::from_fn(|_| [E::sample(&mut rng), E::sample(&mut rng)]),
             salt,
         })
     }
@@ -47,7 +50,17 @@ impl Blind {
         let mut h = Sha384::new();
         h.update(b"KP/PRIVATE-POWER/1");
         h.update(self.salt);
-        h.update(trace);
+        // The inner digest fixes the eight fresh off-diagonal pads and
+        // the ordered power trace before any matrix challenges are known.
+        let mut inner = Sha384::new();
+        inner.update(b"KP/MATRIX-TRACE/1");
+        inner.update(trace);
+        for x in self.cross.iter().flatten() {
+            for v in x.0 {
+                inner.update(v.to_canonical_u64().to_le_bytes());
+            }
+        }
+        h.update(inner.finalize());
         for x in self.mask.iter().flatten().chain(&self.pad) {
             for v in x.0 {
                 h.update(v.to_canonical_u64().to_le_bytes());
@@ -225,7 +238,7 @@ pub(super) fn audit(
     let timer = Instant::now();
     let words = std::array::from_fn(|i| E::from(roots[i / 4].elements[i % 4]));
     let blind = Blind::fresh()?;
-    let seal = tree::sweep(private, roots, None, None, None, None)?;
+    let seal = tree::sweep(private, roots, None, None, None, None, None)?;
     let digest = blind.commit(&seal.hash).map(E::from);
     eprintln!(
         "power_commit=ok permutations={} sboxes={} trace_bytes={} elapsed_ms={}",
@@ -240,7 +253,15 @@ pub(super) fn audit(
     for n in [4, 8, 32] {
         let proj = Projection::new(&coins, &p.point);
         let mut gram = Gram::new(n);
-        tree::sweep(private, roots, Some(&proj), Some(&mut gram), None, None)?;
+        tree::sweep(
+            private,
+            roots,
+            Some(&proj),
+            Some(&mut gram),
+            None,
+            None,
+            None,
+        )?;
         gram.run(&mut p)?;
         eprintln!(
             "power_prefix={} elapsed_ms={}",
@@ -251,21 +272,33 @@ pub(super) fn audit(
     ensure!(p.point.len() == EARLY);
     let mut table = vec![Cell::ZERO; 1 << LATE];
     let proj = Projection::new(&coins, &p.point);
-    tree::sweep(private, roots, Some(&proj), None, Some(&mut table), None)?;
+    tree::sweep(
+        private,
+        roots,
+        Some(&proj),
+        None,
+        Some(&mut table),
+        None,
+        None,
+    )?;
     let tape = p.finish(table)?;
-    let query = transcript::read(&mut c.clone(), &words, row, q, &digest, &tape)?;
+    let mut branch = c.clone();
+    let query = transcript::read(&mut branch, &words, row, q, &digest, &tape)?;
     eprintln!(
         "power_sumcheck=ok rounds={ROUNDS} elapsed_ms={}",
         timer.elapsed().as_millis()
     );
     let proj = Projection::new(&query.coins, &query.point);
-    let r = tree::sweep(
+    let reader = Readout { row, q };
+    let mut plan = matrix::Plan::new(&query, &reader);
+    let mut r = tree::sweep(
         private,
         roots,
         Some(&proj),
         None,
         None,
-        Some(&Readout { row, q }),
+        Some(&reader),
+        Some(&plan),
     )?;
     ensure!(
         blind.commit(&r.hash).map(E::from) == digest,
@@ -278,6 +311,24 @@ pub(super) fn audit(
         1816 - RAW,
         timer.elapsed().as_millis()
     );
+    plan.extra(&mut r.acc, &blind);
+    ensure!(r.acc.rows == 2 * tree::PERMUTATIONS + 46, "matrix rows");
+    let target = plan.fold(&branch, &r.acc)?;
+    eprintln!(
+        "rank_fold=ok terms=16 rounds=4 elapsed_ms={}",
+        timer.elapsed().as_millis()
+    );
+    let mut final_read = tree::sweep(private, roots, None, None, None, Some(&reader), Some(&plan))?;
+    ensure!(
+        blind.commit(&final_read.hash).map(E::from) == digest,
+        "matrix read commitment"
+    );
+    plan.extra(&mut final_read.acc, &blind);
+    ensure!(
+        final_read.acc.rows == r.acc.rows && final_read.acc.single == target,
+        "single matrix query"
+    );
+    matrix::report(timer, final_read.acc.rows);
     Ok(())
 }
 

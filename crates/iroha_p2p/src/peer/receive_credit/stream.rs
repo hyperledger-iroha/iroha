@@ -207,10 +207,56 @@ const RETAINED_RECEIVE_BYTES: usize = 16 * 1024;
 /// Amortize the outer peer select across buffered TLS fragments while
 /// keeping the writer and other classes eligible between bounded reads.
 const BODY_READ_BUDGET: usize = 4;
+/// Bound a group in both directions by one turn and one fixed control cell.
+const CONTROL_GROUP: usize = 4;
+
 /// A 128 KiB body can span eight ready 16 KiB TLS fragments. Limit the
 /// longer turn to bulk Low records when there is no scheduled writer.
 /// Never wait to fill the turn or delay a grant or heartbeat for it.
 const BULK_READ_BUDGET: usize = 8;
+
+fn groupable_request(header: &Header) -> bool {
+    header.plaintext >= MEDIUM_LOW_MIN as u64
+        && matches!(header.kind(), Ok(Kind::Request))
+        && matches!(header.class(), Ok(Class::Low))
+}
+
+/// Each slot includes its own length, header, nonce and authentication tag.
+fn control_slots<E: Enc>(layout: &ncore::FixedFrameLayout<Header>) -> Result<usize, Error> {
+    let width = 4 + layout.frame_len() + record::encrypted_len::<E>(0)?;
+    if width > ENVELOPE_BYTES {
+        return Err(Error::FrameTooLarge);
+    }
+    Ok((ENVELOPE_BYTES / width).min(CONTROL_GROUP))
+}
+
+impl Ledger {
+    /// The scheduler has already funded the first grant. Only continue
+    /// through ordinary Low requests when no other class is waiting.
+    fn extend_low_grants(&mut self, slots: &mut [Header]) -> Result<usize, Error> {
+        let low = Class::Low.index();
+        if (0..Class::COUNT).any(|i| i != low && self.requests[i].len() != self.granted[i]) {
+            return Ok(0);
+        }
+        let mut count = 0;
+        for slot in slots {
+            let Some(next) = self.requests[low].get(self.granted[low]) else {
+                break;
+            };
+            if !groupable_request(&next.header) {
+                break;
+            }
+            // Use the same FIFO, window and reservation checks for each
+            // request. On pressure, send the funded prefix immediately.
+            let Some(grant) = self.next_grant()? else {
+                break;
+            };
+            *slot = grant;
+            count += 1;
+        }
+        Ok(count)
+    }
+}
 
 /// Incremental reader of one record. Every completed offset is committed
 /// before another await, so a cancelled read resumes exactly.
@@ -261,7 +307,19 @@ impl Reading {
         })
     }
     /// Read toward one complete record; `Ok(true)` once it is complete.
-    async fn advance<E: Enc>(
+    fn advance<'a, E: Enc>(
+        &'a mut self,
+        read: &'a mut (dyn AsyncRead + Send + Unpin),
+        ledger: &'a mut Ledger,
+        binding: &'a Binding,
+        writer_pending: bool,
+    ) -> impl Future<Output = Result<bool, Error>> + 'a {
+        self.advance_record::<E, false>(read, ledger, binding, writer_pending)
+    }
+
+    /// While collecting requests, leave any other header for its ordinary
+    /// read turn. No body or application reservation is touched in that case.
+    async fn advance_record<E: Enc, const REQUEST_ONLY: bool>(
         &mut self,
         read: &mut (dyn AsyncRead + Send + Unpin),
         ledger: &mut Ledger,
@@ -273,11 +331,13 @@ impl Reading {
             // header together without taking any bytes from the sealed body.
             let end = 4 + self.layout.frame_len();
             let start = self.header_read;
-            let n = read.read(&mut self.prefixed_header[start..end]).await?;
-            if n == 0 {
-                return Err(Error::ConnectionResetByPeer);
+            if start < end {
+                let n = read.read(&mut self.prefixed_header[start..end]).await?;
+                if n == 0 {
+                    return Err(Error::ConnectionResetByPeer);
+                }
+                self.header_read += n;
             }
-            self.header_read += n;
             if start < 4 && self.header_read >= 4 {
                 let prefix = self.prefixed_header[..4]
                     .try_into()
@@ -290,6 +350,9 @@ impl Reading {
                 return Ok(false);
             }
             let header = Header::decode_with_layout(&self.layout, &self.prefixed_header[4..end])?;
+            if REQUEST_ONLY && !groupable_request(&header) {
+                return Ok(false);
+            }
             let expected = if matches!(
                 header.kind()?,
                 Kind::Grant | Kind::GrantPair | Kind::GrantRun | Kind::Pong
@@ -354,7 +417,8 @@ impl Reading {
             self.body_end = self.body_start + encrypted;
             self.parsed = Some(header);
         }
-        let budget = if !writer_pending
+        let budget = if !REQUEST_ONLY
+            && !writer_pending
             && self
                 .reservation
                 .as_ref()
@@ -779,11 +843,8 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                         if can_group && post.header.plaintext >= group_min {
                             // Determine the group before sealing so that even
                             // a full control cell only needs one allocation.
-                            let width = 4
-                                + self.reading.layout.frame_len()
-                                + record::encrypted_len::<E>(0)?;
-                            let mut headers = [post.header; 4];
-                            let slots = (ENVELOPE_BYTES / width).min(headers.len());
+                            let slots = control_slots::<E>(&self.reading.layout)?;
+                            let mut headers = [post.header; CONTROL_GROUP];
                             let mut count = 1;
                             for next in waiting.take(slots.saturating_sub(1)) {
                                 if next.header.plaintext < group_min
@@ -806,13 +867,28 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                         Writing::data(&self.crypto, post, class)?
                     }
                     _ => {
-                        // All grant ranks use the same ledger. Try it at most
-                        // once, retaining every other rank and the cursor.
+                        // All grant ranks share one ledger. A blocked pass
+                        // removes every grant rank for this turn. Only an
+                        // uncontested Low grant can fund more requests.
                         let Some(header) = self.ledger.next_grant()? else {
                             ready &= !GRANT_RANKS;
                             continue;
                         };
-                        controls(&[header])?
+                        let low = Class::Low.index();
+                        if ready == GRANT_RANKS
+                            && header.class()? == Class::Low
+                            && header.kind()? == Kind::Grant
+                            && header.plaintext >= MEDIUM_LOW_MIN as u64
+                            && self.ledger.requests[low].len() > self.ledger.granted[low]
+                        {
+                            let slots = control_slots::<E>(&self.reading.layout)?;
+                            let mut headers = [header; CONTROL_GROUP];
+                            let count =
+                                1 + self.ledger.extend_low_grants(&mut headers[1..slots])?;
+                            controls(&headers[..count])?
+                        } else {
+                            controls(&[header])?
+                        }
                     }
                 }
             };
@@ -823,6 +899,43 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         }
         Ok(())
     }
+    /// Give an isolated request its grant turn immediately. When there is
+    /// already a Low backlog, accept a bounded prefix of buffered requests
+    /// before replying. Never park or read another kind of body here.
+    fn receive_turn(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> Result<Option<PeerMessage<T>>, Error> {
+        let collect = self.writing.is_none()
+            && !self.ledger.requests[Class::Low.index()].is_empty()
+            && self.reading.parsed.as_ref().is_some_and(groupable_request);
+        let message = self.receive()?;
+        if collect {
+            for _ in 1..CONTROL_GROUP {
+                let ready = {
+                    let read = std::pin::pin!(self.reading.advance_record::<E, true>(
+                        &mut *self.read,
+                        &mut self.ledger,
+                        &self.binding,
+                        false,
+                    ));
+                    read.poll(cx)
+                };
+                // A partial prefix, header or tag resumes on the normal path.
+                let std::task::Poll::Ready(complete) = ready else {
+                    break;
+                };
+                if !complete? {
+                    break;
+                }
+                if self.receive()?.is_some() {
+                    return Err(Error::Format);
+                }
+            }
+        }
+        Ok(message)
+    }
+
     /// Authenticate and apply the record completed by `self.reading`.
     fn receive(&mut self) -> Result<Option<PeerMessage<T>>, Error> {
         let header = self.reading.parsed.take().ok_or(Error::Format)?;
@@ -1109,7 +1222,11 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         };
         self.read_first = !matches!(progress, Progress::Read(_));
         match progress {
-            Progress::Read(true) => self.receive(),
+            Progress::Read(true) => {
+                // Keep the opportunistic read off the suspended future. It
+                // always finishes within the current poll and uses its waker.
+                std::future::poll_fn(|cx| std::task::Poll::Ready(self.receive_turn(cx))).await
+            }
             Progress::Read(false) | Progress::Write(false) | Progress::Released => Ok(None),
             Progress::Write(true) => {
                 // Only a completed flush can transfer storage. The exact post

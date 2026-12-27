@@ -538,6 +538,18 @@ def test_aggregates_are_bounded_and_their_paths_validated() -> None:
         assert needle in raised.value.message
 
 
+def test_nested_filter_errors_distinguish_nodes_from_arguments() -> None:
+    node = {"op": "lt", "args": [False, 1]}
+    tree = {"op": "or", "args": [F.a.exists().to_json(), {"op": "not", "args": [node]}]}
+    with pytest.raises(FilterError) as error:
+        Filter.from_json(tree)
+    assert str(error.value).endswith("(at `args[1].args[0].args`)")
+    node["op"] = "unknown"
+    with pytest.raises(FilterError) as error:
+        Filter.from_json(tree)
+    assert str(error.value).endswith("(at `args[1].args[0]`)")
+
+
 def test_json_form_checks_the_field_before_the_operand() -> None:
     with pytest.raises(FilterError, match="invalid field `a b`"):
         Filter.from_json({"op": "eq", "args": ["a b", Decimal("1.5")]})
@@ -640,6 +652,15 @@ def test_sort_keys_accept_fields_strings_and_reject_legacy_spellings() -> None:
         assert raised.value.code == "invalid_sort"
     with pytest.raises(FilterSyntaxError, match="at most 8 keys"):
         parse_sort(",".join(f"k{index}" for index in range(9)))
+
+
+def test_null_controls_are_omitted_but_unknown_and_duplicate_keys_still_fail() -> None:
+    keys = ("filter", "sort", "select", "aggregate", "limit", "cursor", "include_total")
+    assert ListQuery.from_json(dict.fromkeys(keys)) == ListQuery()
+    with pytest.raises(ListQueryError, match="unknown member"):
+        ListQuery.from_json({"unknown": None})
+    with pytest.raises(ListQueryError, match="at most once"):
+        ListQuery.from_query_pairs([("include_total", "false"), ("include_total", "true")])
 
 
 def test_list_query_validation_names_the_control() -> None:

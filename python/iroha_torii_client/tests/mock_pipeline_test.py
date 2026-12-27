@@ -124,6 +124,39 @@ def test_default_submission_reaches_applied_and_preserves_request_scope() -> Non
     assert json.loads(local.body)["scope"] == "local"
 
 
+class MockRequestTests(unittest.TestCase):
+    def test_malformed_json_keeps_route_specific_errors(self) -> None:
+        state = MOCK._MockState()
+        for path, context in (
+            ("/__mock__/pipeline/config", "JSON"),
+            ("/__mock__/accounts/config", "account config"),
+            ("/__mock__/gov/config", "governance config"),
+            ("/__mock__/sumeragi/config", "sumeragi config"),
+            ("/v1/contracts/call", "contract call payload"),
+            ("/v1/gov/proposals/deploy-contract", "propose-deploy payload"),
+            ("/v1/gov/protected-namespaces", "protected-namespaces payload"),
+            ("/v1/gov/ballots/plain", "plain ballot payload"),
+            ("/v1/gov/ballots/zk-v1", "zk-v1 ballot payload"),
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError) as error:
+                    state.handle_request("POST", path, {}, b"{", {})
+                cause = error.exception.__cause__
+                self.assertIsInstance(cause, json.JSONDecodeError)
+                self.assertEqual(str(error.exception), f"invalid {context}: {cause}")
+
+    def test_sumeragi_config_only_replaces_status_with_an_object(self) -> None:
+        state = MOCK._MockState()
+        state._sumeragi_config(b'{"status":{"height":5}}')
+        state._sumeragi_config(b"")
+        state._sumeragi_config(b'{"status":null}')
+        with self.assertRaisesRegex(ValueError, "^sumeragi config must be an object$"):
+            state._sumeragi_config(b"[]")
+        with self.assertRaisesRegex(ValueError, "^status must be an object$"):
+            state._sumeragi_config(b'{"status":[]}')
+        self.assertEqual(state.sumeragi_status, {"height": 5})
+
+
 class MockPipelineTests(unittest.TestCase):
     def test_stdio_mock_terminates_after_signal(self) -> None:
         process = subprocess.Popen(

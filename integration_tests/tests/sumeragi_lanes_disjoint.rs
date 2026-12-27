@@ -455,6 +455,7 @@ fn verify_paid_work(
                     && receipt.lane_id == LANES[payer]
                     && receipt.dataspace_id == DataSpaceId::UNIVERSAL
                     && receipt.fee_asset_id == fees.fee_asset_id
+                    && !receipt.fee_amount.is_zero()
                     && receipt.schedule.instruction_count == 1
                     && receipt.schedule.base_fee == fees.base_fee
                     && receipt.schedule.per_byte_fee == fees.per_byte_fee
@@ -669,6 +670,9 @@ fn disjoint_original_genesis_funds_both_authorities_under_exact_paid_policy() {
         fees,
         iroha_config::parameters::defaults::nexus::fees::genesis_policy()
     );
+    // The signed default charges storage and gas. Native instruction work
+    // is already included in gas and must not be charged a second time.
+    assert!(fees.base_fee.is_zero());
     assert!(!fees.per_byte_fee.is_zero());
     assert!(fees.per_instruction_fee.is_zero());
     assert!(!fees.per_gas_unit_fee.is_zero());
