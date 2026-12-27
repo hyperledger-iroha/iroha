@@ -2393,7 +2393,13 @@ mod tests {
     }
     #[tokio::test]
     async fn reserves_governance_has_not_activated_are_no_failure() {
-        let app = crate::mk_app_state_for_tests();
+        // An unavailable tip and an inactive policy at a committed tip are distinct.
+        let empty = crate::mk_app_state_for_tests();
+        assert_eq!(
+            refresh_sorafs_reserve_finalized_telemetry(&empty, &mut Default::default()),
+            Err(SorafsReserveFinalizedTelemetryErrorV1::FinalizedViewUnavailable)
+        );
+        let app = crate::tests_runtime_handlers::mk_native_app_state_for_tests();
         assert!(!reserve_is_activated(&app.state.view()).unwrap());
         assert_eq!(
             refresh_sorafs_reserve_finalized_telemetry(&app, &mut Default::default()),
