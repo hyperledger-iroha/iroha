@@ -20,6 +20,24 @@ swap = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(swap)
 
 
+def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore():
+    """Keep disk space for all node targets alongside the container and swap."""
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    job = workflow.split("\n  rust_affected_swap:\n", 1)[1].split("\n  rust_privacy:", 1)[0]
+    steps = re.split(r"(?m)^      - ", job)[1:]
+    (reserve,) = (step for step in steps if "sudo rm" in step)
+    assert "if: matrix.lane == 'node'" in reserve
+    assert "RUNNER_ENVIRONMENT: ${{ runner.environment }}" in reserve
+    commands = [line.strip() for line in reserve.splitlines()]
+    cleanup = commands.index(
+        "sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup"
+    )
+    strict = commands.index("set -euo pipefail")
+    assert strict < commands.index('test "$RUNNER_ENVIRONMENT" = github-hosted') < cleanup
+    assert strict < commands.index('test "$RUNNER_OS" = Linux') < cleanup
+    assert job.index(reserve) < job.index("Swatinem/rust-cache@") < job.index("start-core-test-container")
+
+
 def test_formal_lean_provisions_both_core_builds_before_cache_restore():
     """The MIR and conformance jobs each need capacity on their own hosted VM."""
     workflow = (ROOT / ".github/workflows/formal_lean.yml").read_text(encoding="utf-8")
