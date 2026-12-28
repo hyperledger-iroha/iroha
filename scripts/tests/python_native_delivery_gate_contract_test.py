@@ -201,18 +201,18 @@ def test_maturin_dispatch_requires_the_pinned_venv_binary(tmp_path, gate, binary
         assert not marker.exists()
 
 
-@pytest.mark.parametrize("include_sdk", (False, True))
+@pytest.mark.parametrize("phase", (0, 1, 2))
 @pytest.mark.parametrize("mutation", (
     "exact", "missing-active", "inactive-extra", "duplicate", "wrong-version",
-    "extra", "invalid-marker", "missing-sdk",
+    "extra", "invalid-marker", "missing-sdk", "norito", "iroha-torii-client",
 ))
-def test_distribution_inventory_evaluates_the_full_lock(tmp_path, include_sdk, mutation):
+def test_distribution_inventory_evaluates_the_full_lock(tmp_path, phase, mutation):
     """Exercise the real inventory checker against inert installed metadata."""
     import re
     import sys
 
-    # Exercise both SDK ownership phases. Before installation an SDK wheel
-    # is unexpected, and afterwards both owners must be present.
+    # Require the locked tools, then the two primary wheels, then all four.
+    # Reject local owners both before installation and when absent afterwards.
     source = PRIVACY.read_text()
     check = source.split("assert_expected_venv_distributions() {", 1)[1]
     body = check.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
@@ -231,8 +231,16 @@ def test_distribution_inventory_evaluates_the_full_lock(tmp_path, include_sdk, m
     expected.pop("inactive-package")
     if sys.platform != "win32":
         expected.pop("colorama")
-    if include_sdk:
+    if phase:
         expected.update({"iroha-native": "0.0.1", "iroha-python": "0.0.1"})
+    if phase == 2:
+        expected.update({"iroha-norito": "0.1.0", "iroha-torii-client": "0.0.1"})
+    if mutation in {"norito", "iroha-torii-client"}:
+        dependency = "iroha-norito" if mutation == "norito" else mutation
+        if phase == 2:
+            expected.pop(dependency)
+        else:
+            expected[dependency] = "0.1.0" if mutation == "norito" else "0.0.1"
     if mutation == "missing-active":
         expected.pop("active-package")
     if mutation == "inactive-extra":
@@ -244,7 +252,7 @@ def test_distribution_inventory_evaluates_the_full_lock(tmp_path, include_sdk, m
     if mutation == "extra":
         expected["rogue"] = "1"
     if mutation == "missing-sdk":
-        if include_sdk:
+        if phase:
             expected.pop("iroha-native")
         else:
             expected["iroha-native"] = "0.0.1"
@@ -255,7 +263,7 @@ def test_distribution_inventory_evaluates_the_full_lock(tmp_path, include_sdk, m
             f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n\n"
         )
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-", str(tmp_path), str(lockfile), "[]", str(int(include_sdk))],
+        [sys.executable, "-I", "-B", "-", str(tmp_path), str(lockfile), "[]", str(phase)],
         input=body, text=True, capture_output=True, timeout=30,
     )
     if mutation == "exact":
@@ -269,5 +277,60 @@ def test_distribution_inventory_evaluates_the_full_lock(tmp_path, include_sdk, m
             "wrong-version": "version mismatch",
             "extra": "extra=['rogue']",
             "invalid-marker": "invalid locked requirement",
-            "missing-sdk": ("missing" if include_sdk else "extra") + "=['iroha-native']",
+            "norito": ("missing" if phase == 2 else "extra") + "=['iroha-norito']",
+            "iroha-torii-client": ("missing" if phase == 2 else "extra") + "=['iroha-torii-client']",
+            "missing-sdk": ("missing" if phase else "extra") + "=['iroha-native']",
         }[mutation] in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("variable", (
+    "CARGO_HOME_DIRECTORY_STATE", "CARGO_REGISTRY_LINK_STATE", "CARGO_GIT_LINK_STATE",
+    "CARGO_TARGET_DIRECTORY_STATE", "PYTHON_BUILD_POLICY",
+))
+def test_failed_build_policy_capture_stops_the_guard(variable):
+    """The shell must propagate each failed capture before exporting its result."""
+    import re
+
+    name = "IROHA_PRIVACY_AUTHENTICATED_" + variable
+    captures = re.findall(
+        rf'^(?:export )?{name}="\$\(\n.*?^\)"(?:\nexport {name}$)?',
+        PRIVACY.read_text(),
+        re.MULTILINE | re.DOTALL,
+    )
+    assert len(captures) == 1
+    command = captures[0]
+    head, _, rest = command.partition("$(")
+    _, _, tail = rest.rpartition(')"')
+    failed = head + '$(exit 71)"' + tail
+    result = subprocess.run([BASH, "-euc", failed + "\necho continued"], capture_output=True)
+    assert result.returncode == 71
+    assert not result.stdout
+    assert command.endswith("\nexport " + name)
+
+
+@pytest.mark.parametrize("outcome", ("setup", "success", "failure", "drift"))
+def test_wrapper_cleanup_covers_setup_and_final_status(tmp_path, outcome):
+    """An early build policy failure must leave no wrapper or build cache."""
+    source = PRIVACY.read_text()
+    start = source.index('PRIVATE_CARGO_WRAPPER_DIR="$(\n  mktemp')
+    setup = source[start:source.index('PRIVATE_CARGO_AUDIT_PATH=', start)]
+    check = source.index('assert_privacy_sdk_inputs_unchanged() {', start)
+    end = source.index('\nassert_privacy_sdk_inputs_unchanged\n', check)
+    after = source[source.index('\n}\n', check) + 3:end]
+    program = 'set -euo pipefail\n' + setup
+    if outcome == "setup":
+        program += 'exit 71\n'
+    else:
+        # Isolate the actual trap from the host toolchain. Count rechecks and
+        # mimic a pytest failure or drift discovered only in the final check.
+        program += 'assert_privacy_sdk_inputs_unchanged() { echo recheck; return '
+        program += '1' if outcome == "drift" else '0'
+        program += '; }\n' + after + '\n'
+        program += 'exit 42\n' if outcome == "failure" else 'exit 0\n'
+    result = subprocess.run(
+        [BASH, "-c", program], capture_output=True, text=True,
+        env=dict(os.environ, TMPDIR=tmp_path.as_posix()),
+    )
+    assert result.returncode == {"setup": 71, "success": 0, "failure": 42, "drift": 1}[outcome], result.stderr
+    assert result.stdout.splitlines() == ([] if outcome == "setup" else ["recheck"])
+    assert not list(tmp_path.iterdir())

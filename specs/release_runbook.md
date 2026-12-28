@@ -43,7 +43,11 @@ an output directory from an earlier attempt.
 Review the release source inventory before changing its digest. For Kotodama
 it includes the compiler, language, verifier, IVM, ABI and artifact admission
 packages, the Lean mirror and toolchain inputs, and the threshold escrow
-fixture. These paths remain covered independently of Cargo build scripts.
+fixture. It also covers the FastPQ constants, Oracle fixtures, contract and
+Sumeragi acceptance tests, and the four-validator harness and support code.
+Review these files even when their Cargo packages have no custom build script.
+The mobile bridge source seal separately selects the external files used
+by each package in its Apple and Android dependency graphs.
 Validate the clean commit with
 `python3 -B scripts/check_release_feature_graph.py --validate-source-commit "$(git rev-parse HEAD)"`
 and run `python3 -B scripts/check_release_feature_graph.py` for the shipping
@@ -123,7 +127,8 @@ python3 -I -S scripts/run_release_pipeline.py \
   --trusted-signing-fingerprint <REVIEWED_SHA256> \
   --release-manifest-verifier <ABSOLUTE_REVIEWED_IROHA> \
   --trusted-release-manifest-verifier-sha256 <REVIEWED_SHA256> \
-  --publish-target iroha3=<REVIEWED_TARGET_URI>
+  --publish-target iroha3=<REVIEWED_TARGET_URI> \
+  --publish-target shared=<REVIEWED_SHARED_TARGET_URI>
 ```
 
 The signer adapter authenticates to its signing service at runtime. V1 fixes

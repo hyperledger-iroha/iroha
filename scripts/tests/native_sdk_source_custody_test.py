@@ -232,7 +232,11 @@ def test_current_build_script_data_reads_outside_rust_include_cannot_drift(tmp_p
 
 
 @pytest.mark.parametrize('state', ('present', 'modified', 'missing', 'symlink'))
-def test_sccp_artifact_lock_is_captured_before_compile_and_bound_after(tmp_path, state):
+@pytest.mark.parametrize('key', (
+    'scripts/contract_tooling/artifact-lock.json',
+    'crates/build-support/macos_debug_link.rs',
+))
+def test_external_source_is_captured_before_compile_and_bound_after(tmp_path, state, key):
     root, metadata, _, _, _ = fixture(tmp_path)
     metadata['target_directory'] = str(root / 'target')
     (root / 'Cargo.lock').write_text('version = 4\n')
@@ -243,12 +247,12 @@ def test_sccp_artifact_lock_is_captured_before_compile_and_bound_after(tmp_path,
         'tests/interop/soranet/interop/rust/snnet-interop-nk2-v1.json',
         'tests/interop/soranet/interop/rust/snnet-interop-nk3-v1.json',
         'scripts/contract_tooling/artifact-lock.json',
+        'crates/build-support/macos_debug_link.rs',
     )
     for relative in outside:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('{}\n')
-    key = 'scripts/contract_tooling/artifact-lock.json'
     lock = root / key
     digest = lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
     if state in ('missing', 'symlink'):

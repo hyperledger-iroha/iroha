@@ -370,10 +370,11 @@ pub const SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT: u64 = 1;
 pub const SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509: u64 = 2;
 /// Execute a query from canonical `&NoritoBytes(QueryRequest)`.
 pub const SYSCALL_SMARTCONTRACT_EXECUTE_QUERY: u32 = 0xA1;
-/// Convenience syscall used by samples: create one NFT per known account.
+/// Queue NFT registrations and transfers for a bounded account snapshot.
+/// No guest result register is defined.
 pub const SYSCALL_CREATE_NFTS_FOR_ALL_USERS: u32 = 0xA2;
-/// Set SmartContract execution depth parameter to the value in `x10`.
-/// Development/testing helper for trigger samples.
+/// Request a smart contract depth update from `r10`. Zero leaves the depth unchanged.
+/// No guest result register is defined.
 pub const SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH: u32 = 0xA3;
 /// Get the current authority as a host-owned `&AccountId` pointer in `x10`.
 pub const SYSCALL_GET_AUTHORITY: u32 = 0xA4;
@@ -1557,6 +1558,7 @@ pub mod gas_spec;
 ///
 /// Supply the caller arguments from `args` in the syscall specification.
 /// `descriptor_args` is reserved for constructing the immutable hash input.
+/// Supply the hash-bound `ret` field. The two effect helpers below return unit to callers.
 #[must_use]
 pub fn render_syscall_markdown_row(number: u32, args: &str, ret: &str, gas: &str) -> String {
     let name = syscall_name(number).unwrap_or("");
@@ -1569,6 +1571,13 @@ pub fn render_syscall_markdown_row(number: u32, args: &str, ret: &str, gas: &str
             .replace('>', "&gt;")
     };
     let args = cell(args);
+    // Core reports gas to the VM for these calls and writes no guest result.
+    // Preserve the exact return strings in the selected ABI V1 descriptors.
+    let ret = match (number, ret) {
+        (SYSCALL_CREATE_NFTS_FOR_ALL_USERS, "u64=count")
+        | (SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH, "u64=prev") => "unit (no guest result)",
+        _ => ret,
+    };
     let ret = cell(ret);
     format!("| 0x{number:02X} | {name} | {args} | {ret} | {gas} |\n")
 }
@@ -3609,6 +3618,29 @@ mod tests {
         let hash = compute_abi_hash(crate::SyscallPolicy::AbiV1);
         assert_ne!(hash, INVALID_ABI_SURFACE_HASH);
         assert_eq!(hash[hash.len() - 1] & 1, 1, "valid Iroha hash marker");
+    }
+    #[test]
+    fn effect_helpers_document_unit_without_changing_the_descriptor() {
+        let markdown = render_syscalls_markdown_table();
+        let surface = canonical_surface();
+        for (number, frozen) in [
+            (SYSCALL_CREATE_NFTS_FOR_ALL_USERS, "u64=count"),
+            (SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH, "u64=prev"),
+        ] {
+            let row = surface
+                .syscalls
+                .iter()
+                .find(|row| row.number == number)
+                .unwrap();
+            assert_eq!(row.ret, frozen);
+            let prefix = format!("| 0x{number:02X} | ");
+            let mut rows = markdown.lines().filter(|line| line.starts_with(&prefix));
+            assert_eq!(
+                rows.next().unwrap().split(" | ").nth(3),
+                Some("unit (no guest result)")
+            );
+            assert!(rows.next().is_none());
+        }
     }
     #[test]
     fn core_query_name_keys_have_typed_docs_and_frozen_descriptor_arguments() {
