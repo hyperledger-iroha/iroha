@@ -7,43 +7,41 @@ use crate::msm::{
 use crate::{CancellationToken, Ep, Eq, Fp, PastaCurve};
 use ff::Field;
 use group::{Curve, Group};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn cancelled_msm_releases_scratch<C: PastaCurve>() {
     let scalars = vec![C::ScalarExt::from(1_234_567); 1 << 16];
     let bases = vec![C::generator().to_affine(); scalars.len()];
     let shared = SharedMemoryBudget::new(64 << 20);
     let token = CancellationToken::new();
-    let done = Arc::new(AtomicBool::new(false));
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()
         .unwrap();
     std::thread::scope(|scope| {
-        let task = scope.spawn(|| {
-            let result = pool.install(|| {
+        let mut worker_budget = shared.clone();
+        let admissions = worker_budget.pause_reservations_for_testing();
+        let (pool, scalars, bases, token) = (&pool, &scalars, &bases, &token);
+        let task = scope.spawn(move || {
+            pool.install(|| {
                 msm_secret_cancellable::<C>(
-                    &scalars,
-                    &bases,
+                    scalars,
+                    bases,
                     MemoryBudget::DEFAULT,
-                    &shared,
-                    Some(&token),
+                    &worker_budget,
+                    Some(token),
                 )
-            });
-            done.store(true, Ordering::Release);
-            result
+            })
         });
-        let until = Instant::now() + Duration::from_secs(20);
-        while shared.in_use_bytes() == 0 && !done.load(Ordering::Acquire) && Instant::now() < until
-        {
-            std::thread::yield_now();
-        }
-        let observed_live_scratch = shared.in_use_bytes() > 0;
+        // The worker holds its real reservation until the controller resumes it.
+        // A slow controller cannot miss admission or race a completed result.
+        let held = admissions.recv_timeout(Duration::from_secs(60)).ok();
+        let observed_live_scratch = held
+            .as_ref()
+            .is_some_and(|(bytes, _)| *bytes > 0 && shared.in_use_bytes() >= *bytes);
         token.cancel();
+        // Release all workers before joining or asserting, even on timeout.
+        drop((admissions, held));
         assert_eq!(task.join().unwrap(), Err(MsmError::Cancelled));
         assert!(
             observed_live_scratch,
