@@ -61,40 +61,59 @@ def test_cli_native_packaging_has_time_for_cold_release_builds():
     assert build < replay
 
 
-def test_cli_release_limits_only_the_large_linux_arm64_builds():
-    """Bound concurrent CLI and signer builds without changing release inputs."""
+@pytest.mark.parametrize(
+    "target",
+    [
+        "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+        "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc",
+    ],
+)
+def test_cli_release_limits_only_large_linux_builds(target):
+    """Limit the two heavy Linux builds without affecting smaller tools or other hosts."""
     workflow = (ROOT / ".github/workflows/sorafs-cli-release.yml").read_text(encoding="utf-8")
     step = workflow.split("      - name: Build CLI release binaries\n", 1)[1].split("\n      - ", 1)[0]
-    selector = 'if [[ "$target" == aarch64-unknown-linux-gnu ]]; then'
-    before, tail = step.split(selector, 1)
-    arm, after = tail.split("          fi\n", 1)
-    assert 'if [[ "$host_target" != "$target" ]]' in before
-    assert 'cargo build --locked --release -p sorafs_car' in before
+    start = step.index("\n", step.index("cargo build --locked --release -p sorafs_car"))
+    end = step.index('if [[ "$target" == aarch64-apple-darwin ]]', start)
+    assert 'if [[ "$host_target" != "$target" ]]' in step[:start]
+    assert 'cargo build --locked --release -p iroha_cli --bin iroha --target "$target"' in step[end:]
+    assert "cargo build --locked --release -p irohad" in step[end:]
     assert step.count("CARGO_BUILD_JOBS") == 1
-    assert "export CARGO_BUILD_JOBS=1" in {line.strip() for line in arm.splitlines()}
-    assert 'cargo build --locked --release -p iroha_cli --bin iroha --target "$target"' in after
-    assert 'cargo build --locked --release -p irohad' in after
+    result = subprocess.run(
+        [
+            "bash", "-euo", "pipefail", "-c",
+            'free() { echo "free $*"; }\ndf() { echo "df $*"; }\n'
+            + step[start:end]
+            + "\nprintenv CARGO_BUILD_JOBS || echo unset",
+        ],
+        text=True,
+        capture_output=True,
+        env={"target": target},
+        check=True,
+    )
+    expected = ["free -h", "df -h .", "1"] if target.endswith("-unknown-linux-gnu") else ["unset"]
+    assert result.stdout.splitlines() == expected
 
 
 @pytest.mark.parametrize(
-    ("target", "probe", "sections", "status", "mode"),
+    ("target", "sections", "status", "mode"),
     [
-        ("aarch64-apple-darwin", 0, "both", 0, "rustc"),
-        ("aarch64-apple-darwin", 0, "small", 0, "rustc"),
-        ("aarch64-apple-darwin", 0, "no-dwarf", 1, "rustc"),
-        ("aarch64-apple-darwin", 0, "no-compact", 1, "rustc"),
-        ("aarch64-apple-darwin", 0, "invalid", 1, "rustc"),
-        ("aarch64-apple-darwin", 0, "link-error", 42, "rustc"),
-        ("aarch64-apple-darwin", 1, "unused", 0, "build"),
-        ("x86_64-apple-darwin", 0, "unused", 0, "build"),
-        ("x86_64-unknown-linux-gnu", 0, "unused", 0, "rustc"),
-        ("aarch64-unknown-linux-gnu", 0, "unused", 0, "rustc"),
-        ("aarch64-unknown-linux-gnu", 0, "link-error", 42, "rustc"),
-        ("x86_64-pc-windows-msvc", 0, "unused", 0, "build"),
+        ("aarch64-apple-darwin", "at-limit", 1, "rustc"),
+        ("aarch64-apple-darwin", "below-limit", 0, "rustc"),
+        ("aarch64-apple-darwin", "small", 0, "rustc"),
+        ("aarch64-apple-darwin", "no-dwarf", 1, "rustc"),
+        ("aarch64-apple-darwin", "no-compact", 1, "rustc"),
+        ("aarch64-apple-darwin", "invalid", 1, "rustc"),
+        ("aarch64-apple-darwin", "link-error", 42, "rustc"),
+        ("aarch64-apple-darwin", "size-error", 42, "rustc"),
+        ("x86_64-apple-darwin", "unused", 0, "rustc"),
+        ("x86_64-unknown-linux-gnu", "unused", 0, "rustc"),
+        ("aarch64-unknown-linux-gnu", "unused", 0, "rustc"),
+        ("aarch64-unknown-linux-gnu", "link-error", 42, "rustc"),
+        ("x86_64-pc-windows-msvc", "unused", 0, "build"),
     ],
 )
 def test_cli_release_scopes_linux_stripping_and_keeps_apple_unwind_tables(
-    target, probe, sections, status, mode
+    target, sections, status, mode
 ):
     """Exercise the actual binary build branch without invoking Cargo or an Apple toolchain."""
     workflow = (ROOT / ".github/workflows/sorafs-cli-release.yml").read_text(encoding="utf-8")
@@ -104,28 +123,35 @@ def test_cli_release_scopes_linux_stripping_and_keeps_apple_unwind_tables(
     stubs = r"""
         cargo() {
             [[ "$CARGO_BUILD_WARNINGS" == deny && -z "${RUSTFLAGS+x}" ]] || exit 90
-            if [[ "$target" == *-unknown-linux-gnu ]]; then
+            if [[ "$target" == *-unknown-linux-gnu || "$target" == *-apple-darwin ]]; then
                 [[ "${CARGO_PROFILE_RELEASE_OPT_LEVEL-}" == z ]] || exit 96
             else
                 [[ -z "${CARGO_PROFILE_RELEASE_OPT_LEVEL+x}" ]] || exit 97
             fi
+            [[ -z "${CARGO_PROFILE_RELEASE_LTO+x}" ]] || exit 100
             echo "cargo $*"
             if [[ "$sections" == link-error ]]; then return 42; fi
         }
         stat() {
-            [[ "$target" == *-unknown-linux-gnu ]] || exit 94
-            [[ "$*" == "-c Linux CLI bytes %s -- target/$target/release/iroha" ]] || exit 95
-            echo "Linux CLI bytes 12345"
+            if [[ "$target" == *-apple-darwin ]]; then
+                [[ "$*" == "-f Apple CLI bytes %z target/$target/release/iroha" ]] || exit 94
+                echo "Apple CLI bytes 12345"
+            else
+                [[ "$target" == *-unknown-linux-gnu ]] || exit 95
+                [[ "$*" == "-c Linux CLI bytes %s -- target/$target/release/iroha" ]] || exit 95
+                echo "Linux CLI bytes 12345"
+            fi
         }
         xcrun() {
             [[ "$target" == aarch64-apple-darwin ]] || exit 91
-            if [[ "$*" == "ld -v -no_warn_eh_frame_too_large" ]]; then return "$probe"; fi
             [[ "$*" == "size -m target/$target/release/iroha" ]] || exit 92
             if [[ "$sections" != no-compact ]]; then echo "Section __unwind_info: 128"; fi
             case "$sections" in
-                both) echo "Section __eh_frame: 16777216" ;;
+                at-limit) echo "Section __eh_frame: 16777216" ;;
+                below-limit) echo "Section __eh_frame: 16777215" ;;
                 small|no-compact) echo "Section __eh_frame: 512" ;;
                 invalid) echo "Section __eh_frame: invalid" ;;
+                size-error) echo "Section __eh_frame: 512"; return 42 ;;
                 no-dwarf) ;;
                 *) exit 93 ;;
             esac
@@ -134,13 +160,14 @@ def test_cli_release_scopes_linux_stripping_and_keeps_apple_unwind_tables(
     result = subprocess.run(
         [
             "bash", "-euo", "pipefail", "-c",
-            stubs + block + '\n[[ -z "${CARGO_PROFILE_RELEASE_OPT_LEVEL+x}" ]] || exit 98',
+            stubs + block
+            + '\n[[ -z "${CARGO_PROFILE_RELEASE_OPT_LEVEL+x}" ]] || exit 98'
+            + '\n[[ -z "${CARGO_PROFILE_RELEASE_LTO+x}" ]] || exit 101',
         ],
         text=True,
         capture_output=True,
         env={
             "target": target,
-            "probe": str(probe),
             "sections": sections,
             "CARGO_BUILD_WARNINGS": "deny",
         },
@@ -150,14 +177,44 @@ def test_cli_release_scopes_linux_stripping_and_keeps_apple_unwind_tables(
     command = f"cargo {mode} --locked --release -p iroha_cli --bin iroha --target {target}"
     linux = target.endswith("-unknown-linux-gnu")
     assert ("Linux CLI bytes 12345" in result.stdout) == (linux and status == 0)
-    if linux:
+    apple = target.endswith("-apple-darwin")
+    assert ("Apple CLI bytes 12345" in result.stdout) == (apple and sections != "link-error")
+    if target == "aarch64-apple-darwin":
+        command += ' --config target.aarch64-apple-darwin.rustflags=["-Cllvm-args=--emit-compact-unwind-non-canonical"]'
+    if linux or apple:
         command += " -- -C strip=symbols"
-    elif mode == "rustc":
-        command += " -- -C link-arg=-Wl,-no_warn_eh_frame_too_large"
     assert [row for row in result.stdout.splitlines() if row.startswith("cargo ")] == [command]
-    assert ("::warning::" in result.stdout) == (sections == "both")
-    if status == 1:
+    if sections == "at-limit":
+        assert "exceeds the 24-bit offset range" in result.stderr
+    elif status == 1:
         assert "Missing CLI unwind data" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
+)
+def test_cli_release_bounds_only_intel_signer_core_optimization(target):
+    """Preserve the separate signer feature graph and target on every Unix runner."""
+    workflow = (ROOT / ".github/workflows/sorafs-cli-release.yml").read_text(encoding="utf-8")
+    step = workflow.split("      - name: Build CLI release binaries\n", 1)[1].split("\n      - ", 1)[0]
+    start = step.index("else\n", step.index("WINDOWS-UNSUPPORTED.md")) + len("else\n")
+    block = step[start:step.index("install -m 0555", start)]
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", 'cargo() { printf "%s\\n" "$@"; }\n' + block],
+        text=True,
+        capture_output=True,
+        env={"target": target},
+        check=True,
+    )
+    expected = [
+        "build", "--locked", "--release", "-p", "irohad",
+        "--features", "external-software-signer-bin",
+        "--bin", "sorafs_external_software_signer", "--target", target,
+    ]
+    if target == "x86_64-apple-darwin":
+        expected.extend(["--config", "profile.release.package.iroha_core.opt-level=1"])
+    assert result.stdout.splitlines() == expected
 
 
 def test_formal_lean_provisions_both_core_builds_before_cache_restore():

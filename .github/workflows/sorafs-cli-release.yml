@@ -572,17 +572,19 @@ jobs:
           fi
           cargo build --locked --release -p sorafs_orchestrator --bin sorafs_cli --target "$target"
           cargo build --locked --release -p sorafs_car --features cli --bin sorafs_fetch --target "$target"
-          # Two hosted ARM64 runners stopped during iroha_cli_lib. Limit the
-          # remaining native builds to one Cargo job and record available capacity.
-          if [[ "$target" == aarch64-unknown-linux-gnu ]]; then
+          # Both Linux architectures have lost runners during the CLI build.
+          # Limit concurrency for the CLI and signer after the smaller tools.
+          if [[ "$target" == *-unknown-linux-gnu ]]; then
             export CARGO_BUILD_JOBS=1
             free -h
             df -h .
           fi
-          # Apple ld uses DWARF for offsets beyond compact unwind's 24-bit range.
-          # Keep both tables and report the size here. Cargo still denies warnings.
-          if [[ "$target" == aarch64-apple-darwin ]] && xcrun ld -v -no_warn_eh_frame_too_large >/dev/null 2>&1; then
-            cargo rustc --locked --release -p iroha_cli --bin iroha --target "$target" -- -C link-arg=-Wl,-no_warn_eh_frame_too_large
+          # Encode eligible Rust personality frames in compact unwind. Keep
+          # DWARF for the remaining frames and enforce its 24-bit offset limit.
+          if [[ "$target" == aarch64-apple-darwin ]]; then
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo rustc --locked --release -p iroha_cli --bin iroha --target "$target" \
+              --config 'target.aarch64-apple-darwin.rustflags=["-Cllvm-args=--emit-compact-unwind-non-canonical"]' -- -C strip=symbols
+            stat -f 'Apple CLI bytes %z' "target/${target}/release/iroha"
             xcrun size -m "target/${target}/release/iroha" | awk '
               $1 == "Section" && $2 == "__unwind_info:" { compact = $3 }
               $1 == "Section" && $2 == "__eh_frame:" { dwarf = $3 }
@@ -592,9 +594,16 @@ jobs:
                   exit 1
                 }
                 print "CLI unwind bytes", compact, "compact,", dwarf, "DWARF"
-                if (dwarf >= 16777216)
-                  print "::warning::Large DWARF offsets can slow exception handling in the Apple silicon CLI."
+                if (dwarf >= 16777216) {
+                  print "CLI DWARF unwind data exceeds the 24-bit offset range" > "/dev/stderr"
+                  exit 1
+                }
               }'
+          elif [[ "$target" == x86_64-apple-darwin ]]; then
+            # The Intel runner hit six hours after compiling iroha_core
+            # separately for the CLI and signer. Keep their features isolated.
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo rustc --locked --release -p iroha_cli --bin iroha --target "$target" -- -C strip=symbols
+            stat -f 'Apple CLI bytes %z' "target/${target}/release/iroha"
           elif [[ "$target" == *-unknown-linux-gnu ]]; then
             # The stripped CLI can still exceed the 256 MiB capture limit.
             # Optimize its dependency graph for size only for this invocation.
@@ -620,9 +629,14 @@ jobs:
             test ! -e "artifacts/sorafs-cli/sorafs_external_software_signer.exe"
             test ! -e "artifacts/sorafs-cli/libexec/iroha-runtime-provider-broker-v1.exe"
           else
+            signer_args=(--target "$target")
+            if [[ "$target" == x86_64-apple-darwin ]]; then
+              # Bound optimizer time for the second core build only.
+              signer_args+=(--config 'profile.release.package.iroha_core.opt-level=1')
+            fi
             cargo build --locked --release -p irohad \
               --features external-software-signer-bin \
-              --bin sorafs_external_software_signer --target "$target"
+              --bin sorafs_external_software_signer "${signer_args[@]}"
             install -m 0555 \
               "target/${target}/release/sorafs_external_software_signer" \
               artifacts/sorafs-cli/sorafs_external_software_signer
