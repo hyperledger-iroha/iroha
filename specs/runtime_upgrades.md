@@ -337,13 +337,14 @@ transaction or establish that every row was present.
 The [successor instruction](runtime_successor_instruction_layouts.tsv) and
 [storage](runtime_successor_storage_layouts.tsv) evidence files are test inputs.
 They neither change the frozen captures nor authorize transitions. The candidate
-covers 29 of the [36 storage positions changed for fresh genesis](runtime_pq_genesis_storage_layouts.md).
+covers 29 of the [37 storage positions changed for fresh genesis](runtime_pq_genesis_storage_layouts.md).
 For 28 of those positions the governed target and fresh State have the same
 structural digest. The exception is the settlement receipt value. Its governed
 record distinguishes an installed signed frame from a newly issued receipt.
 The [layout test](../crates/iroha_core/src/state/authority_registry/storage_layout.rs)
 checks this distinction against both inventories.
-The seven staking, epoch and AMX positions are outside this migration. Before
+The eight positions covering staking, epochs, AMX and fee sponsor program
+revisions are outside this migration. Before
 declaring live support, bind the typed codecs to both the dispatch and State owners, including
 snapshot restoration and historical replay, and qualify the entire composition.
 
@@ -1467,7 +1468,7 @@ snapshot of this release above `H`, and `--check-replay` refuses to start below 
 ### Taking over a Taira store
 
 This release does not take over a store that a660d601da wrote. An earlier build read and replayed
-one on a disposable network, but 36 stored World positions have changed since
+one on a disposable network, but 37 stored World positions have changed since
 ([inventory](runtime_pq_genesis_storage_layouts.md)), as have account identities. A stake share
 stored without liability lots does not decode, and no governed successor or migration of these
 values exists. The [recorded decision](account_id_commitment.md#92-owner-decision-and-taira)

@@ -51,6 +51,13 @@ struct ChangedSincePin {
 /// and all reachable changed Rust types in the fresh-genesis evidence.
 const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
     ChangedSincePin {
+        // A sponsor revision may select a private payment or restrict its beneficiary.
+        name: "iroha_data_model::nexus::fee_sponsor_program::FeeSponsorRuleSelector",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::FeeSponsorRuleSelector,
+        >,
+    },
+    ChangedSincePin {
         // The genesis-selected PqV1 variant reaches every stored epoch authorization.
         name: "iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1",
         reached_by: iroha_schema::MetaMap::contains_key::<
@@ -297,7 +304,7 @@ fn governed_table_programs_cover_the_exact_source_and_target_positions() {
             ((table, position), (old, new))
         })
         .collect();
-    assert_eq!(fresh.len(), 36);
+    assert_eq!(fresh.len(), 37);
     let pinned = std::fs::read_to_string(PINNED).unwrap();
     let installed: BTreeMap<_, _> = pinned
         .strip_prefix(HEADER)
@@ -452,6 +459,11 @@ fn printer_reproduces_every_pinned_row_outside_the_types_changed_since_the_pin()
             structure.contains_key::<iroha_data_model::game::SignedGameCheckpointV1>(),
             (namespace, position) == ("world.game_sessions", "value"),
             "only the game session value stores the signed checkpoint"
+        );
+        assert_eq!(
+            structure.contains_key::<iroha_data_model::nexus::FeeSponsorRuleSelector>(),
+            (namespace, position) == ("world.fee_sponsor_program_revisions", "value"),
+            "only fee sponsor revision values store sponsor rule selectors"
         );
         let changes = changed_types(&structure);
         if changes.is_empty() {

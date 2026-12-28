@@ -1017,9 +1017,9 @@ fn dispatch_restricted_dataspace_read_successor(
         .and_then(|native| (native.handler)(instruction, authority, state_transaction))
 }
 
-/// The successor shares the typed decoder with its predecessor. Each instruction's
-/// owner checks the entire governed binding group before applying the new rules.
-fn dispatch_sorafs_reliability(
+/// These successors share their predecessor's typed decoder. The typed handlers
+/// check the governed binding group before applying the selected rules.
+fn dispatch_selected_native(
     instruction: &InstructionBox,
     authority: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1115,7 +1115,19 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     // handlers, which refuse them: a transfer then requires its certified reservation.
     let native_game_export: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
-    let reliability: InstructionHandler = dispatch_sorafs_reliability;
+    // Both private fee owners bind the entire sponsor family. Their shared
+    // handlers consult the selected root to distinguish custody from sponsorship.
+    let shared_native_family = |addition: crate::runtime::catalog::additions::Addition| {
+        let handler: InstructionHandler = dispatch_selected_native;
+        (
+            addition.module,
+            addition
+                .rebinds
+                .iter()
+                .map(|&wire| (wire, handler))
+                .collect(),
+        )
+    };
     let sccp_risk: InstructionHandler = dispatch_sccp_risk;
     let kaigi_sessions: InstructionHandler = dispatch_kaigi_sessions;
     // Candidate admission, signature checks and escrow stay identical. The bound
@@ -1165,14 +1177,9 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
                 .map(|wire| (*wire, citizen_referenda))
                 .collect(),
         ),
-        (
-            crate::runtime::catalog::additions::SORAFS_RELIABILITY.module,
-            crate::runtime::catalog::additions::SORAFS_RELIABILITY
-                .rebinds
-                .iter()
-                .map(|wire| (*wire, reliability))
-                .collect(),
-        ),
+        shared_native_family(crate::runtime::catalog::additions::SORAFS_RELIABILITY),
+        shared_native_family(crate::runtime::catalog::additions::PRIVATE_SPONSORSHIP),
+        shared_native_family(crate::runtime::catalog::additions::PRIVATE_FEE_CUSTODY),
         (
             crate::runtime::catalog::additions::NPOS_ELECTION.module,
             std::collections::BTreeMap::from([(
@@ -1350,13 +1357,15 @@ mod registry_dispatch_tests {
                 );
             }
         }
-        for module in ADDITION_HANDLERS.keys() {
+        for (module, handlers) in ADDITION_HANDLERS.iter() {
+            let addition = catalog
+                .additions
+                .iter()
+                .find(|addition| addition.module == *module)
+                .unwrap_or_else(|| panic!("handlers registered for unknown addition {module}"));
             assert!(
-                catalog
-                    .additions
-                    .iter()
-                    .any(|addition| addition.module == *module),
-                "handlers registered for {module}, which is not an addition of this release"
+                handlers.keys().eq(addition.rebinds.keys()),
+                "handlers for {module} must cover exactly its governed rebindings"
             );
         }
     }

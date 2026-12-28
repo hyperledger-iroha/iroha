@@ -43,8 +43,8 @@ The [governed layout candidate](specs/runtime_upgrades.md#governed-layout-replac
 has distinct wire contracts for 19 instructions and bounded migration programs
 for 16 keys and 13 values across 27 tables. Live activation still requires
 selection-bound instruction dispatch, typed State owners, snapshots and replay.
-The live registry and storage guards still require qualification. The seven
-[staking, epoch and AMX changes](specs/runtime_pq_genesis_storage_layouts.tsv) apply
+The live registry and storage guards still require qualification. The eight
+[staking, epoch, AMX and fee sponsor changes](specs/runtime_pq_genesis_storage_layouts.tsv) apply
 only to fresh genesis. Parliament activation on a disposable network does
 not qualify migration of retained State.
 
@@ -538,7 +538,7 @@ The [foundation catalog](specs/runtime_baseline_catalog.json) binds all
 including `soracloud::SetSoracloudRuntimeState`. For fresh genesis, 19 payloads
 use the [reviewed target layouts](specs/runtime_successor_instruction_layouts.tsv).
 The [fresh genesis storage inventory](specs/runtime_pq_genesis_storage_layouts.md)
-accounts for 16 SCCP keys and 20 values that differ from the 460-position
+accounts for 16 SCCP keys and 21 values that differ from the 460-position
 capture, including private settlement certificates with suite-tagged quorum
 signatures. These changes apply only to empty State. Neither the inventory
 nor the [account ID cutover](specs/account_id_commitment.md) authorizes a

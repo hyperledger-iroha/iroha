@@ -13,8 +13,10 @@ fn accepted_log(
     state: &State,
     message: &str,
 ) -> AcceptedTransaction<'static> {
+    // The queue carries the exact signed payload priced by accepted_log_as.
+    // Exercise admission with the public schedule's positive byte charge.
     assert!(
-        state
+        !state
             .view()
             .world()
             .parameters()
@@ -22,7 +24,7 @@ fn accepted_log(
             .expect("original signed queue fixture fee policy")
             .per_byte_fee
             .is_zero(),
-        "fixed fixture has no byte fee"
+        "the signed queue fixture must charge for payload bytes"
     );
     accepted_log_as(chain, state, &ALICE_KEYPAIR, message)
 }

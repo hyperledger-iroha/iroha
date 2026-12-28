@@ -826,10 +826,21 @@ fn hosted_tenant_request(
         deadline: tokio::time::Instant::now() + Duration::from_secs(20),
     }
 }
-/// Assert a typed failure. Only one that proves the application did not receive the request may
-/// advise a retry.
+/// Public error negotiation supplies a retry delay on pre-dispatch 503s.
 #[cfg(feature = "app_api")]
 fn assert_hosted_http_failure(response: &Response, status: StatusCode, code: &str) {
+    let delay = (status == StatusCode::SERVICE_UNAVAILABLE).then_some("1");
+    assert_hosted_http_failure_headers(response, status, code, delay);
+}
+
+/// Local dispatch and peer responses have not passed through error negotiation.
+#[cfg(feature = "app_api")]
+fn assert_hosted_http_failure_headers(
+    response: &Response,
+    status: StatusCode,
+    code: &str,
+    retry_after: Option<&str>,
+) {
     assert_eq!(
         (
             response.status(),
@@ -838,8 +849,8 @@ fn assert_hosted_http_failure(response: &Response, status: StatusCode, code: &st
         (status, Some(code))
     );
     assert_eq!(
-        torii_response_header(response, "retry-after").is_some(),
-        status == StatusCode::SERVICE_UNAVAILABLE,
+        torii_response_header(response, "retry-after"),
+        retry_after,
         "retry advice of `{code}`"
     );
 }
@@ -1790,10 +1801,11 @@ async fn hosted_http_incoming_proxy_rejects_stale_generation_missing_and_duplica
                 request,
                 Some(ingress.clone()),
             ) => {
-                assert_hosted_http_failure(
+                assert_hosted_http_failure_headers(
                     &response,
                     StatusCode::SERVICE_UNAVAILABLE,
                     "hosted_http_not_dispatched",
+                    None,
                 );
                 let body = torii_body_bytes(response, "target refusal").await;
                 assert!(String::from_utf8_lossy(&body).contains("target commitment"));
@@ -2872,10 +2884,11 @@ async fn hosted_http_write_is_not_dispatched_when_its_hosting_peer_is_disconnect
         hosted_tenant_request(HttpMethod::POST, HeaderMap::new(), b""),
     )
     .await;
-    assert_hosted_http_failure(
+    assert_hosted_http_failure_headers(
         &response,
         StatusCode::SERVICE_UNAVAILABLE,
         "hosted_http_not_dispatched",
+        None,
     );
     assert_eq!(
         actor.drain_posts(|_| ()),

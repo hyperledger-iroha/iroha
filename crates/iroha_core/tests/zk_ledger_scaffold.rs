@@ -29,6 +29,25 @@ use mv::storage::StorageReadOnly;
 use std::{num::NonZeroU64, str::FromStr};
 use zk_components::execute_isi_component;
 const NATIVE_PIPA_R_BACKEND: &str = "pipa-r/pasta";
+
+/// These component tests register the Ed25519 accounts produced by gen_account_in.
+/// Seed the account admission policy before opening the first transaction.
+fn ledger_state() -> State {
+    let mut world = World::new();
+    let policy = iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+        iroha_crypto::Algorithm::Ed25519,
+    ])
+    .expect("component account signing algorithm");
+    world
+        .set_parameter_for_testing(policy.into_parameter().expect("canonical account policy"))
+        .expect("install the component account policy");
+    State::new_for_testing(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    )
+}
+
 fn set_confidential_policy_mode(
     state_transaction: &mut StateTransaction<'_, '_>,
     asset_definition_id: &AssetDefinitionId,
@@ -45,9 +64,7 @@ fn set_confidential_policy_mode(
 #[test]
 fn register_zk_asset_writes_policy_metadata() {
     // Minimal state and transaction
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::new(), kura, query);
+    let state = ledger_state();
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = state.block(header);
     let mut stx = block.transaction();
@@ -115,9 +132,7 @@ fn register_zk_asset_writes_policy_metadata() {
 }
 #[test]
 fn register_zk_asset_without_shielding_sets_transparent_policy() {
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::new(), kura, query);
+    let state = ledger_state();
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = state.block(header);
     let mut stx = block.transaction();
@@ -182,9 +197,7 @@ fn register_zk_asset_without_shielding_sets_transparent_policy() {
 }
 #[test]
 fn register_zk_asset_rejects_noncanonical_unshield_verifier() {
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::new(), kura, query);
+    let state = ledger_state();
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = state.block(header);
     let mut stx = block.transaction();
@@ -237,9 +250,7 @@ fn register_zk_asset_rejects_noncanonical_unshield_verifier() {
 }
 #[test]
 fn schedule_confidential_policy_transition_records_pending() {
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::new(), kura, query);
+    let state = ledger_state();
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = state.block(header);
     let mut stx = block.transaction();
@@ -326,11 +337,7 @@ fn schedule_confidential_policy_transition_records_pending() {
 }
 #[test]
 fn stale_confidential_downgrade_is_discarded_and_metadata_remains_coherent() {
-    let state = State::new_for_testing(
-        World::new(),
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-    );
+    let state = ledger_state();
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = state.block(header);
     let mut stx = block.transaction();
@@ -422,9 +429,7 @@ fn stale_confidential_downgrade_is_discarded_and_metadata_remains_coherent() {
 }
 #[test]
 fn confidential_policy_transition_applies_at_effective_height() {
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::new(), kura, query);
+    let state = ledger_state();
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = state.block(header);
     let mut stx = block.transaction();
@@ -519,9 +524,7 @@ fn confidential_policy_transition_applies_at_effective_height() {
 }
 #[test]
 fn cancel_confidential_policy_transition_clears_pending() {
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::new(), kura, query);
+    let state = ledger_state();
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = state.block(header);
     let mut stx = block.transaction();
@@ -759,15 +762,7 @@ fn zk_roots_are_bounded_in_world_state() {
 #[test]
 fn frontier_checkpoints_respect_reorg_depth_bound() {
     use iroha_config::parameters::{actual as cfg, defaults};
-    use iroha_core::{
-        kura::Kura,
-        query::store::LiveQueryStore,
-        state::{State, World},
-    };
-    use iroha_primitives::nonzero;
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let mut state = State::new_for_testing(World::new(), kura, query);
+    let mut state = ledger_state();
     state
         .set_zk(cfg::Zk {
             pipa_r: iroha_config::parameters::actual::PipaR::default(),

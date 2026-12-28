@@ -2393,7 +2393,14 @@ mod tests {
     }
     #[tokio::test]
     async fn reserves_governance_has_not_activated_are_no_failure() {
-        let app = crate::mk_app_state_for_tests();
+        let empty = crate::mk_app_state_for_tests();
+        assert_eq!(
+            refresh_sorafs_reserve_finalized_telemetry(&empty, &mut Default::default()),
+            Err(SorafsReserveFinalizedTelemetryErrorV1::FinalizedViewUnavailable)
+        );
+        drop(empty);
+        // Only an authenticated tip can distinguish an inactive policy from missing finality.
+        let app = crate::tests_runtime_handlers::mk_native_app_state_for_tests();
         assert!(!reserve_is_activated(&app.state.view()).unwrap());
         assert_eq!(
             refresh_sorafs_reserve_finalized_telemetry(&app, &mut Default::default()),
