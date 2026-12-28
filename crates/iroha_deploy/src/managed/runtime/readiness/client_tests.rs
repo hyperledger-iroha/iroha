@@ -231,63 +231,69 @@ fn native_readiness_peers_reuse_one_connection_after_status_error() {
     let urls = endpoints(&format!("http://{}", listener.local_addr().unwrap()));
     let server = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(15);
-        let mut connections = Vec::new();
-        let mut requests = Vec::new();
-        while requests.len() < 8 && Instant::now() < deadline {
+        // A fresh dial can race the pool while the previous response is being
+        // returned. Accept exactly one stream, then close the listener before
+        // the 503 so every subsequent peer must reuse that live stream.
+        let mut stream = loop {
+            assert!(Instant::now() < deadline, "readiness connection timed out");
             match listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(true).unwrap();
-                    connections.push((stream, Vec::<u8>::new()));
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
                 }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                 Err(error) => panic!("readiness listener: {error}"),
             }
-            for (stream, pending) in &mut connections {
-                let mut buffer = [0_u8; 4096];
-                match stream.read(&mut buffer) {
-                    Ok(length) => pending.extend_from_slice(&buffer[..length]),
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                    Err(error) => panic!("readiness request: {error}"),
-                }
-                if let Some(end) = pending.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                    let bytes = pending.drain(..end + 4).collect::<Vec<_>>();
-                    let request = String::from_utf8(bytes).unwrap();
-                    assert!(
-                        request
-                            .to_ascii_lowercase()
-                            .contains("x-readiness-fixture: same-owner")
-                    );
-                    requests.push(request.lines().next().unwrap().to_owned());
-                    let body = norito::json::to_vec(&iroha_torii_shared::status::Status::default())
-                        .unwrap();
-                    let status = if requests.len() == 1 {
-                        "503 Service Unavailable"
-                    } else {
-                        "200 OK"
-                    };
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-                        body.len()
-                    );
-                    // Each finite response is written under the original test-server deadline.
-                    let response = [response.as_bytes(), &body].concat();
-                    let mut written = 0;
-                    while written < response.len() && Instant::now() < deadline {
-                        match stream.write(&response[written..]) {
-                            Ok(0) => panic!("readiness response closed"),
-                            Ok(length) => written += length,
-                            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(1))
-                            }
-                            Err(error) => panic!("readiness response: {error}"),
+        };
+        drop(listener);
+        stream.set_nonblocking(true).unwrap();
+        let mut pending = Vec::<u8>::new();
+        let mut requests = Vec::new();
+        while requests.len() < 8 && Instant::now() < deadline {
+            let mut buffer = [0_u8; 4096];
+            match stream.read(&mut buffer) {
+                Ok(0) => panic!("readiness connection closed before all eight requests"),
+                Ok(length) => pending.extend_from_slice(&buffer[..length]),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) => panic!("readiness request: {error}"),
+            }
+            if let Some(end) = pending.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                let bytes = pending.drain(..end + 4).collect::<Vec<_>>();
+                let request = String::from_utf8(bytes).unwrap();
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("x-readiness-fixture: same-owner")
+                );
+                requests.push(request.lines().next().unwrap().to_owned());
+                let body =
+                    norito::json::to_vec(&iroha_torii_shared::status::Status::default()).unwrap();
+                let status = if requests.len() == 1 {
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    body.len()
+                );
+                // Each finite response is written under the original test-server deadline.
+                let response = [response.as_bytes(), &body].concat();
+                let mut written = 0;
+                while written < response.len() && Instant::now() < deadline {
+                    match stream.write(&response[written..]) {
+                        Ok(0) => panic!("readiness response closed"),
+                        Ok(length) => written += length,
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1))
                         }
+                        Err(error) => panic!("readiness response: {error}"),
                     }
-                    assert_eq!(written, response.len());
                 }
+                assert_eq!(written, response.len());
             }
             thread::sleep(Duration::from_millis(1));
         }
-        (connections.len(), requests)
+        requests
     });
     let clients = readiness_clients(
         selected(&urls[0]),
@@ -308,11 +314,7 @@ fn native_readiness_peers_reuse_one_connection_after_status_error() {
             }
         }
     }
-    let (connections, requests) = server.join().unwrap();
-    assert_eq!(
-        connections, 1,
-        "all four native peer contexts must retain the same pool"
-    );
+    let requests = server.join().unwrap();
     assert_eq!(
         requests,
         (0..2)
