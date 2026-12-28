@@ -551,6 +551,13 @@ jobs:
           fi
           cargo build --locked --release -p sorafs_orchestrator --bin sorafs_cli --target "$target"
           cargo build --locked --release -p sorafs_car --features cli --bin sorafs_fetch --target "$target"
+          # Two hosted ARM64 runners stopped during iroha_cli_lib. Limit the
+          # remaining native builds to one Cargo job and record available capacity.
+          if [[ "$target" == aarch64-unknown-linux-gnu ]]; then
+            export CARGO_BUILD_JOBS=1
+            free -h
+            df -h .
+          fi
           cargo build --locked --release -p iroha_cli --bin iroha --target "$target"
           mkdir -p artifacts/sorafs-cli
           suffix="${{ matrix.binary_suffix }}"
