@@ -33,25 +33,35 @@ lake env leanchecker Kotodama.FlowBudget
 lake env leanchecker Kotodama.GuardedWords
 lake env leanchecker Kotodama.GuardedFlow
 lake env leanchecker Kotodama.LoopBudget
+lake env leanchecker Kotodama.LoopProgress
+lake env leanchecker Kotodama.CountedBudget
+lake env leanchecker Kotodama.ReductionBudget
 lake env leanchecker Kotodama.ObserverBudget
 lake env leanchecker Kotodama.QueryBudget
 lake env leanchecker Kotodama.ArgumentInstall
 lake env leanchecker Kotodama.SubscriptionBudget
 lake env leanchecker Kotodama.SubscriptionEntry
+lake env leanchecker Kotodama.SubscriptionReturn
+lake env leanchecker Kotodama.CoreReturn
+lake env leanchecker Kotodama.ReturnBudget
 lake env leanchecker Kotodama.Dispatch
+lake env leanchecker Kotodama.TraceBudget
 lake env leanchecker Kotodama.StateRead.Budget
 lake env leanchecker Kotodama.StateRead.AccessLog
 lake env leanchecker Kotodama.StateRead
 lake env leanchecker Kotodama
 lake env python3 -B ../../scripts/formal/kotodama_flow_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_loop_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_counted_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_observer_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_query_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_argument_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_subscription_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_subscription_entry_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_return_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_state_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_dispatch_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_trace_mutations.py
 ```
 
 The [two-guard model](Kotodama/GuardedFlow.lean) checks every edge and price
@@ -60,8 +70,28 @@ of a cheaper path even if the maximum is unchanged. From the repository
 root, run `cargo test --locked -p kotodama_toolchain --bin koto terminal_`
 to compare the emitted words and suffix prices with the Lean input.
 The [loop model](Kotodama/LoopBudget.lean) assumes correct recognition,
-single entry and a counter that increases on every successful iteration.
-Its normal-return theorem alone cannot establish peak reservation or trap costs.
+single entry and a counter that increases on each completed backedge.
+[Counted loops](Kotodama/LoopProgress.lean) track the checked increment
+through register copies and charge the shared continuation once, including
+after a break. This assumes faithful decoding and preservation of saved
+values. [Integer reductions](Kotodama/ReductionBudget.lean) charge the
+final guard and bound completed iterations by fresh input or heap bytes
+per trapping-mode addition. They assume monotone allocation and local
+debit bounds. A normal-return theorem alone cannot establish peak
+reservation or trap costs.
+[Counted-loop entry](Kotodama/CountedBudget.lean) uses a preheader of up
+to 32 decoded words and a single backedge into a non-callable header.
+Each completed body must trace one increment to the checked addition.
+A break pays its prefix and the separately bounded continuation. This
+requires faithful decoding, no side entry and adequate reservation bounds.
+
+The [finite trace model](Kotodama/TraceBudget.lean) composes ordinary
+debits, reserved dispatch, traps and local refusals. It reconciles a paid row
+against the signed ceiling under the direct fee assumptions. If a successful
+prefix reaches an unmetered body trap after reserving the remaining gas, the
+whole effective budget can be consumed. The model assumes the supplied events
+and callback inputs faithfully describe the execution. Its publication bit
+does not prove rollback of storage in the ledger.
 
 The [reserved dispatch model](Kotodama/Dispatch.lean) tracks the internal
 gas balance, the output registers saved for privacy and whether a call
@@ -83,6 +113,22 @@ initial reserve and no other gas movements. It separates insufficient gas
 during preparation from a completed trap or local refusal at dispatch and
 preserves the specific fault after reservation. Both models exclude unwind
 and ledger finality.
+
+The [subscription return proof](Kotodama/SubscriptionReturn.lean)
+covers the selected C10 and lifecycle pricing on a normal return. It assumes
+the host queues and retains the specified effects, constructs each final
+JSON document within its byte limit and reports the measured charge.
+The caller must bound the other instructions, frame and continuation.
+The result gives no bound on peak funding, traps or panic unwinds.
+
+[Core return prices](Kotodama/CoreReturn.lean) cover 15 more operations.
+The [ordered return model](Kotodama/ReturnBudget.lean) combines the
+17 operations and characterizes the least starting balance for a supplied
+successful trace. Each step checks the post-SCALL minimum, reserves the
+remainder and passes the refund to the next step. This assumes correct
+branches, effect and byte counts, public outputs, healthy dispatch and
+no intervening work. Actual branch choice and ledger settlement remain
+separate obligations.
 
 The [state read proofs](Kotodama/StateRead.lean) assume an admitted call,
 a stable snapshot, faithful physical merge and visibility, validated frame

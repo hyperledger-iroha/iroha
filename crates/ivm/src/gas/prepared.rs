@@ -23,7 +23,7 @@ pub const NATIVE_INPUT_SLOTS: u64 = 6;
 /// Canonical order of the additional prices, sizes and derived upper bounds.
 /// The schedule already authenticates the opcode table and host formula rates.
 #[must_use]
-pub fn inputs() -> [(&'static str, u64); 46] {
+pub fn inputs() -> [(&'static str, u64); 51] {
     [
         ("native_transfer_gas", super::NATIVE_TRANSFER_GAS),
         ("state_value_codec_base", super::STATE_VALUE_CODEC_BASE),
@@ -134,6 +134,17 @@ pub fn inputs() -> [(&'static str, u64); 46] {
             "numeric_frame_header_bytes",
             numeric::NUMERIC_FRAME_HEADER_BYTES_V1 as u64,
         ),
+        ("native_unregister_gas", native::BASE_UNREGISTER),
+        ("native_set_kv_gas", native::BASE_SET_KV),
+        ("native_per_byte_json", native::PER_BYTE_JSON),
+        (
+            "trigger_registration_surcharge",
+            native::TRIGGER_REGISTRATION_SURCHARGE,
+        ),
+        (
+            "max_json_bytes",
+            iroha_primitives::json::MAX_JSON_BYTES as u64,
+        ),
     ]
 }
 
@@ -171,7 +182,7 @@ mod tests {
         let expected = hash();
         assert_eq!(
             expected.to_string(),
-            "be85b8efaba8661ebf0443ffe2e8e941d21fa6a56fb9fe966fc974e55f9f9159"
+            "8b95958a8e28ade84d985df643c26e888c577480b7fa0f4171ca5002257567e9"
         );
         assert_ne!(
             digest(Hash::new(b"another schedule"), &prices, &POW10_BIT_LENGTH),

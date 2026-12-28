@@ -13,7 +13,7 @@ from scripts import qualify_kotodama as gate
 
 ABI = "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5"
 SCHEDULE = "46aa31d828ba8b2dbc61017555b36817398bcaed9f417a54b555b927cce6e4cf"
-PRICING = "be85b8efaba8661ebf0443ffe2e8e941d21fa6a56fb9fe966fc974e55f9f9159"
+PRICING = "8b95958a8e28ade84d985df643c26e888c577480b7fa0f4171ca5002257567e9"
 POLICY = "5ce95ee3e65c7f34bef0efe427584b749d5a27b38a9525ffe9133c96deaf354b"
 COUNTER = "contracts::dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers"
 ARTIFACT = b"IVM\0\1\1" + bytes(9) + b"\1" + bytes.fromhex(ABI) + b"CNTR..."
@@ -98,6 +98,11 @@ def proof():
                 "json_result_slack": 16,
                 "native_input_slots": 6,
                 "numeric_frame_header_bytes": 40,
+                "native_unregister_gas": 150,
+                "native_set_kv_gas": 64,
+                "native_per_byte_json": 1,
+                "trigger_registration_surcharge": 50,
+                "max_json_bytes": 1_048_576,
                 "limit": gate.GAS_LIMIT, "outcomes": "normal_return_including_err",
                 "entries": [{"name": entry, "status": "checked", "upper_bound": gate.GAS_LIMIT,
                              "argument_record_upper_bound": 0}
@@ -194,7 +199,7 @@ class Qualification(unittest.TestCase):
     def test_every_prepared_price_is_required_and_bound_to_its_name(self):
         checker = proof()["checkers"][-1]
         fields = [key for key in checker if type(checker[key]) is int and key != "limit"]
-        self.assertEqual(len(fields), 46)
+        self.assertEqual(len(fields), 51)
         for key in fields:
             for change in ("omit", "increase", "boolean"):
                 with self.subTest(key=key, change=change):
@@ -285,6 +290,10 @@ class Qualification(unittest.TestCase):
         for token in (b"NaN", b"Infinity", b"-Infinity"):
             with self.assertRaisesRegex(ValueError, "invalid evidence number"):
                 gate.evidence_json(token)
+
+    def test_fixed_context_preflight_is_required(self):
+        self.assertIn("fixed_context_preflight_matches_canonical_publication",
+                      gate.SCENARIOS["iroha_core"])
 
     def test_subscription_refusal_and_success_paths_are_required(self):
         required = (

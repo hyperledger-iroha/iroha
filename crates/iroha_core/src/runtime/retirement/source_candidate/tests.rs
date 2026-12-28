@@ -113,10 +113,22 @@ fn descriptor_census_streams_the_frozen_identity_and_rejects_substitution() {
         descriptor_identity(&descriptor).unwrap(),
         descriptor.id().unwrap()
     );
-    validate_definitions(std::iter::once((&id, &descriptor))).unwrap();
+    validate_definitions(std::iter::once((&id, &descriptor)), 1).unwrap();
     let mut wrong = id;
     wrong.0[0] ^= 1;
-    assert!(validate_definitions(std::iter::once((&wrong, &descriptor))).is_err());
+    assert!(validate_definitions(std::iter::once((&wrong, &descriptor)), 1).is_err());
+}
+
+#[test]
+fn descriptor_census_rejects_the_first_definition_beyond_its_own_capacity() {
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let entries = catalog.definitions.iter().take(2);
+    validate_definitions(entries.clone(), 2).unwrap();
+    assert!(matches!(
+        validate_definitions(entries, 1),
+        Err(Attempt::Rejected(Error::Invalid(reason)))
+            if reason == "source candidate definition census exceeds capacity"
+    ));
 }
 
 #[test]

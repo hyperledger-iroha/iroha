@@ -6,18 +6,24 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import re
 import sys
 from dataclasses import asdict, dataclass, fields
+from fractions import Fraction
 from pathlib import Path
 from typing import Sequence
+
+
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import criterion_evidence as criterion
 
 
 ADD_REPETITIONS = 50_000
 SAFETY_MARGIN = 1.25
 MAX_WEIGHT = 4.0
-MIN_NUMERIC_SAMPLES = 30
 REFERENCE_HOST_FORMAT = "iroha.numeric-v1.calibration-host.v2"
 REPORT_FORMAT = "iroha.numeric-v1.calibration.v3"
 REFERENCE_PROFILE = "reference-m1-ultra"
@@ -32,21 +38,27 @@ EXPECTED_RUSTC_RELEASE = "1.99.1"
 EXPECTED_RUSTC_HOST = "aarch64-apple-darwin"
 EXPECTED_RUSTC_COMMIT_HASH = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 EXPECTED_RUSTC_COMMIT_DATE = "2026-10-13"
-REQUIRED_NUMERIC_BENCHMARKS = frozenset(
-    {
-        "checked_add",
-        "checked_multiply",
-        "divide_remainder",
-        "entry_control_pipeline",
-        "wrapping_multiply",
-        "decimal_div_round",
-        "decimal_div_round_max_adjusted",
-        "decimal_compare",
-        "input_envelope_pipeline",
-        "output_envelope_pipeline",
-    }
+# Exact gas_calibration.rs inputs and numeric_gas.rs formula v6 denominators.
+# A sample cannot nominate its own divisor, even within the right family.
+NUMERIC_CASES = (
+    *(f"checked_add/limbs={n};work={3 * n + 2}" for n in range(1, 9)),
+    *(f"checked_multiply/limbs={n};work={n * n + 4 * n}" for n in range(1, 9)),
+    *(f"divide_remainder/limbs={n};work={7 * n + 2}" for n in range(1, 9)),
+    "entry_control_pipeline/gas=391",
+    "wrapping_multiply/limbs=8;source_limbs=16;work=128",
+    "decimal_div_round/scale=28;work=68",
+    "decimal_div_round_max_adjusted/scale=28;numerator_limbs=11;work=1432",
+    "decimal_compare/aligned_limbs=10;work=63",
+    "input_envelope_pipeline/minimum;envelope=83;frame=44;gas=187",
+    "input_envelope_pipeline/maximum;envelope=147;frame=108;gas=379",
+    "output_envelope_pipeline/minimum;envelope=83;frame=44;gas=175",
+    "output_envelope_pipeline/maximum;envelope=147;frame=108;gas=395",
 )
-_DENOMINATOR = re.compile(r"(?:work|gas)=(?P<value>[0-9]+)")
+BENCHMARKS = (
+    *(f"ivm-numeric-limb-cal/{case}" for case in NUMERIC_CASES),
+    *(f"ivm-gas-cal/{op}" for op in ("ADD", "EMPTY_HARNESS", "MUL", "DIVU")),
+)
+SAVED_BASELINE = "numeric-v1-release"
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _RELEASE_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -134,8 +146,8 @@ class ReferenceHostMetadata:
 
 def _load_json_object(path: Path, label: str) -> dict[str, object]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        payload = criterion.strict_json(path.read_bytes())
+    except (OSError, ValueError, RecursionError) as error:
         raise CalibrationError(f"invalid {label} {path}: {error}") from error
     if not isinstance(payload, dict):
         raise CalibrationError(f"{label} must be a JSON object: {path}")
@@ -234,65 +246,61 @@ def load_reference_host_metadata(
     return metadata
 
 
-def _median_point(path: Path) -> float:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        value = float(payload["median"]["point_estimate"])
-    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
-        raise CalibrationError(f"invalid Criterion estimate {path}: {error}") from error
-    if not math.isfinite(value) or value <= 0:
-        raise CalibrationError(f"Criterion median must be finite and positive: {path}")
-    return value
+def _new_estimates(root: Path) -> tuple[dict[str, float], str]:
+    """Read each measurement once and hash the same estimates used to price it."""
 
-
-def _new_estimates(root: Path) -> dict[str, float]:
-    if not root.is_dir():
-        raise CalibrationError(f"Criterion root does not exist: {root}")
+    if root.is_symlink() or not root.is_dir():
+        raise CalibrationError(f"invalid Criterion root: {root}")
+    expected = {
+        Path(benchmark, slot, name)
+        for benchmark in BENCHMARKS
+        for slot in ("new", SAVED_BASELINE)
+        for name in criterion.CRITERION_FILES
+    }
     estimates: dict[str, float] = {}
-    for path in sorted(root.rglob("estimates.json")):
-        if path.parent.name != "new":
-            continue
-        relative = path.relative_to(root)
-        benchmark = "/".join(relative.parts[:-2])
-        if benchmark in estimates:
-            raise CalibrationError(f"duplicate Criterion benchmark {benchmark}")
-        estimates[benchmark] = _median_point(path)
-    return estimates
+    samples: set[bytes] = set()
+    digest = hashlib.sha256()
+    digest.update(b"iroha.numeric-v1.criterion-estimates.v1\0")
+    try:
+        for path in root.rglob("*"):
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise CalibrationError(f"invalid Criterion path: {path}")
+            if path.name in criterion.CRITERION_FILES:
+                relative = path.relative_to(root)
+                if not path.is_file() or relative not in expected:
+                    raise CalibrationError(f"unexpected Criterion measurement: {path}")
+                expected.remove(relative)
+        if expected:
+            raise CalibrationError(f"missing Criterion measurement: {min(expected)}")
+        for benchmark in sorted(BENCHMARKS, key=Path):
+            files = criterion.read_sample(root, benchmark, "new")
+            if files != criterion.read_sample(root, benchmark, SAVED_BASELINE):
+                raise CalibrationError(f"saved Criterion baseline differs: {benchmark}")
+            if files["sample.json"] in samples:
+                raise CalibrationError(f"reused Criterion sample: {benchmark}")
+            samples.add(files["sample.json"])
+            estimates[benchmark] = criterion.criterion_median(benchmark, files)
+            for item in (f"{benchmark}/new/estimates.json".encode(), files["estimates.json"]):
+                digest.update(len(item).to_bytes(8, "big"))
+                digest.update(item)
+    except (OSError, criterion.CriterionError) as error:
+        raise CalibrationError(f"invalid Criterion evidence: {error}") from error
+    return estimates, digest.hexdigest()
 
 
 def criterion_estimates_sha256(root: Path) -> str:
-    """Hash every Criterion estimate consumed by the verifier, including its path."""
+    """Hash every verified Criterion estimate consumed by the verifier, including its path."""
 
-    if not root.is_dir():
-        raise CalibrationError(f"Criterion root does not exist: {root}")
-    paths = sorted(
-        path
-        for path in root.rglob("estimates.json")
-        if path.parent.name == "new"
-    )
-    if not paths:
-        raise CalibrationError("Criterion evidence contains no new estimates")
-    digest = hashlib.sha256()
-    digest.update(b"iroha.numeric-v1.criterion-estimates.v1\0")
-    for path in paths:
-        relative = path.relative_to(root).as_posix().encode("utf-8")
-        try:
-            encoded = path.read_bytes()
-        except OSError as error:
-            raise CalibrationError(
-                f"cannot hash Criterion estimate {path}: {error}"
-            ) from error
-        digest.update(len(relative).to_bytes(8, "big"))
-        digest.update(relative)
-        digest.update(len(encoded).to_bytes(8, "big"))
-        digest.update(encoded)
-    return digest.hexdigest()
+    return _new_estimates(root)[1]
 
 
 def evaluate_calibration(root: Path) -> tuple[float, list[CalibrationSample]]:
     """Load Criterion output and return scalar-ADD latency plus numeric ratios."""
 
-    estimates = _new_estimates(root)
+    return _evaluate(_new_estimates(root)[0])
+
+
+def _evaluate(estimates: dict[str, float]) -> tuple[float, list[CalibrationSample]]:
     try:
         add_median = estimates["ivm-gas-cal/ADD"]
         empty_median = estimates["ivm-gas-cal/EMPTY_HARNESS"]
@@ -300,81 +308,57 @@ def evaluate_calibration(root: Path) -> tuple[float, list[CalibrationSample]]:
         raise CalibrationError(
             "Criterion evidence must contain ivm-gas-cal/ADD and EMPTY_HARNESS"
         ) from error
-    adjusted_add = add_median - empty_median
-    if adjusted_add <= 0:
+    # Compare the decimal medians before rounding any normalized ratio.
+    # Even a one-ULP excess can round back to the limit after division.
+    empty = Fraction(str(empty_median))
+    add = (Fraction(str(add_median)) - empty) / ADD_REPETITIONS
+    if add <= 0 or float(add) == 0:
         raise CalibrationError("ADD median must exceed EMPTY_HARNESS median")
-    add_ns = adjusted_add / ADD_REPETITIONS
 
-    samples: list[CalibrationSample] = []
+    ranked: list[tuple[Fraction, CalibrationSample]] = []
+    margin = Fraction(str(SAFETY_MARGIN))
     for benchmark, median_ns in estimates.items():
         if not benchmark.startswith("ivm-numeric-limb-cal/"):
             continue
-        matched = _DENOMINATOR.search(benchmark)
-        if matched is None:
-            raise CalibrationError(
-                f"numeric benchmark does not declare work or gas: {benchmark}"
-            )
-        denominator = int(matched.group("value"))
-        if denominator <= 0:
-            raise CalibrationError(f"numeric denominator must be positive: {benchmark}")
-        denominator_kind = "work" if "work=" in matched.group(0) else "gas"
-        # Only the entry benchmark executes a VM program. The direct bigint,
-        # decimal, and codec cases contain no EMPTY_HARNESS work to subtract.
+        # _new_estimates iterates only exact, policy-owned benchmark names.
+        prefix, value = benchmark.rsplit("=", 1)
+        denominator = int(value)
+        denominator_kind = "work" if prefix.endswith(";work") else "gas"
+        measured = Fraction(str(median_ns))
+        # Only the entry benchmark executes a VM program.
         if "/entry_control_pipeline/" in benchmark:
-            median_ns -= empty_median
-            if median_ns <= 0:
+            measured -= empty
+            if measured <= 0:
                 raise CalibrationError(
                     "numeric entry median must exceed EMPTY_HARNESS median"
                 )
-        raw_ratio = (median_ns / denominator) / add_ns
-        allowed_ratio = MAX_WEIGHT if denominator_kind == "work" else 1.0
-        safety_adjusted_ratio = raw_ratio * SAFETY_MARGIN
-        samples.append(
-            CalibrationSample(
+        ratio = measured / (denominator * add)
+        allowed = MAX_WEIGHT if denominator_kind == "work" else 1.0
+        adjusted = ratio * margin
+        utilization = adjusted / Fraction(str(allowed))
+        try:
+            sample = CalibrationSample(
                 benchmark=benchmark,
                 denominator=denominator,
                 denominator_kind=denominator_kind,
-                median_ns=median_ns,
-                raw_ratio=raw_ratio,
-                safety_adjusted_ratio=safety_adjusted_ratio,
-                allowed_ratio=allowed_ratio,
-                safety_utilization=safety_adjusted_ratio / allowed_ratio,
+                median_ns=float(measured),
+                raw_ratio=float(ratio),
+                safety_adjusted_ratio=float(adjusted),
+                allowed_ratio=allowed,
+                safety_utilization=float(utilization),
             )
-        )
+        except OverflowError as error:
+            raise CalibrationError(f"unrepresentable numeric ratio: {benchmark}") from error
+        ranked.append((utilization, sample))
 
-    if len(samples) < MIN_NUMERIC_SAMPLES:
-        raise CalibrationError(
-            f"expected at least {MIN_NUMERIC_SAMPLES} numeric samples, "
-            f"found {len(samples)}"
-        )
-    missing_benchmarks = sorted(
-        label
-        for label in REQUIRED_NUMERIC_BENCHMARKS
-        if not any(f"/{label}/" in sample.benchmark for sample in samples)
-    )
-    if missing_benchmarks:
-        raise CalibrationError(
-            "Criterion evidence is missing required numeric families: "
-            + ", ".join(missing_benchmarks)
-        )
-    if {sample.denominator_kind for sample in samples} != {"gas", "work"}:
-        raise CalibrationError(
-            "numeric evidence must contain both work and gas denominators"
-        )
-    samples.sort(key=lambda sample: sample.safety_utilization, reverse=True)
-    overpriced = [
-        sample
-        for sample in samples
-        if sample.safety_adjusted_ratio > sample.allowed_ratio
-    ]
-    if overpriced:
-        worst = overpriced[0]
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    worst_ratio, worst = ranked[0]
+    if worst_ratio > 1:
         raise CalibrationError(
             "a numeric consensus weight is insufficient after the 25% safety margin: "
-            f"{worst.benchmark} requires {worst.safety_adjusted_ratio:.6f}, "
-            f"allowed {worst.allowed_ratio:.6f}"
+            f"{worst.benchmark} exceeds the {worst.allowed_ratio:g} limit"
         )
-    return add_ns, samples
+    return float(add), [sample for _, sample in ranked]
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -445,8 +429,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"rustc {metadata.rustc_release}"
             )
             return 0
-        estimates_sha256 = criterion_estimates_sha256(args.criterion_root)
-        add_ns, samples = evaluate_calibration(args.criterion_root)
+        estimates, estimates_sha256 = _new_estimates(args.criterion_root)
+        add_ns, samples = _evaluate(estimates)
     except CalibrationError as error:
         if args.json_output is not None:
             args.json_output.parent.mkdir(parents=True, exist_ok=True)

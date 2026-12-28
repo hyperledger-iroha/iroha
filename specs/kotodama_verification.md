@@ -667,8 +667,9 @@ checks every public entry under the non-ZK C10 ABI V1 or C10 runtime lifecycle p
 
 The checker records `scope`, `outcomes`, `limit`, the active
 `ivm::gas::schedule_hash()`, the named [prepared-call inputs](../crates/ivm/src/gas/prepared.rs)
-and `pricing_hash`. These additional inputs cover native charges, memory dimensions,
-argument decoding, table and record limits, state scan and codec bounds,
+and `pricing_hash`. The 51 named inputs include native transfer, registration,
+trigger, unregistration and metadata charges, the canonical JSON byte limit,
+memory dimensions, argument decoding, table and record limits, state scan and codec bounds,
 numeric frame widths, utility costs and the epoch seed quote. Compute Iroha
 Hash over the ASCII domain `kotodama-prepared-pricing-v1`, one zero byte and
 the raw 32-byte schedule hash, followed by one record per input in the exact
@@ -698,11 +699,24 @@ requiring a following word. Other edges into the following code still need
 bounds. A direct call to a declared callable adds its frame, table validation and
 body cost on every invocation, followed by the continuation. This relies on strict
 return integrity. Acyclic backward jumps are allowed. Cycles are rejected except for
-a checked single-entry counted loop with literal zero initialization, an integer
-less-than test against a nonnegative literal N, a unique checked increment by one,
-a straight-line body and a single backedge. The checker rules out alternate entries,
-other index writes, stores, nonnumeric syscalls and nested control flow in that body.
-It counts N full iterations and the final test.
+the following checked loop shapes.
+
+A counted loop starts at literal zero and compares the saved integer with a
+nonnegative literal N. Each successful backedge must advance it by one.
+The checker traces the sole index write through uninterrupted zero-immediate
+register copies to a trapping integer add. It excludes the zero, link,
+host argument and reserved registers from the saved index. The body may
+use numeric calls, input publication and scoped transfers. Each iteration
+pays every quote, including each publication and transfer. A transfer quote
+establishes no claim about authorization, available funds or settlement.
+
+The only allowed branch in that body goes directly to the guard's exit.
+A break can precede or follow the increment. It costs at most the full
+iteration. The unconditional backedge can precede other blocks that the
+exit skips. Paths entering those blocks must pay their separate prices.
+The checker counts N full iterations and the final test, then charges the
+continuation once. Alternate entries, other index writes, stores, calls
+to other functions and nested loops preclude this summary.
 
 Normal-return checking also recognizes the compiler's raw page-unpacking
 loop. It follows the successful scan count from r12 through register copies,
@@ -713,8 +727,21 @@ read. They preserve the ranking registers. Stores cannot alter the rank.
 The checker charges up to 64 iterations plus the final comparison. It uses a
 smaller literal request only when the register assignment dominates the scan,
 including both paths around optional cursor publication. This reduction
-applies to unpacking. The scan itself can still examine 64 tombstones. Alternate
-entries and unrecognized control flow, recursion, other indirect transfers,
+applies to unpacking. The scan itself can still examine 64 tombstones.
+
+A separate normal-return bound covers straight-line reductions with a
+`BGE` exit guard, an unconditional backedge and at least one trapping
+`INT_ADD` per iteration. Only immediate addition, word addition and
+multiplication, literal loads and 64-bit loads may accompany the additions.
+Each call must directly follow the assignment of zero to the failure-mode
+register. A successful addition publishes a fresh integer envelope. Neither
+the input nor the heap cursor can rewind in this subset. For k additions,
+at most ⌊(65,536 + 1,048,576) / (39 × k)⌋ complete iterations fit. The
+checker includes the last guard. It never trusts a guest list length as a
+trip count. Status-mode errors can continue without allocating and are
+excluded.
+
+Alternate entries and unrecognized control flow, recursion, other indirect transfers,
 invalid edges, missing prices and overflow prevent a bound.
 
 The root also pays for its frame, result-table reservation and validation of both
@@ -758,9 +785,31 @@ Each bound excludes the separately charged `SCALL` instruction. A returned
 | Data space proof verification | 1,048,640 |
 | AXT anchored spend staging | 1,048,592 |
 | Account alias resolution, parameter lookup and contract instance lookup, each a single result | 2,098,402 each |
+| Subscription billing, including optional payment and renewal | 2,097,860 |
+| Subscription usage, including one state write | 1,048,640 |
 
-These 15 operations still have no input-independent peak bound. AXT
-commit, subscription billing and subscription usage remain unsupported.
+These 17 operations still have no input-independent peak bound.
+AXT commit remains unsupported.
+
+The [Core return proof](../formal/lean/Kotodama/CoreReturn.lean) assumes
+the selected C10 or lifecycle handler, accurate measurements and retained
+effects. It counts complete NFT registration and transfer pairs and
+charges each AXT argument even when pointers alias. Each singular result
+pays for one item and its serialized bytes. In a one-MiB envelope a
+seven-byte header and 32-byte digest leave at most 1,048,537 payload bytes.
+The conservative table maxima need not be encodable.
+
+The [ordered return proof](../formal/lean/Kotodama/ReturnBudget.lean)
+includes billing and usage. Assume the specified successful replies,
+public registers, healthy preparation and logging and no intervening
+debits. The empty trace needs zero gas. Given a measured debit `d`, a
+preparation minimum `m` and a suffix requirement `r`, the step needs
+`5 + max(m, d + r)` before SCALL. After the five-unit opcode, preparation
+reserves the remainder once it reaches 1 for ordinary direct calls, 1,000
+for the three singular lookups or 4,096 for subscriptions. Two skipped
+bills need 4,256 gas and spend 310 including both opcodes. This threshold
+assumes the supplied trace. It cannot predict the chosen branches or
+establish a normal return or settlement.
 
 Subscription billing and usage update bounded NFT metadata. A valid input
 can grow beyond the document limit. For the unselected Oracle profile,
@@ -770,8 +819,17 @@ refusal defers execution without a completed verdict. Either error discards
 the instructions staged by that syscall and preserves the previous queue.
 The selected C10 and lifecycle definitions still use a constructor that can
 panic on either failure. Changing those definitions requires a governed
-replacement. No subscription return price or release qualification follows
-from the Oracle handling.
+replacement.
+
+The [selected-profile return proof](../formal/lean/Kotodama/SubscriptionReturn.lean)
+assumes successful construction of each final canonical document, faithful
+branch selection, successful queue retention and accurate meter readback.
+It bounds the charge after refund. Core requires at least 4,096 gas after
+the opcode and reserves the entire available balance. A successful call
+retains only the measured effect charges. In the two tracked trigger
+images the frame and instructions add 41, giving bounds of 2,097,901 for
+billing and 1,048,681 for usage. Neither bound guarantees sufficient peak
+funding, successful serialization, recovery from a panic or ledger settlement.
 
 The separate [subscription model](../formal/lean/Kotodama/SubscriptionBudget.lean)
 checks the attempted instruction charges for that Oracle candidate.
@@ -823,6 +881,25 @@ callback unwind restores the saved output registers, clears the reserve
 and resumes the panic. The model excludes process abort, rollback of
 unrelated effects, publication and ledger settlement.
 
+**Caller-dependent traces.** The [finite trace model](../formal/lean/Kotodama/TraceBudget.lean)
+starts at the lesser of the signed gas budget and the block work allowance.
+It includes the five-unit instruction charge before each reserved dispatch,
+then passes only the post-refund balance to the next event. A trap ends the
+trace. A local failure has no row, even after earlier successful calls.
+A business row requires a successful trace, successful publication and no
+abandonment. For a funded row with a positive charge, the receipt basis
+equals the block increment. Adding the priced unused signed allowance to
+the charge recovers the price at the signed ceiling, including controller gas.
+
+These statements assume a faithful finite sequence of atomic debits,
+the dispatch hypotheses above and the [direct fee assumptions](../formal/lean/Kotodama/DirectBudget.lean).
+Each nested cost belongs to exactly one callback. Host measurements,
+physical rollback, termination and finality require separate evidence.
+If a reachable prefix leaves enough to reserve all remaining gas, an
+unmetered body trap can consume the full effective budget. An explicit
+zero charge for that same trap refunds the reserve. A caller-dependent
+bound cannot justify an input-independent `--max-ivm-gas` certificate.
+
 JSON and schema operations with bounded responses use their codec input and
 output caps. A JSON-valued lookup allows a complete pointer region for both
 the input object and its returned value. All JSON getters include the extra
@@ -844,9 +921,16 @@ error. Only the normal-return checker accepts these operations. It charges
 `STATE_GET` at the V1 path and value caps. For `STATE_VALUE_ENCODE` and
 `STATE_VALUE_DECODE` it requires an unskippable literal schema. It accounts for
 the schema, table, record, embedded pointer envelopes and separate sum and list
-allocations, including repeated aliases at list capacity. On normal return, the
-authority, contract subject, chain, contract address and entrypoint sysvars fit
-in a VM region. The V1 state scan bound in `ivm::state_scan` includes both
+allocations, including repeated aliases at list capacity.
+
+For authority and contract subject reads, the fixed account commitment
+gives Core an exact Norito length before reservation. An absent subject
+traps before reservation. A contract address is absent or a fixed-length
+V1 literal. One whole VM region therefore covers the preflight and the
+return for each of these reads. The chain and entrypoint strings have this
+bound only after successful publication.
+
+The V1 state scan bound in `ivm::state_scan` includes both
 cursors, the map path, schema, instance, bounded response and up to 64
 canonical physical keys, including tombstones. Event capture uses the most
 expensive admitted payload declaration. It charges the canonical schema,
@@ -991,8 +1075,18 @@ for finite prefixes, early failure and completed iterations from a fixed
 limit, single entry at zero, preservation of the ranking registers, checked
 progress on every successful backedge and locally bounded work. Its cost
 includes the final test. The Rust recognizers must establish those hypotheses
-from admitted instructions. A page price justified only for normal returns
-still gives no reservation or trap guarantee.
+from admitted instructions. [Counter progress](../formal/lean/Kotodama/LoopProgress.lean)
+covers the reverse register trace, early breaks, skipped blocks and the
+shared continuation given faithful register and branch semantics.
+The [counted budget](../formal/lean/Kotodama/CountedBudget.lean) checks
+zero initialization in the supplied preheader, a single incoming backedge
+to a non-callable header and one checked increment per completed iteration.
+A break reaches the common exit before exhaustion and pays for its own
+prefix and the continuation. Progress assumes successful guards and either
+a successful break or a successful body for each smaller index.
+[Reduction costs](../formal/lean/Kotodama/ReductionBudget.lean) assume
+fresh publication, monotone cursors and locally bounded debits. A price
+justified only for normal returns gives no reservation or trap guarantee.
 
 ## 8. Ledger operations
 

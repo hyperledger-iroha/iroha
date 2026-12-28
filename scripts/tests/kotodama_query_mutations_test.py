@@ -1,4 +1,4 @@
-"""Check the query, argument installation and subscription mutation rosters and theorem-local failure classification."""
+"""Check gas model mutation rosters and require failures in the intended proof."""
 
 import json
 import runpy
@@ -8,16 +8,36 @@ from pathlib import Path
 import pytest
 
 
-@pytest.fixture(params=["query", "argument", "subscription", "subscription_entry"])
+@pytest.fixture(
+    params=[
+        "query", "argument", "subscription", "subscription_entry", "subscription_return",
+        "trace", "core_return", "return_budget",
+    ]
+)
 def checker(monkeypatch, request):
     scripts = Path(__file__).resolve().parents[1] / "formal"
     monkeypatch.syspath_prepend(str(scripts))
-    result = runpy.run_path(str(scripts / f"kotodama_{request.param}_mutations.py"))
+    script = {
+        "subscription_return": "subscription",
+        "core_return": "return",
+        "return_budget": "return",
+    }.get(request.param, request.param)
+    result = runpy.run_path(str(scripts / f"kotodama_{script}_mutations.py"))
+    if request.param == "subscription_return":
+        result["MODEL"] = result["RETURN_MODEL"]
+        result["MUTATIONS"] = result["RETURN_MUTATIONS"]
+    if request.param == "return_budget":
+        result["MODEL"] = result["BUDGET_MODEL"]
+        result["MUTATIONS"] = result["BUDGET_MUTATIONS"]
     result["expected"], result["control"] = {
         "query": (12, "FreeQuantity"),
         "argument": (15, "FreeTable"),
         "subscription": (20, "SuppressBudgetTrap"),
         "subscription_entry": (9, "ReplaceFault"),
+        "subscription_return": (10, "UnmeteredRefund"),
+        "trace": (16, "Controller"),
+        "core_return": (16, "FreeProof"),
+        "return_budget": (11, "CutReserve"),
     }[request.param]
     return result
 
@@ -82,8 +102,15 @@ def test_formal_ci_checks_measured_core_paths():
         ("argument", "ArgumentInstall"),
         ("observer", "ObserverBudget"),
         ("subscription", "SubscriptionBudget"),
+        ("subscription", "SubscriptionReturn"),
+        ("loop", "LoopProgress"),
+        ("loop", "ReductionBudget"),
         ("subscription_entry", "SubscriptionEntry"),
         ("dispatch", "Dispatch"),
+        ("trace", "TraceBudget"),
+        ("counted", "CountedBudget"),
+        ("return", "CoreReturn"),
+        ("return", "ReturnBudget"),
         ("state", "StateRead.Budget"),
         ("state", "StateRead.AccessLog"),
         ("state", "StateRead"),
@@ -98,6 +125,7 @@ def test_formal_ci_checks_measured_core_paths():
     step = workflow.split("- name: Replay Oracle gas and queue fixtures", 1)[1].split("- name:", 1)[0]
     assert "cargo test --locked -p iroha_core --lib" in step
     for case in (
+        "fixed_context_preflight_matches_canonical_publication",
         "oracle_balance_query_matches_the_measured_budget_and_refund",
         "oracle_native_reservations_cover_metered_queues_and_refund_the_difference",
         "subscription_bill_fixed_plan_transfers_and_reschedules",
@@ -108,3 +136,26 @@ def test_formal_ci_checks_measured_core_paths():
     ):
         assert case in step
     assert 'grep -F "::$case_name ... ok"' in step
+
+
+def test_formal_ci_requires_prepared_gas_regressions():
+    root = Path(__file__).resolve().parents[2]
+    workflow = (root / ".github/workflows/formal_lean.yml").read_text(encoding="utf-8")
+    for path in (
+        "crates/ivm/src/numeric_v1.rs",
+        "crates/iroha_primitives/src/numeric_abi.rs",
+        "crates/kotodama_lang/src/samples/subscription_*.to",
+    ):
+        assert f'      - "{path}"' in workflow
+    step = workflow.split("- name: Replay prepared Kotodama prices", 1)[1].split("- name:", 1)[0]
+    assert "cargo test --locked -p kotodama_toolchain --bin koto -- gas::" in step
+    for case in (
+        "gas::tests::returned_core_quotes_keep_peak_unknown_and_charge_each_scall",
+        "gas::counted::tests::transfer_and_break_preserve_the_saved_index_and_common_exit",
+        "gas::page::tests::integer_reduction_uses_fresh_bytes_instead_of_the_guest_count",
+        "gas::execution_tests::fixed_context_replies_bound_the_preflight_and_the_return",
+        "gas::execution_tests::prepared_inputs_name_each_subscription_charge",
+        "gas::execution_tests::subscription_documents_and_optional_effects_are_bounded_only_on_return",
+    ):
+        assert case in step
+    assert 'grep -Fx "test $case_name ... ok" "$log"' in step

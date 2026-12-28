@@ -8954,6 +8954,109 @@ include!("host/contract_state_namespace_tests.rs");
 include!("host/ironwood_proposal_tests.rs");
 include!("host/stream_token_custody_namespace_tests.rs");
 #[test]
+fn fixed_context_preflight_matches_canonical_publication() {
+    use ivm::syscalls::{
+        SYSCALL_GET_AUTHORITY, SYSCALL_SYSVAR_AUTHORITY, SYSCALL_SYSVAR_CONTRACT_ADDRESS,
+        SYSCALL_SYSVAR_CONTRACT_SUBJECT,
+    };
+
+    let authority: AccountId = fixture_account("alice");
+    let address = ContractAddress::derive(
+        &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+            .parse()
+            .expect("canonical test network id"),
+        &authority,
+        701,
+        DataSpaceId::UNIVERSAL,
+    )
+    .unwrap();
+    let subject = address.subject_id();
+    let mut vm = IVM::new(u64::MAX);
+    let metadata = ivm::ProgramMetadata::default().encode();
+    vm.load_program_for_profile(
+        &metadata,
+        crate::ivm_test_support::declared_profile(&metadata),
+    )
+    .unwrap();
+    let generic = CoreHost::new(authority.clone());
+    for number in [
+        SYSCALL_SYSVAR_CONTRACT_SUBJECT,
+        SYSCALL_SYSVAR_CONTRACT_ADDRESS,
+    ] {
+        assert!(matches!(
+            generic.prepare_syscall(number, vm.syscall_quote()),
+            Err(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall })) if syscall == number
+        ));
+    }
+
+    let unbound = local_contract_host(authority.clone());
+    assert!(matches!(
+        unbound.prepare_syscall(SYSCALL_SYSVAR_CONTRACT_SUBJECT, vm.syscall_quote()),
+        Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+    ));
+    assert_eq!(
+        unbound
+            .prepare_syscall(SYSCALL_SYSVAR_CONTRACT_ADDRESS, vm.syscall_quote())
+            .unwrap(),
+        CoreHost::sysvar_gas(0)
+    );
+
+    let mut host = CoreHost::new(authority.clone());
+    host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
+        contract_subject: subject.clone(),
+        contract_address: address.clone(),
+        contract_alias: None,
+        entrypoint: "capture".to_owned(),
+    }));
+    let account = |id: &AccountId| {
+        let bytes = CoreHost::encode_norito_payload(id).unwrap();
+        assert_eq!(
+            CoreHost::norito_encoded_len_exact(id),
+            Some(bytes.len() as u64)
+        );
+        bytes
+    };
+    assert_eq!(
+        address.as_str().len(),
+        iroha_data_model::smart_contract::CONTRACT_ADDRESS_LITERAL_LEN_V1
+    );
+    let mut baseline = oracle_gas_tests::probe(None);
+    let before = baseline.remaining_gas();
+    baseline.run().unwrap();
+    let frame = before - baseline.remaining_gas();
+    for (number, payload) in [
+        (SYSCALL_GET_AUTHORITY, account(&authority)),
+        (SYSCALL_SYSVAR_AUTHORITY, account(&authority)),
+        (SYSCALL_SYSVAR_CONTRACT_SUBJECT, account(&subject)),
+        (
+            SYSCALL_SYSVAR_CONTRACT_ADDRESS,
+            address.as_str().as_bytes().to_vec(),
+        ),
+    ] {
+        let quote = host.prepare_syscall(number, vm.syscall_quote()).unwrap();
+        // Reserving all remaining gas would exceed the compiler's one-region cap.
+        assert!(quote <= CoreHost::sysvar_gas(ivm::Memory::HEAP_MAX_SIZE as usize));
+        assert_eq!(quote, CoreHost::sysvar_gas(payload.len()));
+        assert_eq!(host.syscall(number, &mut vm).unwrap(), quote);
+        assert_eq!(vm.validate_tlv(vm.register(10)).unwrap().payload, payload);
+
+        // Exercise the authenticated Oracle frame, including reservation and settlement.
+        let mut oracle = oracle_gas_tests::probe(Some(number));
+        assert_eq!(
+            host.prepare_syscall(number, oracle.syscall_quote())
+                .unwrap(),
+            quote
+        );
+        let initial = oracle.remaining_gas();
+        oracle.run_with_host(&mut host).unwrap();
+        let opcode = ivm::gas::cost_of(encoding::wide::encode_scall(number)).unwrap();
+        assert_eq!(initial - oracle.remaining_gas(), frame + opcode + quote);
+        assert_eq!(oracle.syscall_reserved_gas(), 0);
+        assert!(host.queued.is_empty());
+    }
+}
+
+#[test]
 fn contract_address_bytes_roundtrip_through_typed_durable_state() {
     let authority: AccountId = fixture_account("alice");
     let contract_address = ContractAddress::derive(

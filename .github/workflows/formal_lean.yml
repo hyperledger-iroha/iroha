@@ -16,21 +16,28 @@ on:
       - "scripts/formal/isi_catalog.py"
       - "scripts/formal/kotodama_flow_mutations.py"
       - "scripts/formal/kotodama_loop_mutations.py"
+      - "scripts/formal/kotodama_counted_mutations.py"
       - "scripts/formal/kotodama_observer_mutations.py"
       - "scripts/formal/kotodama_query_mutations.py"
       - "scripts/formal/kotodama_argument_mutations.py"
       - "scripts/formal/kotodama_subscription_mutations.py"
       - "scripts/formal/kotodama_subscription_entry_mutations.py"
+      - "scripts/formal/kotodama_return_mutations.py"
       - "scripts/formal/kotodama_state_mutations.py"
       - "scripts/formal/kotodama_dispatch_mutations.py"
+      - "scripts/formal/kotodama_trace_mutations.py"
       - "scripts/tests/kotodama_flow_mutations_test.py"
       - "scripts/tests/kotodama_loop_mutations_test.py"
+      - "scripts/tests/kotodama_counted_mutations_test.py"
       - "scripts/tests/kotodama_observer_mutations_test.py"
       - "scripts/tests/kotodama_query_mutations_test.py"
       - "scripts/tests/kotodama_state_mutations_test.py"
       - "scripts/tests/kotodama_dispatch_mutations_test.py"
       - "crates/kotodama_toolchain/src/bin/koto/gas.rs"
       - "crates/kotodama_toolchain/src/bin/koto/gas/**"
+      - "crates/kotodama_lang/src/samples/subscription_*.to"
+      - "crates/iroha_primitives/src/numeric_abi.rs"
+      - "crates/ivm/src/numeric_v1.rs"
       - "scripts/formal/isi_conformance.py"
       - "scripts/formal/note_adaptive_openings.py"
       - "scripts/formal/parliament_*.py"
@@ -313,31 +320,42 @@ jobs:
           lake env leanchecker Kotodama.GuardedWords
           lake env leanchecker Kotodama.GuardedFlow
           lake env leanchecker Kotodama.LoopBudget
+          lake env leanchecker Kotodama.LoopProgress
+          lake env leanchecker Kotodama.CountedBudget
+          lake env leanchecker Kotodama.ReductionBudget
           lake env leanchecker Kotodama.ObserverBudget
           lake env leanchecker Kotodama.QueryBudget
           lake env leanchecker Kotodama.ArgumentInstall
           lake env leanchecker Kotodama.SubscriptionBudget
           lake env leanchecker Kotodama.SubscriptionEntry
+          lake env leanchecker Kotodama.SubscriptionReturn
+          lake env leanchecker Kotodama.CoreReturn
+          lake env leanchecker Kotodama.ReturnBudget
           lake env leanchecker Kotodama.Dispatch
+          lake env leanchecker Kotodama.TraceBudget
           lake env leanchecker Kotodama.StateRead.Budget
           lake env leanchecker Kotodama.StateRead.AccessLog
           lake env leanchecker Kotodama.StateRead
           lake env leanchecker Kotodama
           lake env python3 -B ../../scripts/formal/kotodama_flow_mutations.py
           lake env python3 -B ../../scripts/formal/kotodama_loop_mutations.py
+          lake env python3 -B ../../scripts/formal/kotodama_counted_mutations.py
           lake env python3 -B ../../scripts/formal/kotodama_observer_mutations.py
           lake env python3 -B ../../scripts/formal/kotodama_query_mutations.py
           lake env python3 -B ../../scripts/formal/kotodama_argument_mutations.py
           lake env python3 -B ../../scripts/formal/kotodama_subscription_mutations.py
           lake env python3 -B ../../scripts/formal/kotodama_subscription_entry_mutations.py
+          lake env python3 -B ../../scripts/formal/kotodama_return_mutations.py
           lake env python3 -B ../../scripts/formal/kotodama_state_mutations.py
           lake env python3 -B ../../scripts/formal/kotodama_dispatch_mutations.py
+          lake env python3 -B ../../scripts/formal/kotodama_trace_mutations.py
       - name: Exercise the checkers' rejection controls
         run: |
           python3 -m pip install --disable-pip-version-check pytest
           python3 -B -m pytest -q scripts/tests/hosted_build_swap_test.py scripts/tests/sumeragi_last_row_ci_test.py
           python3 -B -m pytest -q scripts/tests/kotodama_flow_mutations_test.py
           python3 -B -m pytest -q scripts/tests/kotodama_loop_mutations_test.py
+          python3 -B -m pytest -q scripts/tests/kotodama_counted_mutations_test.py
           python3 -B -m pytest -q scripts/tests/kotodama_observer_mutations_test.py
           python3 -B -m pytest -q scripts/tests/kotodama_query_mutations_test.py scripts/tests/kotodama_state_mutations_test.py
           python3 -B -m pytest -q scripts/tests/kotodama_dispatch_mutations_test.py
@@ -393,11 +411,29 @@ jobs:
       - name: Replay jury decisions, validator support and upgrade notice against Rust
         run: |
           cargo test --locked -p iroha_data_model --test iroha_data_model_group_01 parliament_upgrade_formal::
+      - name: Replay prepared Kotodama prices
+        shell: bash
+        run: |
+          set -euo pipefail
+          cases=(
+            gas::counted::tests::transfer_and_break_preserve_the_saved_index_and_common_exit
+            gas::page::tests::integer_reduction_uses_fresh_bytes_instead_of_the_guest_count
+            gas::execution_tests::fixed_context_replies_bound_the_preflight_and_the_return
+            gas::execution_tests::prepared_inputs_name_each_subscription_charge
+            gas::tests::returned_core_quotes_keep_peak_unknown_and_charge_each_scall
+            gas::execution_tests::subscription_documents_and_optional_effects_are_bounded_only_on_return
+          )
+          log="$RUNNER_TEMP/kotodama-gas.log"
+          cargo test --locked -p kotodama_toolchain --bin koto -- gas:: --test-threads=1 | tee "$log"
+          for case_name in "${cases[@]}"; do
+            grep -Fx "test $case_name ... ok" "$log"
+          done
       - name: Replay Oracle gas and queue fixtures
         shell: bash
         run: |
           set -euo pipefail
           cases=(
+            fixed_context_preflight_matches_canonical_publication
             oracle_balance_query_matches_the_measured_budget_and_refund
             oracle_native_reservations_cover_metered_queues_and_refund_the_difference
             subscription_bill_fixed_plan_transfers_and_reschedules

@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::{
+    execution_attempt::ExecutionAttemptError,
     runtime::{catalog::additions, change_set::record_attestation},
     state::World,
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig, fixture_keys},
@@ -623,24 +624,29 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                     )
                     .unwrap();
                     let mut missing = None;
-                    assert!(
-                        source_candidate::verify_source_candidate(
-                            &sources,
-                            &original,
-                            &[],
-                            &mut |alias, root| {
-                                assert_eq!(root, proof.receipt.root);
-                                if alias == old {
-                                    Ok(Some(proof.clone()))
-                                } else {
-                                    missing = Some(alias);
-                                    Ok(None)
-                                }
+                    let Err(refusal) = source_candidate::verify_source_candidate(
+                        &sources,
+                        &original,
+                        &[],
+                        &mut |alias, root| {
+                            assert_eq!(root, proof.receipt.root);
+                            if alias == old {
+                                Ok(Some(proof.clone()))
+                            } else {
+                                missing = Some(alias);
+                                Ok(None)
                             }
+                        },
+                    ) else {
+                        panic!("the missing native alias must prevent source removal");
+                    };
+                    assert_eq!(missing, Some(missing_alias), "source refusal: {refusal:?}");
+                    assert!(matches!(
+                        refusal,
+                        source_candidate::CandidateError::Evidence(
+                            ExecutionAttemptError::Rejected(_)
                         )
-                        .is_err()
-                    );
-                    assert_eq!(missing, Some(missing_alias));
+                    ));
                     // The retained native file owner detects changed custody before the digest
                     // comparison. Preserve that original I/O refusal instead of reclassifying it.
                     change_retained_source(

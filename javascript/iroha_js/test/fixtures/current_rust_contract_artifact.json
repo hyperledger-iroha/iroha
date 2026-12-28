@@ -169,7 +169,7 @@
   "source_provenance": {
     "scope": "semantic-worktree-source-closure-v2",
     "closure_algorithm": "sha256-framed-present-path-and-bytes-v2",
-    "closure_sha256": "6d8a76d9acd0bc8c2db3b8b237bda97ab04256b468ae13295cbb25f883f7e1e2",
+    "closure_sha256": "a6360fc063749962e48f0ef9b79fa33c432a72033ab7afaf8ed1a3ede8f3ed43",
     "file_count": 4905,
     "contract_source_git_blob": "92d9de2ad29bd78bb0f764cb675324993b959e0d",
     "artifact_generator_git_blob": "055d1c3bce61fee3e21111e501235d09fa4d4428"

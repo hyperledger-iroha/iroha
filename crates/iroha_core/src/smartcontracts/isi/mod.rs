@@ -1017,9 +1017,9 @@ fn dispatch_restricted_dataspace_read_successor(
         .and_then(|native| (native.handler)(instruction, authority, state_transaction))
 }
 
-/// The successor shares the typed decoder with its predecessor. Each instruction's
-/// owner checks the entire governed binding group before applying the new rules.
-fn dispatch_sorafs_reliability(
+/// These additions share the typed decoder. The typed handlers check the
+/// governing selection before applying the owner's rules.
+fn dispatch_selected_native(
     instruction: &InstructionBox,
     authority: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1115,7 +1115,17 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     // handlers, which refuse them: a transfer then requires its certified reservation.
     let native_game_export: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
-    let reliability: InstructionHandler = dispatch_sorafs_reliability;
+    let selected_native = |addition: crate::runtime::catalog::additions::Addition| {
+        let handler: InstructionHandler = dispatch_selected_native;
+        (
+            addition.module,
+            addition
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, handler))
+                .collect(),
+        )
+    };
     let sccp_risk: InstructionHandler = dispatch_sccp_risk;
     let kaigi_sessions: InstructionHandler = dispatch_kaigi_sessions;
     // Candidate admission, signature checks and escrow stay identical. The bound
@@ -1165,14 +1175,11 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
                 .map(|wire| (*wire, citizen_referenda))
                 .collect(),
         ),
-        (
-            crate::runtime::catalog::additions::SORAFS_RELIABILITY.module,
-            crate::runtime::catalog::additions::SORAFS_RELIABILITY
-                .rebinds
-                .iter()
-                .map(|wire| (*wire, reliability))
-                .collect(),
-        ),
+        selected_native(crate::runtime::catalog::additions::SORAFS_RELIABILITY),
+        // Both owners bind the complete family. The custody guard reserves the
+        // vault while only the sponsorship owner permits local programs.
+        selected_native(crate::runtime::catalog::additions::PRIVATE_FEE_CUSTODY),
+        selected_native(crate::runtime::catalog::additions::PRIVATE_SPONSORSHIP),
         (
             crate::runtime::catalog::additions::NPOS_ELECTION.module,
             std::collections::BTreeMap::from([(
@@ -1358,6 +1365,54 @@ mod registry_dispatch_tests {
                     .any(|addition| addition.module == *module),
                 "handlers registered for {module}, which is not an addition of this release"
             );
+        }
+    }
+    #[test]
+    fn private_fee_handlers_distinguish_reserved_custody_from_active_sponsorship() {
+        use crate::runtime::catalog::additions::{PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP};
+        use iroha_data_model::{
+            isi::{error::InvalidParameterError, nexus::CreateFeeSponsorProgram},
+            nexus::{FeeSponsorProgram, FeeSponsorProgramId},
+        };
+        use iroha_test_samples::ALICE_ID;
+
+        let (state, ds, _) = crate::executor::root_fees::private_sponsor_fixture();
+        let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1, 0));
+        let id = FeeSponsorProgramId::new(ALICE_ID.clone(), "local".parse().unwrap());
+        let create = InstructionBox::from(CreateFeeSponsorProgram {
+            program: FeeSponsorProgram::new(id.clone(), ALICE_ID.clone()),
+        });
+        let wire = iroha_data_model::isi::instruction_wire_id(&create).unwrap();
+        let catalog = crate::runtime::release_catalog().unwrap();
+        for owner in [PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP] {
+            let mut tx =
+                block.transaction_for_fastpq_testing(iroha_crypto::Hash::new(owner.module));
+            tx.current_dataspace_id = Some(ds);
+            tx.world.current_dataspace_id = Some(ds);
+            if owner.module == PRIVATE_FEE_CUSTODY.module {
+                let (guard, definitions) = catalog
+                    .signed_child_foundation(
+                        crate::runtime::guarded_child_foundation_selection_id().unwrap(),
+                    )
+                    .unwrap();
+                for (key, descriptor) in definitions {
+                    tx.world.runtime_definitions.insert(key, descriptor);
+                }
+                *tx.world.runtime_selection.get_mut() = guard;
+            }
+            let handler = ADDITION_HANDLERS[owner.module][wire];
+            let result = handler(&create, &ALICE_ID, &mut tx).expect("typed program handler");
+            if owner.module == PRIVATE_FEE_CUSTODY.module {
+                assert!(matches!(
+                    result,
+                    Err(Error::InvalidParameter(InvalidParameterError::SmartContract(reason)))
+                        if reason == "reserved private custody does not enable sponsor programs"
+                ));
+                assert!(tx.world.fee_sponsor_programs.get(&id).is_none());
+            } else {
+                result.expect("the active program owner accepts a local sponsor");
+                assert!(tx.world.fee_sponsor_programs.get(&id).is_some());
+            }
         }
     }
     #[test]

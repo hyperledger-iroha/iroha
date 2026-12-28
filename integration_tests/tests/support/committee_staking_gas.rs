@@ -463,6 +463,11 @@ pub(super) async fn run() -> Result<()> {
     init_instruction_registry();
     let mut root = defaults::nexus::fees::genesis_policy();
     root.fee_sink_account_id = ALICE_ID.clone();
+    // Keep the fixed burn distinct from the one-XOR bond. Only the separate
+    // pipeline asset pays for metered gas at RATE units per gas.
+    root.base_fee = Quantity::zero();
+    root.per_byte_fee = Quantity::zero();
+    root.per_instruction_fee = "0.001".parse()?;
     root.per_gas_unit_fee = Quantity::zero();
     let charges = Charges {
         root,

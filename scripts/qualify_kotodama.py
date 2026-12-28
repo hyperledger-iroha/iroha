@@ -54,6 +54,7 @@ SCENARIOS = {
     "iroha_core": (
         "oracle_gas_tests::", "executor::kotodama_settlement::tests::",
         "zk_vote_tally_syscall_", "from_state_hydrates_zk_snapshots", "zk_roots_prepare_reserves_gas_",
+        "fixed_context_preflight_matches_canonical_publication",
         "native_event_",
         "subscription_json_distinguishes_document_limit_from_local_refusal",
         "subscription_json_failure_discards_only_the_staged_queue",
@@ -153,6 +154,11 @@ PREPARED_INPUTS = {
     "json_result_slack": 16,
     "native_input_slots": 6,
     "numeric_frame_header_bytes": 40,
+    "native_unregister_gas": 150,
+    "native_set_kv_gas": 64,
+    "native_per_byte_json": 1,
+    "trigger_registration_surcharge": 50,
+    "max_json_bytes": 1_048_576,
 }
 PAID = "threshold_escrow::settlement::paid_progress_and_escrow_settle_on_four_validators"
 CHARGES = [("hajimari", "Applied"), ("tick", "Applied"), ("tick", "Applied"),
