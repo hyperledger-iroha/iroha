@@ -271,13 +271,11 @@ fn signed_parent_and_child_configurations_round_trip_without_runtime_overrides()
         ] {
             let temporary = tempfile::tempdir().unwrap();
             let owner = PrivateDirectory::open_or_create(temporary.path().join("node")).unwrap();
-            owner
-                .write_atomic(
-                    "genesis.nrt",
-                    &chain.genesis().encode_wire().unwrap(),
-                    PublishMode::CreateNew,
-                )
-                .unwrap();
+            write_genesis(&owner, chain);
+            assert_eq!(
+                std::fs::read(owner.path().join("genesis.nrt")).unwrap(),
+                chain.committed(1).block().encode_wire().unwrap()
+            );
             let p2p = iroha_primitives::addr::SocketAddr::from(std::net::SocketAddr::from((
                 [127, 0, 0, 1],
                 13370,

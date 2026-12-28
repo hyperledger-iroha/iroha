@@ -106,6 +106,7 @@ pub(super) struct DaemonInput {
     floor: u64,
     tip: u64,
     tip_hash: [u8; 32],
+    sora: bool,
     configured_nexus: actual::Nexus,
     execution_bytes: usize,
     reserved_ports: [Option<TcpListener>; 2],
@@ -209,12 +210,7 @@ fn export_root(
             .len(),
         1
     );
-    root.write_atomic(
-        "genesis.nrt",
-        &chain.genesis().encode_wire().unwrap(),
-        PublishMode::CreateNew,
-    )
-    .unwrap();
+    write_genesis(&root, chain);
     originals.push(OriginalInput::open(&root.path().join("genesis.nrt")));
     // Reserve candidate ports while authoring. A collision after release is a failed run,
     // never permission to substitute another listener/configuration.
@@ -240,6 +236,7 @@ fn export_root(
         floor: input.floor,
         tip: input.tip,
         tip_hash: input.tip_hash,
+        sora: configuration.nexus.is_some(),
         configured_nexus: configuration.nexus.unwrap_or_default(),
         execution_bytes: configuration.pipeline.ivm_execution_max_bytes,
         reserved_ports: [Some(p2p), Some(torii)],
@@ -293,6 +290,19 @@ fn copy_original(
     Ok((original, OriginalInput { file, snapshot }))
 }
 
+fn write_genesis(root: &PrivateDirectory, chain: &CertifiedTestChain) {
+    // The signed proposal identifies the network. Strict startup also requires
+    // the execution results retained in the original committed height-one block.
+    let committed = chain.committed(1);
+    assert_eq!(committed.block().hash(), chain.genesis().hash());
+    root.write_atomic(
+        "genesis.nrt",
+        &committed.block().encode_wire().unwrap(),
+        PublishMode::CreateNew,
+    )
+    .unwrap();
+}
+
 fn validate_configuration(
     path: &Path,
     chain: &CertifiedTestChain,
@@ -304,6 +314,17 @@ fn validate_configuration(
     .unwrap();
     assert_eq!(parsed.common.chain, configuration.chain_id);
     assert_eq!(parsed.genesis.expected_hash, chain.genesis().hash());
+    let genesis = iroha_genesis::read_signed_genesis(
+        &parsed
+            .genesis
+            .file
+            .as_ref()
+            .unwrap()
+            .resolve_relative_path(),
+    )
+    .unwrap();
+    assert_eq!(genesis.hash(), parsed.genesis.expected_hash);
+    crate::validate_genesis_block(&genesis, chain.genesis_account()).unwrap();
     assert_eq!(
         parsed.genesis.public_key,
         *configuration.genesis_key.public_key()
@@ -312,13 +333,14 @@ fn validate_configuration(
         parsed.common.key_pair.public_key(),
         fixture_keys()[0].public_key()
     );
+    let governance = configuration.governance.as_ref().unwrap();
     assert_eq!(
         parsed.gov.citizenship_bond_amount,
-        configuration
-            .governance
-            .as_ref()
-            .unwrap()
-            .citizenship_bond_amount
+        governance.citizenship_bond_amount
+    );
+    assert_eq!(
+        parsed.gov.sorafs_pin_policy.max_replicas_ceiling,
+        governance.sorafs_pin_policy.max_replicas_ceiling
     );
     let expected_nexus = configuration.nexus.clone().unwrap_or_default();
     assert_eq!(
@@ -377,6 +399,8 @@ verification_public_key = {snapshot_key}
 merkle_chunk_size_bytes = 4096
 [gov]
 citizenship_bond_amount = "0"
+[gov.sorafs_pin_policy]
+max_replicas_ceiling = {max_replicas_ceiling}
 [lifecycle]
 exit_on_stdin_close = true
 [logger]
@@ -408,6 +432,13 @@ local_budget_bytes = 1073741824
         kura = quoted(root.join("kura").display()),
         snapshots = quoted(root.join("snapshots").display()),
         snapshot_key = quoted(snapshot_key().public_key()),
+        max_replicas_ceiling = config
+            .governance
+            .as_ref()
+            .unwrap()
+            .sorafs_pin_policy
+            .max_replicas_ceiling
+            .unwrap(),
         records = quoted(root.join("sumeragi-records").display()),
         streaming = quoted(streaming.public_key()),
         streaming_secret = quoted(ExposedPrivateKey(streaming.private_key().clone())),
@@ -634,6 +665,9 @@ pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonI
         let mut command = binary.command().unwrap();
         command.current_dir_retained(&input.directory).unwrap();
         command.env_clear();
+        if input.sora {
+            command.arg("--sora");
+        }
         command
             .args(["--config"])
             .arg(&input.config)

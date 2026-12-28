@@ -9,19 +9,17 @@ use ff::Field;
 use group::{Curve, Group};
 use std::time::Duration;
 
-fn cancelled_msm_releases_scratch<C: PastaCurve>() {
-    let scalars = vec![C::ScalarExt::from(1_234_567); 1 << 16];
-    let bases = vec![C::generator().to_affine(); scalars.len()];
-    let shared = SharedMemoryBudget::new(64 << 20);
-    let token = CancellationToken::new();
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
+/// Cancel a running MSM while its first observed scratch reservation is live.
+pub(crate) fn assert_cancelled_after_admission<C: PastaCurve>(
+    pool: &rayon::ThreadPool,
+    shared: &SharedMemoryBudget,
+    token: &CancellationToken,
+    scalars: &[C::ScalarExt],
+    bases: &[C::AffineExt],
+) {
     std::thread::scope(|scope| {
         let mut worker_budget = shared.clone();
         let admissions = worker_budget.pause_reservations_for_testing();
-        let (pool, scalars, bases, token) = (&pool, &scalars, &bases, &token);
         let task = scope.spawn(move || {
             pool.install(|| {
                 msm_secret_cancellable::<C>(
@@ -54,6 +52,18 @@ fn cancelled_msm_releases_scratch<C: PastaCurve>() {
         "all workers released their permits"
     );
     assert!(shared.peak_bytes() <= shared.limit_bytes());
+}
+
+fn cancelled_msm_releases_scratch<C: PastaCurve>() {
+    let scalars = vec![C::ScalarExt::from(1_234_567); 1 << 16];
+    let bases = vec![C::generator().to_affine(); scalars.len()];
+    let shared = SharedMemoryBudget::new(64 << 20);
+    let token = CancellationToken::new();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    assert_cancelled_after_admission::<C>(&pool, &shared, &token, &scalars, &bases);
     let fresh = CancellationToken::new();
     let expected =
         C::generator() * (C::ScalarExt::from(1_234_567) * C::ScalarExt::from(scalars.len() as u64));
