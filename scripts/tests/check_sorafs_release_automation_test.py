@@ -2322,6 +2322,34 @@ def test_validate_release_automation_rejects_run_specific_scan_before_archive(
         automation.validate_release_automation(tmp_path)
 
 
+def test_windows_release_protects_checkout_and_both_replay_pairs() -> None:
+    """Keep release inputs and both replay pairs under the protected Windows checkout."""
+    source = (REPO_ROOT / ".github/workflows/sorafs-cli-release.yml").read_text(encoding="utf-8")
+    package = automation._workflow_job(source, "package")
+    assert package is not None
+    steps = package.split("\n      - ")
+    acl = next(s for s in steps if s.startswith("name: Protect hosted Windows release inputs\n"))
+    assert "if: runner.os == 'Windows' && runner.environment == 'github-hosted'" in acl
+    assert "shell: pwsh" in acl
+    assert "icacls.exe $env:GITHUB_WORKSPACE /inheritance:r /grant:r" in acl
+    assert '"*${user}:(OI)(CI)F"' in acl
+    assert "'*S-1-5-32-545:(OI)(CI)RX'" in acl
+    assert "if ($LASTEXITCODE -ne 0) { throw" in acl
+    assert package.index("actions/checkout@") < package.index(acl) < package.index("Swatinem/rust-cache@")
+    probe = package.index("python scripts/copy_release_file.py")
+    assert package.index(acl) < probe < package.index("Build CLI release binaries")
+    for prefix in ("iroha", "sorafs-cli-candidate"):
+        first = f'first_out="$(mktemp -d "${{package_temp}}/{prefix}-first.XXXXXX")"'
+        replay = first.replace("first", "replay")
+        step = next(s for s in steps if first in s)
+        assert replay in step
+        assert (
+            'package_temp="$RUNNER_TEMP"\n'
+            '          if [[ "$target" == x86_64-pc-windows-msvc ]]; then package_temp="$PWD"; fi\n'
+            f'          {first}'
+        ) in step
+
+
 def test_validate_release_automation_requires_two_candidate_builds(
     tmp_path: Path,
 ) -> None:
@@ -2347,7 +2375,7 @@ def test_validate_release_automation_requires_two_candidate_builds(
         ),
         ('--out-dir "$replay_out"', '--out-dir "$first_out"'),
         (
-            'replay_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-replay.XXXXXX")"',
+            'replay_out="$(mktemp -d "${package_temp}/sorafs-cli-candidate-replay.XXXXXX")"',
             'replay_out="$first_out"',
         ),
     ),

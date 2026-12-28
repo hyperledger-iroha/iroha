@@ -526,6 +526,16 @@ jobs:
           GIT_CONFIG_VALUE_1: "true"
           GIT_CONFIG_KEY_2: core.longpaths
           GIT_CONFIG_VALUE_2: "true"
+      - name: Protect hosted Windows release inputs
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          # Prevent the hosted drive's write grants from reaching the checkout,
+          # restored build files, and the binaries staged for both packagers.
+          $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          icacls.exe $env:GITHUB_WORKSPACE /inheritance:r /grant:r `
+            "*${user}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not protect the release checkout' }
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           toolchain: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '1.99.1-x86_64-pc-windows-msvc' || '1.99.1' }}
@@ -533,6 +543,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Check Windows release file permissions before compilation
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          probe="$(mktemp -d "$PWD/iroha-permissions.XXXXXX")"
+          python scripts/copy_release_file.py \
+            --source crates/sorafs_manifest/include/sorafs_reference.h \
+            --output "$probe/sorafs_reference.h" --mode 0644
+          rm "$probe/sorafs_reference.h"
+          rmdir "$probe"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: sorafs-cli-package-${{ matrix.target }}
@@ -641,8 +661,10 @@ jobs:
           suffix="${{ matrix.binary_suffix }}"
           source_commit="${GITHUB_SHA}"
           source_date_epoch="$(git show -s --format=%ct "$source_commit")"
-          first_out="$(mktemp -d "${RUNNER_TEMP}/iroha-first.XXXXXX")"
-          replay_out="$(mktemp -d "${RUNNER_TEMP}/iroha-replay.XXXXXX")"
+          package_temp="$RUNNER_TEMP"
+          if [[ "$target" == x86_64-pc-windows-msvc ]]; then package_temp="$PWD"; fi
+          first_out="$(mktemp -d "${package_temp}/iroha-first.XXXXXX")"
+          replay_out="$(mktemp -d "${package_temp}/iroha-replay.XXXXXX")"
           bash scripts/package_iroha_cli_release.sh \
             --version "$version" \
             --target "${{ matrix.target }}" \
@@ -673,8 +695,10 @@ jobs:
         run: |
           version="${{ needs.release-gate.outputs.version }}"
           target="${{ matrix.target }}"
-          first_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-first.XXXXXX")"
-          replay_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-replay.XXXXXX")"
+          package_temp="$RUNNER_TEMP"
+          if [[ "$target" == x86_64-pc-windows-msvc ]]; then package_temp="$PWD"; fi
+          first_out="$(mktemp -d "${package_temp}/sorafs-cli-candidate-first.XXXXXX")"
+          replay_out="$(mktemp -d "${package_temp}/sorafs-cli-candidate-replay.XXXXXX")"
           python scripts/package_sorafs_cli_candidate.py \
             --input-dir artifacts/sorafs-cli \
             --out-dir "$first_out" \

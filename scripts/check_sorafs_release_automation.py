@@ -3453,8 +3453,10 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
             "        shell: bash\n        run: |\n"
             '          version="${{ needs.release-gate.outputs.version }}"\n'
             '          target="${{ matrix.target }}"\n'
-            '          first_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-first.XXXXXX")"\n'
-            '          replay_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-replay.XXXXXX")"\n'
+            '          package_temp="$RUNNER_TEMP"\n'
+            '          if [[ "$target" == x86_64-pc-windows-msvc ]]; then package_temp="$PWD"; fi\n'
+            '          first_out="$(mktemp -d "${package_temp}/sorafs-cli-candidate-first.XXXXXX")"\n'
+            '          replay_out="$(mktemp -d "${package_temp}/sorafs-cli-candidate-replay.XXXXXX")"\n'
         ) + "".join(
             f"          {command} \\\n"
             "            --input-dir artifacts/sorafs-cli \\\n"
