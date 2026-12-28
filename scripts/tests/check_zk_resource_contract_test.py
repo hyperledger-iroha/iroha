@@ -5422,10 +5422,10 @@ def test_state_scan_fee_records_and_sponsor_work_have_enforced_limits() -> None:
     """Retain both fee eligibility checks and the individual sponsor work caps."""
     for identifier, symbol, value, occurrences in (
         ("decoded_scratch.state_scan_instance_bytes", "MAX_INSTANCE_BYTES", 1024, 1),
-        ("decoded_scratch.swap_record_bytes", "MAX_RECORD_BYTES", 1024, 2),
-        ("work.sponsor_close_page", "CLOSE_PAGE", 64, 3),
-        ("work.sponsor_activations_per_height", "MAX_ACTIVATIONS_PER_HEIGHT", 16, 2),
-        ("work.sponsor_revision_selectors", "MAX_REVISION_SELECTORS", 256, 1),
+        ("transaction.swap_output_record_bytes", "MAX_RECORD_BYTES", 1024, 2),
+        ("work_budget.private_sponsor_close_page", "CLOSE_PAGE", 64, 3),
+        ("work_budget.private_sponsor_activations_per_height", "MAX_ACTIVATIONS_PER_HEIGHT", 16, 2),
+        ("work_budget.private_sponsor_revision_selectors", "MAX_REVISION_SELECTORS", 256, 1),
     ):
         item = bound(CONTRACT, identifier)
         assert item["class"] == "consensus" and item["inclusive"] is True
@@ -5452,13 +5452,15 @@ def test_oracle_window_and_proxy_capacity_limits_are_distinct() -> None:
     for symbol, expression in (("MAX_WINDOWS", "64"), ("MAX_PROVIDER_ROWS", "1024")):
         assert pinned[symbol] == CHECKER["scope_expression"](source, scope, symbol, "test") == expression
     recorded = _recorded_literal_sites()
-    assert recorded[
-        "crates/iroha_torii/src/lib.rs",
-        "body.capacity().saturating_mul(2).clamp(next_len, ceiling)",
-    ] == 1
-    assert recorded[
-        "crates/iroha_data_model/src/identifier.rs", "expires - self.verified_at_ms <= 120_000"
-    ] == 1
+    minimum = CONTRACT["completeness"]["literals"]["minimum"]
+    growth = "body.capacity().saturating_mul(2).clamp(next_len, ceiling)"
+    for owner, site in (
+        ("crates/iroha_torii/src/lib.rs", growth),
+        ("crates/iroha_data_model/src/identifier.rs", "expires - self.verified_at_ms <= 120_000"),
+    ):
+        source = CHECKER["_read"](ROOT, owner, "test")
+        assert recorded[owner, site] == CHECKER["literal_occurrences"](source, minimum)[site] == 1
+    assert ("crates/iroha_torii/src/torii_proxy_response_bounds.rs", growth) not in recorded
 
 
 def test_a_literal_at_the_end_of_a_line_is_read_at_any_indentation() -> None:
@@ -7625,6 +7627,7 @@ def test_private_sponsorship_and_swap_limits_remain_enforced() -> None:
     swap = "crates/iroha_core/src/executor/swap_output.rs"
     expected = {
         "work_budget.private_sponsor_close_page": (world, "CLOSE_PAGE", 64, {"vm": 3}),
+        # The second check runs in check_snapshot during World restoration.
         "work_budget.private_sponsor_activations_per_height": (
             catalog, "MAX_ACTIVATIONS_PER_HEIGHT", 16, {"vm": 1, "storage": 1}
         ),
@@ -7640,6 +7643,12 @@ def test_private_sponsorship_and_swap_limits_remain_enforced() -> None:
         assert item["inclusive"] is True
         assert item["value"] == maximum
         assert (item["owner"]["path"], item["owner"]["symbol"]) == (path, symbol)
+        owners = [
+            candidate["id"]
+            for candidate in CONTRACT["bounds"]
+            if (candidate["owner"]["path"], candidate["owner"]["symbol"]) == (path, symbol)
+        ]
+        assert owners == [identifier]
         observed: dict[str, int] = {}
         for site in item["enforcement"]:
             stage = site["stage"]
