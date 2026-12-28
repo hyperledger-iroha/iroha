@@ -82,7 +82,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         vm: ivm::host::SyscallQuote<'_>,
     ) -> Result<u64, ivm::VMError> {
         let _ = self.event_context(vm)?;
-        vm.reserve_available_syscall_gas_at_least(32)
+        vm.reserve_available_syscall_gas_at_least(ivm::gas::HOST_SCHEMA_GAS_BASE)
     }
 
     pub(super) fn emit_contract_event(

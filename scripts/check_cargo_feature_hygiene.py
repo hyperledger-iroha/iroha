@@ -232,7 +232,7 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
  "schema-endpoint": ("iroha_torii/schema",)},
     "iroha_cli_lib": {"default": ("bridge", "offline-visual-codecs"),
  "bridge": (),
- "offline-visual-codecs": ("dep:image",)},
+ "offline-visual-codecs": ("dep:gif",)},
     "iroha": {
         "mutation-testing": (),
         "default": ("tls-rustls-native-roots", "gost", "sm"),

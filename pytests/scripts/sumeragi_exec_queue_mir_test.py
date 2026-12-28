@@ -1,9 +1,9 @@
 """Check the ExecSched/collect/commit-stage translator against mutations of a driver MIR slice.
 
 The MIR-dependent tests read the driver slice named by the environment variable
-``SUMERAGI_DRIVER_MIR`` (as written by ``sumeragi_exec_queue_mir.py --slice``)
-and are skipped when it is unset or the file is absent. The slicing tests use
-synthetic MIR and always run. No test compiles Rust.
+``SUMERAGI_DRIVER_MIR`` (as written by ``sumeragi_exec_queue_mir.py --slice``).
+Local runs skip those controls only when the variable is unset. The formal
+workflow supplies the checked driver slice. No test compiles Rust.
 """
 
 import importlib
@@ -18,6 +18,37 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_formal_workflow_supplies_the_checked_driver_slice():
+    """Run the mutation controls on the same Core emission as the program check."""
+    workflow = (ROOT / ".github/workflows/formal_lean.yml").read_text(encoding="utf-8")
+    job = workflow.split("\n  lean:\n", 1)[1].split("\n  conformance:\n", 1)[0]
+    commands = [line.strip() for line in job.splitlines()]
+    translator = "python3 -B scripts/formal/sumeragi_exec_queue_mir.py"
+    core = '"$RUNNER_TEMP/iroha_core.mir"'
+    driver = '"$RUNNER_TEMP/sumeragi-driver.mir"'
+    (tests,) = (line for line in commands if "pytests/scripts/sumeragi_*_mir_test.py" in line)
+    assert tests.startswith(f"SUMERAGI_DRIVER_MIR={driver} python3 -B -m pytest ")
+    assert (
+        commands.index(f"python3 -B scripts/formal/sumeragi_reducer_mir.py --emit iroha_core {core}")
+        < commands.index(f"{translator} --check --mir-core {core}")
+        < commands.index(f"{translator} --mir-core {core} --slice {driver}")
+        < commands.index(tests)
+    )
+
+
+@pytest.mark.parametrize("empty", [False, True], ids=["missing", "empty"])
+def test_explicit_driver_slice_cannot_be_missing_or_empty(monkeypatch, tmp_path, empty):
+    path = tmp_path / "driver.mir"
+    monkeypatch.setenv("SUMERAGI_DRIVER_MIR", str(path))
+    if empty:
+        path.touch()
+    try:
+        with pytest.raises(pytest.fail.Exception, match="SUMERAGI_DRIVER_MIR"):
+            driver_mir_path()
+    except pytest.skip.Exception as error:
+        pytest.fail(f"explicit driver slice was skipped: {error}")
+
+
 def load_gate():
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(ROOT / "scripts/formal"))
@@ -26,11 +57,11 @@ def load_gate():
 
 def driver_mir_path() -> Path:
     value = os.environ.get("SUMERAGI_DRIVER_MIR")
-    if not value:
+    if value is None:
         pytest.skip("SUMERAGI_DRIVER_MIR is not set")
     path = Path(value)
-    if not path.is_file():
-        pytest.skip(f"SUMERAGI_DRIVER_MIR={path} is not present")
+    if not path.is_file() or not path.stat().st_size:
+        pytest.fail(f"SUMERAGI_DRIVER_MIR={path} must be a nonempty file")
     return path
 
 

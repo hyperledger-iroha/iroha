@@ -184,6 +184,93 @@ def check_koto_arguments(payload: bytes) -> dict[str, int]:
     raise ValueError(error)
 
 
+def read_inventory(path: Path) -> tuple[contract.StableFile, dict]:
+    """Read one bounded, single-target report without following links."""
+    info, payload = contract.stable_read_path(path, max_size=1024 * 1024)
+    report = contract.load_json_object(payload, path.name)
+    contract.canonical_json_bytes(report)
+    match report.get("entries"):
+        case [dict() as entry]:
+            return info, entry
+    raise ValueError(f"expected one inventory entry in {path}")
+
+
+def native_gas(entry: dict, anchor: dict, version: str) -> dict[str, int]:
+    """Bind the native observations to the executable identities in the coordinator inventory."""
+    if (entry["native_probes"] != "passed"
+            or anchor["native_probes"] not in ("passed", "not_run_foreign_target")):
+        raise ValueError(f"missing native execution for {entry['target']}")
+    suffix = ".exe" if entry["os"] == "win" else ""
+    probes = {f"bin/{name}{suffix}": option for name, option in PROBES.items()}
+    gas = None
+    for observed, expected in zip(entry["executables"], anchor["executables"], strict=True):
+        if (type(observed["size"]) is not int or observed["size"] <= 0
+                or any(observed[key] != expected[key] for key in ("name", "path", "size", "sha256"))):
+            raise ValueError(f"executable differs from coordinator inventory for {entry['target']}")
+        option = probes.pop(observed["path"], None)
+        if option is None:
+            continue
+        name = observed["name"]
+        lines = observed["command_output"]
+        if (observed["path"] != f"bin/{name}" or observed["command"] != f"{name} {option}"
+                or not isinstance(lines, list) or not all(isinstance(line, str) for line in lines)
+                or not any(line.strip() for line in lines)):
+            raise ValueError(f"missing native {name} probe")
+        if name == f"koto{suffix}":
+            check_koto_probe(lines, version)
+            gas = observed["argument_probe_gas"]
+            if (not isinstance(gas, dict) or set(gas) != {"zero", "any"}
+                    or any(type(value) is not int or value <= 0 for value in gas.values())
+                    or sum(gas.values()) >= 2**64
+                    or (anchor["native_probes"] == "passed" and expected["argument_probe_gas"] != gas)):
+                raise ValueError(f"invalid or inconsistent native gas for {entry['target']}")
+    if probes or gas is None:
+        raise ValueError(f"missing native probes: {sorted(probes)}")
+    return gas
+
+
+def compare_native(manifest: Path, verified_digest: str, native_dir: Path) -> dict:
+    """Compare operator-authenticated host reports after separate manifest verification."""
+    info, payload = contract.stable_read_path(manifest, max_size=contract.MAX_RELEASE_MANIFEST_SIZE)
+    if info.sha256 != verified_digest:
+        raise ValueError("manifest differs from the verified aggregate")
+    release = contract.load_canonical_release_manifest(payload)
+    rows = [row for row in release["artifacts"] if row["kind"] in ("bundle", "bundle-inventory")]
+    by_path = {row["path"]: row for row in rows}
+    if len(rows) != 2 * len(TARGETS):
+        raise ValueError("expected exactly five release bundles and five coordinator inventories")
+    version = release["version"]
+    results = {}
+    baseline = None
+    for target, (system, arch) in TARGETS.items():
+        stem = f"iroha3-{version}-{system}-{arch}"
+        name = f"release_bundle_inventory-{system}-{arch}.json"
+        archive = by_path[stem + ".tar.zst"]
+        receipt = by_path[name]
+        anchor_info, anchor = read_inventory(manifest.parent / "artifacts" / name)
+        if ((archive["target"], archive["kind"], archive["profile"]) != (target, "bundle", "iroha3")
+                or (receipt["target"], receipt["kind"], receipt["profile"]) != (target, "bundle-inventory", "shared")
+                or (anchor_info.size, anchor_info.sha256) != (receipt["size"], receipt["sha256"])):
+            raise ValueError(f"invalid release commitments for {target}")
+        native_info, entry = read_inventory(native_dir / name)
+        fields = {"profile": "iroha3", "config": "nexus", "target": target, "os": system,
+                  "arch": arch, "profile_dir": stem, "version": version, "commit": release["commit"],
+                  "built_at": release["built_at"], "features": anchor["features"],
+                  "bundle_size": archive["size"], "bundle_sha256": archive["sha256"]}
+        if (type(entry["bundle_size"]) is not int
+                or any(entry[key] != value or anchor[key] != value for key, value in fields.items())):
+            raise ValueError(f"inventory differs from the release for {target}")
+        gas = native_gas(entry, anchor, version)
+        if baseline is not None and gas != baseline:
+            raise ValueError(f"private-call gas differs on {target}: {gas} vs {baseline}")
+        baseline = gas
+        results[target] = {"bundle_sha256": archive["sha256"], "inventory_sha256": native_info.sha256,
+                           "executables": {row["path"]: row["sha256"] for row in entry["executables"]}}
+    return {"scope": "native_inventory_comparison", "manifest_sha256": info.sha256,
+            "commit": release["commit"], "version": version, "argument_probe_gas": baseline,
+            "targets": results}
+
+
 def inspect(bundle: Path, directory: Path, *, zstd: str, version: str | None, smoke: bool) -> dict:
     modes = unpack(bundle, directory, zstd)
     with (directory / "PROFILE.toml").open("rb") as stream:
@@ -267,10 +354,22 @@ def main() -> None:
     inventory.add_argument("-o", "--output", type=Path, required=True)
     inventory.add_argument("--expect-version", help="require this version in every PROFILE.toml")
     smoke = commands.add_parser("smoke", prog="ci/release_bundle_smoke.sh")
+    compare = commands.add_parser("compare-native", help="reconcile all five native probe inventories")
+    compare.add_argument("--manifest", type=Path, required=True)
+    compare.add_argument("--verified-manifest-sha256", required=True,
+                         help="manifest_sha256 from release_manifest_signing.py verify")
+    compare.add_argument("--native-dir", type=Path, required=True)
     for command in (inventory, smoke):
         command.add_argument("--zstd", type=Path, help="absolute decoder path (default zstd on PATH)")
         command.add_argument("bundles", type=Path, nargs="+", metavar="bundle.tar.zst")
     args = parser.parse_args()
+    if args.command == "compare-native":
+        try:
+            result = compare_native(args.manifest, args.verified_manifest_sha256, args.native_dir)
+        except (KeyError, OSError, ValueError, TypeError, contract.ReleaseArtifactError) as exc:
+            parser.exit(1, f"[release-bundle] native comparison failed: {exc}\n")
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return
     if args.zstd is not None and not args.zstd.is_absolute():
         parser.error("--zstd must be an absolute executable path")
     entries = []

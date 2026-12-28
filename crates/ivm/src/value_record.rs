@@ -39,8 +39,8 @@ mod capture;
 pub use capture::{
     CapturedArgumentRecord, CapturedValueRecord, ValueRecordCaptureQuote, capture_argument_record,
     capture_argument_record_funded, capture_completed_return_funded, capture_value_record,
-    capture_value_record_funded, quote_argument_record, quote_completed_return_record,
-    quote_value_record,
+    capture_value_record_funded, max_value_record_gas, quote_argument_record,
+    quote_completed_return_record, quote_value_record,
 };
 mod materialize;
 pub use materialize::{

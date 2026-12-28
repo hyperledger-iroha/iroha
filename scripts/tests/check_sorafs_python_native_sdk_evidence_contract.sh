@@ -60,7 +60,7 @@ retention = runner.index("VERIFY_EVIDENCE_ARGS=()")
 verification = runner.rindex("  verify \\")
 source_skip_audit = runner.index("Python native source qualification may not contain skipped tests")
 source_pin = runner.index("SOURCE_BEFORE_PIN=")
-build = runner.index("-m maturin build")
+build = runner.index('"${MATURIN_BIN}" build')
 if not source_pin < build or not skip_audit < source_skip_audit < retention < verification:
     raise SystemExit(
         "Python native evidence must be retained only by final post-test verification"

@@ -55,7 +55,7 @@ E_FORBIDDEN_SOURCE_IDENTIFIER	Parse	source uses an identifier spelling forbidden
 E_FOR_INITIALIZER	Semantic	a bounded for-loop initializer lowered to more than one operation	Use one simple let binding or expression as the for-loop initializer.	-	-
 E_FOR_STEP	Semantic	a bounded for-loop step lowered to more than one operation	Use one simple let binding or expression as the for-loop step.	-	-
 E_FULLWIDTH_ASCII	Lex	a full-width form of an ASCII character appears outside a string or comment	Replace it with the ASCII character; switch the input method to half-width (direct input) for code. The ideographic space U+3000 is accepted between tokens.	始まり（） {\n}	始まり() {\n}
-E_GAS_BOUND	Artifact	the requested IVM execution gas bound could not be established	Check the reported entry and limit. The prepared-call checker requires forward control flow, inline scalar tables and no host or child calls.	-	-
+E_GAS_BOUND	Artifact	the requested IVM execution gas bound could not be established	Check the selected scope and reported bound. For an unsupported entry, inspect the unpriced operation or loop. A normal-return bound excludes traps and peak reservations.	-	-
 E_IF_EXPRESSION_ELSE	Semantic	an expression-valued if omits its else branch	Add an else block whose tail has exactly the same type as the then block tail.	-	-
 E_IF_LET_EXPRESSION_ELSE	Semantic	an expression-valued if let omits its else branch	Add an else block, or use if let as a statement when no value is needed.	-	-
 E_IMMUTABLE_ASSIGNMENT	Semantic	an immutable binding was assigned after declaration	Declare a mutable local with `var`, or compute the final immutable value before binding it.	-	-

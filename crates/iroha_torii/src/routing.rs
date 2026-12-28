@@ -16568,7 +16568,7 @@ pub fn handle_post_contract_view_batch(
         items,
     } = req;
     let default_gas_limit = gas_limit.unwrap_or(DEFAULT_CONTRACT_ARGUMENT_GAS_LIMIT);
-    let mut body = Vec::with_capacity(CONTRACT_CALL_SIMULATION_JSON_MAX_BYTES.min(16 * 1024));
+    let mut body = Vec::new();
     append_contract_simulation_json_literal(
         &mut body,
         b"{\"items\":[",
@@ -17158,20 +17158,37 @@ fn prepare_contract_call_batch(
         prepared_entries,
     })
 }
+/// Reject an oversized fragment before copying it. Grow in bounded steps so
+/// small views need only a small buffer and many escapes remain linear work.
+fn reserve_contract_json_bytes(
+    out: &mut Vec<u8>,
+    additional: usize,
+    max_bytes: usize,
+) -> Result<()> {
+    let Some(next_len) = out.len().checked_add(additional).filter(|&len| len <= max_bytes) else {
+        return Err(conversion_error(format!(
+            "contract tooling response exceeds the {max_bytes}-byte JSON limit"
+        )));
+    };
+    if next_len > out.capacity() {
+        let target = out.capacity().saturating_mul(2).max(512).clamp(next_len, max_bytes);
+        out.try_reserve_exact(target - out.len()).map_err(|_| capacity_limit_error())?;
+    }
+    Ok(())
+}
 fn append_contract_simulation_json_literal(
     out: &mut Vec<u8>,
     literal: &[u8],
     max_bytes: usize,
 ) -> Result<()> {
-    if out.len().saturating_add(literal.len()) > max_bytes {
-        return Err(conversion_error(format!(
-            "contract tooling response exceeds the {max_bytes}-byte JSON limit"
-        )));
-    }
+    reserve_contract_json_bytes(out, literal.len(), max_bytes)?;
     out.extend_from_slice(literal);
     Ok(())
 }
 fn append_contract_json_string(out: &mut Vec<u8>, value: &str, max_bytes: usize) -> Result<()> {
+    // Escaping can only increase the byte length. Account for both quotes
+    // before scanning, then charge any expansion as each escape is written.
+    reserve_contract_json_bytes(out, value.len().saturating_add(2), max_bytes)?;
     append_contract_simulation_json_literal(out, b"\"", max_bytes)?;
     let bytes = value.as_bytes();
     let mut start = 0;
@@ -17218,13 +17235,20 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
     }
     append_contract_simulation_json_literal(out, b"\"", max_bytes)
 }
-fn append_contract_json_number<T: core::fmt::Display>(
+fn append_contract_json_number<T: Copy + Into<u64>>(
     out: &mut Vec<u8>,
     value: &T,
     max_bytes: usize,
 ) -> Result<()> {
-    let value = value.to_string();
-    append_contract_simulation_json_literal(out, value.as_bytes(), max_bytes)
+    // Every VM diagnostic number fits in the 20 decimal digits of a u64.
+    let mut digits = [0_u8; 20];
+    let size = digits.len();
+    let mut remaining = &mut digits[..];
+    let number: u64 = (*value).into();
+    std::io::Write::write_fmt(&mut remaining, format_args!("{number}"))
+        .map_err(|_| capacity_limit_error())?;
+    let written = size - remaining.len();
+    append_contract_simulation_json_literal(out, &digits[..written], max_bytes)
 }
 fn append_contract_json_optional_string(
     out: &mut Vec<u8>,
@@ -17236,7 +17260,7 @@ fn append_contract_json_optional_string(
         None => append_contract_simulation_json_literal(out, b"null", max_bytes),
     }
 }
-fn append_contract_json_optional_number<T: core::fmt::Display>(
+fn append_contract_json_optional_number<T: Copy + Into<u64>>(
     out: &mut Vec<u8>,
     value: Option<T>,
     max_bytes: usize,
@@ -17430,7 +17454,7 @@ fn encode_contract_view_success_bounded(
     response: &ContractViewResponseDto,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(max_bytes.min(16 * 1024));
+    let mut out = Vec::new();
     append_contract_simulation_json_literal(&mut out, b"{", max_bytes)?;
     append_contract_view_success_fields(&mut out, response, max_bytes)?;
     append_contract_simulation_json_literal(&mut out, b"}", max_bytes)?;
@@ -17440,7 +17464,7 @@ fn encode_contract_view_error_bounded(
     response: &ContractViewErrorResponseDto,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(max_bytes.min(16 * 1024));
+    let mut out = Vec::new();
     append_contract_simulation_json_literal(&mut out, b"{", max_bytes)?;
     append_contract_view_error_fields(&mut out, response, max_bytes)?;
     append_contract_simulation_json_literal(&mut out, b"}", max_bytes)?;
@@ -17450,7 +17474,7 @@ fn encode_contract_call_simulation_response_bounded(
     response: &ContractCallSimulateResponseDto,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(max_bytes.min(16 * 1024));
+    let mut out = Vec::new();
     append_contract_simulation_json_literal(&mut out, b"{\"ok\":", max_bytes)?;
     append_contract_simulation_json_literal(
         &mut out,
@@ -63104,6 +63128,105 @@ mod runtime_fault_json_tests {
     use iroha_data_model::executor::fault::{
         IvmFaultKindV1, IvmFaultPositionV1, IvmFaultSiteV1, IvmFaultV1, IvmInvocationSelectorV1,
     };
+
+    #[test]
+    fn bounded_contract_json_grows_within_the_cap_and_refuses_before_copying() {
+        let mut bytes = Vec::new();
+        let limit = 4097;
+        let mut growths = 0;
+        for _ in 0..limit {
+            let before = bytes.capacity();
+            append_contract_simulation_json_literal(&mut bytes, b"a", limit).unwrap();
+            growths += usize::from(bytes.capacity() != before);
+            assert!(bytes.capacity() <= limit);
+        }
+        assert!(growths <= 5);
+        assert!(append_contract_simulation_json_literal(&mut bytes, b"b", limit).is_err());
+        assert!(reserve_contract_json_bytes(&mut bytes, usize::MAX, usize::MAX).is_err());
+        assert_eq!(bytes, vec![b'a'; limit]);
+        assert!(matches!(
+            reserve_contract_json_bytes(&mut Vec::new(), usize::MAX, usize::MAX),
+            Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+            )))
+        ));
+    }
+
+    #[test]
+    fn bounded_contract_json_preserves_escapes_and_unsigned_number_limits() {
+        let mut bytes = Vec::new();
+        assert!(append_contract_json_string(&mut bytes, "abcd", 5).is_err());
+        assert_eq!(bytes.capacity(), 0);
+        let escaped = "\"é\\n\\u0001\\\"\\\\\"".as_bytes();
+        let value = "é\n\u{1}\"\\";
+        append_contract_json_string(&mut bytes, value, escaped.len()).unwrap();
+        assert_eq!(bytes, escaped);
+        assert!(append_contract_json_string(&mut Vec::new(), value, escaped.len() - 1).is_err());
+        bytes.clear();
+        append_contract_json_number(&mut bytes, &u64::MAX, 20).unwrap();
+        assert_eq!(bytes, b"18446744073709551615");
+        assert!(append_contract_json_number(&mut bytes, &0_u32, 20).is_err());
+        bytes.clear();
+        append_contract_json_optional_number(&mut bytes, Some(0_u8), 5).unwrap();
+        append_contract_json_optional_number(&mut bytes, None::<u64>, 5).unwrap();
+        assert_eq!(bytes, b"0null");
+    }
+
+    #[test]
+    fn small_contract_view_keeps_only_a_small_buffer() {
+        let view = ContractViewResponseDto {
+            ok: true,
+            dataspace: "universal".into(),
+            contract_address: None,
+            code_hash_hex: "11".repeat(32),
+            abi_hash_hex: "22".repeat(32),
+            entrypoint: "read".into(),
+            result: IrohaJson::new(42_u64),
+        };
+        let body =
+            encode_contract_view_success_bounded(&view, CONTRACT_CALL_SIMULATION_JSON_MAX_BYTES)
+                .unwrap();
+        assert!(body.capacity() <= 512);
+        assert_eq!(
+            encode_contract_view_success_bounded(&view, body.len()).unwrap(),
+            body
+        );
+        assert!(encode_contract_view_success_bounded(&view, body.len() - 1).is_err());
+        let json: norito::json::Value = norito::json::from_slice(&body).unwrap();
+        assert_eq!(json.get("result"), Some(&norito::json!(42_u64)));
+    }
+
+    #[tokio::test]
+    async fn rejected_batch_does_not_publish_partial_json() {
+        let state = Arc::new(CoreState::new_for_testing(
+            iroha_core::state::World::default(),
+            iroha_core::kura::Kura::blank_kura_for_testing(),
+            iroha_core::query::store::LiveQueryStore::start_test(),
+        ));
+        let request = ContractViewBatchDto {
+            authority: iroha_test_samples::ALICE_ID.clone(),
+            gas_limit: None,
+            items: vec![ContractViewBatchItemDto {
+                request_id: Some("missing-target".into()),
+                contract_address: None,
+                contract_alias: None,
+                entrypoint: "read".into(),
+                payload: None,
+                gas_limit: None,
+            }],
+        };
+        let result = handle_post_contract_view_batch(
+            &crate::EndpointExecution::for_test(),
+            &state,
+            NoritoJson(request),
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::Conversion(message)
+            ))) if message.contains("exactly one contract target")
+        ));
+    }
 
     #[test]
     fn bounded_view_and_simulation_json_keep_exact_fault_and_required_null() {

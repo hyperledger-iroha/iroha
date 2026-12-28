@@ -141,8 +141,9 @@ pub use crate::stack_policy::IvmStackPolicy;
 pub mod value_record;
 pub mod value_utilities;
 pub use crate::argument_record::{
-    PreparedArgumentRecord, argument_record_decode_count, prepare_argument_record_with_gas_limit,
-    reset_argument_record_decode_count, validate_argument_record,
+    PreparedArgumentRecord, argument_record_decode_count, max_argument_record_gas,
+    prepare_argument_record_with_gas_limit, reset_argument_record_decode_count,
+    validate_argument_record,
 };
 pub use crate::gas::cost_of;
 // Re-export stable mode bits so tests/users can import `ivm::ivm_mode::*`.

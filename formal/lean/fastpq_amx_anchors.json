@@ -64,6 +64,7 @@
     "crates/iroha_data_model/src/sumeragi_finality/preparation.rs::pub(super) fn selection_for(": "b6b00b92df704775fa0788a9437e6c50ca3f49a899911a9268b1e48c13710575",
     "crates/iroha_payment/src/workflow/engine.rs::async fn advance_transaction(": "a1871c8fdca82a58a0f08ff4fc8091f0e9a3b1224013d89fda233cb431bae615",
     "crates/iroha_payment/src/workflow/engine.rs::async fn dispatch_persisted(": "3929fced72992cbda468f649aef2991b9f7be051de1041a2c6ead1b065ee28e3",
+    "crates/iroha_payment/src/workflow/engine.rs::fn cancel_stored(": "ebb8e62014b1302ecad66c5f65f2d18d6f85045f26f145448d89744bd1644c43",
     "crates/iroha_payment/src/workflow/engine.rs::fn commit(": "73e1e44437bdb4ab970c981ed807ca92f4650b59f5b93b37a8c9c0dd538be8a5",
     "crates/iroha_payment/src/workflow/engine.rs::fn next_sequence(": "af9420fb53f619e5f5b3a5a6478332bde86206eadeffcc885bd561054d556e26",
     "crates/iroha_payment/src/workflow/engine.rs::fn recovery_writes(": "62e67888aede381dbc957b3b2ece2d0c8c650c307c74f00a75c3b6f0514484c5",

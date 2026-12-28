@@ -13356,7 +13356,8 @@
           "path": "crates/iroha_core/src/executor/swap_output.rs",
           "name": "reject_substitution_and_preserve_local_read_refusals"
         }
-      ]
+      ],
+      "test_note": "The test rejects a State record one byte over this limit. Exercise exact-length records and an oversized argument record separately."
     },
     {
       "id": "work_budget.generic_carrier_value_nodes",
@@ -13978,7 +13979,8 @@
           "path": "crates/iroha_core/src/smartcontracts/isi/world_private_sponsor_tests.rs",
           "name": "private_fee_sponsor_funding_and_exit_move_only_the_exact_custody_bucket"
         }
-      ]
+      ],
+      "test_note": "With 65 counters the first call removes 64 and the second closes the program. Another program's counter survives both calls."
     },
     {
       "id": "work_budget.private_sponsor_activations_per_height",
@@ -14002,7 +14004,7 @@
           "contains": ".nth( crate::runtime::catalog::private_sponsorship::MAX_ACTIVATIONS_PER_HEIGHT - 1, )"
         },
         {
-          "stage": "follower",
+          "stage": "storage",
           "path": "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs",
           "contains": "if *count > MAX_ACTIVATIONS_PER_HEIGHT"
         }
@@ -14012,7 +14014,8 @@
           "path": "crates/iroha_core/src/smartcontracts/isi/world_private_sponsor_tests.rs",
           "name": "private_fee_sponsor_due_height_rechecks_readiness_and_indexes_only_live_requests"
         }
-      ]
+      ],
+      "test_note": "The test fills the index, refuses one additional request at that height and accepts it at an empty height. Admission of the last available slot and the snapshot boundary remain untested."
     },
     {
       "id": "work_budget.private_sponsor_revision_selectors",
@@ -14036,10 +14039,41 @@
           "contains": ".nth(crate::runtime::catalog::private_sponsorship::MAX_REVISION_SELECTORS)"
         }
       ],
-      "test_gap": {
-        "owner": "F.2",
-        "summary": "Exercise a private revision with exactly 256 selectors across its rules and reject the 257th selector."
-      }
+      "tests": [
+        {
+          "path": "crates/iroha_core/src/smartcontracts/isi/world_private_sponsor_tests.rs",
+          "name": "private_fee_sponsor_selector_limit_counts_all_rules_and_rejects_one_more"
+        }
+      ]
+    },
+    {
+      "id": "decoded_scratch.state_scan_instance_bytes",
+      "group": "decoded_scratch",
+      "what": "Largest nonempty instance binding accepted while preparing a V1 state scan. The scan includes these bytes in the input charge.",
+      "unit": "bytes",
+      "value": 1024,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/ivm/src/state_scan.rs",
+        "symbol": "MAX_INSTANCE_BYTES",
+        "kind": "const",
+        "expr": "1024"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "vm",
+          "path": "crates/ivm/src/state_scan.rs",
+          "contains": "if instance.is_empty() || instance.len() > MAX_INSTANCE_BYTES {"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/ivm/src/state_scan.rs",
+          "name": "instance_binding_accepts_exact_limit_and_refuses_one_more"
+        }
+      ]
     }
   ],
   "relations": [
@@ -17763,7 +17797,7 @@
         }
       },
       {
-        "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
+        "path": "crates/ivm/src/gas/native.rs",
         "reason": "The NFT enumeration syscall uses a fixed recipient ceiling. The host copies at most that many account identifiers at setup, so setup cost stays bounded as the World grows. Guest memory and gas budgets apply separately.",
         "symbols": [
           "CREATE_NFTS_FOR_ALL_MAX_RECIPIENTS"
@@ -30797,6 +30831,28 @@
         "exprs": {
           "RATE": "2"
         }
+      },
+      {
+        "path": "crates/ivm/src/gas/prepared.rs",
+        "reason": "The prepared Kotodama gas bound charges up to 64 KiB for the abort descriptor and up to 64 levels for a Merkle path with a u64 leaf count. Host validation and VM budgets apply separately.",
+        "symbols": [
+          "MAX_ABORT_PAYLOAD_BYTES",
+          "MAX_MERKLE_LEVELS"
+        ],
+        "exprs": {
+          "MAX_ABORT_PAYLOAD_BYTES": "64 * 1024",
+          "MAX_MERKLE_LEVELS": "64"
+        }
+      },
+      {
+        "path": "crates/ivm/src/state_scan.rs",
+        "reason": "A derived net gas ceiling for successful state scans. The input sizes, per-candidate charge and output limits determine the expression. It grants no gas, and traps may keep the full reservation.",
+        "symbols": [
+          "MAX_RETURNED_GAS_V1"
+        ],
+        "exprs": {
+          "MAX_RETURNED_GAS_V1": "gas::STATE_QUERY_GAS_BASE + (syscalls::STATE_MAX_PATH_FRAME_BYTES + MAX_STATE_CURSOR_BYTES_V1 + SCHEMA_ENCODING_BOUND + MAX_INSTANCE_BYTES) as u64 + MAX_STATE_SCAN_CANDIDATES_V1 as u64 * (gas::STATE_SCAN_ITEM_GAS + syscalls::STATE_MAX_PATH_BYTES as u64) + syscalls::STATE_MAP_MAX_PAGE_BYTES as u64 + MAX_STATE_CURSOR_BYTES_V1 as u64"
+        }
       }
     ],
     "literals": {
@@ -32716,8 +32772,7 @@
               "path": "crates/iroha_torii/src/routing.rs",
               "sites": {
                 ".max(60_000)": 1,
-                "CONTRACT_CALL_SIMULATION_JSON_MAX_BYTES.min(16 * 1024)": 1,
-                "max_bytes.min(16 * 1024)": 3,
+                "out.capacity().saturating_mul(2).max(512)": 1,
                 "poll_ms.max(100)": 1,
                 "type_names.truncate(64)": 1,
                 "uranai_market_outcome_count(payload).max(2)": 1

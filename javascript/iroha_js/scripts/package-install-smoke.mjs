@@ -1,11 +1,20 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import assert from "node:assert/strict";
 import { npmCommand } from "./npm-command.mjs";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { nativeBuildOutputPath } from "./build-native.mjs";
+import {
+  readNativeBuildProvenance,
+  readNativeBuildSourceState,
+  sha256NativeFile,
+} from "./native-build-provenance.mjs";
+import { verifyNativeBinding } from "../src/native.js";
 
 import {
   acquireDistLock,
@@ -131,7 +140,47 @@ export function validatePackPaths(metadata) {
   }
 }
 
+/** Match the installed loader's manifest to the completed production build, including Cargo.lock. */
+export function assertKotodamaProducer(source, producer, verification, publishedHash) {
+  assert.equal(source.sourceTreeClean, true);
+  assert.equal(verification.ok, true, `compiler producer verification failed (${verification.status})`);
+  assert.equal(verification.expectedSha256, publishedHash);
+  assert.equal(verification.sha256, producer.native_sha256);
+  assert.equal(verification.cargoProfile, "release");
+  assert.equal(producer.cargo_profile, "release");
+  assert.equal(verification.sourceTreeClean, true);
+  assert.equal(producer.source_tree_clean, true);
+  assert.equal(verification.sourceGitRevision, source.sourceGitRevision);
+  assert.equal(producer.source_git_revision, source.sourceGitRevision);
+  assert.equal(verification.sourceTreeSha256, source.sourceTreeSha256);
+  assert.equal(producer.source_tree_sha256, source.sourceTreeSha256);
+  assert.deepEqual(verification.macosBuild, producer.macos_build);
+}
+
+function kotodamaProducer() {
+  const repoRoot = resolve(ROOT, "../..");
+  const sourceState = readNativeBuildSourceState(repoRoot);
+  const nativePath = nativeBuildOutputPath({ repoRoot, cargoProfile: "release", sourceState });
+  const producer = readNativeBuildProvenance(nativePath);
+  const manifestPath = join(ROOT, "native", "iroha_js_host.checksums.json");
+  const verification = verifyNativeBinding(nativePath, { manifestPath });
+  const published = verifyNativeBinding(join(ROOT, "native", "iroha_js_host.node"), { manifestPath });
+  assert.equal(published.status, "verified");
+  assertKotodamaProducer(sourceState, producer, verification, published.sha256);
+  return {
+    nativePath, producer, publishedHash: published.sha256,
+    manifestHash: sha256NativeFile(manifestPath),
+    cargoLockSha256: sha256NativeFile(join(repoRoot, "Cargo.lock")),
+  };
+}
+
 async function main() {
+  const kotodama = process.argv.includes("--native-kotodama");
+  const wallet = process.argv.includes("--native-wallet");
+  if ((kotodama || wallet) && (process.env.NODE_OPTIONS || process.env.IROHA_JS_NATIVE_DIR)) {
+    throw new Error("installed native qualification requires an unoverridden native loader");
+  }
+  const originalProducer = kotodama ? kotodamaProducer() : undefined;
   const tempRoot = mkdtempSync(join(tmpdir(), "iroha-js-package-install-"));
   try {
     await buildDistribution({ root: ROOT });
@@ -358,13 +407,9 @@ async function main() {
       throw new Error("packed ISO builder recipe progressed without its required native binding");
     }
 
-    if (process.argv.includes("--native-wallet")) {
-      // Portable smoke above is unchanged. This additional installed-native lane
-      // uses the supported external binding directory and retains clean-source
-      // provenance; a dirty local-debug addon cannot be relabelled for packaging.
-      if (process.env.NODE_OPTIONS || process.env.IROHA_JS_NATIVE_DIR) {
-        throw new Error("installed wallet qualification requires an unoverridden native loader");
-      }
+    if (wallet || kotodama) {
+      // The installed consumers load an external, authenticated binding. A
+      // local-unit addon is never eligible for package qualification.
       const originalNative = join(ROOT, "native", "iroha_js_host.node");
       const originalManifest = join(ROOT, "native", "iroha_js_host.checksums.json");
       const digest = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -373,31 +418,56 @@ async function main() {
       const manifest = JSON.parse(readFileSync(originalManifest, "utf8"));
       const entry = manifest.entries?.[`${process.platform}-${process.arch}`];
       if (entry?.source_tree_clean !== true || entry?.sha256 !== nativeHash) {
-        throw new Error("installed native wallet requires the normally rebuilt clean-source addon and exact checksum manifest");
+        throw new Error("installed native qualification requires the normally rebuilt clean-source addon and exact checksum manifest");
       }
       const nativeDirectory = join(tempRoot, "authenticated-native");
       mkdirSync(nativeDirectory, { mode: 0o700 });
       copyFileSync(originalNative, join(nativeDirectory, "iroha_js_host.node"));
       copyFileSync(originalManifest, join(nativeDirectory, "iroha_js_host.checksums.json"));
-      const consumer = join(consumerRoot, "wallet-consumer.mjs");
-      copyFileSync(join(ROOT, "test/fixtures/installedConfidentialWallet.mjs"), consumer);
-      copyFileSync(join(ROOT, "test/helpers/confidentialWalletNativeCases.js"), join(consumerRoot, "wallet-cases.mjs"));
-      const wallet = await run(process.execPath, [consumer, nativeHash, manifestHash], {
-        cwd: consumerRoot,
-        env: { ...process.env, IROHA_JS_NATIVE_DIR: nativeDirectory },
-      });
-      const receipt = JSON.parse(wallet.stdout.trim());
-      if (receipt.kind !== "installed-confidential-wallet" || receipt.passed !== 2 ||
-          receipt.failed !== 0 || receipt.skipped !== 0 ||
-          receipt.nativeSha256 !== nativeHash || receipt.loadedImageSha256 !== nativeHash ||
-          receipt.nativeManifestSha256 !== manifestHash ||
-          digest(originalNative) !== nativeHash || digest(originalManifest) !== manifestHash ||
-          digest(join(nativeDirectory, "iroha_js_host.node")) !== nativeHash ||
-          digest(join(nativeDirectory, "iroha_js_host.checksums.json")) !== manifestHash) {
-        throw new Error("installed native wallet qualification lost its exact artifact binding");
+      const consumers = [];
+      if (wallet) {
+        copyFileSync(join(ROOT, "test/helpers/confidentialWalletNativeCases.js"), join(consumerRoot, "wallet-cases.mjs"));
+        consumers.push(["installedConfidentialWallet.mjs", "installed-confidential-wallet"]);
       }
-      console.log(JSON.stringify({ ...receipt, tarballSha256: digest(tarball),
-        sourceGitRevision: entry.source_git_revision, sourceTreeSha256: entry.source_tree_sha256 }));
+      if (kotodama) {
+        assert.equal(nativeHash, originalProducer.publishedHash);
+        assert.equal(manifestHash, originalProducer.manifestHash);
+        assert.equal(digest(join(consumerRoot, "node_modules/@iroha/iroha-js/native/iroha_js_host.checksums.json")), manifestHash);
+        for (const file of ["current_rust_contract_artifact.ko", "current_rust_contract_artifact.json"]) {
+          copyFileSync(join(ROOT, "test/fixtures", file), join(consumerRoot, file));
+        }
+        copyFileSync(resolve(ROOT, "../../integration_tests/tests/threshold_escrow/drain.ko"), join(consumerRoot, "drain.ko"));
+        consumers.push(["installedKotodama.mjs", "installed-kotodama"]);
+      }
+      for (const [file, kind] of consumers) {
+        const consumer = join(consumerRoot, file);
+        copyFileSync(join(ROOT, "test/fixtures", file), consumer);
+        let result;
+        try {
+          result = await run(process.execPath, [consumer, nativeHash, manifestHash], {
+            cwd: consumerRoot,
+            env: { ...process.env, IROHA_JS_NATIVE_DIR: nativeDirectory },
+          });
+        } finally {
+          if (kind === "installed-kotodama") assert.deepEqual(kotodamaProducer(), originalProducer);
+        }
+        const receipt = JSON.parse(result.stdout.trim());
+        if (receipt.kind !== kind || receipt.passed !== 2 ||
+            receipt.failed !== 0 || receipt.skipped !== 0 ||
+            receipt.nativeSha256 !== nativeHash || receipt.loadedImageSha256 !== nativeHash ||
+            receipt.nativeManifestSha256 !== manifestHash ||
+            digest(originalNative) !== nativeHash || digest(originalManifest) !== manifestHash ||
+            digest(join(nativeDirectory, "iroha_js_host.node")) !== nativeHash ||
+            digest(join(nativeDirectory, "iroha_js_host.checksums.json")) !== manifestHash) {
+          throw new Error(`${kind} qualification lost its exact artifact binding`);
+        }
+        if (kind === "installed-kotodama") {
+          receipt.producer = originalProducer.producer;
+          receipt.cargoLockSha256 = originalProducer.cargoLockSha256;
+        }
+        console.log(JSON.stringify({ ...receipt, tarballSha256: digest(tarball),
+          sourceGitRevision: entry.source_git_revision, sourceTreeSha256: entry.source_tree_sha256 }));
+      }
     }
 
     const packageJson = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));

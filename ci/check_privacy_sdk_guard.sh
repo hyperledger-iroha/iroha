@@ -3179,7 +3179,10 @@ def check(overrides: dict[str, str] | None = None) -> None:
         and "--jobs 1" in python_sdk_guard_source
         and '--target-dir "${PRIVATE_CARGO_TARGET_DIR}"'
         in python_sdk_guard_source
-        and "-I -m maturin build" in python_sdk_guard_source
+        and 'MATURIN_BIN="${VENV_DIR}/bin/maturin"' in python_sdk_guard_source
+        and '"${MATURIN_BIN}" --version' in python_sdk_guard_source
+        and '"${MATURIN_BIN}" build' in python_sdk_guard_source
+        and "-m maturin build" not in python_sdk_guard_source
         and "-m maturin develop" not in python_sdk_guard_source
         and '--out "${PRIVATE_WHEEL_DIR}"' in python_sdk_guard_source,
         "privacy Python SDK native build must produce a wheel offline, single-job, runtime-unlinked, and private-targeted",

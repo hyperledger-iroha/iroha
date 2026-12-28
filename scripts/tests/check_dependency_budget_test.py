@@ -502,6 +502,42 @@ def test_sccp_wallet_uses_sdk_and_journal_without_node_execution() -> None:
     assert "iroha_core_privacy" not in packages
 
 
+@pytest.mark.parametrize(
+    ("owner", "tests_only", "shared"),
+    [
+        ("iroha_core_zk", {"iroha_sumeragi", "ivm_abi", "tempfile"}, set()),
+        ("ivm", {"rand_core"}, set()),
+        ("iroha_config", set(), {"norito"}),
+        ("iroha_core", set(), {"hex"}),
+        ("iroha_genesis", set(), {"iroha_crypto"}),
+        ("iroha_torii_shared", set(), {"hex"}),
+    ],
+)
+def test_fixture_dependencies_and_shared_edges_have_one_owner(
+    owner: str, tests_only: set[str], shared: set[str]
+) -> None:
+    repository = Path(__file__).resolve().parents[2]
+    graph = MODULE.load_manifest_graph(repository / "Cargo.toml")
+    package = graph.packages[graph.workspace_names[owner]]
+    for alias in tests_only | shared:
+        declarations = [edge for edge in package.dependencies if edge.alias == alias]
+        assert len(declarations) == 1, (owner, alias)
+        (edge,) = declarations
+        assert edge.kind == ("dev" if alias in tests_only else "normal")
+        assert edge.target is None and not edge.optional
+
+
+def test_cli_visual_codecs_use_the_optional_gif_codec_without_the_image_stack() -> None:
+    repository = Path(__file__).resolve().parents[2]
+    graph = MODULE.load_manifest_graph(repository / "Cargo.toml")
+    _, required, declared = MODULE.measure_scope(
+        graph, roots=["iroha_cli"], include_root_dev_dependencies=False
+    )
+    assert "image" not in declared.external_packages
+    assert "gif" in declared.external_packages - required.external_packages
+    assert "png" in required.external_packages
+
+
 def test_repository_dependency_baseline_is_reviewed_and_has_no_headroom() -> None:
     repository = Path(__file__).resolve().parents[2]
     config = MODULE.load_budget_config(repository / "ci/dependency_budget.json")

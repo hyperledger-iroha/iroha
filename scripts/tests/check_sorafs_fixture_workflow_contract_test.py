@@ -1045,8 +1045,11 @@ def test_python_native_lane_covers_appeal_finance_and_provider_ingest_without_sk
     assert 'os.pathsep.join' in runner
     assert '--native-helper "${NATIVE_HELPER}"' in runner
     assert 'cd "${ROOT_DIR}/python/iroha_native"' in runner
+    assert 'MATURIN_BIN="${VENV_SCRIPTS}/maturin${NATIVE_HELPER_SUFFIX}"' in runner
+    assert 'capture_python "${MATURIN_BIN}" --version' in runner
+    assert "-m maturin build" not in runner
     assert (
-        '"${VENV_PYTHON}" -m maturin build --release --locked --out "${NATIVE_WHEELS}"'
+        '"${MATURIN_BIN}" build --release --locked --out "${NATIVE_WHEELS}"'
         in runner
     )
     assert "maturin develop" not in runner
@@ -1079,8 +1082,8 @@ def test_python_native_lane_covers_appeal_finance_and_provider_ingest_without_sk
     for suite in ("account_identity_native_v1_test.py", "requests_deadline_test.py",
                   "staking_preparation_test.py", "validator_staking_test.py"):
         assert f"tests/{suite}" in runner
-    assert runner.index('SOURCE_BEFORE_PIN=') < runner.index('-m maturin build')
-    assert runner.index('SOURCE_BEFORE_ARTIFACT=') < runner.index('-m maturin build')
+    assert runner.index('SOURCE_BEFORE_PIN=') < runner.index('"${MATURIN_BIN}" build')
+    assert runner.index('SOURCE_BEFORE_ARTIFACT=') < runner.index('"${MATURIN_BIN}" build')
     assert 'IROHA_PYTHON_SKIP_RUNTIME_LINK=1' in runner
     assert 'SOURCE_RECEIPT_SEAL=' in runner
     assert 'env -u IROHA_PYTHON_TEST_INSTALLED_PACKAGE' in runner

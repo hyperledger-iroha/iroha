@@ -462,6 +462,8 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
             "crates/iroha_data_model_derive/tests/ui_fail/event_set_identity_missing.stderr",
             "crates/iroha_data_model_derive/tests/ui_fail/event_set_too_many.stderr",
             "crates/iroha_data_model_derive/tests/ui_fail/has_origin_multiple_attributes.stderr",
+            "crates/iroha_data_model_derive/tests/ui_fail/id_eq_ord_hash_opaque.stderr",
+            "crates/iroha_data_model_derive/tests/ui_fail/id_eq_ord_hash_placement.stderr",
             "crates/iroha_data_model_derive/tests/ui_fail/registrable_builder_identity_duplicate.stderr",
             "crates/iroha_data_model_derive/tests/ui_fail/registrable_builder_identity_invalid.stderr",
             "crates/iroha_data_model_derive/tests/ui_fail/registrable_builder_identity_missing.stderr",
@@ -538,9 +540,10 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
             with self.subTest(relative=relative):
                 self.assertEqual(seal._public_source_relative(relative).as_posix(), relative)
 
-    def test_maintained_prepared_record_trybuild_diagnostics_are_complete_public_roles(self) -> None:
+    def test_maintained_derive_trybuild_diagnostics_are_complete_public_roles(self) -> None:
         repository_root = SCRIPT.parent.parent.resolve()
         for directory in (
+            "crates/iroha_data_model_derive/tests/ui_fail",
             "crates/iroha_schema_derive/tests/ui_fail",
             "crates/norito_derive/tests/ui/fail",
         ):
@@ -594,6 +597,7 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
     def test_trybuild_diagnostics_reject_unreviewed_filename_roles(self) -> None:
         for relative in (
             "crates/norito_derive/tests/ui/fail/unreviewed.stderr",
+            "crates/iroha_data_model_derive/tests/ui_fail/id_eq_ord_hash_other.stderr",
             "crates/norito_derive/tests/ui/fail/prepared_record_other.stderr",
             "crates/norito_derive/tests/ui/pass/prepared_record_generic.stderr",
             "crates/norito_derive/tests/ui/fail/prepared_record_generic.stderr.log",

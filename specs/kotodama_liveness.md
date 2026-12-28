@@ -82,6 +82,44 @@ translation, that interpretation, authenticated execution and the service
 hypotheses still need independent justification. Consensus finality alone
 does not imply fair application scheduling or successful settlement.
 
+## One direct payment
+
+[`Kotodama.DirectBudget`](../formal/lean/Kotodama/DirectBudget.lean) joins
+the nested-call gas model to direct fee accounting. `paid_chain` assumes
+the measured root prefix, nested trace and funded suffix. It uses the lesser
+of the signed limit and available block work. A first-use controller record
+adds gas outside that limit. `failed_copy_fee` keeps the completed return quote.
+An abandoned local attempt publishes no row. A healthy output overflow can
+retain block work while dropping both the business overlay and the fee.
+The arithmetic requires a common exact scale, representable totals, and
+no competing fee path, exemption, independent leg or callback work.
+
+The [argument preflight](../crates/ivm/src/argument_record.rs) checks a
+schema quote before decoding. `Arguments.maximum` bounds it by 3,465,034
+units for a one-MiB record, 64 KiB schema, 8,192 aligned table words and
+one MiB of aggregate heap. Complete pointer envelopes are at least 39 bytes.
+Copies add at most seven bytes of alignment each. The proof assumes validated
+schema counts and lengths, embedded envelopes and the capped aggregate bound.
+It accounts for saturating additions. `prepared_iff` compares the available
+budget with the larger of the schema quote and the execution peak. The
+prepared VM debits the exact plan once plus eight bytes per result word.
+`prepared_amount` keeps unused VM gas and any reduction for block capacity
+out of the burn. Neither the quote nor these equations guarantee allocation,
+valid input, or completion of an unmodeled host call.
+
+`checked_payment` specializes the progress theorem to a single pending unit
+and a positive principal. Other commits preserve this unit. A driver can
+commit only while it is pending. The `Linked` hypotheses require each
+observed attempt to match the authenticated driver outcome and reconcile the
+[actual transfer and fee burn](kotodama_settlement.md) on distinct balances
+of one asset, excluding unrelated changes. Under those hypotheses and the
+original checked obligations, refinement and fairness, the driver eventually
+commits exactly once. All later observations show the principal movement
+net of every burn, including fees on failed attempts. The payer can be the
+sender, the receiver or a separate account. This theorem does not establish
+the Rust correspondence, sponsor custody, funding, finality or service
+premises. The separate multi-step fixture above has initial rank two.
+
 Recheck the models with `cd formal/lean && lake build Kotodama && lake env
 leanchecker Kotodama`. Run the [source regression tests](../crates/kotodama_lang/src/verify/tests/progress.rs)
 with `cargo test -p kotodama_lang --lib progress_`.

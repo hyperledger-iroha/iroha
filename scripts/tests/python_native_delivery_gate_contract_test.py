@@ -137,9 +137,137 @@ def test_new_delivery_owners_trigger_both_real_gates_and_controls_precede_native
         for owner in owners:
             assert f'- "{owner}"' in paths
     runner = (ROOT / "ci/check_sorafs_python_native_sdk.sh").read_text()
-    build = runner.index("-m maturin build")
+    build = runner.index('"${MATURIN_BIN}" build')
     for owner in owners[1:]:
         assert runner.index(owner) < build
     control = runner[runner.index("# These are file/admission controls only;"):runner.index('NATIVE_WHEELS=')]
     assert "if [[" not in control and "FAKE_SOURCE" not in control
     assert 'assert_build_source_unchanged' in control
+
+
+@pytest.mark.parametrize("gate", ("check_privacy_python_sdk.sh", "check_sorafs_python_native_sdk.sh"))
+@pytest.mark.parametrize("binary", ("current", "missing", "stale", "probe_error", "build_error"))
+def test_maturin_dispatch_requires_the_pinned_venv_binary(tmp_path, gate, binary):
+    """The Maturin module launcher can select a different Python installation."""
+    venv = tmp_path / "local venv"
+    scripts = venv / "bin"
+    scripts.mkdir(parents=True)
+    # An inert command records dispatch only. It cannot produce a wheel.
+    if binary != "missing":
+        version = "1.14.0" if binary == "stale" else "1.15.0"
+        status = 1 if binary == "probe_error" else 0
+        build_status = 31 if binary == "build_error" else 0
+        tool = scripts / "maturin"
+        tool.write_text(
+            "#!/usr/bin/env bash\nset -eu\n"
+            f'if [[ "$1" == --version ]]; then echo "maturin {version}"; exit {status}; fi\n'
+            'printf "%s\\n" "$0" "${IROHA_PYTHON_SKIP_RUNTIME_LINK:-unset}" "$@" > "$ROOT_DIR/invoked"\n'
+            f'exit {build_status}\n',
+            newline="\n",
+        )
+        tool.chmod(0o700)
+    source = (ROOT / "ci" / gate).read_text()
+    assert "-m maturin build" not in source
+    start = source.index("MATURIN_BIN=")
+    guard = source[start:source.index("\nfi\n", start) + 4]
+    if gate == "check_privacy_python_sdk.sh":
+        guard += next(line for line in source.splitlines()
+                      if line.startswith("export IROHA_PYTHON_SKIP_RUNTIME_LINK=")) + "\n"
+        start = source.index('"${MATURIN_BIN}" build')
+        build = source[start:source.index("\nif ! printf", start)]
+    else:
+        start = source.index("\nfi\n", start) + 4
+        build = source[start:source.index("\nassert_build_source_unchanged", start)]
+    result = subprocess.run(
+        [BASH, "-euo", "pipefail", "-c",
+         'unset IROHA_PYTHON_SKIP_RUNTIME_LINK\ncapture_python() { "$@" | tr -d "\\r"; }\n' + guard + build],
+        env=dict(os.environ, ROOT_DIR=tmp_path.as_posix(), VENV_DIR=venv.as_posix(),
+                 VENV_SCRIPTS=scripts.as_posix(), NATIVE_HELPER_SUFFIX="", MATURIN_VERSION="1.15.0",
+                 PRIVATE_CARGO_TARGET_DIR="target", PRIVATE_WHEEL_DIR="wheels", NATIVE_WHEELS="wheels"),
+        capture_output=True, text=True, timeout=10,
+    )
+    marker = tmp_path / "invoked"
+    if binary in ("current", "build_error"):
+        assert result.returncode == build_status, result.stderr
+        args = ["build", "--release", "--locked"]
+        if gate == "check_privacy_python_sdk.sh":
+            args.extend(["--offline", "--jobs", "1", "--target-dir", "target"])
+        assert marker.read_text().splitlines() == [
+            (scripts / "maturin").as_posix(), "1", *args, "--out", "wheels",
+        ]
+    else:
+        assert result.returncode != 0
+        assert "pinned Maturin executable" in result.stderr
+        assert not marker.exists()
+
+
+@pytest.mark.parametrize("include_sdk", (False, True))
+@pytest.mark.parametrize("mutation", (
+    "exact", "missing-active", "inactive-extra", "duplicate", "wrong-version",
+    "extra", "invalid-marker", "missing-sdk",
+))
+def test_distribution_inventory_evaluates_the_full_lock(tmp_path, include_sdk, mutation):
+    """Exercise the real inventory checker against inert installed metadata."""
+    import re
+    import sys
+
+    # Exercise both SDK ownership phases. Before installation an SDK wheel
+    # is unexpected, and afterwards both owners must be present.
+    source = PRIVACY.read_text()
+    check = source.split("assert_expected_venv_distributions() {", 1)[1]
+    body = check.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    lock = (ROOT / "python/iroha_python/requirements-ci.lock").read_text()
+    assert 'colorama==0.4.6 ; sys_platform == "win32"' in lock
+    active = 'sys_platform != "never" and python_version >= "3.0"'
+    inactive = 'sys_platform == "never"'
+    pins = [("active-package", active), ("inactive-package", inactive)]
+    if mutation == "invalid-marker":
+        pins.append(("bad-marker", 'invalid_platform == "unknown"'))
+    for name, marker in pins:
+        lock += f'\n{name}==1.0 ; {marker} --hash=sha256:{"0" * 64}\n'
+    lockfile = tmp_path / "requirements.lock"
+    lockfile.write_text(lock)
+    expected = dict(re.findall(r"(?m)^([A-Za-z0-9_.-]+)==([0-9.]+)", lock))
+    expected.pop("inactive-package")
+    if sys.platform != "win32":
+        expected.pop("colorama")
+    if include_sdk:
+        expected.update({"iroha-native": "0.0.1", "iroha-python": "0.0.1"})
+    if mutation == "missing-active":
+        expected.pop("active-package")
+    if mutation == "inactive-extra":
+        expected["inactive-package"] = "1.0"
+    if mutation == "duplicate":
+        expected["Active_Package"] = "1.0"
+    if mutation == "wrong-version":
+        expected["active-package"] = "1.1"
+    if mutation == "extra":
+        expected["rogue"] = "1"
+    if mutation == "missing-sdk":
+        if include_sdk:
+            expected.pop("iroha-native")
+        else:
+            expected["iroha-native"] = "0.0.1"
+    for index, (name, version) in enumerate(expected.items()):
+        package = tmp_path / "site-packages" / f"row{index}-1.dist-info"
+        package.mkdir(parents=True)
+        (package / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n\n"
+        )
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-", str(tmp_path), str(lockfile), "[]", str(int(include_sdk))],
+        input=body, text=True, capture_output=True, timeout=30,
+    )
+    if mutation == "exact":
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0, mutation
+        assert {
+            "missing-active": "missing=['active-package']",
+            "inactive-extra": "extra=['inactive-package']",
+            "duplicate": "duplicate distributions",
+            "wrong-version": "version mismatch",
+            "extra": "extra=['rogue']",
+            "invalid-marker": "invalid locked requirement",
+            "missing-sdk": ("missing" if include_sdk else "extra") + "=['iroha-native']",
+        }[mutation] in result.stderr, result.stderr

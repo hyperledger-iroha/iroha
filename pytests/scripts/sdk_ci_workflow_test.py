@@ -31,6 +31,40 @@ def test_main_push_runs_the_native_javascript_suite_only():
         assert f"  {job}:\n    if: github.event_name != 'push'" in workflow
 
 
+def test_installed_kotodama_uses_the_release_producer_and_the_same_lock():
+    workflow = (WORKFLOWS / "kotodama_perf.yml").read_text(encoding="utf-8")
+    job = workflow.split("  javascript-installed-kotodama:\n", 1)[1].split("\n\n", 1)[0]
+    assert "continue-on-error" not in job
+    assert "    if:" not in job
+    for setting in (
+        "cargo fetch --locked",
+        "export IROHA_JS_NATIVE_BUILD_PROFILE=release",
+        'export IROHA_JS_CARGO_LOCKFILE_PATH="$GITHUB_WORKSPACE/Cargo.lock"',
+    ):
+        assert setting in job
+    build = "npm run build:native --prefix javascript/iroha_js"
+    probe = "npm run test:pack-install --prefix javascript/iroha_js -- --native-kotodama"
+    assert job.index(build) < job.index(probe)
+
+
+@pytest.mark.parametrize("missing", ["cargo", "rustc", "rustdoc"])
+def test_installed_kotodama_stops_when_tool_lookup_fails(missing):
+    workflow = (WORKFLOWS / "kotodama_perf.yml").read_text(encoding="utf-8")
+    job = workflow.split("  javascript-installed-kotodama:\n", 1)[1].split("\n\n", 1)[0]
+    script = dedent(job.split("        run: |\n", 1)[1])
+    stubs = """
+        npm() { if [ "$1" = run ]; then exit 90; fi; }
+        cargo() { :; }
+        rustup() { if [ "$4" = "$missing" ]; then return 42; fi; echo "/bin/$4"; }
+    """
+    result = subprocess.run(
+        ["bash", "-c", dedent(stubs) + script],
+        env={"GITHUB_WORKSPACE": str(ROOT), "missing": missing},
+        check=False,
+    )
+    assert result.returncode == 42
+
+
 def test_python_ci_installs_the_same_owners_for_isolated_requests_workers():
     """A child using python -I cannot see pytest's path changes or PYTHONPATH."""
     workflow = (WORKFLOWS / "python-checks.yml").read_text(encoding="utf-8")
