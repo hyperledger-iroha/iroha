@@ -28,17 +28,45 @@ fn hooks() -> Vec<Edit> {
     let native =
         "    pub fn native_module(&self, implementation: &DefinitionId) -> Option<&str> {\n";
     let support = "    pub(crate) fn executes_definition(&self, id: &DefinitionId) -> bool {\n";
-    let reject = |key: &str, result: &str| {
+    // Stock replay uses native_module while building the immutable descriptor set.
+    // Only the completed candidate loses the signing-key dispatch owner.
+    let reject = |guard: &str, key: &str, result: &str| {
         format!(
-            "        if matches!(self.definitions.get({key}),\n            Some(DefinitionDescriptorV1::Implementation(ImplementationDescriptorV1 {{\n                code: ImplementationCodeV1::Native {{ module, .. }}, ..\n            }})) if module == \"iroha.account.signing_key.v1\") {{\n            return {result};\n        }}\n"
+            "        if {guard}matches!(self.definitions.get({key}),\n            Some(DefinitionDescriptorV1::Implementation(ImplementationDescriptorV1 {{\n                code: ImplementationCodeV1::Native {{ module, .. }}, ..\n            }})) if module == \"iroha.account.signing_key.v1\") {{\n            return {result};\n        }}\n"
         )
     };
     vec![
         Edit { path: READER, before: "mod execute;\n".into(), after: String::new() },
         Edit { path: DISPATCH, before: "    dispatch_instruction::<iroha_data_model::isi::account_signing_key::SetAccountSigningKeyV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],\n".into(), after: String::new() },
-        Edit { path: CATALOG, before: native.into(), after: format!("{native}{}", reject("implementation", "None")) },
-        Edit { path: SUPPORT, before: support.into(), after: format!("{support}{}", reject("id", "false")) },
+        Edit { path: CATALOG, before: native.into(), after: format!("{native}{}", reject("self.memo.is_none() && ", "implementation", "None")) },
+        Edit { path: SUPPORT, before: support.into(), after: format!("{support}{}", reject("", "id", "false")) },
     ]
+}
+
+// Check the original inventory even on hosts without descriptor-based child launch.
+#[test]
+fn reviewed_sources_and_hooks_match_the_original_tree() {
+    let root = source_root().canonicalize().unwrap();
+    let (owner, _) = reviewed_aliases();
+    let (manifest, request) = manifest(owner);
+    let sources = source_ownership::check_sources(
+        &root,
+        &manifest,
+        source_ownership::manifest_digest(&manifest).unwrap(),
+        &request,
+        read_limits(),
+    )
+    .unwrap();
+    for edit in hooks() {
+        let original = fs::read_to_string(root.join(edit.path)).unwrap();
+        assert_eq!(
+            original.matches(edit.before.as_str()).count(),
+            1,
+            "{}",
+            edit.path
+        );
+    }
+    sources.recheck_preimages().unwrap();
 }
 
 fn helper(root: &Path) -> Command {
@@ -166,6 +194,7 @@ pub(super) fn rehearse() {
     let inputs = Inputs {
         parent: root_input(&parent),
         child: root_input(&child),
+        signing_key_aliases: aliases.keys().map(|id| id.0).collect(),
     };
     fs::write(
         directory.join("roots.json"),
