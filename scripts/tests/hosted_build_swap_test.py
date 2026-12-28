@@ -87,11 +87,13 @@ def test_cli_release_limits_only_the_large_linux_arm64_builds():
         ("aarch64-apple-darwin", 0, "link-error", 42, "rustc"),
         ("aarch64-apple-darwin", 1, "unused", 0, "build"),
         ("x86_64-apple-darwin", 0, "unused", 0, "build"),
-        ("x86_64-unknown-linux-gnu", 0, "unused", 0, "build"),
+        ("x86_64-unknown-linux-gnu", 0, "unused", 0, "rustc"),
+        ("aarch64-unknown-linux-gnu", 0, "unused", 0, "rustc"),
+        ("aarch64-unknown-linux-gnu", 0, "link-error", 42, "rustc"),
         ("x86_64-pc-windows-msvc", 0, "unused", 0, "build"),
     ],
 )
-def test_cli_release_keeps_apple_unwind_tables_and_strict_cargo_warnings(
+def test_cli_release_scopes_linux_stripping_and_keeps_apple_unwind_tables(
     target, probe, sections, status, mode
 ):
     """Exercise the actual binary build branch without invoking Cargo or an Apple toolchain."""
@@ -104,6 +106,11 @@ def test_cli_release_keeps_apple_unwind_tables_and_strict_cargo_warnings(
             [[ "$CARGO_BUILD_WARNINGS" == deny && -z "${RUSTFLAGS+x}" ]] || exit 90
             echo "cargo $*"
             if [[ "$sections" == link-error ]]; then return 42; fi
+        }
+        stat() {
+            [[ "$target" == *-unknown-linux-gnu ]] || exit 94
+            [[ "$*" == "-c Linux CLI bytes %s -- target/$target/release/iroha" ]] || exit 95
+            echo "Linux CLI bytes 12345"
         }
         xcrun() {
             [[ "$target" == aarch64-apple-darwin ]] || exit 91
@@ -133,7 +140,11 @@ def test_cli_release_keeps_apple_unwind_tables_and_strict_cargo_warnings(
     )
     assert result.returncode == status, result.stderr
     command = f"cargo {mode} --locked --release -p iroha_cli --bin iroha --target {target}"
-    if mode == "rustc":
+    linux = target.endswith("-unknown-linux-gnu")
+    assert ("Linux CLI bytes 12345" in result.stdout) == (linux and status == 0)
+    if linux:
+        command += " -- -C strip=symbols"
+    elif mode == "rustc":
         command += " -- -C link-arg=-Wl,-no_warn_eh_frame_too_large"
     assert [row for row in result.stdout.splitlines() if row.startswith("cargo ")] == [command]
     assert ("::warning::" in result.stdout) == (sections == "both")
