@@ -47,7 +47,14 @@ pub(super) fn probe(number: Option<u32>) -> IVM {
     vm
 }
 
-fn contract_payload(number: u32, address: &ContractAddress) -> Vec<u8> {
+fn contract_payload(number: u32, address: &ContractAddress) -> (Vec<u8>, InstructionBox) {
+    // Keep the original typed value. In particular, never regenerate the signed
+    // manifest or derive our expectation by decoding the host's output.
+    fn preserve<T: NoritoSerialize + Into<InstructionBox>>(
+        request: T,
+    ) -> (Vec<u8>, InstructionBox) {
+        (norito_blob(&request), request.into())
+    }
     let hash = Hash::new(b"test bytecode");
     let artifact_id = ContractArtifactId::new(DataSpaceId::UNIVERSAL, hash);
     match number {
@@ -63,25 +70,25 @@ fn contract_payload(number: u32, address: &ContractAddress) -> Vec<u8> {
             let manifest = manifest
                 .try_signed(fixture.context(), fixture.max_frame_bytes(), &ALICE_KEYPAIR)
                 .unwrap();
-            norito_blob(&scode::RegisterSmartContractCode {
+            preserve(scode::RegisterSmartContractCode {
                 artifact_id,
                 manifest,
             })
         }
-        SYSCALL_REGISTER_SMART_CONTRACT_BYTES => norito_blob(&scode::RegisterSmartContractBytes {
+        SYSCALL_REGISTER_SMART_CONTRACT_BYTES => preserve(scode::RegisterSmartContractBytes {
             artifact_id,
             code: vec![1, 2, 3],
         }),
-        SYSCALL_REMOVE_SMART_CONTRACT_BYTES => norito_blob(&scode::RemoveSmartContractBytes {
+        SYSCALL_REMOVE_SMART_CONTRACT_BYTES => preserve(scode::RemoveSmartContractBytes {
             artifact_id,
             reason: None,
         }),
-        SYSCALL_ACTIVATE_CONTRACT_INSTANCE => norito_blob(&scode::ActivateContractInstance {
+        SYSCALL_ACTIVATE_CONTRACT_INSTANCE => preserve(scode::ActivateContractInstance {
             contract_address: address.clone(),
             expected_revision: 1,
             code_hash: hash,
         }),
-        SYSCALL_DEACTIVATE_CONTRACT_INSTANCE => norito_blob(&scode::DeactivateContractInstance {
+        SYSCALL_DEACTIVATE_CONTRACT_INSTANCE => preserve(scode::DeactivateContractInstance {
             contract_address: address.clone(),
             expected_revision: 1,
             reason: None,
@@ -98,6 +105,7 @@ fn arguments(
     address: &ContractAddress,
     definition: &AssetDefinitionId,
     alternate: bool,
+    request: &mut Option<InstructionBox>,
 ) -> (Vec<u64>, u64, u64) {
     let domain = fixture_domain_id();
     let name: Name = "Admin".parse().unwrap();
@@ -284,12 +292,9 @@ fn arguments(
             } else {
                 128
             };
-            document(
-                vec![],
-                PointerType::NoritoBytes,
-                &contract_payload(number, address),
-                price,
-            )
+            let (bytes, original) = contract_payload(number, address);
+            *request = Some(original);
+            document(vec![], PointerType::NoritoBytes, &bytes, price)
         }
         SYSCALL_ESCROW_ACCEPT
         | SYSCALL_ESCROW_MARK_PAYMENT_SENT
@@ -320,6 +325,247 @@ fn arguments(
         SYSCALL_TRANSFER_TO_LINKED_FI => flat(vec![asset, bob, amount, 8, 9], 128),
         _ => panic!("missing native instruction probe for {number:#x}"),
     }
+}
+
+// Derive expected effects from fixture values, independently of register reads,
+// host decoding, instruction assembly and gas. Each regular operand must survive
+// the round trip, including both revisions and the order of evidence hashes.
+fn expected_native_queue(
+    number: u32,
+    address: &ContractAddress,
+    definition: &AssetDefinitionId,
+    alternate: bool,
+    request: Option<InstructionBox>,
+) -> Vec<InstructionBox> {
+    use iroha_data_model::{
+        asset::Mintable,
+        escrow::control::{AssetLockWaterfallSettlementV1, controlled_asset_lock_id},
+        isi::{
+            asset_fi::TransferToLinkedFiV1,
+            escrow::{CancelAssetLock, DrawdownAssetLock, ExpireAssetLock},
+            escrow_control::{
+                CancelControlledAssetLockV1, DrawdownControlledAssetLockV1,
+                ExpireControlledAssetLockV1,
+            },
+        },
+    };
+    let alice = ALICE_ID.clone();
+    let bob = BOB_ID.clone();
+    let domain = fixture_domain_id();
+    let name: Name = "Admin".parse().unwrap();
+    let asset = definition.clone();
+    let nft = NftId::of(domain.clone(), "collectible".parse().unwrap());
+    let amount = Quantity::from(5_u32);
+    let remaining = Quantity::from(13_u32);
+    let metadata = || Json::new("あ".repeat(if alternate { 2048 } else { 1 }));
+    let permission = || Permission::new("read_assets".to_owned(), Json::new(()));
+    let contract_permission = || {
+        Permission::from(CanUseContractPermission {
+            contract: address.clone(),
+            permission: name.clone(),
+        })
+    };
+    let escrow_id = EscrowId::from_kotodama_name(&name);
+    let evidence_hashes = if alternate {
+        Vec::new()
+    } else {
+        vec![Hash::new(b"one"), Hash::new(b"two")]
+    };
+    let lock = || controlled_asset_lock_id(address, b"key");
+    let waterfall = matches!(
+        number,
+        SYSCALL_ASSET_LOCK_DRAWDOWN_WATERFALL
+            | SYSCALL_ASSET_LOCK_CANCEL_WATERFALL
+            | SYSCALL_ASSET_LOCK_EXPIRE_WATERFALL
+    )
+    .then_some(AssetLockWaterfallSettlementV1 {
+        expected_policy_revision: 8,
+        expected_link_revision: 9,
+    });
+    let instruction: InstructionBox = match number {
+        SYSCALL_REGISTER_DOMAIN => RegisterBox::from(Register::domain(Domain::new(domain))).into(),
+        SYSCALL_UNREGISTER_DOMAIN => UnregisterBox::from(Unregister::domain(domain)).into(),
+        SYSCALL_TRANSFER_DOMAIN => TransferBox::from(Transfer::domain(alice, domain, bob)).into(),
+        SYSCALL_REGISTER_ACCOUNT => RegisterBox::from(Register::account(Account::new(bob))).into(),
+        SYSCALL_UNREGISTER_ACCOUNT => UnregisterBox::from(Unregister::account(bob)).into(),
+        SYSCALL_REGISTER_PEER => {
+            RegisterPeerWithPop::new(PeerId::new(BOB_KEYPAIR.public_key().clone()), vec![1, 2])
+                .into()
+        }
+        SYSCALL_UNREGISTER_PEER => UnregisterBox::from(Unregister::peer(PeerId::new(
+            BOB_KEYPAIR.public_key().clone(),
+        )))
+        .into(),
+        SYSCALL_ADD_SIGNATORY => AddSignatory::new(alice, BOB_KEYPAIR.public_key().clone()).into(),
+        SYSCALL_REMOVE_SIGNATORY => {
+            RemoveSignatory::new(alice, BOB_KEYPAIR.public_key().clone()).into()
+        }
+        SYSCALL_SET_ACCOUNT_QUORUM => SetAccountQuorum::new(alice, NonZeroU16::MIN).into(),
+        SYSCALL_REGISTER_ASSET => {
+            let spec = iroha_primitives::numeric::NumericSpec::fractional(2);
+            let definition =
+                AssetDefinition::new(asset, "key", spec, AssetBalancePolicy::Global, Some(domain))
+                    .with_mintable(Mintable::limited_from_u32(3).unwrap());
+            RegisterBox::from(Register::asset_definition(definition)).into()
+        }
+        SYSCALL_UNREGISTER_ASSET => UnregisterBox::from(Unregister::asset_definition(asset)).into(),
+        SYSCALL_MINT_ASSET => {
+            MintBox::from(Mint::asset_quantity(amount, AssetId::of(asset, bob))).into()
+        }
+        SYSCALL_BURN_ASSET => {
+            BurnBox::from(Burn::asset_quantity(amount, AssetId::of(asset, bob))).into()
+        }
+        SYSCALL_TRANSFER_V1 => TransferAssetBatch::new(vec![TransferAssetBatchEntry::new(
+            alice, bob, asset, amount,
+        )])
+        .into(),
+        SYSCALL_TRANSFER_ASSET_SCOPED => TransferBox::from(Transfer::asset_quantity(
+            AssetId::of(asset, alice),
+            amount,
+            bob,
+        ))
+        .into(),
+        SYSCALL_NFT_MINT_ASSET => {
+            let mut expected = vec![InstructionBox::from(RegisterBox::from(Register::nft(
+                Nft::new(nft.clone(), Metadata::default()),
+            )))];
+            if !alternate {
+                expected
+                    .push(TransferBox::from(Transfer::nft(address.subject_id(), nft, bob)).into());
+            }
+            return expected;
+        }
+        SYSCALL_NFT_TRANSFER_ASSET => TransferBox::from(Transfer::nft(alice, nft, bob)).into(),
+        SYSCALL_NFT_BURN_ASSET => UnregisterBox::from(Unregister::nft(nft)).into(),
+        SYSCALL_NFT_SET_METADATA => {
+            SetKeyValueBox::from(SetKeyValue::nft(nft, name, metadata())).into()
+        }
+        SYSCALL_SET_ACCOUNT_DETAIL => {
+            SetKeyValueBox::from(SetKeyValue::account(bob, name, metadata())).into()
+        }
+        SYSCALL_CREATE_ROLE => RegisterBox::from(Register::role(
+            Role::new(RoleId::new(name), alice).add_permission(permission()),
+        ))
+        .into(),
+        SYSCALL_DELETE_ROLE => UnregisterBox::from(Unregister::role(RoleId::new(name))).into(),
+        SYSCALL_GRANT_ROLE => Grant::account_role(RoleId::new(name), bob).into(),
+        SYSCALL_REVOKE_ROLE => Revoke::account_role(RoleId::new(name), bob).into(),
+        SYSCALL_GRANT_PERMISSION => Grant::account_permission(permission(), bob).into(),
+        SYSCALL_REVOKE_PERMISSION => Revoke::account_permission(permission(), bob).into(),
+        SYSCALL_GRANT_CONTRACT_PERMISSION => {
+            Grant::account_permission(contract_permission(), bob).into()
+        }
+        SYSCALL_REVOKE_CONTRACT_PERMISSION => {
+            Revoke::account_permission(contract_permission(), bob).into()
+        }
+        SYSCALL_CREATE_TRIGGER => {
+            let action = Action::new(
+                vec![InstructionBox::from(Log::new(
+                    Level::INFO,
+                    "noop".to_owned(),
+                ))],
+                Repeats::Exactly(1),
+                alice,
+                DataEventFilter::Any,
+            )
+            .unwrap();
+            Register::trigger(Trigger::new("trigger".parse().unwrap(), action)).into()
+        }
+        SYSCALL_REMOVE_TRIGGER => {
+            UnregisterBox::from(Unregister::trigger(TriggerId::new(name))).into()
+        }
+        SYSCALL_SET_TRIGGER_ENABLED => SetKeyValueBox::from(SetKeyValue::trigger(
+            TriggerId::new(name),
+            "__enabled".parse().unwrap(),
+            Json::from(alternate),
+        ))
+        .into(),
+        SYSCALL_REGISTER_SMART_CONTRACT_CODE
+        | SYSCALL_REGISTER_SMART_CONTRACT_BYTES
+        | SYSCALL_ACTIVATE_CONTRACT_INSTANCE
+        | SYSCALL_DEACTIVATE_CONTRACT_INSTANCE
+        | SYSCALL_REMOVE_SMART_CONTRACT_BYTES => request.expect("original typed contract request"),
+        SYSCALL_ESCROW_OPEN_OFFER => OpenAssetEscrow {
+            escrow_id,
+            asset_definition: asset,
+            amount,
+            evidence_hashes,
+        }
+        .into(),
+        SYSCALL_ESCROW_ACCEPT => AcceptAssetEscrow { escrow_id }.into(),
+        SYSCALL_ESCROW_MARK_PAYMENT_SENT => MarkEscrowPaymentSent { escrow_id }.into(),
+        SYSCALL_ESCROW_RELEASE => ReleaseAssetEscrow { escrow_id }.into(),
+        SYSCALL_ESCROW_CANCEL => CancelAssetEscrow { escrow_id }.into(),
+        SYSCALL_ESCROW_OPEN_DISPUTE => OpenEscrowDispute {
+            escrow_id,
+            evidence_hashes,
+        }
+        .into(),
+        SYSCALL_ESCROW_RESOLVE_DISPUTE => ResolveEscrowDispute {
+            escrow_id,
+            buyer_amount: amount,
+            seller_amount: remaining,
+            evidence_hashes,
+        }
+        .into(),
+        SYSCALL_ASSET_LOCK_DRAWDOWN | SYSCALL_ASSET_LOCK_DRAWDOWN_WATERFALL => {
+            DrawdownControlledAssetLockV1 {
+                drawdown: DrawdownAssetLock::new(lock(), amount, remaining),
+                waterfall,
+            }
+            .into()
+        }
+        SYSCALL_ASSET_LOCK_CANCEL | SYSCALL_ASSET_LOCK_CANCEL_WATERFALL => {
+            CancelControlledAssetLockV1 {
+                cancel: CancelAssetLock::new(lock(), remaining),
+                waterfall,
+            }
+            .into()
+        }
+        SYSCALL_ASSET_LOCK_EXPIRE | SYSCALL_ASSET_LOCK_EXPIRE_WATERFALL => {
+            ExpireControlledAssetLockV1 {
+                expiry: ExpireAssetLock::new(lock()),
+                waterfall,
+            }
+            .into()
+        }
+        SYSCALL_TRANSFER_TO_LINKED_FI => TransferToLinkedFiV1 {
+            asset_definition_id: asset,
+            account_id: bob,
+            amount,
+            expected_policy_revision: 8,
+            expected_link_revision: 9,
+        }
+        .into(),
+        _ => panic!("missing native queue expectation for {number:#x}"),
+    };
+    vec![instruction]
+}
+
+// InstructionBox equality checks the instruction type ID and encoded payload.
+// Match the payload variant too, so an attachment cannot masquerade as a plain
+// instruction. Compare the complete invocation snapshot for every effect.
+fn matches_native_queue(
+    queued: &[QueuedEffect],
+    expected: &[InstructionBox],
+    address: &ContractAddress,
+) -> bool {
+    let subject = address.subject_id();
+    queued.len() == expected.len()
+        && queued.iter().zip(expected).all(|(effect, want)| {
+            matches!(&effect.payload, QueuedEffectPayload::Instruction(actual) if actual == want)
+                && effect.authority == subject
+                && effect.entrypoint_authorization.is_none()
+                && effect
+                    .contract_runtime_context
+                    .as_ref()
+                    .is_some_and(|frame| {
+                        &frame.contract_address == address
+                            && frame.contract_subject == subject
+                            && frame.contract_alias.is_none()
+                            && frame.entrypoint == "main"
+                    })
+        })
 }
 
 #[test]
@@ -357,6 +603,7 @@ fn oracle_native_reservations_cover_metered_queues_and_refund_the_difference() {
                 == ivm::host::HostSyscallGasFormula::NativeInstruction
         });
     let mut cases = 0;
+    let mut by_charge = BTreeMap::<u64, Vec<Vec<InstructionBox>>>::new();
     for number in native.chain(CONTROLS) {
         let variants = matches!(
             number,
@@ -385,8 +632,15 @@ fn oracle_native_reservations_cover_metered_queues_and_refund_the_difference() {
             if number == SYSCALL_TRANSFER_V1 {
                 host.begin_fastpq_batch().unwrap();
             }
-            let (args, reserve, charge) =
-                arguments(&mut vm, number, &address, &definition, alternate);
+            let mut request = None;
+            let (args, reserve, charge) = arguments(
+                &mut vm,
+                number,
+                &address,
+                &definition,
+                alternate,
+                &mut request,
+            );
             for (i, value) in args.iter().copied().enumerate() {
                 vm.set_register(10 + i, value);
             }
@@ -431,8 +685,34 @@ fn oracle_native_reservations_cover_metered_queues_and_refund_the_difference() {
                 "net debit for {number:#x}"
             );
             assert_eq!(vm.syscall_reserved_gas(), 0);
+            if !CONTROLS.contains(&number) {
+                let mut expected =
+                    expected_native_queue(number, &address, &definition, alternate, request);
+                assert!(
+                    matches_native_queue(&host.queued, &expected, &address),
+                    "wrong queued effect for {number:#x}, alternate={alternate}: {:?}",
+                    host.queued
+                );
+                // The two NFT effects have the same total cost in either order.
+                if expected.len() == 2 {
+                    expected.reverse();
+                    assert!(!matches_native_queue(&host.queued, &expected, &address));
+                    expected.reverse();
+                }
+                // Try every earlier distinct fixture with the same measured
+                // debit. A matcher based only on queue length and gas must fail.
+                let alternatives = by_charge.entry(actual).or_default();
+                for other in alternatives.iter() {
+                    assert!(
+                        !matches_native_queue(&host.queued, other, &address),
+                        "equal-price substitution for {number:#x}, alternate={alternate}"
+                    );
+                }
+                alternatives.push(expected);
+            }
         }
     }
+    assert_eq!(by_charge.values().map(Vec::len).sum::<usize>(), 51 + 7);
     assert_eq!(cases, 51 + 7 + CONTROLS.len() + 3);
 }
 

@@ -1276,7 +1276,10 @@ fn a_failed_private_directory_leaves_nothing_and_can_be_repeated() {
 fn preseed_checks_its_output_path_before_any_work() {
     let workspace = Workspace::http("revision_preseed_output");
     let occupied = test_inrou_preseed_receipt_output(&workspace.dir, "occupied");
-    fs::write(&occupied, b"not a receipt").unwrap();
+    // A directory can never be a receipt, regardless of the process umask.
+    fs::create_dir(&occupied).unwrap();
+    let sentinel = occupied.join("untouched");
+    fs::write(&sentinel, b"not a receipt").unwrap();
     for (path, message) in [
         (PathBuf::from("relative.json"), "absolute path"),
         (occupied.clone(), "is not a private receipt"),
@@ -1289,7 +1292,51 @@ fn preseed_checks_its_output_path_before_any_work() {
         let error = format!("{error:#}");
         assert!(error.contains(message), "{}: {error}", path.display());
     }
-    assert_eq!(fs::read(&occupied).unwrap(), b"not a receipt");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"not a receipt");
+}
+
+#[cfg(unix)]
+#[test]
+fn preseed_checks_private_output_then_requires_exact_replay() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = test_inrou_preseed_receipt_output(root.path(), "replay");
+    let parent = path.parent().unwrap();
+    let (helper, digest) = test_inrou_preseed_helper(root.path());
+    let config = test_inrou_preseed_config(
+        root.path(),
+        helper.as_deref().unwrap(),
+        digest.as_deref().unwrap(),
+    );
+    let artifact = test_inrou_preseed_artifact(root.path(), "replay");
+    let receipt = expected_inrou_preseed_receipt(&config, &[&artifact]).unwrap();
+    let bytes = json::to_vec(&receipt).unwrap();
+
+    // Path preflight checks custody. Even the right bytes must remain private.
+    fs::write(&path, &bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let error = inrou_preseed_qualification_output_directory(&path).unwrap_err();
+    assert!(format!("{error:#}").contains("is not a private receipt"));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    // Only the writer can compare the existing bytes with the completed import.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&path, b"not a receipt").unwrap();
+    assert_eq!(
+        inrou_preseed_qualification_output_directory(&path).unwrap(),
+        parent
+    );
+    let error = write_inrou_preseed_qualification_file(&path, &receipt).unwrap_err();
+    assert!(format!("{error:#}").contains("already exists with different bytes"));
+    assert_eq!(fs::read(&path).unwrap(), b"not a receipt");
+
+    fs::write(&path, &bytes).unwrap();
+    let (installed, replayed) = write_inrou_preseed_qualification_file(&path, &receipt).unwrap();
+    assert_eq!(installed, path);
+    assert_eq!(replayed, bytes);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
 }
 
 #[test]
