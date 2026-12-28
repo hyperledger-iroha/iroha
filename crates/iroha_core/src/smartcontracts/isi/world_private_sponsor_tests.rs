@@ -602,6 +602,93 @@ fn private_fee_sponsor_refuses_unscoped_programs_assets_and_leases_and_can_cance
 }
 
 #[test]
+fn private_fee_sponsor_selector_limit_counts_all_rules_and_rejects_one_more() {
+    use crate::runtime::catalog::private_sponsorship::MAX_REVISION_SELECTORS;
+    use iroha_data_model::{
+        isi::nexus::{CreateFeeSponsorProgram, StageFeeSponsorProgramRevision},
+        nexus::{
+            FeeSponsorNativeInstructionSelector, FeeSponsorProgram, FeeSponsorProgramId,
+            FeeSponsorProgramRevisionKey, FeeSponsorRule, FeeSponsorRuleEffect,
+            FeeSponsorRuleSelector,
+        },
+    };
+    let (state, ds, currency) = crate::executor::root_fees::private_sponsor_fixture();
+    let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1, 0));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"private sponsor selector cap"));
+    tx.current_dataspace_id = Some(ds);
+    tx.world.current_dataspace_id = Some(ds);
+    let id = FeeSponsorProgramId::new(ALICE_ID.clone(), "bounded".parse().unwrap());
+    CreateFeeSponsorProgram {
+        program: FeeSponsorProgram::new(id.clone(), ALICE_ID.clone()),
+    }
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap();
+
+    let mut revision = fee_sponsor_revision_fixture(id.clone(), currency.clone(), 1);
+    let payment = |wire: &str| {
+        FeeSponsorRuleSelector::NativeInstruction(FeeSponsorNativeInstructionSelector {
+            wire_id: wire.into(),
+            asset_definition_id: Some(currency.clone()),
+        })
+    };
+    // Each rule has a distinct ID and no repeated selector. The extra selector
+    // leaves the number of rules unchanged and is valid on this private root.
+    assert_eq!(MAX_REVISION_SELECTORS, 256);
+    revision.rules = (0..MAX_REVISION_SELECTORS)
+        .map(|i| FeeSponsorRule {
+            id: format!("rule{i}").parse().unwrap(),
+            effect: FeeSponsorRuleEffect::Allow,
+            selectors: vec![payment(iroha_data_model::isi::TransferBox::WIRE_ID)],
+        })
+        .collect();
+    let mut oversized = revision.clone();
+    oversized.rules[0].selectors.push(payment(
+        iroha_data_model::isi::SettlementInstructionBox::WIRE_ID,
+    ));
+    oversized.validate().unwrap();
+    let error = StageFeeSponsorProgramRevision {
+        revision: oversized,
+    }
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("too many private sponsor selectors for bounded activation"),
+        "{error:?}"
+    );
+    let key = FeeSponsorProgramRevisionKey::new(id.clone(), 1);
+    assert!(tx.world.fee_sponsor_program_revisions.get(&key).is_none());
+    assert_eq!(
+        tx.world
+            .fee_sponsor_programs
+            .get(&id)
+            .unwrap()
+            .staged_revision,
+        None
+    );
+
+    StageFeeSponsorProgramRevision { revision }
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap();
+    assert_eq!(
+        tx.world
+            .fee_sponsor_programs
+            .get(&id)
+            .unwrap()
+            .staged_revision,
+        Some(1)
+    );
+    let stored = tx.world.fee_sponsor_program_revisions.get(&key).unwrap();
+    assert_eq!(
+        stored
+            .rules
+            .iter()
+            .map(|rule| rule.selectors.len())
+            .sum::<usize>(),
+        MAX_REVISION_SELECTORS
+    );
+}
+
+#[test]
 fn private_fee_sponsor_due_height_rechecks_readiness_and_indexes_only_live_requests() {
     use crate::runtime::catalog::private_sponsorship::{
         MAX_ACTIVATIONS_PER_HEIGHT, activation_ready,

@@ -747,6 +747,40 @@ def test_trusted_release_surface_rejects_hardlinked_and_shared_writable_inputs(
     source_directory.chmod(0o755)
 
 
+def test_trusted_release_surface_binds_kotodama_without_build_scripts(tmp_path: Path) -> None:
+    checker = load_checker()
+    initialize_tracked_release_surface(tmp_path)
+    inputs = [
+        "crates/ivm/src/host.rs",
+        "crates/ivm_abi/src/entrypoint.rs",
+        "crates/ivm_artifact_admission/src/lib.rs",
+        "crates/kotodama_lang/src/compiler.rs",
+        "crates/kotodama_surface/src/lib.rs",
+        "crates/kotodama_toolchain/src/bin/koto/gas/charges.rs",
+        "crates/kotodama_verify/src/lib.rs",
+        "formal/lean/Kotodama.lean",
+        "formal/lean/Kotodama/Soundness.lean",
+        "formal/lean/lakefile.toml",
+        "formal/lean/lake-manifest.json",
+        "formal/lean/lean-toolchain",
+        "formal/lean/lean-toolchain.sha256",
+        "integration_tests/tests/threshold_escrow.rs",
+        "integration_tests/tests/threshold_escrow/drain.ko",
+    ]
+    for name in inputs:
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(b"reviewed input")
+    baseline = checker.trusted_release_surface_digest(tmp_path)
+    assert set(map(Path, inputs)) <= set(checker.trusted_release_surface_paths(tmp_path))
+    for name in inputs:
+        path = tmp_path / name
+        path.write_bytes(b"substitution")
+        assert_seal_rejects(checker, tmp_path, baseline)
+        path.write_bytes(b"reviewed input")
+    assert checker.trusted_release_surface_digest(tmp_path) == baseline
+
+
 def test_trusted_release_surface_covers_all_tracked_release_support() -> None:
     checker = load_checker()
     sealed = set(checker.trusted_release_surface_paths(REPO))
@@ -763,6 +797,21 @@ def test_trusted_release_surface_covers_all_tracked_release_support() -> None:
             "ci",
             "codec/rans/tables",
             "crates/build-support",
+            "crates/ivm",
+            "crates/ivm_abi",
+            "crates/ivm_artifact_admission",
+            "crates/kotodama_lang",
+            "crates/kotodama_surface",
+            "crates/kotodama_toolchain",
+            "crates/kotodama_verify",
+            "formal/lean/Kotodama.lean",
+            "formal/lean/Kotodama",
+            "formal/lean/lakefile.toml",
+            "formal/lean/lake-manifest.json",
+            "formal/lean/lean-toolchain",
+            "formal/lean/lean-toolchain.sha256",
+            "integration_tests/tests/threshold_escrow.rs",
+            "integration_tests/tests/threshold_escrow",
             "configs/soranexus/taira",
             "configs/sorafs/external_software_signer",
             "configs/sorafs/runtime_provider_broker",

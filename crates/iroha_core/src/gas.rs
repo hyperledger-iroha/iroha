@@ -28,6 +28,12 @@ use iroha_data_model::{
     account::AccountController, isi as dm_isi, isi::InstructionBox, proof::ProofAttachment,
     zk::OpenVerifyEnvelope,
 };
+use ivm::gas::native::{
+    BASE_BURN, BASE_CUSTOM, BASE_GRANT, BASE_MINT, BASE_REGISTER, BASE_REGISTER_SMART_CONTRACT,
+    BASE_REVOKE, BASE_SET_KV, BASE_UNREGISTER, KAIGI_RECORD_READ_ESCROW,
+    OWNERSHIP_TRANSFER_SURCHARGE, PEER_REGISTRATION_SURCHARGE, PER_BYTE_JSON,
+    TRIGGER_REGISTRATION_SURCHARGE,
+};
 use norito::{codec::Encode as _, decode_canonical};
 use std::borrow::Borrow;
 /// Per-instruction family base costs.
@@ -37,22 +43,13 @@ use std::borrow::Borrow;
 // - Ordinary Register/Unregister variants: ~200/150 gas; account/domain lifecycle
 //   variants add bounded state-validation escrows where required.
 // - Transfer/Mint/Burn: ~180/150/150 gas.
-const BASE_REGISTER: u64 = 200;
-const BASE_UNREGISTER: u64 = 150;
 /// Fixed native charge for one asset or NFT transfer, also quoted before VM host dispatch.
 pub(crate) const BASE_TRANSFER: u64 = ivm::gas::NATIVE_TRANSFER_GAS;
-const BASE_MINT: u64 = 150;
-const BASE_BURN: u64 = 150;
-const BASE_SET_KV: u64 = 64;
 const BASE_REMOVE_KV: u64 = 48;
-const BASE_GRANT: u64 = 96;
-const BASE_REVOKE: u64 = 96;
 const BASE_EXECUTE_TRIGGER: u64 = 220;
 const BASE_UPGRADE: u64 = 2_000;
 const BASE_LOG: u64 = 8;
-const BASE_CUSTOM: u64 = 128;
 const BASE_REGISTER_PIN_MANIFEST: u64 = BASE_REGISTER;
-const BASE_REGISTER_SMART_CONTRACT: u64 = 320;
 const BASE_KAIGI_CREATE: u64 = 420;
 const BASE_KAIGI_JOIN: u64 = 180;
 const BASE_KAIGI_LEAVE: u64 = 150;
@@ -64,9 +61,7 @@ const BASE_KAIGI_RELAY_MANIFEST: u64 = 220;
 /// V1 independently caps each value at 1 MiB. Charging raw bytes as gas would make bounded Kaigi
 /// lifecycle operations exceed the shipped 1.68M block limit, so the schedule prices one complete
 /// parse/validation pass as a 32 Ki-gas work unit while retaining proportional pass counts.
-const KAIGI_METADATA_READ_ESCROW: u64 = 32 * 1024;
-/// Worst-case bounded work for loading one retained Kaigi record.
-const KAIGI_RECORD_READ_ESCROW: u64 = KAIGI_METADATA_READ_ESCROW;
+const KAIGI_METADATA_READ_ESCROW: u64 = KAIGI_RECORD_READ_ESCROW;
 /// Worst-case bounded work for two independent retained Kaigi metadata reads.
 const KAIGI_RELAY_STATE_READ_ESCROW: u64 = KAIGI_METADATA_READ_ESCROW.saturating_mul(2);
 /// Worst-case bounded work for loading and replacing one retained Kaigi record.
@@ -130,7 +125,6 @@ pub const DEFAULT_ZK_GAS_PER_PROOF_BYTE: u64 = 5;
 pub const DEFAULT_ZK_GAS_PER_NULLIFIER: u64 = 300;
 /// Default gas multiplier per commitment created by the transaction.
 pub const DEFAULT_ZK_GAS_PER_COMMITMENT: u64 = 500;
-/// Dynamic factors (per-byte) applied to encoded payloads where sensible.
 /// Base cost of an SCCP instruction: bounded SCCP World reads and writes (`specs/sccp.md` §4).
 const BASE_SCCP: u64 = BASE_REGISTER;
 /// Verification base of one source-chain light-client proof (the source chain's consensus
@@ -149,7 +143,6 @@ const FASTPQ_AXT_PUBLIC_INPUTS: u64 = 6;
 const FASTPQ_PROOF_BYTES_PER_GAS: u64 = 8;
 /// Per byte of SCCP payload or recipient data hashed and stored.
 const PER_BYTE_SCCP: u64 = 1;
-const PER_BYTE_JSON: u64 = 1; // charge per JSON byte
 const PER_BYTE_PIN_MANIFEST: u64 = 1;
 const PER_BYTE_SEALED_COMMITMENT: u64 = 1;
 /// Base gas of one controller record write (`world.account_controllers`,
@@ -505,92 +498,6 @@ fn sccp_instruction_gas(any: &dyn core::any::Any) -> Option<u64> {
     }
     None
 }
-/// Reserve of a contract syscall that only queues native instructions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct QueuedInstructionGas {
-    /// Largest sum that [`meter_instruction`] charges for the queued instructions, without the
-    /// bytes of an attached document.
-    pub(crate) price: u64,
-    /// Argument register of an attached document, and the gas reserved per payload byte.
-    ///
-    /// The byte is charged for a stored metadata value. The other documents are priced flat, so
-    /// their bytes are reserved to keep the decoding work in proportion to the limit, and refunded.
-    pub(crate) document: Option<(usize, u64)>,
-}
-/// Return the reserve of a syscall whose queued native instructions have a known price.
-///
-/// The arms must stay an upper bound of [`meter_instruction`] for the instructions that the
-/// contract host builds: the VM treats a charge above its reserve as a local fault, not as an
-/// exhausted limit. The oracle registry test checks which syscalls have a price.
-///
-/// TODO: Before enabling the oracle profile, compare each reserve with the actual
-/// queued instruction charges, including document sizes and conditional transfers.
-/// Bind these prices and per-byte rates to the profile's gas schedule identity.
-pub(crate) fn queued_instruction_gas(number: u32) -> Option<QueuedInstructionGas> {
-    use ivm::{gas::CONSERVATIVE_SYSCALL_INPUT_MULTIPLIER as FLAT, syscalls as sys};
-    let (price, document) = match number {
-        sys::SYSCALL_REGISTER_DOMAIN | sys::SYSCALL_REGISTER_ASSET => (BASE_REGISTER, None),
-        // A contract registers an account by its identifier alone, so no controller is revealed.
-        sys::SYSCALL_REGISTER_ACCOUNT => (BASE_REGISTER + KAIGI_RECORD_READ_ESCROW, None),
-        sys::SYSCALL_UNREGISTER_DOMAIN | sys::SYSCALL_UNREGISTER_ACCOUNT => {
-            (BASE_UNREGISTER + KAIGI_RECORD_READ_ESCROW, None)
-        }
-        sys::SYSCALL_REGISTER_PEER => (BASE_REGISTER + 20, Some((10, FLAT))),
-        sys::SYSCALL_UNREGISTER_PEER => (BASE_UNREGISTER, Some((10, FLAT))),
-        sys::SYSCALL_CREATE_ROLE => (BASE_REGISTER, Some((11, FLAT))),
-        sys::SYSCALL_CREATE_TRIGGER => (BASE_REGISTER + 50, Some((10, FLAT))),
-        sys::SYSCALL_UNREGISTER_ASSET
-        | sys::SYSCALL_DELETE_ROLE
-        | sys::SYSCALL_REMOVE_TRIGGER
-        | sys::SYSCALL_NFT_BURN_ASSET => (BASE_UNREGISTER, None),
-        sys::SYSCALL_TRANSFER_DOMAIN => (BASE_TRANSFER + 20, None),
-        sys::SYSCALL_TRANSFER_V1
-        | sys::SYSCALL_TRANSFER_ASSET_SCOPED
-        | sys::SYSCALL_NFT_TRANSFER_ASSET => (BASE_TRANSFER, None),
-        // Registration, then a transfer when the owner is not the issuer.
-        sys::SYSCALL_NFT_MINT_ASSET => (BASE_REGISTER + BASE_TRANSFER, None),
-        sys::SYSCALL_MINT_ASSET => (BASE_MINT, None),
-        sys::SYSCALL_BURN_ASSET => (BASE_BURN, None),
-        sys::SYSCALL_ADD_SIGNATORY | sys::SYSCALL_REMOVE_SIGNATORY => {
-            (BASE_CUSTOM + KAIGI_RECORD_READ_ESCROW, Some((11, FLAT)))
-        }
-        sys::SYSCALL_SET_ACCOUNT_QUORUM => (BASE_CUSTOM + KAIGI_RECORD_READ_ESCROW, None),
-        sys::SYSCALL_SET_ACCOUNT_DETAIL | sys::SYSCALL_NFT_SET_METADATA => {
-            (BASE_SET_KV, Some((12, PER_BYTE_JSON)))
-        }
-        // The stored value is the JSON word `true` or `false`.
-        sys::SYSCALL_SET_TRIGGER_ENABLED => (BASE_SET_KV + 5 * PER_BYTE_JSON, None),
-        sys::SYSCALL_GRANT_ROLE | sys::SYSCALL_GRANT_CONTRACT_PERMISSION => (BASE_GRANT, None),
-        sys::SYSCALL_REVOKE_ROLE | sys::SYSCALL_REVOKE_CONTRACT_PERMISSION => (BASE_REVOKE, None),
-        sys::SYSCALL_GRANT_PERMISSION => (BASE_GRANT, Some((11, FLAT))),
-        sys::SYSCALL_REVOKE_PERMISSION => (BASE_REVOKE, Some((11, FLAT))),
-        sys::SYSCALL_REGISTER_SMART_CONTRACT_CODE => {
-            (BASE_REGISTER_SMART_CONTRACT, Some((10, FLAT)))
-        }
-        sys::SYSCALL_REGISTER_SMART_CONTRACT_BYTES
-        | sys::SYSCALL_ACTIVATE_CONTRACT_INSTANCE
-        | sys::SYSCALL_DEACTIVATE_CONTRACT_INSTANCE
-        | sys::SYSCALL_REMOVE_SMART_CONTRACT_BYTES => (BASE_CUSTOM, Some((10, FLAT))),
-        sys::SYSCALL_ESCROW_ACCEPT
-        | sys::SYSCALL_ESCROW_MARK_PAYMENT_SENT
-        | sys::SYSCALL_ESCROW_RELEASE
-        | sys::SYSCALL_ESCROW_CANCEL
-        | sys::SYSCALL_ASSET_LOCK_DRAWDOWN
-        | sys::SYSCALL_ASSET_LOCK_CANCEL
-        | sys::SYSCALL_ASSET_LOCK_EXPIRE
-        | sys::SYSCALL_ASSET_LOCK_DRAWDOWN_WATERFALL
-        | sys::SYSCALL_ASSET_LOCK_CANCEL_WATERFALL
-        | sys::SYSCALL_ASSET_LOCK_EXPIRE_WATERFALL
-        | sys::SYSCALL_TRANSFER_TO_LINKED_FI => (BASE_CUSTOM, None),
-        // The evidence hashes are optional; a call without them has no document.
-        sys::SYSCALL_ESCROW_OPEN_OFFER | sys::SYSCALL_ESCROW_RESOLVE_DISPUTE => {
-            (BASE_CUSTOM, Some((13, FLAT)))
-        }
-        sys::SYSCALL_ESCROW_OPEN_DISPUTE => (BASE_CUSTOM, Some((11, FLAT))),
-        _ => return None,
-    };
-    Some(QueuedInstructionGas { price, document })
-}
 /// Compute gas for a single instruction using a simple schedule.
 ///
 /// `zk_gas` is the verification gas schedule of the block that executes the
@@ -610,7 +517,9 @@ pub fn meter_instruction(
     if let Some(xfer) = any.downcast_ref::<dm_isi::transfer::TransferBox>() {
         return Ok(match xfer {
             dm_isi::transfer::TransferBox::AssetDefinition(_)
-            | dm_isi::transfer::TransferBox::Domain(_) => BASE_TRANSFER + 20,
+            | dm_isi::transfer::TransferBox::Domain(_) => {
+                BASE_TRANSFER + OWNERSHIP_TRANSFER_SURCHARGE
+            }
             dm_isi::transfer::TransferBox::Asset(_) | dm_isi::transfer::TransferBox::Nft(_) => {
                 BASE_TRANSFER
             }
@@ -705,7 +614,7 @@ fn meter_instruction_without_proof_attachment(
     // Register
     if let Some(reg) = any.downcast_ref::<dm_isi::register::RegisterBox>() {
         return match reg {
-            dm_isi::register::RegisterBox::Peer(_) => BASE_REGISTER + 20,
+            dm_isi::register::RegisterBox::Peer(_) => BASE_REGISTER + PEER_REGISTRATION_SURCHARGE,
             // Write 2: the controller the registration reveals, from its payload.
             dm_isi::register::RegisterBox::Account(register) => BASE_REGISTER
                 .saturating_add(KAIGI_RECORD_READ_ESCROW)
@@ -729,7 +638,9 @@ fn meter_instruction_without_proof_attachment(
             dm_isi::register::RegisterBox::AssetDefinition(_)
             | dm_isi::register::RegisterBox::Nft(_)
             | dm_isi::register::RegisterBox::Role(_) => BASE_REGISTER,
-            dm_isi::register::RegisterBox::Trigger(_) => BASE_REGISTER + 50, // triggers slightly heavier
+            dm_isi::register::RegisterBox::Trigger(_) => {
+                BASE_REGISTER + TRIGGER_REGISTRATION_SURCHARGE
+            }
         };
     }
     // Unregister

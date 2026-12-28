@@ -188,16 +188,7 @@ pub fn verify_payment(
         check_charged_gas(before, after, tx, work.gas_used)?;
         burn.fee_amount.clone()
     } else {
-        if result.is_ok()
-            && [
-                &policy.base_fee,
-                &policy.per_byte_fee,
-                &policy.per_instruction_fee,
-                &policy.per_gas_unit_fee,
-            ]
-            .iter()
-            .any(|rate| !rate.is_zero())
-        {
+        if result.is_ok() && direct_charge_applies(policy) {
             return Err("priced payment lacks an actual charge");
         }
         Quantity::zero()
@@ -263,6 +254,14 @@ pub fn verify_payment(
             .map_err(|_| "invalid unused fee limit")?,
         charge,
     })
+}
+
+// A direct ContractCall has zero billable native instructions even when
+// the guest queues effects. A global policy may price only instructions.
+fn direct_charge_applies(policy: &iroha_data_model::block::consensus::RootFeePolicy) -> bool {
+    !policy.base_fee.is_zero()
+        || !policy.per_byte_fee.is_zero()
+        || !policy.per_gas_unit_fee.is_zero()
 }
 
 fn check_charged_gas(
@@ -526,4 +525,29 @@ fn check_sponsor(
         return Err("unexpected sponsor debit or budget movement");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Quantity, direct_charge_applies};
+
+    #[test]
+    fn missing_success_receipt_is_allowed_only_when_direct_rates_are_zero() {
+        let mut policy = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+        policy.base_fee = Quantity::zero();
+        policy.per_byte_fee = Quantity::zero();
+        policy.per_gas_unit_fee = Quantity::zero();
+        policy.per_instruction_fee = Quantity::zero();
+        assert!(!direct_charge_applies(&policy));
+        policy.per_instruction_fee = Quantity::one();
+        assert!(!direct_charge_applies(&policy));
+        policy.base_fee = Quantity::one();
+        assert!(direct_charge_applies(&policy));
+        policy.base_fee = Quantity::zero();
+        policy.per_byte_fee = Quantity::one();
+        assert!(direct_charge_applies(&policy));
+        policy.per_byte_fee = Quantity::zero();
+        policy.per_gas_unit_fee = Quantity::one();
+        assert!(direct_charge_applies(&policy));
+    }
 }

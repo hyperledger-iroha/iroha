@@ -82,6 +82,8 @@ fn test_state_value_gas(path: &impl AsRef<str>, value_len: usize) -> u64 {
     ivm::host::state_value_gas(norito_blob(&state_path_for_test(path)).len(), value_len)
 }
 include!("host/core_codec_and_contract_tests.rs");
+#[path = "host/oracle_gas_tests.rs"]
+mod oracle_gas_tests;
 include!("host/native_event_tests.rs");
 include!("host/point_state_tests.rs");
 
@@ -1601,6 +1603,15 @@ fn subscription_usage_recording_and_billing_use_nominal_quantities() {
         crate::gas::meter_instruction(&expected_set, &crate::gas::DEFAULT_ZK_GAS)
             .expect("completed fixture gas quote")
     );
+    // Replay against the same unmodified State with the candidate profile.
+    host.queued.clear();
+    let mut oracle = oracle_gas_tests::probe(None);
+    assert_eq!(
+        host.syscall(ivm_sys::SYSCALL_SUBSCRIPTION_RECORD_USAGE, &mut oracle)
+            .expect("Oracle usage record"),
+        gas
+    );
+    assert_eq!(host.queued, vec![expected_set]);
 }
 #[test]
 fn subscription_plan_metadata_rejects_negative_usage_unit_price() {

@@ -2111,7 +2111,10 @@ printf '%s\n' \
   'set -euo pipefail' \
   ': "${INTEGRATION_PYTHON_LOG:?}"' \
   'python_invocation_kind=unexpected' \
-  'if [[ "${1:-}" == "-I" && "${2:-}" == "-c" ]]; then' \
+  'if [[ "${BASH_SOURCE[0]}" == */bin/maturin ]]; then' \
+  '  python_invocation_kind=binary:maturin' \
+  '  if [[ "$#" == 1 && "${1:-}" == "--version" ]]; then python_invocation_kind=probe:maturin-binary; fi' \
+  'elif [[ "${1:-}" == "-I" && "${2:-}" == "-c" ]]; then' \
   '  case "${3:-}" in *"version(\"maturin\")"*) python_invocation_kind=probe:maturin-version ;; *) python_invocation_kind=probe:python-version ;; esac' \
   'elif [[ "${1:-}" == "-I" && "${2:-}" == "--version" ]]; then python_invocation_kind=probe:python-version-output' \
   'elif [[ "${1:-}" == "-I" && "${2:-}" == "-S" && "${3:-}" == */check_native_sdk_artifact.py ]]; then python_invocation_kind=abi-checker' \
@@ -2121,7 +2124,9 @@ printf '%s\n' \
   'elif [[ "${1:-}" == "-I" && "${2:-}" == "-m" ]]; then python_invocation_kind="module:${3:-}"' \
   'fi' \
   'printf "invocation\\0kind=%s\\0" "${python_invocation_kind}" >>"${INTEGRATION_PYTHON_LOG}"' \
+  'if [[ "${BASH_SOURCE[0]}" == */bin/maturin ]]; then printf "arg=%s\\0" "${BASH_SOURCE[0]}" >>"${INTEGRATION_PYTHON_LOG}"; fi' \
   'for argument in "$@"; do printf "arg=%s\\0" "${argument}" >>"${INTEGRATION_PYTHON_LOG}"; done' \
+  'if [[ "${python_invocation_kind}" == probe:maturin-binary ]]; then echo "maturin 1.15.0"; exit 0; fi' \
   'if [[ "${1:-}" == "--version" ]]; then echo "Python 3.12.0"; exit 0; fi' \
   'if [[ "${1:-}" == "-c" ]]; then echo "3.12"; exit 0; fi' \
   'if [[ "${1:-}" == "-I" && "${2:-}" == "--version" ]]; then echo "Python 3.12.0"; exit 0; fi' \
@@ -2187,8 +2192,10 @@ printf '%s\n' \
   'isolated_bytecode_disabled=0' \
   'if [[ "${1:-}" == "-I" && "${2:-}" == "-B" && "${3:-}" == "-m" ]]; then isolated_bytecode_disabled=1; shift 2; fi' \
   'if [[ "${1:-}" == "-I" && "${2:-}" == "-m" ]]; then shift; fi' \
-  'if [[ "${1:-}" != "-m" ]]; then echo "unexpected fake Python command" >&2; exit 91; fi' \
-  'case "${2:-}" in' \
+  'if [[ "${python_invocation_kind}" == binary:maturin ]]; then action=maturin' \
+  'elif [[ "${1:-}" == "-m" && "${2:-}" != "maturin" ]]; then action="${2:-}"' \
+  'else echo "unexpected fake Python command" >&2; exit 91; fi' \
+  'case "${action}" in' \
   '  pip)' \
   '    while IFS= read -r environment_name; do' \
   '      case "${environment_name}" in' \
@@ -2244,7 +2251,7 @@ printf '%s\n' \
   '    ;;' \
   '  maturin)' \
   '    case " $* " in' \
-  '      *" -m maturin build --release --locked --offline --jobs 1 --target-dir "*) ;;' \
+  '      " build --release --locked --offline --jobs 1 --target-dir "*) ;;' \
   '      *) echo "maturin did not receive the locked offline single-job private target policy" >&2; exit 92 ;;' \
   '    esac' \
   '    case " $* " in *" --out "*) ;; *) echo "maturin did not receive a private wheel output" >&2; exit 107 ;; esac' \
@@ -2362,6 +2369,7 @@ printf '%s\n' \
   'esac' \
   >"${INTEGRATION_VENV}/bin/python"
 chmod 700 "${INTEGRATION_VENV}/bin/python"
+cp "${INTEGRATION_VENV}/bin/python" "${INTEGRATION_VENV}/bin/maturin"
 VENV_RUSTC_SHADOW_MARKER="${TEST_ROOT}/venv-rustc-shadow-executed"
 printf '%s\n' \
   '#!/usr/bin/env bash' \
@@ -3967,7 +3975,12 @@ for record in nul_records(log_path):
 # Keep the entire original command transcript and every assertion below.
 # These additional calls are dispatch controls only, never genuine Git identity
 # or native provenance. Separate only their closed, exact new inventory.
-all_groups = groups
+binary_path = str(venv / "bin" / "maturin")
+probes = [(i, group["arguments"]) for i, group in enumerate(groups)
+          if group["kind"] == "probe:maturin-binary"]
+if probes != [(4, [binary_path, "--version"])]:
+    raise SystemExit(f"private Maturin executable probe transcript drifted: {probes!r}")
+all_groups = [group for group in groups if group["kind"] != "probe:maturin-binary"]
 source_calls = [(index, group) for index, group in enumerate(all_groups)
                 if group["kind"] == "source-pin"]
 source_helper = verifier.parent / "python_native_source_delivery.py"
@@ -3995,7 +4008,7 @@ expected_kinds = [
     "probe:python-version-output",
     "module:pip",
     "probe:maturin-version",
-    "module:maturin",
+    "binary:maturin",
     "module:pip",
     "verifier",
     "verifier",
@@ -4065,10 +4078,8 @@ def checked_maturin_layout(
     maturin_arguments: list[str],
     observed_cargo_targets: list[Path],
 ) -> tuple[Path, Path]:
-    if len(maturin_arguments) != 13 or maturin_arguments[:11] != [
-        "-I",
-        "-m",
-        "maturin",
+    if len(maturin_arguments) != 11 or maturin_arguments[:9] != [
+        binary_path,
         "build",
         "--release",
         "--locked",
@@ -4076,13 +4087,13 @@ def checked_maturin_layout(
         "--jobs",
         "1",
         "--target-dir",
-        maturin_arguments[10],
-    ] or maturin_arguments[11:] != ["--out", maturin_arguments[12]]:
+        maturin_arguments[8],
+    ] or maturin_arguments[9:] != ["--out", maturin_arguments[10]]:
         raise SystemExit(
             f"Maturin Python transcript drifted: {maturin_arguments!r}"
         )
-    target_path = Path(maturin_arguments[10])
-    wheel_path = Path(maturin_arguments[12])
+    target_path = Path(maturin_arguments[8])
+    wheel_path = Path(maturin_arguments[10])
     if not target_path.is_absolute() or target_path.name != "target":
         raise SystemExit("Maturin target directory is not one private target")
     if (
@@ -4105,13 +4116,23 @@ maturin = arguments(4)
 target, wheel_directory = checked_maturin_layout(maturin, cargo_targets)
 for label, near_miss_arguments, near_miss_targets in (
     (
+        "Python module launcher",
+        ["-I", "-m", "maturin", *maturin[1:]],
+        cargo_targets,
+    ),
+    (
+        "wrong Maturin executable",
+        [str(venv.parent / "bin" / "maturin"), *maturin[1:]],
+        cargo_targets,
+    ),
+    (
         "Cargo target mismatch",
         maturin,
         [target.parent / "other" / "target"] * 2,
     ),
     (
         "wheel output parent mismatch",
-        maturin[:12] + [str(target.parent / "other" / "native-wheels")],
+        maturin[:10] + [str(target.parent / "other" / "native-wheels")],
         cargo_targets,
     ),
 ):
@@ -4815,7 +4836,9 @@ grep -Fq 'PYO3_PYTHON="${VENV_DIR}/bin/python"' "${PYTHON_GUARD_PATH}"
 grep -Fq 'export CARGO_BUILD_JOBS=1' "${PYTHON_GUARD_PATH}"
 grep -Fq 'export CARGO_NET_OFFLINE=true' "${PYTHON_GUARD_PATH}"
 grep -Fq 'export CARGO_TARGET_DIR="${PRIVATE_CARGO_TARGET_DIR}"' "${PYTHON_GUARD_PATH}"
-grep -Fq -- '-I -m maturin build' "${PYTHON_GUARD_PATH}"
+grep -Fq -- 'MATURIN_BIN="${VENV_DIR}/bin/maturin"' "${PYTHON_GUARD_PATH}"
+grep -Fq -- '"${MATURIN_BIN}" --version' "${PYTHON_GUARD_PATH}"
+grep -Fq -- '"${MATURIN_BIN}" build' "${PYTHON_GUARD_PATH}"
 grep -Fq -- '--offline' "${PYTHON_GUARD_PATH}"
 grep -Fq -- '--jobs 1' "${PYTHON_GUARD_PATH}"
 grep -Fq -- '--target-dir "${PRIVATE_CARGO_TARGET_DIR}"' "${PYTHON_GUARD_PATH}"

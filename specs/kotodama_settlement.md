@@ -48,9 +48,14 @@ may disappear.
 
 | Verified outcome | Principal | Fee |
 | --- | --- | --- |
-| `Applied` | Exact transfer | Actual burn, or zero under a zero schedule |
+| `Applied` | Exact transfer | Actual burn, or zero when all applicable rates are zero |
 | `ChargedRejection` | Rolled back | Actual burn |
 | `UnchargedRejection` | Rolled back | No burn |
+
+A direct contract call has zero billable native instructions, including when the
+guest queues a transfer. A global schedule that prices only native instructions
+therefore permits a successful direct payment without a Nexus receipt. A nonzero
+base, byte or gas rate still requires a receipt on success.
 
 Only `Applied` confirms payment. A rejected call can reconcile successfully.
 `unused_limit` is the unspent signed ceiling. It does not establish that a particular
@@ -77,13 +82,15 @@ Run `cargo test -p iroha_core --lib -- kotodama_settlement` with the repository 
 
 The [four-validator fixture](../integration_tests/tests/threshold_escrow/settlement.rs)
 checks certificates, receipts and balances on all four validators. After shutdown,
-[the deposit audit](../integration_tests/tests/threshold_escrow/replay.rs) copies one
+[the escrow audit](../integration_tests/tests/threshold_escrow/replay.rs) copies one
 validator's stopped store and runs Strict replay from the original signed genesis to
-the exact certified tip. The replay callback retains World views immediately before
-and after the single-input deposit, even though later blocks release those funds.
-The audit requires the original transaction and image, the ten-unit deposit from
-Alice to Bob, and the separate metered fee paid by Alice. It rejects a nine-unit claim
-against the same evidence. The fixture uses permissioned consensus, disabled
+the exact certified tip. It retains World views immediately before and after each
+single-input block for deposit, release and rejected duplicate release. The audit
+checks the original signed input and image, ten units from Alice to Bob, ten from
+Bob to Carpenter and zero principal on rejection. All three calls burn Alice's
+metered fee. The unused portion of each signed cap plus that burn must equal the
+cap. A different image fails all three audits. A nine-unit claim also fails on
+either successful transfer. The fixture uses permissioned consensus, disabled
 snapshots and a maximum of 32 blocks. Run
 `cargo test -p integration_tests --test core_api paid_progress_and_escrow_settle_on_four_validators -- --nocapture`
 with matching daemon binaries. A skipped network or a missing `KOTODAMA_REPLAYED`

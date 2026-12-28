@@ -665,9 +665,26 @@ checks every public entry under the non-ZK C10 ABI V1 or C10 runtime lifecycle p
 | `--max-ivm-gas N` | `ivm-gas`, `prepared_root_execution` | At most N gas for all outcomes, including traps. |
 | `--max-ivm-return-gas N` | `ivm-return-gas`, `prepared_root_return` | At most N gas consumed after refunds if the root returns normally, including a returned `Err`. Traps and peak reservations are excluded. |
 
-The checker records `scope`, `outcomes`, `limit`, the active `ivm::gas::schedule_hash()`,
-`native_transfer_gas` and `state_value_codec_base`. The last two identify prices shared
-with production code outside the schedule hash. Each entry has either an `upper_bound`
+The checker records `scope`, `outcomes`, `limit`, the active
+`ivm::gas::schedule_hash()`, the named [prepared-call inputs](../crates/ivm/src/gas/prepared.rs)
+and `pricing_hash`. These additional inputs cover native charges, memory dimensions,
+argument decoding, table and record limits, state scan and codec bounds,
+numeric frame widths, utility costs and the epoch seed quote. Compute Iroha
+Hash over the ASCII domain `kotodama-prepared-pricing-v1`, one zero byte and
+the raw 32-byte schedule hash, followed by one record per input in the exact
+order returned by `ivm::gas::prepared::inputs()`. Each record contains the
+ASCII field name, one zero byte and a little-endian u64 value. Append
+the ASCII label `numeric_pow10_bit_lengths`, one zero byte and the 57
+bit lengths of 10^0 through 10^56 as little-endian u16 values in exponent
+order. JSON object iteration order is irrelevant. The release check independently reconstructs
+the digest from reviewed values and requires the same digest from the ledger
+test. This report identity leaves the selected schedule unchanged. Consumers
+must still verify the profile, compiler, source, image and complete report.
+For example, the bytecode and schemas determine the actual frame widths,
+literal prices and event bounds. The static price digest alone cannot
+authenticate these choices.
+
+Each entry has either an `upper_bound`
 with status `checked` or `over_budget`, or status `unsupported` with a reason. The checker
 can overestimate costs and include infeasible paths. Failure sets `proved` to false,
 withholds requested artifact bytes and exits nonzero. Builds reject an unestablished
@@ -675,6 +692,9 @@ bound with `E_GAS_BOUND` before publication.
 
 The checker in `kotodama_toolchain/src/bin/koto/gas.rs` charges each word using
 `ivm::gas::cost_of` and adds the largest successor cost. Both branch arms must have
+bounds. The production host stops at `EXIT`, `ABORT` and `CONTRACT_ABORT`.
+The checker includes the opcode and host quote at each such site without
+requiring a following word. Other edges into the following code still need
 bounds. A direct call to a declared callable adds its frame, table validation and
 body cost on every invocation, followed by the continuation. This relies on strict
 return integrity. Acyclic backward jumps are allowed. Cycles are rejected except for
@@ -682,7 +702,19 @@ a checked single-entry counted loop with literal zero initialization, an integer
 less-than test against a nonnegative literal N, a unique checked increment by one,
 a straight-line body and a single backedge. The checker rules out alternate entries,
 other index writes, stores, nonnumeric syscalls and nested control flow in that body.
-It counts N full iterations and the final test. Recursion, other indirect transfers,
+It counts N full iterations and the final test.
+
+Normal-return checking also recognizes the compiler's raw page-unpacking
+loop. It follows the successful scan count from r12 through register copies,
+checks the zero index and unit step, and excludes writes to those registers
+except the final add and copy. The only admitted host calls in the body are
+key extraction, state encoding and decoding, path construction and state
+read. They preserve the ranking registers. Stores cannot alter the rank.
+The checker charges up to 64 iterations plus the final comparison. It uses a
+smaller literal request only when the register assignment dominates the scan,
+including both paths around optional cursor publication. This reduction
+applies to unpacking. The scan itself can still examine 64 tombstones. Alternate
+entries and unrecognized control flow, recursion, other indirect transfers,
 invalid edges, missing prices and overflow prevent a bound.
 
 The root also pays for its frame, result-table reservation and validation of both
@@ -697,25 +729,162 @@ and output charges in `ivm::numeric_gas`. The bounds use maximum intermediate li
 widths and enumerate dividend and divisor widths because division work need not
 increase with divisor length. Exact decimal division allows two Euclidean steps
 per bit, one factor removal per bit, and the final probes and divisions. Other
-covered charges include constant allocations, pointer transport and comparison,
-input publication, debug and abort operations, time and height, state path
+covered charges include constant allocations and heap growth, pointer transport
+and comparison, Norito byte normalization, input publication, output commitment,
+debug and abort operations, time and height, state path
 construction, presence, length, deletion and writes, scoped transfer queuing and
-transfer batch begin/end. The checker uses the production host's bounded quotes.
+transfer batch begin/end. Page key lookup uses the page, map name and key caps.
+The epoch seed quote covers both presence and absence. The checker uses the
+production host's bounded quotes.
+
+For 52 instruction-producing C10 calls the bound includes the full conservative
+reservation. It counts all six public argument registers at the largest owned
+envelope size, including aliases, and both response regions at their schedule
+multipliers. A scoped transfer and transfer batch begin/end keep their exact
+quotes. The checker uses a closed list because the Core host overrides some
+registry entries by reserving the whole remaining budget. Subscription and
+account recovery calls are examples of those overrides.
+
+For a normal return only, the checker can use the post-refund charges below.
+Each bound excludes the separately charged `SCALL` instruction. A returned
+`Err` can discard queued effects without refunding their measured work.
+
+| C10 operations | Maximum host gas on return |
+|---|---:|
+| Transfer availability, daily transfer limit, holding limit, recovery proposal, approval or cancellation, and execution depth | 128 each |
+| Recovery finalization, including the record read | 32,896 |
+| NFT creation for at most 256 recipients, with registration and transfer per recipient | 97,280 |
+| AXT touch, including the optional manifest | 2,097,168 |
+| Data space proof verification | 1,048,640 |
+| AXT anchored spend staging | 1,048,592 |
+| Account alias resolution, parameter lookup and contract instance lookup, each a single result | 2,098,402 each |
+
+These 15 operations still have no input-independent peak bound. AXT
+commit, subscription billing and subscription usage remain unsupported.
+
+Subscription billing and usage update bounded NFT metadata. A valid input
+can grow beyond the document limit. For the unselected Oracle profile,
+Core serializes each new state and invoice using the checked Norito writer.
+A completed document violation traps with `NoritoInvalid`. A local resource
+refusal defers execution without a completed verdict. Either error discards
+the instructions staged by that syscall and preserves the previous queue.
+The selected C10 and lifecycle definitions still use a constructor that can
+panic on either failure. Changing those definitions requires a governed
+replacement. No subscription return price or release qualification follows
+from the Oracle handling.
+
+JSON and schema operations with bounded responses use their codec input and
+output caps. A JSON-valued lookup allows a complete pointer region for both
+the input object and its returned value. All JSON getters include the extra
+16 response bytes. The dynamic JSON builder still reserves remaining gas.
+AXT begin and SoraCloud requests use one bounded payload. The three Merkle
+path operations have at most 64 levels, and private numeric commitment has
+a fixed host quote. A gas price does not grant permission to execute a call.
+
+For the forwarded hash, signature and SM operations the bound charges each
+priced input up to the largest owned envelope, including repeated pointers.
+VRF verification uses the payload and batch caps from the V1 decoder.
+Only the normal-return checker can use the heap ceiling for a dynamic
+allocation or growth request. On a trap the reservation can reflect a
+request larger than the heap, so the all-outcomes checker requires the
+requested extent itself to be proved.
 
 A state read or typed state codec can reserve all remaining gas and keep it on
 error. Only the normal-return checker accepts these operations. It charges
 `STATE_GET` at the V1 path and value caps. For `STATE_VALUE_ENCODE` and
 `STATE_VALUE_DECODE` it requires an unskippable literal schema. It accounts for
 the schema, table, record, embedded pointer envelopes and separate sum and list
-allocations, including repeated aliases at list capacity. State scans, counts,
-calls to other contracts and other unpriced syscalls remain unsupported.
+allocations, including repeated aliases at list capacity. On normal return, the
+authority, contract subject, chain, contract address and entrypoint sysvars fit
+in a VM region. The V1 state scan bound in `ivm::state_scan` includes both
+cursors, the map path, schema, instance, bounded response and up to 64
+canonical physical keys, including tombstones. Event capture uses the most
+expensive admitted payload declaration. It charges the canonical schema,
+one visit per node with the larger sum arm and full list capacity, and the
+record cap for all retained pointer envelopes when a pointer is possible.
+It assumes the production host authenticates the event schema against the
+checked image. These operations can retain
+the reserve on failure. Unbounded state counts, calls to other contracts and
+other unpriced syscalls remain unsupported. The Oracle candidate's native
+reservation checks are separate from this C10 proof.
 
-Both guarantees start after argument acquisition, decoding and preparation.
+A raw `DECODE_ARGUMENT_RECORD` uses the decoder's full reservation on either
+scope. On normal return, `BLOB_CONCAT` charges the utility base plus twice
+the combined byte length, and `UTF8_VALIDATE` charges the base plus the input
+length. Each length is capped at 1,048,537 bytes. The roots and vote tally
+queries count both the request and response at the largest region size.
+All four reserve the available balance and remain unsupported for traps.
+For `VALUE_ENCODE` and `VALUE_TO_STRING`, normal return additionally requires
+a dominating public value schema literal for the checker. The estimate adds
+the utility base, schema input bytes, the full capture cost including its
+canonical schema and repeated pointer charges, and up to 1,048,537 output
+bytes. The state codec and public value codec use separate price tables.
+
+Each priced entry also records `argument_record_upper_bound` separately.
+A parameterless entry needs no argument record. For one schema-bound record
+the ceiling of 3,465,034 gas includes the 32-unit base, up to 1 MiB of record,
+64 KiB of schema, a second record-sized allowance for copies, at most seven
+padding bytes per embedded 39-byte envelope, 8,192 aligned table words and
+up to 1 MiB of raw heap. Preflight rejects plans exceeding their schema bound.
+Use checked addition to include this separate ceiling once per invocation.
+It does not cover translating JSON or acquiring the record from storage.
+
+Both command-line limits start after argument acquisition, decoding and preparation.
 Admission, result serialization, transaction fees and settlement of queued effects
 are outside the bound. Neither checker establishes successful completion, sufficient
 memory or liveness. A normal-return bound alone cannot determine a sufficient gas
 limit for execution. These checks are independent of kernel and Lean certificates
 and assume the matching IVM and production host metering rules.
+
+The separate [Lean call budget model](../formal/lean/Kotodama/CallBudget.lean)
+starts after the SCALL debit and fixed descriptor checks. For a fixed successful
+call chain ending in native queues, it proves the necessary and sufficient peak
+and the exact net debit. It assumes authenticated dispatch, measured byte counts,
+schema visits and child costs, no hidden intermediate peaks or independent
+parent debits, faithful error classification and working journal restoration.
+A failed return copy retains the funded quote. Views and returned errors retain
+reads while rolling back child writes and queued instructions. The Oracle
+candidate requires 16 gas before dispatch. Installed C10 and lifecycle profiles
+can reserve 1–15 and encounter a local quote overrun on a 16-gas depth refusal.
+These conditional results leave Rust refinement, ledger publication, fees
+and general cross-contract bounds outside the proof.
+
+The [path model](../formal/lean/Kotodama/FlowBudget.lean) uses the
+postorder equations in `koto/gas.rs`. A branch takes the larger price.
+The call site covers entry and result validation. The model charges
+the latter after the child returns. A child trap skips that check.
+A result check that fails pays its measured charge and suppresses
+the continuation. The same split applies to the root frame, with
+host result allocation counted once in the prefix. The model proves
+that the exact peak funds every reservation and that per-step refunds
+leave the starting balance less actual spend. It relates a validated
+argument plan, result allocation and finite path to the direct fee basis.
+The model assumes faithful decoding, bounded summaries for counted loops
+and scans, and local bounds on the actual reservation for each step.
+For normal-return prices that bound only net charges, `returned_net`
+requires a successful run on the original meter. For example,
+`BLOB_CONCAT` and `UTF8_VALIDATE` may reserve all available gas before
+refunding the excess. Their returned prices do not establish sufficient
+starting gas or cover traps. The fee identity alone cannot establish
+collection or final settlement.
+
+The [two-guard replay](../formal/lean/Kotodama/GuardedFlow.lean) reconstructs
+the control flow of one emitted contract with two private calls. The Rust
+test `terminal_abort_tail_shared_by_two_guards_has_a_checked_gas_limit`
+checks all 100 words and suffix prices against the [shared table](../formal/lean/Kotodama/GuardedWords.lean).
+Lean checks each dependency and price, including both caller continuations
+and a shared terminal abort. The prepared execution bound of 7,355,221
+assumes matching frame sizes, the stated local price ceilings and a faithful
+trace. The separate argument-record allowance is 3,465,034. This finite
+example does not prove general compiler correctness.
+
+The [loop model](../formal/lean/Kotodama/LoopBudget.lean) derives bounds
+for finite prefixes, early failure and completed iterations from a fixed
+limit, single entry at zero, preservation of the ranking registers, checked
+progress on every successful backedge and locally bounded work. Its cost
+includes the final test. The Rust recognizers must establish those hypotheses
+from admitted instructions. A page price justified only for normal returns
+still gives no reservation or trap guarantee.
 
 ## 8. Ledger operations
 
@@ -1340,15 +1509,24 @@ python3 scripts/qualify_kotodama.py ../kotodama-evidence \
 The script builds `iroha3d`, `kagami` and `koto` with ordinary features and
 the native bundle profile (`--locked --profile deploy`). It checks Cargo's
 reported optimization level and debug assertions for each executable.
-It recomputes the proof report's source hash and toolchain fingerprint from
-the exact `drain.ko` and `koto` files used in the run.
-A separate test build enables Core fixtures.
+It recomputes the single-file graph and source hashes, toolchain fingerprint
+and image hash from the exact `drain.ko`, `koto` and reported bytes. It checks
+the ABI header, compiler policy, C10 profile and pricing inputs against reviewed
+constants. A separate test build enables Core fixtures and emits its own
+profile values. The harness checks agreement with those values. This comparison
+does not attest a running daemon's build or rule out host implementation errors.
 It checks Lean certificates for the [driver](../integration_tests/tests/threshold_escrow/drain.ko)
 and its [conditional liveness theorem](kotodama_liveness.md), compares the
 deployed image with the proof, and requires a prepared normal-return bound
 within the signed 10,000,000 gas budget. Both entries must have a reachable
 success case. The script reconciles the reported totals with the individual
-source, bytecode and progress certificates. The independently checked receipt
+source, bytecode and progress certificates. It publishes locally at the largest
+reported entry bound and compares every byte. Publication checks the exact
+proof digest and the manifest's domain-separated code hash, ABI, features
+and contract name. Duplicate keys in the proof or manifest fail the gate.
+A second build using the same
+cache and one unit less must reject with `E_GAS_BOUND` and leave neither an
+image nor a manifest at the requested output paths. The independently checked receipt
 reports whole-transaction gas. Do not compare that number directly to the
 prepared-call bound.
 
@@ -1357,8 +1535,23 @@ sponsorship. The network cases require real validator processes. The paid
 scenario uses four permissioned validators, a base fee of one plus 0.00005
 per unit of gas and a genesis block gas budget matching the signed limit. It checks progress and terminal
 rollback, escrow principal, receipts, supply and certified output agreement.
-Replay from genesis checks the exact deposit against the World views on both
-sides of its block. Other scenarios exercise restarts and leader replacement.
+Replay from genesis checks the deposit, release and charged duplicate release
+against the World views on both sides of each block. The paid fixture uses
+an existing controller and a gas limit of 10,000,000. Its signed fee cap must
+be exactly 501, independent of the check that the burn plus the unused amount
+equals that cap. The checker requires eight ordered calls with distinct marked
+transaction hashes and canonical amounts, followed by three replay records at
+the same final height. The retained replay fixture accepts up to height 32.
+Other scenarios exercise restarts and leader replacement. On Unix the gate also
+requires the signed RS16
+transport test. Four validators finalize paid work while inbound traffic
+to an observer is held for at least one second. The original observer must
+acquire signed rows, apply that block and agree on the ledger after release.
+This tests delayed application at the observer. Validator fault injection
+belongs to the deterministic simulator. The report records selection of this
+Unix-only case, the Git revision, source and lockfile
+digests, stage and hashes of the test inventories. The inventories identify
+selected, filtered and normally ignored cases separately.
 
 Read `qualification.json` together with the proof and transcripts. A passing
 run identifies the tested inputs and binaries on that machine. Its scope is

@@ -48,6 +48,8 @@ const COMPILER_OPTION_NAMES = new Set([
 const COMPILER_CLIENT_OPTION_NAMES = new Set(["fetchImpl"]);
 const MAX_COMPILER_SOURCE_BYTES = 1024 * 1024;
 const MAX_COMPILER_SOURCE_NAME_BYTES = 4096;
+const MAX_COMPILER_GRAPH_FILES = 512;
+const MAX_COMPILER_GRAPH_BYTES = 16 * 1024 * 1024;
 const MAX_COMPILER_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_COMPILER_ERROR_BYTES = 64 * 1024;
 const MAX_COMPILER_RESPONSE_CHUNKS = 65_536;
@@ -96,21 +98,23 @@ function isLoopbackHostname(hostname) {
   );
 }
 
-export function validateCompilerSource(source) {
+function validateCompilerSource(source) {
   if (typeof source !== "string") {
     rejectType("Kotodama source must be a string");
   }
   if (!validateUnicodeScalarString(source)) {
     rejectType("Kotodama source must contain valid Unicode scalar values");
   }
-  const sourceBytes = invoke(textEncoderEncode, new TextEncoderIntrinsic(), [
-    source,
-  ]).length;
+  // A UTF-8 scalar takes at least as many bytes as UTF-16 code units.
+  const sourceBytes = source.length > MAX_COMPILER_SOURCE_BYTES
+    ? source.length
+    : invoke(textEncoderEncode, new TextEncoderIntrinsic(), [source]).length;
   if (sourceBytes > MAX_COMPILER_SOURCE_BYTES) {
     rejectRange(
       `Kotodama source exceeds the ${MAX_COMPILER_SOURCE_BYTES}-byte V1 limit`,
     );
   }
+  return sourceBytes;
 }
 
 function canonicalizeCompilerOptions(options, allowedNames) {
@@ -147,39 +151,46 @@ function canonicalizeCompilerOptions(options, allowedNames) {
   return canonical;
 }
 
-function validateCompilerRequestFields(options) {
-  if (hasOwn(options, "sourceName")) {
-    if (typeof options.sourceName !== "string" || options.sourceName.length === 0) {
-      rejectType("sourceName must be a non-empty string");
-    }
-    if (!validateUnicodeScalarString(options.sourceName)) {
-      rejectType("sourceName must contain valid Unicode scalar values");
-    }
-    const hasControlCharacter = Array.from(options.sourceName, (character) =>
-      character.codePointAt(0),
-    ).some((codePoint) => codePoint <= 0x1f || (codePoint >= 0x7f && codePoint <= 0x9f));
-    if (hasControlCharacter) {
-      rejectType("sourceName must not contain control characters");
-    }
-    const sourceNameBytes = invoke(
-      textEncoderEncode,
-      new TextEncoderIntrinsic(),
-      [options.sourceName],
-    ).length;
-    if (sourceNameBytes > MAX_COMPILER_SOURCE_NAME_BYTES) {
-      rejectRange(
-        `sourceName exceeds the ${MAX_COMPILER_SOURCE_NAME_BYTES}-byte limit`,
-      );
-    }
+function validateCompilerSourceName(name) {
+  if (typeof name !== "string" || name.length === 0) {
+    rejectType("sourceName must be a non-empty string");
   }
+  if (!validateUnicodeScalarString(name)) {
+    rejectType("sourceName must contain valid Unicode scalar values");
+  }
+  if (/[\u0000-\u001f\u007f-\u009f]/u.test(name)) {
+    rejectType("sourceName must not contain control characters");
+  }
+  if (name.length > MAX_COMPILER_SOURCE_NAME_BYTES ||
+      invoke(textEncoderEncode, new TextEncoderIntrinsic(), [name]).length > MAX_COMPILER_SOURCE_NAME_BYTES) {
+    rejectRange(`sourceName exceeds the ${MAX_COMPILER_SOURCE_NAME_BYTES}-byte limit`);
+  }
+}
+
+function validateCompilerRequestFields(options, rootBytes) {
+  if (hasOwn(options, "sourceName")) validateCompilerSourceName(options.sourceName);
   if (hasOwn(options, "zk") && typeof options.zk !== "boolean") {
     rejectType("zk must be a boolean");
   }
   if (SOURCE_SET_FIELDS.some((key) => hasOwn(options, key))) {
     if (options.sourceName === undefined) rejectType("sourceName is required when sources are supplied");
+    // Match the Rust linker's shared graph budget. Charge an artifact before
+    // copying its bytes, even when it belongs to a dependency package.
+    let files = 1;
+    let bytes = rootBytes;
+    function chargeFile(size) {
+      files += 1;
+      bytes += size;
+      if (files > MAX_COMPILER_GRAPH_FILES) {
+        rejectRange(`a Kotodama source set permits at most ${MAX_COMPILER_GRAPH_FILES} files including its root`);
+      }
+      if (bytes > MAX_COMPILER_GRAPH_BYTES) {
+        rejectRange(`Kotodama source set exceeds the ${MAX_COMPILER_GRAPH_BYTES}-byte limit`);
+      }
+    }
     const names = new Set([canonicalSourcePath(options.sourceName)]);
-    if (hasOwn(options, "sources")) options.sources = canonicalSourceFiles(options.sources, names);
-    if (hasOwn(options, "artifacts")) options.artifacts = canonicalContractArtifacts(options.artifacts, names);
+    if (hasOwn(options, "sources")) options.sources = canonicalSourceFiles(options.sources, names, chargeFile);
+    if (hasOwn(options, "artifacts")) options.artifacts = canonicalContractArtifacts(options.artifacts, names, chargeFile);
     if (hasOwn(options, "imports")) options.imports = canonicalSourceImports(options.imports);
     if (hasOwn(options, "packages")) {
       const identities = new Set();
@@ -189,9 +200,9 @@ function validateCompilerRequestFields(options) {
         if (identities.has(pkg.identity)) rejectType("duplicate package identity");
         identities.add(pkg.identity);
         const paths = new Set();
-        const modules = canonicalSourceFiles(pkg.modules, paths);
-        const sources = canonicalSourceFiles(pkg.sources ?? [], paths);
-        const artifacts = canonicalContractArtifacts(pkg.artifacts ?? [], paths);
+        const modules = canonicalSourceFiles(pkg.modules, paths, chargeFile);
+        const sources = canonicalSourceFiles(pkg.sources ?? [], paths, chargeFile);
+        const artifacts = canonicalContractArtifacts(pkg.artifacts ?? [], paths, chargeFile);
         const exports = canonicalDataArray(pkg.exports, "exports");
         const exported = new Set();
         for (const name of exports) {
@@ -202,17 +213,16 @@ function validateCompilerRequestFields(options) {
         return { identity: pkg.identity, modules, sources, artifacts, exports, imports: canonicalSourceImports(pkg.imports ?? []) };
       });
     }
-    const count = 1 + (options.sources?.length ?? 0) + (options.artifacts?.length ?? 0) + (options.packages ?? []).reduce((total, pkg) => total + pkg.modules.length + pkg.sources.length + pkg.artifacts.length, 0);
-    if (count > 512) rejectRange("a Kotodama source set permits at most 512 files including its root");
   }
   return options;
 }
 
 function canonicalDataArray(value, label) {
   if (!Array.isArray(value)) rejectType(`${label} must be an array`);
-  if (value.length > 512) rejectRange(`${label} exceeds the 512-item limit`);
+  const length = value.length;
+  if (!Number.isSafeInteger(length) || length < 0 || length > 512) rejectRange(`${label} exceeds the 512-item limit`);
   const result = [];
-  for (let index = 0; index < value.length; index += 1) {
+  for (let index = 0; index < length; index += 1) {
     const descriptor = propertyDescriptor(value, String(index));
     if (!descriptor || !hasOwn(descriptor, "value")) rejectType(`${label} must contain inert data entries`);
     result.push(descriptor.value);
@@ -226,12 +236,12 @@ function validateGraphIdentifier(value, label) {
   }
 }
 
-function canonicalSourceFiles(files, names) {
+function canonicalSourceFiles(files, names, chargeFile) {
   return canonicalDataArray(files, "sources").map((source) => {
     const file = canonicalizeCompilerOptions(source, new Set(["sourceName", "source"]));
     if (file.sourceName === undefined) rejectType("each source file requires sourceName");
-    validateCompilerRequestFields({ sourceName: file.sourceName });
-    validateCompilerSource(file.source);
+    validateCompilerSourceName(file.sourceName);
+    chargeFile(validateCompilerSource(file.source));
     const name = canonicalSourcePath(file.sourceName);
     if (names.has(name)) rejectType(`duplicate Kotodama source path '${name}'`);
     names.add(name);
@@ -239,18 +249,20 @@ function canonicalSourceFiles(files, names) {
   });
 }
 
-function canonicalContractArtifacts(artifacts, names) {
+function canonicalContractArtifacts(artifacts, names, chargeFile) {
   return canonicalDataArray(artifacts, "artifacts").map((value) => {
     const record = canonicalizeCompilerOptions(value, new Set(["sourceName", "artifact"]));
-    validateCompilerRequestFields({ sourceName: record.sourceName });
     if (record.sourceName === undefined) rejectType("each compiled artifact requires sourceName");
+    validateCompilerSourceName(record.sourceName);
     const sourceName = canonicalSourcePath(record.sourceName);
     if (!sourceName.endsWith(".to")) rejectType("compiled artifacts require a .to path");
     if (names.has(sourceName)) rejectType("duplicate source or compiled artifact path");
     names.add(sourceName);
-    if (!Array.isArray(record.artifact) || record.artifact.length === 0 || record.artifact.length > 16 * 1024 * 1024) rejectType("artifact must be a nonempty bounded byte array");
+    const length = Array.isArray(record.artifact) ? record.artifact.length : 0;
+    if (!Number.isSafeInteger(length) || length <= 0 || length > MAX_COMPILER_GRAPH_BYTES) rejectType("artifact must be a nonempty bounded byte array");
+    chargeFile(length);
     const artifact = [];
-    for (let index = 0; index < record.artifact.length; index += 1) {
+    for (let index = 0; index < length; index += 1) {
       const descriptor = propertyDescriptor(record.artifact, String(index));
       if (!descriptor || !hasOwn(descriptor, "value") || !Number.isInteger(descriptor.value) || descriptor.value < 0 || descriptor.value > 255) rejectType("artifact must contain inert byte values");
       artifact.push(descriptor.value);
@@ -290,12 +302,6 @@ function canonicalSourcePath(name) {
   return parts.join("/");
 }
 
-function validateCompilerRequestOptions(options) {
-  return validateCompilerRequestFields(
-    canonicalizeCompilerOptions(options, COMPILER_REQUEST_OPTION_NAMES),
-  );
-}
-
 function validateAbortSignal(signal) {
   if (abortSignalAbortedGetter === null) {
     rejectCompilerType("options.signal requires AbortSignal support");
@@ -327,16 +333,16 @@ function validateCompilerTransportFields(options) {
 
 function validateCompilerCallOptions(options) {
   return validateCompilerTransportFields(
-    validateCompilerRequestFields(
-      canonicalizeCompilerOptions(options, COMPILER_CALL_OPTION_NAMES),
-    ),
+    canonicalizeCompilerOptions(options, COMPILER_CALL_OPTION_NAMES),
   );
 }
 
-export function validateCompilerOptions(options) {
+export function validateCompilerOptions(source, options) {
+  const rootBytes = validateCompilerSource(source);
   options = validateCompilerTransportFields(
     validateCompilerRequestFields(
       canonicalizeCompilerOptions(options, COMPILER_OPTION_NAMES),
+      rootBytes,
     ),
   );
   if (
@@ -353,20 +359,16 @@ export function validateCompilerOptions(options) {
 
 /** Build the exact bounded request shared by the native and service adapters. */
 export function buildCompilerRequest(source, options = {}) {
-  validateCompilerSource(source);
-  options = validateCompilerRequestOptions(options);
+  const rootBytes = validateCompilerSource(source);
+  options = validateCompilerRequestFields(
+    canonicalizeCompilerOptions(options, COMPILER_REQUEST_OPTION_NAMES),
+    rootBytes,
+  );
   const request = { source, artifacts: options.artifacts ?? [], zk: options.zk ?? false };
   if (options.sourceName !== undefined) {
     request.sourceName = options.sourceName;
   }
   if (SOURCE_SET_FIELDS.some((key) => options[key] !== undefined)) {
-    const files = [...(options.sources ?? []), ...(options.packages ?? []).flatMap((pkg) => [...pkg.modules, ...pkg.sources])];
-    const artifactBytes = [...(options.artifacts ?? []), ...(options.packages ?? []).flatMap((pkg) => pkg.artifacts)].reduce((total, entry) => total + entry.artifact.length, 0);
-    const bytes = [source, ...files.map((file) => file.source)].reduce(
-      (total, text) => total + invoke(textEncoderEncode, new TextEncoderIntrinsic(), [text]).length,
-      0,
-    );
-    if (bytes + artifactBytes > 16 * 1024 * 1024) rejectRange("Kotodama source set exceeds the 16777216-byte limit");
     request.sourceName = canonicalSourcePath(request.sourceName);
     for (const key of SOURCE_SET_FIELDS) {
       if (options[key] !== undefined) request[key] = options[key];

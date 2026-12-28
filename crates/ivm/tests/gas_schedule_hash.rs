@@ -31,7 +31,8 @@ const ORACLE: SyscallPolicy = SyscallPolicy::AbiV1Oracle;
 #[test]
 fn candidate_metering_cannot_replace_a_live_schedule() {
     let ordinary = hex!("46aa31d828ba8b2dbc61017555b36817398bcaed9f417a54b555b927cce6e4cf");
-    let candidate = hex!("1ab55ed4f47270dfec916f725dc4747b44e54eabb5c44f857e91da9d9dea587f");
+    // The Oracle descriptor binds each native quote and the underlying per-unit rates.
+    let candidate = hex!("95dee206725e5e1e5edfaa701ce95fabea87877a9ab1f50b0a8fca99e26f3a37");
     assert_eq!(schedule_hash().as_ref(), &ordinary);
     for id in IvmProfileId::IMPLEMENTED {
         assert_eq!(
@@ -56,8 +57,38 @@ fn candidate_metering_cannot_replace_a_live_schedule() {
 
 #[test]
 fn candidate_classifies_the_read_and_every_changed_quote() {
+    use syscalls::*;
+    // The Core host preflights these calls after reserving the caller's entire
+    // nonempty budget. Subscriptions retain their conservative minimum.
+    let nonempty = [
+        SYSCALL_VALUE_ENCODE,
+        SYSCALL_BLOB_CONCAT,
+        SYSCALL_UTF8_VALIDATE,
+        SYSCALL_VALUE_TO_STRING,
+        SYSCALL_STATE_VALUE_ENCODE,
+        SYSCALL_STATE_VALUE_DECODE,
+        SYSCALL_GET_PUBLIC_INPUT,
+        SYSCALL_ZK_ROOTS_GET,
+        SYSCALL_ZK_VOTE_GET_TALLY,
+        SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION,
+        SYSCALL_SET_ASSET_TRANSFER_AVAILABILITY,
+        SYSCALL_SET_ASSET_TRANSFER_DAILY_LIMIT,
+        SYSCALL_SET_ASSET_HOLDING_LIMIT,
+        SYSCALL_ACCOUNT_RECOVERY_PROPOSE,
+        SYSCALL_ACCOUNT_RECOVERY_APPROVE,
+        SYSCALL_ACCOUNT_RECOVERY_CANCEL,
+        SYSCALL_ACCOUNT_RECOVERY_FINALIZE,
+        SYSCALL_CREATE_NFTS_FOR_ALL_USERS,
+        SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH,
+        SYSCALL_AXT_TOUCH,
+        SYSCALL_VERIFY_DS_PROOF,
+        SYSCALL_AXT_STAGE_ANCHORED_SPEND,
+        SYSCALL_AXT_COMMIT,
+    ];
+    let subscriptions = [SYSCALL_SUBSCRIPTION_BILL, SYSCALL_SUBSCRIPTION_RECORD_USAGE];
     let base = SyscallPolicy::AbiV1;
     let mut reserve = Vec::new();
+    let mut linear = Vec::new();
     let mut native = 0;
     let all = syscalls::syscalls_for_policy(ORACLE);
     assert_eq!(all.len(), 244);
@@ -83,32 +114,90 @@ fn candidate_classifies_the_read_and_every_changed_quote() {
             continue;
         }
         let prior = host_syscall_metering_spec(base, n).unwrap();
+        // The installed descriptor already advertises 16, but its Core
+        // implementation only checks for a nonempty reserve. Oracle enforces
+        // this floor without changing the serialized row.
+        if n == SYSCALL_CALL_CONTRACT {
+            assert_eq!(current, prior);
+            assert_eq!(current.formula, HostSyscallGasFormula::ReserveAvailable);
+            assert_eq!(current.minimum_gas, ivm::gas::G_CALL_CONTRACT);
+            reserve.push((n, current.minimum_gas));
+            continue;
+        }
         if prior == current {
             continue;
         }
-        assert_eq!(prior.formula, HostSyscallGasFormula::ConservativeEnvelope);
         assert_eq!(prior.gas_class, current.gas_class);
         assert_eq!(prior.metering, current.metering);
-        assert_eq!(current.minimum_gas, ivm::gas::HOST_BYTE_GAS_BASE);
+        if prior.formula == HostSyscallGasFormula::ReserveAvailable {
+            assert_eq!(prior.minimum_gas, ivm::gas::HOST_BYTE_GAS_BASE);
+            assert_eq!(current.parameters, prior.parameters);
+        } else {
+            assert_eq!(prior.formula, HostSyscallGasFormula::ConservativeEnvelope);
+        }
         match current.formula {
+            HostSyscallGasFormula::ByteLinear => {
+                assert_eq!(
+                    current.quote_strategy,
+                    HostSyscallQuoteStrategy::InputOutputBounded
+                );
+                linear.push((n, current.minimum_gas));
+            }
             HostSyscallGasFormula::NativeInstruction => {
+                assert_eq!(current.minimum_gas, ivm::gas::HOST_BYTE_GAS_BASE);
                 assert_eq!(
                     current.quote_strategy,
                     HostSyscallQuoteStrategy::InputOutputBounded
                 );
                 native += 1;
             }
-            HostSyscallGasFormula::ReserveAvailable => reserve.push(n),
+            HostSyscallGasFormula::ReserveAvailable => {
+                assert_eq!(
+                    current.quote_strategy,
+                    HostSyscallQuoteStrategy::ReserveAvailable
+                );
+                reserve.push((n, current.minimum_gas));
+            }
             other => panic!("unexpected changed formula {other:?}"),
         }
     }
     assert_eq!(native, 51);
-    assert_eq!(
-        reserve,
-        [
-            syscalls::SYSCALL_TRANSFER_V1_BATCH_APPLY,
-            syscalls::SYSCALL_ASSET_LOCK_OPEN
-        ]
-    );
+    let mut bounded = [
+        (SYSCALL_TRANSFER_V1_BATCH_BEGIN, ivm::gas::G_FASTPQ_BATCH),
+        (SYSCALL_TRANSFER_V1_BATCH_END, ivm::gas::G_FASTPQ_BATCH),
+        (SYSCALL_AXT_BEGIN, ivm::gas::HOST_BYTE_GAS_BASE),
+        (SYSCALL_VRF_EPOCH_SEED, 24),
+        (
+            SYSCALL_SORACLOUD_READ_COMMITTED_STATE,
+            ivm::gas::G_SORACLOUD,
+        ),
+        (SYSCALL_SORACLOUD_EMIT_STATE_MUTATION, ivm::gas::G_SORACLOUD),
+        (
+            SYSCALL_SORACLOUD_EMIT_MAILBOX_MESSAGE,
+            ivm::gas::G_SORACLOUD,
+        ),
+        (SYSCALL_SORACLOUD_APPEND_JOURNAL, ivm::gas::G_SORACLOUD),
+        (SYSCALL_SORACLOUD_PUBLISH_CHECKPOINT, ivm::gas::G_SORACLOUD),
+        (SYSCALL_SORACLOUD_READ_CONFIG, ivm::gas::G_SORACLOUD),
+        (
+            SYSCALL_SORACLOUD_READ_SECRET_ENVELOPE,
+            ivm::gas::G_SORACLOUD,
+        ),
+    ];
+    bounded.sort_unstable();
+    assert_eq!(linear, bounded);
+    let mut expected = vec![
+        (SYSCALL_CALL_CONTRACT, ivm::gas::G_CALL_CONTRACT),
+        (SYSCALL_EMIT_CONTRACT_EVENT, 32),
+        (
+            SYSCALL_TRANSFER_V1_BATCH_APPLY,
+            ivm::gas::HOST_BYTE_GAS_BASE,
+        ),
+        (SYSCALL_ASSET_LOCK_OPEN, ivm::gas::HOST_BYTE_GAS_BASE),
+    ];
+    expected.extend(nonempty.map(|n| (n, 1)));
+    expected.extend(subscriptions.map(|n| (n, ivm::gas::CONSERVATIVE_SYSCALL_GAS_BASE)));
+    expected.sort_unstable();
+    assert_eq!(reserve, expected);
     assert_eq!(host_syscall_metering_spec(ORACLE, u32::MAX), None);
 }

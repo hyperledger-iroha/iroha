@@ -11,12 +11,14 @@ below this projection. The extra lookup of a reopened ambiguous Settle uses the
 same search and prefix steps. An identical send does not change the identity
 ordinal, and the extra lookup cannot take the replacement step.
 
-Before sending, dispatch checks journal capacity for intent, response or interruption,
-a possible pipeline observation, finality and one concurrent cancellation. A native
-payment also needs room for its receipt. Each commit advances the sequence by one
-and checks that the resulting state leaves room for required recovery writes.
-A refused write preserves the last durable state and cannot count as successful
-persistence for fair delivery.
+A durable write requires room in the journal sequence. Before preparing a
+send, dispatch checks five slots for intent, response or interruption, a
+pipeline observation, finality and cancellation. A native payment needs a
+sixth slot for its receipt. Each successful commit, including cancellation,
+advances by one and rechecks the remaining obligations of the proposed state.
+The arithmetic below assumes the Rust projection of those obligations. It
+does not imply that storage, a compare-and-swap or a later retry succeeds.
+A refused write cannot count as successful persistence for fair delivery.
 
 The archive is the immutable authenticated destination history. A row models the checked
 external transaction preimage and its execution proof. `prior` is proof history of selected
@@ -49,6 +51,7 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/iroha_payment/src/workflow/engine.rs::fn recovery_writes(
 -- Rust: crates/iroha_payment/src/workflow/engine.rs::fn next_sequence(
 -- Rust: crates/iroha_payment/src/workflow/engine.rs::fn commit(
+-- Rust: crates/iroha_payment/src/workflow/engine.rs::fn cancel_stored(
 -- Rust: crates/iroha_payment/src/workflow/engine.rs::async fn advance_transaction(
 -- Rust: crates/iroha_payment/src/workflow/engine.rs::async fn dispatch_persisted(
 -- Rust: crates/iroha_data_model/src/sumeragi_finality.rs::pub fn into_genesis_verifier(
@@ -56,6 +59,25 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/iroha_data_model/src/sumeragi_finality/preparation.rs::pub(super) fn selection_for(
 
 namespace Amx.RelayDelivery
+
+/-- Both checked additions in the journal guard must fit in a u64. -/
+def nextSequence (current writes : Nat) : Option Nat :=
+  if current + 1 < 2^64 ∧ current + writes < 2^64 then some (current + 1) else none
+
+theorem commit_preserves_recovery (current owed next : Nat) :
+    nextSequence current (1 + owed) = some next ↔
+      next = current + 1 ∧ next + owed < 2^64 := by
+  unfold nextSequence
+  split <;> simp <;> omega
+
+theorem dispatch_room (current : Nat) (payment : Bool) :
+    (nextSequence current (5 + payment.toNat)).isSome = true ↔
+      current + 5 + payment.toNat < 2^64 := by
+  unfold nextSequence
+  split <;> simp <;> omega
+
+example : nextSequence (2^64 - 6) 5 = some (2^64 - 5) := by decide
+example : nextSequence (2^64 - 6) 6 = none := by decide
 
 structure Identity where
   signedHash : Nat

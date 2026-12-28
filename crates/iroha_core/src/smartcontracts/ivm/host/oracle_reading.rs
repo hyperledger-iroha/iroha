@@ -358,7 +358,7 @@ mod tests {
             let spec = ivm::host::host_syscall_metering_spec(policy, number).unwrap();
             assert_eq!(
                 spec.formula == ivm::host::HostSyscallGasFormula::NativeInstruction,
-                crate::gas::queued_instruction_gas(number).is_some(),
+                ivm::gas::native::queued_instruction_gas(number).is_some(),
                 "instruction price for syscall {number:#x}"
             );
         }

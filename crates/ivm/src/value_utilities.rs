@@ -11,7 +11,8 @@ use iroha_data_model::smart_contract::entrypoint::{
 };
 
 const MAX_SCHEMA_BYTES: usize = 64 * 1024;
-const BASE_GAS: u64 = 32;
+/// Fixed charge before reading a public value or byte utility input.
+pub const BASE_GAS: u64 = 32;
 const ENVELOPE: usize = 39;
 
 fn unavailable() -> VMError {

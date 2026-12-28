@@ -683,6 +683,82 @@ fn local_refusal_trigger_readings_defer_instead_of_falling_back() {
 }
 
 #[test]
+fn subscription_json_distinguishes_document_limit_from_local_refusal() {
+    use iroha_primitives::json::MAX_JSON_BYTES;
+    let policy = ivm::SyscallPolicy::AbiV1Oracle;
+    // Both quotes count towards the canonical UTF-8 document limit.
+    let at_limit = "x".repeat(MAX_JSON_BYTES - 2);
+    let original = Json::new(at_limit.clone());
+    assert_eq!(original.get().len(), MAX_JSON_BYTES);
+    for selected in [
+        policy,
+        ivm::SyscallPolicy::AbiV1,
+        ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
+    ] {
+        assert_eq!(
+            CoreHost::subscription_json(selected, at_limit.clone()).unwrap(),
+            original
+        );
+    }
+    assert_completed_trap!(
+        CoreHost::subscription_json(ivm::SyscallPolicy::AbiV1GenericCarrier, at_limit),
+        VmTrap::PermissionDenied
+    );
+    assert_completed_trap!(
+        CoreHost::subscription_json(policy, "x".repeat(MAX_JSON_BYTES - 1)),
+        VmTrap::NoritoInvalid
+    );
+    let delta = SubscriptionUsageDelta {
+        subscription_nft_id: "sub-usage$subscriptions.universal".parse().unwrap(),
+        unit_key: local_refusal_name(),
+        delta: Quantity::from(1_u32),
+    };
+    let expected = Json::new(delta.clone());
+    assert_local_refusal_defers(refuse_decode(|| {
+        CoreHost::subscription_json(policy, delta.clone())
+    }));
+    assert_eq!(
+        CoreHost::subscription_json(policy, delta).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn subscription_json_failure_discards_only_the_staged_queue() {
+    use iroha_primitives::json::MAX_JSON_BYTES;
+    let mut host = CoreHost::new(fixture_account("alice"));
+    let vm = oracle_gas_tests::probe(None);
+    let policy = vm.syscall_policy();
+    assert_eq!(policy, ivm::SyscallPolicy::AbiV1Oracle);
+    let trigger = |name: &str| {
+        InstructionBox::from(UnregisterBox::from(Unregister::trigger(
+            name.parse().unwrap(),
+        )))
+    };
+    let prior = trigger("prior");
+    host.queue_instruction(prior.clone()).unwrap();
+    for local in [false, true] {
+        let outcome = host.stage_queued_syscall(&vm, |staging| {
+            let gas = staging.queue_instruction(trigger("staged"))?;
+            if local {
+                refuse_decode(|| {
+                    CoreHost::subscription_json(policy, LOCAL_REFUSAL_LABEL.to_owned())
+                })?;
+            } else {
+                CoreHost::subscription_json(policy, "x".repeat(MAX_JSON_BYTES - 1))?;
+            }
+            Ok(gas)
+        });
+        if local {
+            assert_local_refusal_defers(outcome);
+        } else {
+            assert_completed_trap!(outcome, VmTrap::NoritoInvalid);
+        }
+        assert_eq!(host.queued, vec![prior.clone()]);
+    }
+}
+
+#[test]
 fn local_refusal_subscription_usage_arguments_defer() {
     let mut host = CoreHost::new(fixture_account("alice"));
     host.args = Some(Json::new(SubscriptionUsageDelta {
@@ -690,10 +766,15 @@ fn local_refusal_subscription_usage_arguments_defer() {
         unit_key: local_refusal_name(),
         delta: Quantity::from(1_u32),
     }));
-    assert_local_refusal_defers(refuse_decode(|| host.subscription_record_usage()));
+    assert_local_refusal_defers(refuse_decode(|| {
+        host.subscription_record_usage(ivm::SyscallPolicy::AbiV1)
+    }));
     assert!(host.queued.is_empty());
     host.args = Some(Json::new(5_u32));
-    assert_completed_trap!(host.subscription_record_usage(), VmTrap::NoritoInvalid);
+    assert_completed_trap!(
+        host.subscription_record_usage(ivm::SyscallPolicy::AbiV1),
+        VmTrap::NoritoInvalid
+    );
     assert!(host.queued.is_empty());
 }
 

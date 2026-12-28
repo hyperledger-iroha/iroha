@@ -13324,41 +13324,6 @@
       "test_note": "The test validates a supported schema and refuses an independently constructed structural schema whose measured canonical frame exceeds the cap, distinguishing descriptor-grammar acceptance from the frame bound. Exact-cap and first-over schema-frame constructions remain open."
     },
     {
-      "id": "transaction.swap_output_record_bytes",
-      "group": "transaction",
-      "what": "Largest single record eligible for the direct SoraSwap output-funded XOR fee check. A larger record prevents this funding route from qualifying.",
-      "unit": "bytes",
-      "value": 1024,
-      "source": "constant",
-      "class": "consensus",
-      "owner": {
-        "path": "crates/iroha_core/src/executor/swap_output.rs",
-        "symbol": "MAX_RECORD_BYTES",
-        "kind": "const",
-        "expr": "1024"
-      },
-      "inclusive": true,
-      "framing": "Measure the encoded call arguments and each encoded scalar StateValueRecordV1 including its nested TLV separately, before decoding.",
-      "enforcement": [
-        {
-          "stage": "queue",
-          "path": "crates/iroha_core/src/executor/swap_output.rs",
-          "contains": "if bytes.len() > MAX_RECORD_BYTES {",
-          "count": 2
-        }
-      ],
-      "tests": [
-        {
-          "path": "crates/iroha_core/src/executor/swap_output.rs",
-          "name": "only_exact_funded_sales_into_xor_qualify"
-        },
-        {
-          "path": "crates/iroha_core/src/executor/swap_output.rs",
-          "name": "reject_substitution_and_preserve_local_read_refusals"
-        }
-      ]
-    },
-    {
       "id": "work_budget.generic_carrier_value_nodes",
       "group": "work_budget",
       "what": "Maximum semantic nodes visited in a carrier value, including the root and every child with an empty payload. The codec checks each visit and each declared child count before reconstructed container reservation.",
@@ -13942,9 +13907,74 @@
       }
     },
     {
-      "id": "work_budget.private_sponsor_close_page",
+      "id": "decoded_scratch.state_scan_instance_bytes",
+      "group": "decoded_scratch",
+      "what": "Largest nonempty instance binding accepted while preparing a V1 state scan. The scan includes these bytes in the input charge.",
+      "unit": "bytes",
+      "value": 1024,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/ivm/src/state_scan.rs",
+        "symbol": "MAX_INSTANCE_BYTES",
+        "kind": "const",
+        "expr": "1024"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "vm",
+          "path": "crates/ivm/src/state_scan.rs",
+          "contains": "if instance.is_empty() || instance.len() > MAX_INSTANCE_BYTES {"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/ivm/src/state_scan.rs",
+          "name": "instance_binding_accepts_exact_limit_and_refuses_one_more"
+        }
+      ]
+    },
+    {
+      "id": "decoded_scratch.swap_record_bytes",
+      "group": "decoded_scratch",
+      "what": "Largest invocation argument record and largest individual router State record admitted to the read-only direct SoraSwap sale check for global XOR fees. An ineligible sale cannot cover a fee shortfall.",
+      "unit": "bytes",
+      "value": 1024,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_core/src/executor/swap_output.rs",
+        "symbol": "MAX_RECORD_BYTES",
+        "kind": "const",
+        "expr": "1024"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "queue",
+          "path": "crates/iroha_core/src/executor/swap_output.rs",
+          "contains": "if bytes.len() > MAX_RECORD_BYTES {",
+          "count": 2
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_core/src/executor/swap_output.rs",
+          "name": "only_exact_funded_sales_into_xor_qualify"
+        },
+        {
+          "path": "crates/iroha_core/src/executor/swap_output.rs",
+          "name": "reject_substitution_and_preserve_local_read_refusals"
+        }
+      ],
+      "test_note": "The test rejects a State record one byte over this limit. Exercise exact-length records and an oversized argument record separately.",
+      "framing": "Measure the encoded call arguments and each encoded scalar StateValueRecordV1 including its nested TLV separately, before decoding."
+    },
+    {
+      "id": "work.sponsor_close_page",
       "group": "work_budget",
-      "what": "Budget counter rows removed per private sponsorship close instruction. A single lookahead row keeps the program in Closing until the next page.",
+      "what": "Most private fee sponsor budget counters drained by one close call. The extra lookahead detects whether another call is required.",
       "unit": "count",
       "value": 64,
       "source": "constant",
@@ -13981,9 +14011,9 @@
       ]
     },
     {
-      "id": "work_budget.private_sponsor_activations_per_height",
+      "id": "work.sponsor_activations_per_height",
       "group": "work_budget",
-      "what": "Distinct private sponsorship programs scheduled for activation at one height. A replacement for the same program at that height reuses its slot.",
+      "what": "Largest number of scheduled private sponsor activations at one height. Scheduling checks the index before insertion and snapshot validation counts each height independently.",
       "unit": "count",
       "value": 16,
       "source": "constant",
@@ -13999,10 +14029,10 @@
         {
           "stage": "vm",
           "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-          "contains": ".nth( crate::runtime::catalog::private_sponsorship::MAX_ACTIVATIONS_PER_HEIGHT - 1, )"
+          "contains": ".nth( crate::runtime::catalog::private_sponsorship::MAX_ACTIVATIONS_PER_HEIGHT - 1, ) .is_some()"
         },
         {
-          "stage": "follower",
+          "stage": "storage",
           "path": "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs",
           "contains": "if *count > MAX_ACTIVATIONS_PER_HEIGHT"
         }
@@ -14012,12 +14042,13 @@
           "path": "crates/iroha_core/src/smartcontracts/isi/world_private_sponsor_tests.rs",
           "name": "private_fee_sponsor_due_height_rechecks_readiness_and_indexes_only_live_requests"
         }
-      ]
+      ],
+      "test_note": "Scheduling at an already full height fails. An independent snapshot restoration test at the exact cap and one above is still needed."
     },
     {
-      "id": "work_budget.private_sponsor_revision_selectors",
+      "id": "work.sponsor_revision_selectors",
       "group": "work_budget",
-      "what": "Total selectors across all rules in one private sponsorship revision. Staging checks the combined count to bound activation work.",
+      "what": "Largest total selector count across all rules of a private fee sponsor revision. Finding the next selector rejects the revision before activation.",
       "unit": "count",
       "value": 256,
       "source": "constant",
@@ -14033,13 +14064,17 @@
         {
           "stage": "vm",
           "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-          "contains": ".nth(crate::runtime::catalog::private_sponsorship::MAX_REVISION_SELECTORS)"
+          "contains": ".flat_map(|rule| &rule.selectors) .nth(crate::runtime::catalog::private_sponsorship::MAX_REVISION_SELECTORS) .is_some()"
         }
       ],
       "tests": [
         {
           "path": "crates/iroha_core/src/smartcontracts/isi/world_private_sponsor_tests.rs",
           "name": "private_fee_sponsor_staging_counts_selectors_across_rules"
+        },
+        {
+          "path": "crates/iroha_core/src/smartcontracts/isi/world_private_sponsor_tests.rs",
+          "name": "private_fee_sponsor_selector_limit_counts_all_rules_and_rejects_one_more"
         }
       ]
     }
@@ -17765,13 +17800,25 @@
         }
       },
       {
-        "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
+        "path": "crates/ivm/src/gas/native.rs",
         "reason": "The NFT enumeration syscall uses a fixed recipient ceiling. The host copies at most that many account identifiers at setup, so setup cost stays bounded as the World grows. Guest memory and gas budgets apply separately.",
         "symbols": [
           "CREATE_NFTS_FOR_ALL_MAX_RECIPIENTS"
         ],
         "exprs": {
           "CREATE_NFTS_FOR_ALL_MAX_RECIPIENTS": "256"
+        }
+      },
+      {
+        "path": "crates/ivm/src/gas/prepared.rs",
+        "reason": "The prepared Kotodama gas bound charges up to 64 KiB for the abort descriptor and up to 64 levels for a Merkle path with a u64 leaf count. Host validation and VM budgets apply separately.",
+        "symbols": [
+          "MAX_ABORT_PAYLOAD_BYTES",
+          "MAX_MERKLE_LEVELS"
+        ],
+        "exprs": {
+          "MAX_ABORT_PAYLOAD_BYTES": "64 * 1024",
+          "MAX_MERKLE_LEVELS": "64"
         }
       },
       {
@@ -30799,6 +30846,16 @@
         "exprs": {
           "RATE": "2"
         }
+      },
+      {
+        "path": "crates/ivm/src/state_scan.rs",
+        "reason": "A derived net gas ceiling for successful state scans. The input sizes, per-candidate charge and output limits determine the expression. It grants no gas, and traps may keep the full reservation.",
+        "symbols": [
+          "MAX_RETURNED_GAS_V1"
+        ],
+        "exprs": {
+          "MAX_RETURNED_GAS_V1": "gas::STATE_QUERY_GAS_BASE + (syscalls::STATE_MAX_PATH_FRAME_BYTES + MAX_STATE_CURSOR_BYTES_V1 + SCHEMA_ENCODING_BOUND + MAX_INSTANCE_BYTES) as u64 + MAX_STATE_SCAN_CANDIDATES_V1 as u64 * (gas::STATE_SCAN_ITEM_GAS + syscalls::STATE_MAX_PATH_BYTES as u64) + syscalls::STATE_MAP_MAX_PAGE_BYTES as u64 + MAX_STATE_CURSOR_BYTES_V1 as u64"
+        }
       }
     ],
     "literals": {
@@ -32724,8 +32781,7 @@
               "path": "crates/iroha_torii/src/routing.rs",
               "sites": {
                 ".max(60_000)": 1,
-                "CONTRACT_CALL_SIMULATION_JSON_MAX_BYTES.min(16 * 1024)": 1,
-                "max_bytes.min(16 * 1024)": 3,
+                "out.capacity().saturating_mul(2).max(512)": 1,
                 "poll_ms.max(100)": 1,
                 "type_names.truncate(64)": 1,
                 "uranai_market_outcome_count(payload).max(2)": 1

@@ -3579,6 +3579,39 @@ def test_changing_a_path_limit_in_memory_fails_the_checker() -> None:
     assert any(f"{path} no longer contains `{comparison}`" in item for item in found), found
 
 
+def test_prepared_gas_limits_pin_their_sources_and_live_host_cap() -> None:
+    """The CLI and host share one recipient cap. Prepared-only limits stay pinned."""
+    limits = (
+        ("native", "CREATE_NFTS_FOR_ALL_MAX_RECIPIENTS", "256"),
+        ("prepared", "MAX_ABORT_PAYLOAD_BYTES", "64 * 1024"),
+        ("prepared", "MAX_MERKLE_LEVELS", "64"),
+    )
+    host = CHECKER["_read"](ROOT, "crates/iroha_core/src/smartcontracts/ivm/host.rs", "test")
+    charges = CHECKER["_read"](
+        ROOT, "crates/kotodama_toolchain/src/bin/koto/gas/charges.rs", "test"
+    )
+    cap = limits[0][1]
+    assert f"pub use ivm::gas::native::{cap};" in host
+    assert f".take({cap})" in host and f".min({cap})" in host
+    for module, symbol, expression in limits:
+        path = f"crates/ivm/src/gas/{module}.rs"
+        holders = [
+            holder
+            for group in CONTRACT["completeness"]["excluded"]
+            for holder in group.get("files", [group])
+            if holder["path"] == path and symbol in holder["symbols"]
+        ]
+        assert len(holders) == 1, (path, symbol)
+        assert holders[0]["exprs"][symbol] == expression
+        assert f"gas::{module}::{symbol}" in charges
+        scope = {"path": path, "kind": "const"}
+        source = CHECKER["_read"](ROOT, path, "test")
+        assert CHECKER["scope_expression"](source, scope, symbol, "test") == expression
+        changed = CHECKER["mutate_limit"](source, scope, symbol, "test")
+        assert changed is not None
+        assert CHECKER["scope_expression"](changed, scope, symbol, "test") != expression
+
+
 def test_an_excluded_limit_pins_its_defining_expression() -> None:
     """An exclusion is written for a value: a changed value is reviewed again."""
     for path, symbol, group_word in (
@@ -5383,6 +5416,49 @@ def _recorded_literal_sites(contract: dict | None = None) -> dict:
         for holder in group["files"]
         for text, count in holder["sites"].items()
     }
+
+
+def test_state_scan_fee_records_and_sponsor_work_have_enforced_limits() -> None:
+    """Retain both fee eligibility checks and the individual sponsor work caps."""
+    for identifier, symbol, value, occurrences in (
+        ("decoded_scratch.state_scan_instance_bytes", "MAX_INSTANCE_BYTES", 1024, 1),
+        ("decoded_scratch.swap_record_bytes", "MAX_RECORD_BYTES", 1024, 2),
+        ("work.sponsor_close_page", "CLOSE_PAGE", 64, 3),
+        ("work.sponsor_activations_per_height", "MAX_ACTIVATIONS_PER_HEIGHT", 16, 2),
+        ("work.sponsor_revision_selectors", "MAX_REVISION_SELECTORS", 256, 1),
+    ):
+        item = bound(CONTRACT, identifier)
+        assert item["class"] == "consensus" and item["inclusive"] is True
+        assert (item["owner"]["symbol"], item["value"]) == (symbol, value)
+        assert sum(site.get("count", 1) for site in item["enforcement"]) == occurrences
+        for site in item["enforcement"]:
+            source = CHECKER["_read"](ROOT, site["path"], "test")
+            assert CHECKER["normalize"](source).count(site["contains"]) == site.get("count", 1)
+        assert item["tests"] and "test_gap" not in item
+
+
+def test_oracle_window_and_proxy_capacity_limits_are_distinct() -> None:
+    """The window and row ceilings are separate from the growth of a proxy buffer."""
+    path = "crates/iroha_torii/src/oracle_pending.rs"
+    source = CHECKER["_read"](ROOT, path, "test")
+    scope = {"path": path, "kind": "const"}
+    pinned = {
+        symbol: expression
+        for group in CONTRACT["completeness"]["excluded"]
+        for holder in group.get("files", [group])
+        if holder["path"] == path
+        for symbol, expression in holder["exprs"].items()
+    }
+    for symbol, expression in (("MAX_WINDOWS", "64"), ("MAX_PROVIDER_ROWS", "1024")):
+        assert pinned[symbol] == CHECKER["scope_expression"](source, scope, symbol, "test") == expression
+    recorded = _recorded_literal_sites()
+    assert recorded[
+        "crates/iroha_torii/src/lib.rs",
+        "body.capacity().saturating_mul(2).clamp(next_len, ceiling)",
+    ] == 1
+    assert recorded[
+        "crates/iroha_data_model/src/identifier.rs", "expires - self.verified_at_ms <= 120_000"
+    ] == 1
 
 
 def test_a_literal_at_the_end_of_a_line_is_read_at_any_indentation() -> None:
@@ -7548,14 +7624,14 @@ def test_private_sponsorship_and_swap_limits_remain_enforced() -> None:
     catalog = "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs"
     swap = "crates/iroha_core/src/executor/swap_output.rs"
     expected = {
-        "work_budget.private_sponsor_close_page": (world, "CLOSE_PAGE", 64, {"vm": 3}),
-        "work_budget.private_sponsor_activations_per_height": (
-            catalog, "MAX_ACTIVATIONS_PER_HEIGHT", 16, {"vm": 1, "follower": 1}
+        "work.sponsor_close_page": (world, "CLOSE_PAGE", 64, {"vm": 3}),
+        "work.sponsor_activations_per_height": (
+            catalog, "MAX_ACTIVATIONS_PER_HEIGHT", 16, {"vm": 1, "storage": 1}
         ),
-        "work_budget.private_sponsor_revision_selectors": (
+        "work.sponsor_revision_selectors": (
             catalog, "MAX_REVISION_SELECTORS", 256, {"vm": 1}
         ),
-        "transaction.swap_output_record_bytes": (swap, "MAX_RECORD_BYTES", 1024, {"queue": 2}),
+        "decoded_scratch.swap_record_bytes": (swap, "MAX_RECORD_BYTES", 1024, {"queue": 2}),
     }
     for identifier, (path, symbol, maximum, counts) in expected.items():
         item = bound(CONTRACT, identifier)

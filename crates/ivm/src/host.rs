@@ -1009,7 +1009,7 @@ pub enum HostSyscallQuoteStrategy {
 pub enum HostSyscallGasFormula {
     /// Phase-by-phase exact-number validation and logical-limb arithmetic.
     NumericStaged,
-    /// Fixed or byte-linear VM-local helper with public inputs.
+    /// Fixed or byte-linear helper with bounded public inputs and outputs.
     ByteLinear,
     /// Cryptographic verification with the canonical verification base.
     VerifyByteLinear,
@@ -1337,17 +1337,69 @@ pub const fn registered_host_syscall_gas_formula(number: u32) -> Option<HostSysc
     }
     None
 }
-// Preserve ordinary pricing, including the existing conservative envelopes.
+// The Oracle schedule describes the production Core overrides. Preserve the
+// installed schedules, including their existing conservative envelopes.
+fn oracle_reserve_minimum(number: u32) -> Option<u64> {
+    use syscalls::*;
+    match number {
+        SYSCALL_EMIT_CONTRACT_EVENT => Some(gas::HOST_SCHEMA_GAS_BASE),
+        // Even an early depth or authorization refusal incurs the boundary cost.
+        SYSCALL_CALL_CONTRACT => Some(gas::G_CALL_CONTRACT),
+        SYSCALL_TRANSFER_V1_BATCH_APPLY | SYSCALL_ASSET_LOCK_OPEN => Some(gas::HOST_BYTE_GAS_BASE),
+        SYSCALL_SUBSCRIPTION_BILL | SYSCALL_SUBSCRIPTION_RECORD_USAGE => {
+            Some(gas::CONSERVATIVE_SYSCALL_GAS_BASE)
+        }
+        // These paths use reserve_available_syscall_gas.
+        SYSCALL_VALUE_ENCODE
+        | SYSCALL_BLOB_CONCAT
+        | SYSCALL_UTF8_VALIDATE
+        | SYSCALL_VALUE_TO_STRING
+        | SYSCALL_STATE_VALUE_ENCODE
+        | SYSCALL_STATE_VALUE_DECODE
+        | SYSCALL_GET_PUBLIC_INPUT
+        | SYSCALL_ZK_ROOTS_GET
+        | SYSCALL_ZK_VOTE_GET_TALLY
+        | SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION
+        | SYSCALL_SET_ASSET_TRANSFER_AVAILABILITY
+        | SYSCALL_SET_ASSET_TRANSFER_DAILY_LIMIT
+        | SYSCALL_SET_ASSET_HOLDING_LIMIT
+        | SYSCALL_ACCOUNT_RECOVERY_PROPOSE
+        | SYSCALL_ACCOUNT_RECOVERY_APPROVE
+        | SYSCALL_ACCOUNT_RECOVERY_CANCEL
+        | SYSCALL_ACCOUNT_RECOVERY_FINALIZE
+        | SYSCALL_CREATE_NFTS_FOR_ALL_USERS
+        | SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH
+        | SYSCALL_AXT_TOUCH
+        | SYSCALL_VERIFY_DS_PROOF
+        | SYSCALL_AXT_STAGE_ANCHORED_SPEND
+        | SYSCALL_AXT_COMMIT => Some(1),
+        _ => None,
+    }
+}
+// The epoch key costs eight bytes even on a miss. Only a hit pays for
+// the 32-byte seed. Both prices are committed by the Oracle descriptor.
+fn oracle_linear_minimum(number: u32) -> Option<u64> {
+    use syscalls::*;
+    match number {
+        SYSCALL_TRANSFER_V1_BATCH_BEGIN | SYSCALL_TRANSFER_V1_BATCH_END => {
+            Some(gas::G_FASTPQ_BATCH)
+        }
+        SYSCALL_VRF_EPOCH_SEED => Some(crate::vrf::epoch_seed_gas(false)),
+        SYSCALL_AXT_BEGIN => Some(gas::HOST_BYTE_GAS_BASE),
+        SYSCALL_SORACLOUD_READ_COMMITTED_STATE
+        | SYSCALL_SORACLOUD_EMIT_STATE_MUTATION
+        | SYSCALL_SORACLOUD_EMIT_MAILBOX_MESSAGE
+        | SYSCALL_SORACLOUD_APPEND_JOURNAL
+        | SYSCALL_SORACLOUD_PUBLISH_CHECKPOINT
+        | SYSCALL_SORACLOUD_READ_CONFIG
+        | SYSCALL_SORACLOUD_READ_SECRET_ENVELOPE => Some(gas::G_SORACLOUD),
+        _ => None,
+    }
+}
 // Callers must check the policy allowlist before using a formula.
 fn oracle_gas_formula(number: u32) -> Option<HostSyscallGasFormula> {
     if number == syscalls::SYSCALL_ORACLE_LATEST_READING {
         return Some(HostSyscallGasFormula::LedgerQueryV1);
-    }
-    if matches!(
-        number,
-        syscalls::SYSCALL_TRANSFER_V1_BATCH_APPLY | syscalls::SYSCALL_ASSET_LOCK_OPEN
-    ) {
-        return Some(HostSyscallGasFormula::ReserveAvailable);
     }
     if matches!(
         number,
@@ -1421,7 +1473,21 @@ pub fn host_syscall_metering_spec(
         return None;
     }
     let access = syscalls::registered_syscall_access(number)?;
-    let formula = if policy == SyscallPolicy::AbiV1Oracle {
+    let oracle_reserve = if policy == SyscallPolicy::AbiV1Oracle {
+        oracle_reserve_minimum(number)
+    } else {
+        None
+    };
+    let oracle_linear = if policy == SyscallPolicy::AbiV1Oracle {
+        oracle_linear_minimum(number)
+    } else {
+        None
+    };
+    let formula = if oracle_reserve.is_some() {
+        HostSyscallGasFormula::ReserveAvailable
+    } else if oracle_linear.is_some() {
+        HostSyscallGasFormula::ByteLinear
+    } else if policy == SyscallPolicy::AbiV1Oracle {
         oracle_gas_formula(number)?
     } else {
         registered_host_syscall_gas_formula(number)?
@@ -1475,9 +1541,11 @@ pub fn host_syscall_metering_spec(
         HostSyscallGasParameters::LedgerQueryV1 => gas::LEDGER_QUERY_GAS_BASE_SINGULAR,
         HostSyscallGasParameters::Conservative => gas::CONSERVATIVE_SYSCALL_GAS_BASE,
         HostSyscallGasParameters::HostByte => match formula {
-            HostSyscallGasFormula::ReserveAvailable | HostSyscallGasFormula::NativeInstruction => {
-                gas::HOST_BYTE_GAS_BASE
+            HostSyscallGasFormula::ByteLinear => oracle_linear.unwrap_or(0),
+            HostSyscallGasFormula::ReserveAvailable => {
+                oracle_reserve.unwrap_or(gas::HOST_BYTE_GAS_BASE)
             }
+            HostSyscallGasFormula::NativeInstruction => gas::HOST_BYTE_GAS_BASE,
             _ => 0,
         },
     };

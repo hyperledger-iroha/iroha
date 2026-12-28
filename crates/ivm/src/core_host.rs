@@ -58,8 +58,6 @@ const MUTATION_GAS: u64 = gas::HOST_BYTE_GAS_BASE;
 const MUTATION_GAS_PER_BYTE: u64 = gas::SYSCALL_GAS_PER_BYTE;
 const NAME_DECODE_GAS_BASE: u64 = gas::HOST_BYTE_GAS_BASE;
 const NAME_DECODE_GAS_PER_BYTE: u64 = gas::SYSCALL_GAS_PER_BYTE;
-const PATH_GAS_BASE: u64 = gas::HOST_BYTE_GAS_BASE;
-const PATH_GAS_PER_BYTE: u64 = gas::SYSCALL_GAS_PER_BYTE;
 const POINTER_GAS_BASE: u64 = gas::HOST_BYTE_GAS_BASE;
 const POINTER_GAS_PER_BYTE: u64 = gas::SYSCALL_GAS_PER_BYTE;
 const SCHEMA_GAS_BASE: u64 = gas::HOST_SCHEMA_GAS_BASE;
@@ -830,7 +828,7 @@ impl CoreHost {
         )
     }
     fn path_gas(input_len: usize, output_len: usize) -> u64 {
-        Self::byte_gas(PATH_GAS_BASE, PATH_GAS_PER_BYTE, input_len, output_len)
+        gas::syscall_byte_gas(gas::HOST_BYTE_GAS_BASE, input_len, output_len)
     }
     fn schema_gas(input_len: usize, output_len: usize) -> u64 {
         Self::byte_gas(SCHEMA_GAS_BASE, SCHEMA_GAS_PER_BYTE, input_len, output_len)
@@ -2826,10 +2824,22 @@ mod tests {
         vm.set_register(10, malformed_page);
         vm.set_register(11, base_ptr);
         vm.set_register(12, 0);
-        assert!(
-            host.prepare_syscall(syscalls::SYSCALL_STATE_MAP_KEY_AT, vm.syscall_quote())
-                .is_ok(),
-            "prepare must not decode the guest page"
+        let quote = host
+            .prepare_syscall(syscalls::SYSCALL_STATE_MAP_KEY_AT, vm.syscall_quote())
+            .expect("prepare must not decode the guest page");
+        assert_eq!(
+            quote,
+            gas::syscall_byte_gas(
+                gas::HOST_BYTE_GAS_BASE,
+                1 + norito::to_bytes(&base).unwrap().len(),
+                syscalls::STATE_MAP_MAX_KEY_BYTES,
+            )
+        );
+        assert_eq!(
+            crate::host::DefaultHost::new()
+                .prepare_syscall(syscalls::SYSCALL_STATE_MAP_KEY_AT, vm.syscall_quote())
+                .unwrap(),
+            quote
         );
         let mut execution_host = host.clone();
         assert!(matches!(

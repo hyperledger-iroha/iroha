@@ -74,10 +74,8 @@ iroha_fs = { workspace = true }
 iroha_primitives = { workspace = true }
 norito = { workspace = true, default-features = false, features = ["node-codec"] }
 iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "http"] }
-iroha_sumeragi = { workspace = true }
 iroha_version = { workspace = true }
 iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "pqc"] }
-ivm_abi = { workspace = true }
 fastpq_prover = { workspace = true }
 fastpq_isi = { path = "../fastpq_isi" }
 tracing = { workspace = true }
@@ -92,7 +90,6 @@ p256 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa
 rand = { workspace = true }
 # Bounded route-qualification workers during opening, on the shared global pool.
 rayon = { workspace = true }
-tempfile = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
 zstd = { workspace = true }
@@ -101,6 +98,9 @@ zstd = { workspace = true }
 rustix = { version = "1.1.4", features = ["fs", "process", "time"] }
 
 [dev-dependencies]
+iroha_sumeragi = { workspace = true }
+ivm_abi = { workspace = true }
+tempfile = { workspace = true }
 iroha_allocation = { workspace = true }
 iroha_zkp_poseidon = { workspace = true }
 iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "test-fixtures"] }
