@@ -200,8 +200,9 @@ mod shutdown_tests {
             term.recv().await.expect("original TERM signal");
             println!("peer-shutdown-term");
             std::io::stdout().flush().expect("flush TERM receipt");
-            // A real validator can spend more than five seconds draining a worker.
-            let drain_seconds = if mode == "drain-term" { 6 } else { 120 };
+            // A validator draining workers during a full committee restart can
+            // take more than 18 seconds to exit even after receiving SIGTERM.
+            let drain_seconds = if mode == "drain-term" { 20 } else { 120 };
             tokio::select! {
                 _ = quit.recv() => panic!("validator shutdown requested a core dump"),
                 _ = tokio::time::sleep(Duration::from_secs(drain_seconds)) => {}

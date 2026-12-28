@@ -3644,7 +3644,7 @@ impl HostExecutionArtifacts {
         tx: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
     ) -> Result<ExecutedHostInstructions, ValidationFail> {
-        self.apply_to_transaction_with_lifecycle(tx, authority, None)
+        self.apply_to_transaction_with_lifecycle(tx, authority, None, None)
     }
     pub(crate) fn apply_to_transaction_with_lifecycle(
         self,
@@ -3654,6 +3654,7 @@ impl HostExecutionArtifacts {
             &ContractAddress,
             crate::smartcontracts::code::PendingContractLifecycle,
         )>,
+        mut swap_debit: Option<crate::executor::SignedSwapDebit>,
     ) -> Result<ExecutedHostInstructions, ValidationFail> {
         if self.carrier_queue_backing.is_some() {
             if lifecycle_completion.is_some() {
@@ -3784,11 +3785,20 @@ impl HostExecutionArtifacts {
             .map_err(|error| tx.attempt_error_to_validation_fail(error))?;
             match payload {
                 QueuedEffectPayload::Instruction(instruction) => {
-                    executor.execute_borrowed_overlay_instruction(
+                    // Only the first instruction of the reviewed program may debit
+                    // the signer. Child calls and later transfers get no consent.
+                    let debit = swap_debit.take().filter(|_| {
+                        entrypoint_authorization.as_ref() == root_authorization
+                            && root_authorization.is_some_and(|root| {
+                                root.authorization == iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Anyone
+                            })
+                    });
+                    executor.execute_queued_instruction(
                         tx,
                         &effect_authority,
                         &instruction,
                         contract_runtime_context.as_ref(),
+                        debit,
                     )?;
                     executed.push(instruction);
                 }

@@ -738,6 +738,7 @@ mod addition_tests {
             .definition_id()
         );
         assert!(!catalog.executes_definition(&oracle));
+        assert!(!crate::runtime::attestation::release_host_profiles(catalog).contains(&oracle));
         assert!(expected.insert(oracle), "the Soracles host has one owner");
         // The authority service adds only its exact compiled profile and native owners
         // composed with that profile; its declared interfaces/storage are counted above.
