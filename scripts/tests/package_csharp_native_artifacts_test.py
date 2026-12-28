@@ -894,6 +894,9 @@ class CSharpNativePackageTests(unittest.TestCase):
         self.assertIn("pattern: csharp-native-*", build_job)
         self.assertIn("merge-multiple: true", build_job)
         self.assertIn("package_csharp_native_artifacts.py stage", build_job)
+        replay = "dotnet run --file tests/ReleaseReproducibility.cs --disable-build-servers"
+        self.assertLess(build_job.index(replay), build_job.index("dotnet pack "))
+        self.assertIn(replay + "\n          if ($LASTEXITCODE -ne 0)", smoke_job)
         self.assertIn("package_csharp_native_artifacts.py verify-package", build_job)
         self.assertIn(
             "python3 -I scripts/tests/package_csharp_native_artifacts_test.py",

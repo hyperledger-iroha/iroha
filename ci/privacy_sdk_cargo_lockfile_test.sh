@@ -2103,7 +2103,7 @@ run_python_guard_for_root() {
     CARGO_INCREMENTAL=0 \
     CARGO_ENCODED_RUSTFLAGS="" \
     CARGO_HOME="${inherited_home}" \
-    "$@" || return 1
+    "$@"
 }
 
 printf '%s\n' \
@@ -2154,6 +2154,20 @@ printf '%s\n' \
   'fi' \
   '# END explicitly inert source-pin dispatch control.' \
   'if [[ "${1:-}" == "-I" && "${2:-}" == "-B" && "${3:-}" == */verify_privacy_python_wheel.py ]]; then' \
+  '  if [[ "${4:-}" == "--install-dependencies" || "${4:-}" == "--check-dependencies" ]]; then' \
+  '    # Inert dispatch sentinels only. Different pins catch reuse across test outcomes.' \
+  '    pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' \
+  '    if [[ "${FAKE_INSTALLED_PYTEST_FAILURE:-0}" == "1" ]]; then pin=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210; fi' \
+  '    [[ "${5:-}" == "${PRIVACY_PYTHON_SDK_ROOT}" && "${6:-}" == "${CARGO_TARGET_DIR%/target}/dependencies" ]] || { echo "dependency verifier root drifted" >&2; exit 120; }' \
+  '    if [[ "$4" == "--install-dependencies" ]]; then' \
+  '      [[ "$#" -eq 6 ]] || { echo "dependency installation arguments drifted" >&2; exit 120; }' \
+  '      mkdir -m 700 "$6"' \
+  '      printf "%s\n" "${pin}"' \
+  '    else' \
+  '      [[ "$#" -eq 7 && "${7:-}" == "${pin}" && -d "$6" ]] || { echo "installed dependency pin drifted" >&2; exit 120; }' \
+  '    fi' \
+  '    exit 0' \
+  '  fi' \
   '  if [[ "${4:-}" == "--preflight" ]]; then' \
   '    [[ "$#" -eq 7 ]] || { echo "preflight verifier received extra dependency roots" >&2; exit 114; }' \
   '    case "${5}" in native) expected_seal="${IROHA_PRIVACY_AUTHENTICATED_WHEEL_SEAL:-}" ;; sdk) expected_seal="${IROHA_PRIVACY_AUTHENTICATED_SDK_WHEEL_SEAL:-}" ;; *) exit 114 ;; esac' \
@@ -2243,10 +2257,11 @@ printf '%s\n' \
   '    [[ "${isolated_bytecode_disabled}" == "1" ]] || { echo "pytest must use isolated no-bytecode mode" >&2; exit 118; }' \
   '    [[ "${PYTEST_DISABLE_PLUGIN_AUTOLOAD:-}" == "1" ]] || exit 108' \
   '    [[ -z "${PYTEST_ADDOPTS:-}" && -z "${PYTEST_PLUGINS:-}" ]] || exit 109' \
-  '    case "${PYTHONPATH:-}" in *"/iroha_python/src"*) exit 103 ;; esac' \
+  '    [[ -z "${PYTHONPATH+x}" ]] || { echo "installed pytest inherited PYTHONPATH" >&2; exit 103; }' \
   '    if [[ "${FAKE_WHEEL_MUTATE_PHASE:-}" == "pytest" ]]; then' \
   '      printf "%s\\n" "pytest mutation" >>"${IROHA_PRIVACY_AUTHENTICATED_WHEEL_PATH}"' \
   '    fi' \
+  '    if [[ "${FAKE_INSTALLED_PYTEST_FAILURE:-0}" == "1" ]]; then exit 42; fi' \
   '    exit 0' \
   '    ;;' \
   '  maturin)' \
@@ -3801,42 +3816,52 @@ printf '%s\n' \
   'exit 92' \
   >"${RUSTC_PATH_SHADOW_BIN}/rustc"
 chmod 700 "${RUSTC_PATH_SHADOW_BIN}/rustc"
-: >"${INTEGRATION_CARGO_LOG}"
-: >"${INTEGRATION_PYTHON_LOG}"
-run_python_guard_for_root "${INTEGRATION_ROOT}" env \
-  INTEGRATION_CARGO_LOG="${INTEGRATION_CARGO_LOG}" \
-  IROHA_PRIVACY_CARGO_LOCKFILE_PATH="${INTEGRATION_SELECTED_LOCK}" \
-  IROHA_JS_CARGO_LOCKFILE_PATH="${INTEGRATION_SELECTED_LOCK}" \
-  PRIVACY_PYTHON_SDK_ROOT="${INTEGRATION_ROOT}" \
-  PRIVACY_PYTHON_SDK_PYTHON_BIN="${TEST_PYTHON}" \
-  PRIVACY_PYTHON_SDK_TEST_MODE=1 \
-  PRIVACY_PYTHON_SDK_TEST_VENV="${INTEGRATION_VENV}" \
-  PATH="${RUSTC_PATH_SHADOW_BIN}:${INTEGRATION_BIN}:${PATH}" \
-  bash "${PROVISION_HELPER_ROOT}/check_privacy_python_sdk.sh"
-if [[ -e "${RUSTC_PATH_SHADOW_MARKER}" || -L "${RUSTC_PATH_SHADOW_MARKER}" ]]; then
-  echo "Maturin executed an unsealed PATH-shadow rustc" >&2
-  exit 1
-fi
-if [[ -e "${VENV_RUSTC_SHADOW_MARKER}" || -L "${VENV_RUSTC_SHADOW_MARKER}" ]]; then
-  echo "Maturin executed an unsealed venv rustc" >&2
-  exit 1
-fi
+# A failed installed test must still reach dependency and native verification.
+# Retain the successful transcript for the remaining Cargo controls.
+for expected_status in 42 0; do
+  : >"${INTEGRATION_CARGO_LOG}"
+  : >"${INTEGRATION_PYTHON_LOG}"
+  observed_status=0
+  run_python_guard_for_root "${INTEGRATION_ROOT}" env \
+    FAKE_INSTALLED_PYTEST_FAILURE="$((expected_status != 0))" \
+    PYTHONPATH="${INTEGRATION_ROOT}/python" \
+    INTEGRATION_CARGO_LOG="${INTEGRATION_CARGO_LOG}" \
+    IROHA_PRIVACY_CARGO_LOCKFILE_PATH="${INTEGRATION_SELECTED_LOCK}" \
+    IROHA_JS_CARGO_LOCKFILE_PATH="${INTEGRATION_SELECTED_LOCK}" \
+    PRIVACY_PYTHON_SDK_ROOT="${INTEGRATION_ROOT}" \
+    PRIVACY_PYTHON_SDK_PYTHON_BIN="${TEST_PYTHON}" \
+    PRIVACY_PYTHON_SDK_TEST_MODE=1 \
+    PRIVACY_PYTHON_SDK_TEST_VENV="${INTEGRATION_VENV}" \
+    PATH="${RUSTC_PATH_SHADOW_BIN}:${INTEGRATION_BIN}:${PATH}" \
+    bash "${PROVISION_HELPER_ROOT}/check_privacy_python_sdk.sh" || observed_status=$?
+  if [[ "${observed_status}" -ne "${expected_status}" ]]; then
+    echo "installed pytest status drifted (expected ${expected_status}, got ${observed_status})" >&2
+    exit 1
+  fi
+  if [[ -e "${RUSTC_PATH_SHADOW_MARKER}" || -L "${RUSTC_PATH_SHADOW_MARKER}" ]]; then
+    echo "Maturin executed an unsealed PATH-shadow rustc" >&2
+    exit 1
+  fi
+  if [[ -e "${VENV_RUSTC_SHADOW_MARKER}" || -L "${VENV_RUSTC_SHADOW_MARKER}" ]]; then
+    echo "Maturin executed an unsealed venv rustc" >&2
+    exit 1
+  fi
 
-privacy_sdk_assert_file_seal \
-  "${INTEGRATION_ROOT}/Cargo.lock" \
-  "${INTEGRATION_WORKSPACE_SEAL}" \
-  "integration workspace Cargo.lock" \
-  "${TEST_PYTHON}"
-privacy_sdk_assert_file_seal \
-  "${INTEGRATION_SELECTED_LOCK}" \
-  "${INTEGRATION_SELECTED_SEAL}" \
-  "integration selected Cargo.lock" \
-  "${TEST_PYTHON}"
-"${TEST_PYTHON}" -I - \
-  "${INTEGRATION_CARGO_LOG}" \
-  "${INTEGRATION_ROOT}/python/iroha_python/iroha_python_rs/Cargo.toml" \
-  "${INTEGRATION_SELECTED_LOCK}" \
-  "${TEST_ROOT}/inherited-cargo-homes/$(basename "${INTEGRATION_ROOT}")" <<'PY'
+  privacy_sdk_assert_file_seal \
+    "${INTEGRATION_ROOT}/Cargo.lock" \
+    "${INTEGRATION_WORKSPACE_SEAL}" \
+    "integration workspace Cargo.lock" \
+    "${TEST_PYTHON}"
+  privacy_sdk_assert_file_seal \
+    "${INTEGRATION_SELECTED_LOCK}" \
+    "${INTEGRATION_SELECTED_SEAL}" \
+    "integration selected Cargo.lock" \
+    "${TEST_PYTHON}"
+  "${TEST_PYTHON}" -I - \
+    "${INTEGRATION_CARGO_LOG}" \
+    "${INTEGRATION_ROOT}/python/iroha_python/iroha_python_rs/Cargo.toml" \
+    "${INTEGRATION_SELECTED_LOCK}" \
+    "${TEST_ROOT}/inherited-cargo-homes/$(basename "${INTEGRATION_ROOT}")" <<'PY'
 import os
 import sys
 from pathlib import Path
@@ -3932,12 +3957,12 @@ if groups != expected:
         f"expected={expected!r}"
     )
 PY
-"${TEST_PYTHON}" -I - \
-  "${INTEGRATION_PYTHON_LOG}" \
-  "${INTEGRATION_ROOT}" \
-  "${INTEGRATION_VENV}" \
-  "${PROVISION_HELPER_ROOT}/verify_privacy_python_wheel.py" \
-  "${INTEGRATION_CARGO_LOG}" <<'PY'
+  "${TEST_PYTHON}" -I - \
+    "${INTEGRATION_PYTHON_LOG}" \
+    "${INTEGRATION_ROOT}" \
+    "${INTEGRATION_VENV}" \
+    "${PROVISION_HELPER_ROOT}/verify_privacy_python_wheel.py" \
+    "${INTEGRATION_CARGO_LOG}" "${expected_status}" <<'PY'
 import os
 import re
 import sys
@@ -3948,6 +3973,7 @@ root = Path(sys.argv[2])
 venv = Path(sys.argv[3])
 verifier = Path(sys.argv[4])
 cargo_log_path = Path(sys.argv[5])
+expected_status = int(sys.argv[6])
 
 
 def nul_records(path: Path) -> list[str]:
@@ -3994,9 +4020,11 @@ if source_calls[0][1]["arguments"] != original_pin_arguments or any(
     raise SystemExit("original unqualified source-pin dispatch binding drifted")
 original_calls = [(index, group) for index, group in enumerate(all_groups)
                   if group["kind"] != "source-pin"]
+if len(original_calls) != 17:
+    raise SystemExit(f"Python SDK gate call inventory/order drifted: {len(original_calls)}")
 if source_calls[0][0] >= original_calls[4][0] or source_calls[-1][0] <= original_calls[-1][0]:
     raise SystemExit("source-pin dispatch did not bracket compilation and final cleanup")
-for phase in (4, 5, 9, 11, 12, 13):
+for phase in (4, 5, 9, 11, 12, 13, 14, 16):
     start = original_calls[phase][0]
     end = original_calls[phase + 1][0] if phase + 1 < len(original_calls) else len(all_groups)
     if not any(start < index < end for index, _ in source_calls[1:]):
@@ -4016,7 +4044,10 @@ expected_kinds = [
     "verifier",
     "abi-checker",
     "abi-checker",
+    "verifier",
     "module:pytest",
+    "verifier",
+    "verifier",
     "abi-checker",
 ]
 if [group["kind"] for group in groups] != expected_kinds:
@@ -4209,7 +4240,7 @@ if arguments(9) != [
 checker = root / "scripts/check_native_sdk_artifact.py"
 record = arguments(10)
 first_verify = arguments(11)
-final_verify = arguments(13)
+final_verify = arguments(16)
 if record[:4] != ["-I", "-S", str(checker), "record"]:
     raise SystemExit(f"native ABI record transcript drifted: {record!r}")
 if "--manifest" not in record or "--artifact" not in record:
@@ -4233,7 +4264,22 @@ expected_verify = [
 if first_verify != expected_verify or final_verify != expected_verify:
     raise SystemExit("native ABI verification transcript drifted")
 
+dependency_directory = str(target.parent / "dependencies")
+dependency_pin = ("fedcba9876543210" if expected_status else "0123456789abcdef") * 4
 if arguments(12) != [
+    "-I", "-B", str(verifier), "--install-dependencies", str(root), dependency_directory,
+]:
+    raise SystemExit("installed dependency preparation transcript drifted")
+if arguments(14) != [
+    "-I", "-B", str(verifier), "--check-dependencies", str(root), dependency_directory, dependency_pin,
+]:
+    raise SystemExit("installed dependency revalidation transcript drifted")
+if arguments(15) != arguments(9):
+    raise SystemExit("primary wheel revalidation did not repeat the exact installed verifier arguments")
+if original_calls[15][0] + 1 != original_calls[16][0]:
+    raise SystemExit("primary wheel revalidation must immediately precede final ABI verification")
+
+if arguments(13) != [
     "-I",
     "-B",
     "-m",
@@ -4256,6 +4302,7 @@ if arguments(12) != [
 ]:
     raise SystemExit("installed-package pytest transcript drifted")
 PY
+done
 
 integration_cargo_invocation_count() {
   "${TEST_PYTHON}" -I - "${INTEGRATION_CARGO_LOG}" <<'PY'
@@ -4854,8 +4901,15 @@ grep -Fq -- '--no-index' "${PYTHON_GUARD_PATH}"
 grep -Fq 'resolve_private_wheel' "${PYTHON_GUARD_PATH}"
 grep -Fq 'verify_installed_wheel' "${PYTHON_GUARD_PATH}"
 grep -Fq 'verify_privacy_python_wheel.py' "${PYTHON_GUARD_PATH}"
-[[ "$(grep -Fc '"${VENV_DIR}/bin/python" -I -B \' \
-  "${PYTHON_GUARD_PATH}")" -eq 2 ]]
+# Three verifier dispatch sites and the before-build source pin.
+# Bash 3.2 can continue past a bare false [[ ... ]] even with errexit.
+if [[ "$(grep -Fc '"${VENV_DIR}/bin/python" -I -B \' \
+  "${PYTHON_GUARD_PATH}")" -ne 4 || \
+  "$(grep -Fc '"${SCRIPT_DIR}/verify_privacy_python_wheel.py" \' \
+  "${PYTHON_GUARD_PATH}")" -ne 3 ]]; then
+  echo "Python verifier dispatch inventory drifted" >&2
+  exit 1
+fi
 grep -Fq '"${VENV_DIR}/bin/python" -I -B -m pytest -q \' \
   "${PYTHON_GUARD_PATH}"
 grep -Fq '"${ROOT_DIR}/python/norito_py/src"' "${PYTHON_GUARD_PATH}"

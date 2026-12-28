@@ -189,9 +189,31 @@ PLATFORM_ROOT_INPUTS = {
     "android-armv7-diagnostic": ANDROID_ROOT_INPUTS
     + ("scripts/inspect_android_armv7_diagnostic.py", "scripts/norito_bridge_local_integration.py"),
 }
+# Cargo metadata reports the package directories, not every file their
+# sources include. Retain the exact shared files for each selected owner.
+PACKAGE_EXTERNAL_INPUTS = {
+    "crates/iroha_core": ("crates/build-support/macos_debug_link.rs",),
+    "crates/fastpq_prover": ("artifacts/poseidon/constants.ron",),
+    "crates/iroha_data_model": (
+        "fixtures/oracle/connector_request_price_xor_usd.json",
+        "fixtures/oracle/connector_request_social_follow.json",
+        "fixtures/oracle/feed_config_price_xor_usd.json",
+        "fixtures/oracle/feed_config_social_follow.json",
+        "fixtures/oracle/feed_event_price_xor_usd.json",
+        "fixtures/oracle/feed_event_social_follow.json",
+        "fixtures/oracle/observation_price_xor_usd.json",
+        "fixtures/oracle/observation_social_follow.json",
+        "fixtures/oracle/report_price_xor_usd.json",
+        "fixtures/oracle/report_social_follow.json",
+    ),
+    "crates/iroha_sccp": ("scripts/contract_tooling/artifact-lock.json",),
+}
+_EXTERNAL_FILES = tuple(dict.fromkeys(
+    name for files in PACKAGE_EXTERNAL_INPUTS.values() for name in files
+))
 # Kept as a public union for callers/tests which construct their own input set.
 ROOT_INPUTS = tuple(
-    dict.fromkeys(COMMON_ROOT_INPUTS + APPLE_ROOT_INPUTS + ANDROID_ROOT_INPUTS
+    dict.fromkeys(COMMON_ROOT_INPUTS + APPLE_ROOT_INPUTS + ANDROID_ROOT_INPUTS + _EXTERNAL_FILES
                   + ("scripts/inspect_android_armv7_diagnostic.py",))
 )
 SNAPSHOT_SCHEMA = "iroha.norito-bridge-source-seal.v1"
@@ -389,6 +411,8 @@ _REVIEWED_PUBLIC_IVM_ARTIFACT_INPUTS = frozenset({
 # in directories named artifacts/run. Only those two directory words are
 # excepted for these exact files; every other operational/material gate remains.
 _REVIEWED_PUBLIC_SOURCE_FOLDER_INPUTS = frozenset({
+    # Public constants embedded by fastpq_prover/src/poseidon_manifest.rs.
+    "artifacts/poseidon/constants.ron",
     "crates/iroha_core/src/sumeragi/certified_chain/artifacts/metadata.rs",
     # Canonical record destination owned by metadata.rs; not runtime artifacts.
     "crates/iroha_core/src/sumeragi/certified_chain/artifacts/metadata/destination.rs",
@@ -1392,7 +1416,14 @@ def seal_inputs(
         for value in candidates
         if (root / value).exists()
     ]
-    return sorted(existing)
+    for package in candidates.intersection(PACKAGE_EXTERNAL_INPUTS):
+        for relative in PACKAGE_EXTERNAL_INPUTS[package]:
+            try:
+                _source_path_metadata(root, relative)
+            except FileNotFoundError as error:
+                raise RuntimeError(f"missing required package input: {relative}") from error
+            existing.append(relative)
+    return sorted(set(existing))
 
 
 def listed_files(
@@ -1459,6 +1490,9 @@ def listed_files(
             ) from error
         present.append(relative)
 
+    missing = input_set.intersection(_EXTERNAL_FILES).difference(present)
+    if missing:
+        raise RuntimeError(f"missing required package input: {min(missing)}")
     return sorted(present)
 
 

@@ -5,8 +5,11 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import runpy
 import shutil
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -34,7 +37,7 @@ def seal(path):
 
 
 @pytest.fixture
-def arguments(tmp_path):
+def arguments(tmp_path, monkeypatch):
     root = tmp_path / "root"
     for name in ("target/qualification", "ci", "python/iroha_python/tests"):
         (root / name).mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -45,6 +48,27 @@ def arguments(tmp_path):
     native.write_bytes(b"synthetic file-copy fixture, not an extension")
     wheel = private / "native.whl"; wheel.write_bytes(b"synthetic wheel control")
     sdk = private / "sdk.whl"; sdk.write_bytes(b"synthetic SDK control")
+    dependencies = private / "dependencies"
+    (dependencies / "wheels").mkdir(parents=True)
+    wheels = []
+    for package in ("norito", "iroha_torii_client"):
+        path = dependencies / "wheels" / f"{package}-fixture.whl"
+        path.write_bytes(f"synthetic {package} control".encode())
+        wheels.append(SimpleNamespace(path=path, owner=SimpleNamespace(package=package),
+                                      seal=SimpleNamespace(render=lambda value=seal(path): value)))
+    pin = hashlib.sha256(b"synthetic pre-test pin").hexdigest()
+
+    def check(project, directory, *, install):
+        assert (project, directory, install) == (root, dependencies, False)
+        return pin, tuple(wheels)
+
+    def verifier(path):
+        assert Path(path) == DRAFT / "ci/verify_privacy_python_wheel.py"
+        return {"dependency_wheels": check, "VerificationError": RuntimeError,
+                "MAX_WHEEL_BYTES": 1024**3}
+
+    monkeypatch.setattr(sys, "prefix", str(venv))
+    monkeypatch.setattr(runpy, "run_path", verifier)
     manifest = private / "abi.json"
     source_pin = {"head_commit": "fixture", "workspace_source_manifest_sha256": "source-fixture"}
     manifest.write_text(json.dumps({"sdk": "python", "artifact_sha256": hashlib.sha256(native.read_bytes()).hexdigest(), "source_commit": "fixture", "workspace_source_manifest_sha256": "source-fixture"}))
@@ -55,12 +79,20 @@ def arguments(tmp_path):
     return argparse.Namespace(root=root, output=root / "target/qualification/receipt", private_dir=private,
                               venv=venv, native=native, native_wheel=wheel, sdk_wheel=sdk,
                               native_wheel_seal=seal(wheel), sdk_wheel_seal=seal(sdk), manifest=manifest,
-                              tests=tests, cargo_audit=audit, source_pin=json.dumps(source_pin), test_exit=0)
+                              dependency_pin=pin, tests=tests, cargo_audit=audit,
+                              source_pin=json.dumps(source_pin), test_exit=0)
 
 
 def test_exact_five_inventory_and_bytes_survive_private_cleanup(arguments):
     record = OWNER.retain(arguments)
     assert record["passed"] and record["guard_cleanup_exit_not_observed"]
+    assert record["dependency_pin"] == arguments.dependency_pin
+    for label, package in (("norito", "norito"), ("torii", "iroha_torii_client")):
+        expected = arguments.private_dir / "dependencies/wheels" / f"{package}-fixture.whl"
+        retained = record["files"][label + "_wheel"]
+        assert retained["file"] == label + ".whl"
+        assert retained["original_seal"] == seal(expected)
+        assert retained["original"] == str(expected)
     assert record["tests"]["native_cases"] == dict.fromkeys(OWNER.EXPECTED, 1)
     with pytest.raises(FileExistsError):
         OWNER.retain(arguments)
@@ -98,6 +130,40 @@ def test_foreign_or_changed_originals_refuse_without_passing_receipt(arguments, 
     assert not (arguments.output / "receipt.json").exists()
 
 
+def test_receipt_cli_requires_original_dependency_pin(arguments, monkeypatch, capsys):
+    argv = ["guard"]
+    for key, value in vars(arguments).items():
+        if key != "dependency_pin":
+            argv.extend(["--" + key.replace("_", "-"), str(value)])
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as error:
+        OWNER.main()
+    assert error.value.code == 2
+    assert "--dependency-pin" in capsys.readouterr().err
+    assert not arguments.output.exists()
+    argv.extend(["--dependency-pin", arguments.dependency_pin])
+    assert OWNER.main() == 0
+    receipt = json.loads((arguments.output / "receipt.json").read_bytes())
+    assert receipt["dependency_pin"] == arguments.dependency_pin
+
+
+@pytest.mark.parametrize("mutation", ("wrong-pin", "wrong-venv", "changed-norito", "changed-torii", "missing"))
+def test_unbound_companion_evidence_refuses(arguments, mutation, monkeypatch):
+    directory = arguments.private_dir / "dependencies/wheels"
+    if mutation == "wrong-pin":
+        arguments.dependency_pin = "0" * 64
+    elif mutation == "wrong-venv":
+        monkeypatch.setattr(sys, "prefix", str(arguments.private_dir))
+    elif mutation == "missing":
+        (directory / "norito-fixture.whl").unlink()
+    else:
+        owner = "norito" if mutation == "changed-norito" else "iroha_torii_client"
+        (directory / f"{owner}-fixture.whl").write_bytes(b"substitute")
+    with pytest.raises((ValueError, FileNotFoundError)):
+        OWNER.retain(arguments)
+    assert not (arguments.output / "receipt.json").exists()
+
+
 def test_same_inode_mutation_during_copy_refuses(tmp_path, monkeypatch):
     source = tmp_path / "source"
     source.write_bytes(b"original")
@@ -120,6 +186,9 @@ def test_guard_keeps_clean_source_and_places_original_tests_before_final_verific
     tests = text.index('tests/confidential_wallet_native_test.py')
     final_verify = text.rindex('"${ABI_CHECKER}" verify')
     retain = text.index('"${SCRIPT_DIR}/python_native_guard_evidence.py"')
-    assert tests < final_verify < retain
+    checked = text.index('verify_dependency_wheels --check-dependencies "${DEPENDENCY_PIN}"')
+    assert tests < checked < final_verify < retain
+    assert text.count('--dependency-pin "${DEPENDENCY_PIN}"') == 1
+    assert '--dependency-pin "${DEPENDENCY_PIN}"' in text[retain:]
     assert '"${SCRIPT_DIR}/python_native_source_delivery.py" pin --root "${ROOT_DIR}"' in text
     assert '|| PYTEST_STATUS=$?' in text and text.rstrip().endswith('exit "${PYTEST_STATUS}"')

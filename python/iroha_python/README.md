@@ -73,11 +73,16 @@ returned creation and callback record before signing, and reconstruct the same
 expectation during recovery. This local encoding step sends no transaction and
 does not prove a public execution route or execution outcome.
 
-After building and installing the matching SDK wheels in the admitted private
-Python environment, run the public boundary controls in installed-package mode:
+Installed tests need four wheels from one checkout. The privacy and SoraFS
+guards install `iroha-native`, `iroha-python`, `iroha-norito` and
+`iroha-torii-client` into a private environment. They build the two local
+dependencies offline using the locked build tools and check their modules,
+distribution records and the `norito-dump` launcher before and after tests.
+Keep the checkout off the installed interpreter’s import path. In that
+environment, run the public boundary controls with
 
 ```bash
-IROHA_PYTHON_TEST_INSTALLED_PACKAGE=1 python -m pytest -q python/iroha_python/tests/contract_argument_encoder_test.py
+IROHA_PYTHON_TEST_INSTALLED_PACKAGE=1 python -I -B -m pytest -q python/iroha_python/tests/contract_argument_encoder_test.py
 ```
 
 The completed native suite's existing test executable can emit a fresh compiler

@@ -3201,7 +3201,7 @@ def check(overrides: dict[str, str] | None = None) -> None:
         and python_sdk_guard_source.count(
             '"${SCRIPT_DIR}/verify_privacy_python_wheel.py" \\'
         )
-        == 2
+        == 3
         and '"${VENV_DIR}/bin/python" -I -B -m pytest -q \\'
         in python_sdk_guard_source
         and '"${ROOT_DIR}/python/norito_py/src"' in python_sdk_guard_source
@@ -3340,8 +3340,12 @@ def check(overrides: dict[str, str] | None = None) -> None:
         and "loader_state" in python_conftest_source
         and 'env.get("IROHA_PYTHON_TEST_INSTALLED_PACKAGE") != "1"'
         in python_import_fallback_source
-        and 'PYTHONPATH="${ROOT_DIR}/python/norito_py/src:${ROOT_DIR}/python"'
-        in python_sdk_guard_source,
+        and 'export PYTHONPATH=' not in python_sdk_guard_source
+        and 'verify_dependency_wheels --install-dependencies' in python_sdk_guard_source
+        and 'verify_dependency_wheels --check-dependencies "${DEPENDENCY_PIN}"'
+        in python_sdk_guard_source
+        and python_sdk_guard_source.count("assert_expected_venv_distributions 2") == 2
+        and 'env.pop("PYTHONPATH", None)' in python_import_fallback_source,
         "privacy Python SDK tests must import the installed wheel from private venv site-packages without checkout source fallback",
         errors,
     )
