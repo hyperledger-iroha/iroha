@@ -706,6 +706,19 @@ mod tests {
         let committed = fixture.state();
         assert!(queue.anonymous_ballot_decided(&first, &committed.view()));
         assert!(!queue.anonymous_ballot_decided(&second, &committed.view()));
+        assert_eq!(
+            queue.count_pending_transactions(&committed.view(), |_| true),
+            2
+        );
+        assert_eq!(
+            queue.count_pending_transactions_for_authority(
+                &committed.view(),
+                &iroha_test_samples::ALICE_ID,
+                |_| true,
+            ),
+            0,
+            "signerless ballots never enter an authority's pending count",
+        );
         assert!(!queue.contains_pending_hash(first, &committed));
         assert_eq!(offered(&committed), [second, third]);
         let _ = queue.gossip_batch(16, &committed.view());

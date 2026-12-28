@@ -96,38 +96,18 @@ fn extend_bounded_http_body(
             "{label} response body exceeds the {max_body_bytes}-byte limit"
         )));
     }
-    // Move a full, uniquely owned first frame directly into the snapshot.
-    // A short slice can own a much larger allocation, so check the recovered
-    // Vec's capacity before keeping it. Shared frames use the fallible copy.
-    let owned;
-    let chunk = if body.capacity() == 0 && chunk.is_unique() {
-        owned = Vec::from(chunk);
-        if owned.capacity() == next_len {
-            *body = owned;
-            return Ok(());
-        }
-        owned.as_slice()
+    // A retry can retain a small diagnostic beside the next response.
+    // Keep its allocation inside the same limit as its visible bytes.
+    let ceiling = if next_len <= TORII_PROXY_RETRYABLE_RETAINED_BODY_BYTES_V1 {
+        max_body_bytes.min(TORII_PROXY_RETRYABLE_RETAINED_BODY_BYTES_V1)
     } else {
-        chunk.as_ref()
+        max_body_bytes
     };
-    if next_len > body.capacity() {
-        // A retry can retain a small diagnostic beside the next response.
-        // Keep its allocation inside the same limit as its visible bytes.
-        let ceiling = if next_len <= TORII_PROXY_RETRYABLE_RETAINED_BODY_BYTES_V1 {
-            max_body_bytes.min(TORII_PROXY_RETRYABLE_RETAINED_BODY_BYTES_V1)
-        } else {
-            max_body_bytes
-        };
-        let target = body.capacity().saturating_mul(2).clamp(next_len, ceiling);
-        body.try_reserve_exact(target - body.len())
-            .map_err(|error| {
-                BoundedHttpBodyError::Allocation(format!(
-                    "failed to reserve bounded {label} response body: {error}"
-                ))
-            })?;
-    }
-    body.extend_from_slice(chunk);
-    Ok(())
+    append_admitted_http_frame(body, chunk, next_len, ceiling).map_err(|error| {
+        BoundedHttpBodyError::Allocation(format!(
+            "failed to reserve bounded {label} response body: {error}"
+        ))
+    })
 }
 /// Consume local frames as they arrive so fragmented bodies do not retain
 /// a separate list of buffers while the final allocation is assembled.
