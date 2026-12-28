@@ -5,6 +5,8 @@
     <Authors>Hyperledger Iroha Contributors</Authors>
     <Description>Managed .NET SDK for interacting with Hyperledger Iroha.</Description>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- Keep the local build root out of release CodeView and portable PDB paths. -->
+    <PathMap Condition="'$(Configuration)' == 'Release' and '$(PathMap)' == ''">$(MSBuildThisFileDirectory.Replace(',', ',,').Replace('=', '=='))=/_/csharp/src/Hyperledger.Iroha.Sdk/</PathMap>
     <IncludeSymbols>true</IncludeSymbols>
     <IsPackable>true</IsPackable>
     <NoWarn>$(NoWarn);CS1591</NoWarn>

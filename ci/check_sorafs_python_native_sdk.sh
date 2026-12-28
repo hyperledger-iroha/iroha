@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="${SORAFS_PYTHON_SDK_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+ROOT_DIR="$(cd -P "${ROOT_DIR}" && pwd -P)"
 PYTHON_BIN="${SORAFS_PYTHON_SDK_PYTHON_BIN:-python3}"
 SDK_SESSION="$(mktemp -d "${TMPDIR:-/tmp}/iroha-sorafs-python-sdk.XXXXXX")"
 SDK_SESSION="$(cd -P "${SDK_SESSION}" && pwd -P)"
@@ -76,9 +77,22 @@ export PATH="${VENV_SCRIPTS}:${PATH}"
   --require-hashes \
   --only-binary=:all: \
   -r "${ROOT_DIR}/python/iroha_python/requirements-ci.lock"
-"${VENV_PYTHON}" -m pip install --no-deps \
-  "${ROOT_DIR}/python/norito_py" \
-  "${ROOT_DIR}/python/iroha_torii_client"
+
+# Pin the sibling wheels with the same private interpreter used by both suites.
+WHEEL_VERIFIER="${ROOT_DIR}/ci/verify_privacy_python_wheel.py"
+DEPENDENCIES_DIR="${SDK_SESSION}/dependencies"
+assert_build_source_unchanged
+DEPENDENCIES_SHA="$(capture_python "${VENV_PYTHON}" -I -B "${WHEEL_VERIFIER}" \
+  --install-dependencies "${ROOT_DIR}" "${DEPENDENCIES_DIR}")"
+if [[ ! "${DEPENDENCIES_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "error: expected one SHA-256 pin for the installed Torii and Norito wheels" >&2
+  exit 1
+fi
+assert_build_source_unchanged
+verify_installed_dependencies() {
+  "${VENV_PYTHON}" -I -B "${WHEEL_VERIFIER}" \
+    --check-dependencies "${ROOT_DIR}" "${DEPENDENCIES_DIR}" "${DEPENDENCIES_SHA}"
+}
 
 # Build the canonical filesystem owner from the same original clean-source pin.
 # This isolated target cannot select an ambient previously compiled helper.
@@ -138,7 +152,6 @@ PYSELECT
 }
 NATIVE_WHEEL="$(select_wheel "${NATIVE_WHEELS}")"
 SDK_WHEEL="$(select_wheel "${SDK_WHEELS}")"
-WHEEL_VERIFIER="${ROOT_DIR}/ci/verify_privacy_python_wheel.py"
 NATIVE_SEAL="$(capture_python "${VENV_PYTHON}" -I -B "${WHEEL_VERIFIER}" --seal "${NATIVE_WHEEL}")"
 SDK_SEAL="$(capture_python "${VENV_PYTHON}" -I -B "${WHEEL_VERIFIER}" --seal "${SDK_WHEEL}")"
 "${VENV_PYTHON}" -I -B "${WHEEL_VERIFIER}" --preflight native "${NATIVE_WHEEL}" "${NATIVE_SEAL}"
@@ -200,10 +213,12 @@ verify_source_delivery() {
     --receipt-seal "${SOURCE_RECEIPT_SEAL}"
 }
 verify_source_delivery
+verify_installed_dependencies
 
 JUNIT_REPORT="${SDK_SESSION}/pytest.xml"
 # Require the private wheel owners in conftest; source-tree imports would not
 # exercise the artifacts authenticated above and rechecked after the suite.
+env -u PYTHONPATH PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1 \
 IROHA_PYTHON_TEST_INSTALLED_PACKAGE=1 \
 "${VENV_PYTHON}" -m pytest -q -p no:cacheprovider \
   --junitxml "${JUNIT_REPORT}" \
@@ -233,6 +248,9 @@ if skipped:
     )
 PY
 
+verify_installed_dependencies
+assert_build_source_unchanged
+
 # Source tests use the same promoted native member with their natural source
 # conftest. A fresh cache prefix prevents prior source bytecode being an input.
 SOURCE_JUNIT_REPORT="${SDK_SESSION}/source-pytest.xml"
@@ -260,6 +278,8 @@ if skipped:
 PY
 assert_build_source_unchanged
 verify_source_delivery
+verify_installed_dependencies
+verify_installed_wheels >/dev/null
 
 # Original source-artifact backups remain in their ignored private owner. Release
 # and CI callers may retain one payload-free manifest by naming a fresh directory
@@ -281,5 +301,6 @@ fi
   "${VERIFY_EVIDENCE_ARGS[@]}"
 
 verify_installed_wheels >/dev/null
+verify_installed_dependencies
 assert_build_source_unchanged
 verify_source_delivery

@@ -27,7 +27,7 @@ Durable helpers (ABI v1)
 
 Pointer‑ABI calling convention (smart‑contract syscalls)
 - Arguments are placed in registers `r10+` as raw `u64` values or as pointers to immutable Norito TLV envelopes in INPUT, an allocated HEAP range, or an exact loader-authenticated code literal (e.g., `AccountId`, `AssetDefinitionId`, `Name`, `Json`, `NftId`).
-- Scalar return values are the `u64` returned from the host. Pointer results are written into `r10`; host-produced TLVs use INPUT first and deterministically spill to allocated HEAP when INPUT is full.
+- Guest results use the registers specified for each syscall. The host reports gas to the VM separately. A unit result defines no guest result register. Host-produced TLVs use INPUT first and deterministically spill to allocated HEAP when INPUT is full.
 
 Canonical syscall table (subset)
 
@@ -46,8 +46,8 @@ Canonical syscall table (subset)
 | 0x27 | NFT_SET_METADATA           | `&NftId`, `&Name`, `&Json`                                              | `u64=0`     | `G_nft_set_metadata`         | Updates NFT metadata |
 | 0x28 | NFT_BURN_ASSET             | `&NftId`                                                                | `u64=0`     | `G_nft_burn_asset`           | Burns (destroys) an NFT |
 | 0xA1 | SMARTCONTRACT_EXECUTE_QUERY| `r10=&NoritoBytes(QueryRequest)`                                        | `r10=ptr (&NoritoBytes(QueryResponse))` | `G_scq + per_item*items + per_byte*bytes(resp)` | Iterable queries run ephemerally; `QueryRequest::Continue` rejected |
-| 0xA2 | CREATE_NFTS_FOR_ALL_USERS  | –                                                                       | `u64=count` | `G_create_nfts_for_all`      | Helper; feature‑gated |
-| 0xA3 | SET_SMARTCONTRACT_EXECUTION_DEPTH | `depth:u64`                                                         | `u64=prev`  | `G_set_depth`                | Admin; feature‑gated |
+| 0xA2 | CREATE_NFTS_FOR_ALL_USERS  | – | `unit (no guest result)` | `G_create_nfts_all` | Queue NFT registration and transfer pairs for up to 256 snapshot accounts. |
+| 0xA3 | SET_SMARTCONTRACT_EXECUTION_DEPTH | `r10=depth:u64` | `unit (no guest result)` | `G_sc_depth` | Zero leaves the depth unchanged. Positive values queue an update capped at 255. |
 | 0xA4 | GET_AUTHORITY              | – (host writes result)                                                  | `&AccountId`| `G_get_auth`                 | Host writes pointer to current authority into `r10` |
 | 0xA8 | CURRENT_TIME_MS            | –                                                                       | `u64=deterministic_execution_time_ms` | `G_sysvar` | Kotodama `context::transaction_time_ms()`; signer-chosen transaction creation time (within admission tolerance) for transaction calls, block-header time for triggers |
 | 0xF7 | GET_MERKLE_PATH            | `addr:u64`, `out_ptr:u64`, optional `root_out:u64`                      | `u64=len`   | `G_mpath + len`             | Writes path (leaf→root) and optional root bytes |

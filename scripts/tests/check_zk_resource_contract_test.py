@@ -5298,36 +5298,36 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     key_width, key_reason = holders[keys, "WIDTH"]
     assert "fixed 42-column order and 37-column bit traces" in key_reason
     assert terms[keys] == key_width["term_of"]
-    # The import scan conservatively records both PAD_BYTES definitions. The
-    # frame offset belongs only to the header in its own module.
-    proof = "crates/iroha_core_zk/src/ram_lfe_proof"
-    key_consumers = [f"{proof}/circuit.rs: KEY", f"{proof}/execution.rs: KEY"]
-    layout_terms = {
-        (f"{proof}/backend.rs", "PAD_BYTES"): (
-            "LEVEL.bytes()", key_consumers, "Byte width of one backend pad"
-        ),
-        ("crates/iroha_parliament_ballot_proof/src/proving.rs", "PAD_BYTES"): (
-            "32", key_consumers, "Fixed pad length of the parliamentary ballot prover"
-        ),
-        (f"{proof}/execution/frames.rs", "CRC"): (
-            "31", [f"{proof}/execution/frames.rs: HEADER"], "Offset of the checksum in a canonical frame"
-        ),
-    }
-    for key, (expression, consumers, prefix) in layout_terms.items():
-        holder, reason = holders[key]
-        assert holder["symbols"] == [key[1]]
-        assert holder["exprs"] == {key[1]: expression}
-        assert excluded_terms[key] == consumers
-        assert reason.startswith(prefix)
+    # Both KEY sites name the RAM-LFE backend. The conservative import scan
+    # also pins the public ballot constant of the same name.
+    ram = "crates/iroha_core_zk/src/ram_lfe_proof"
+    backend = (f"{ram}/backend.rs", "PAD_BYTES")
+    ballot = ("crates/iroha_parliament_ballot_proof/src/proving.rs", "PAD_BYTES")
+    users = [f"{ram}/circuit.rs", f"{ram}/execution.rs"]
+    for key, expr, reason in (
+        (backend, "LEVEL.bytes()", "Fixed byte padding and the corresponding bit widths"),
+        (ballot, "32", "The import scan reaches the ballot proof pad under the same name"),
+    ):
+        holder, classification = holders[key]
+        assert holder["symbols"] == ["PAD_BYTES"]
+        assert holder["exprs"] == {"PAD_BYTES": expr}
+        assert excluded_terms[key] == [f"{user}: KEY" for user in users]
+        assert classification.startswith(reason)
+    for user in users:
+        holder, classification = holders[user, "KEY"]
+        assert holder["exprs"] == {"KEY": "backend::PAD_BYTES * 8"}
+        assert classification == holders[backend][1]
+    frames = f"{ram}/execution/frames.rs"
+    crc = (frames, "CRC")
+    holder, classification = holders[crc]
+    assert holder["exprs"] == {"HEADER": "CRC + 9", "CRC": "31"}
+    assert excluded_terms[crc] == [f"{frames}: HEADER"]
+    assert classification.startswith("Offsets in the canonical RAM-LFE frame header")
     # Every other term retains the general term classification.
     for key in excluded_terms:
         if key[0] == keys:
             assert holders[key] == (key_width, key_reason)
-        elif (
-            key not in (geometry_term, swap_depth, slots, pin_margin)
-            and key not in por_terms
-            and key not in layout_terms
-        ):
+        elif key not in (geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc) and key not in por_terms:
             assert holders[key][1].startswith("Terms of excluded limits"), key
     # The cases a reviewer would try: a term of a product limit, of a limit function, of a
     # limit of another crate and of another term.
@@ -5418,14 +5418,38 @@ def _recorded_literal_sites(contract: dict | None = None) -> dict:
     }
 
 
+def test_resource_owners_and_literal_sites_are_unique() -> None:
+    """Do not let a second classification hide behind a dictionary lookup."""
+    owners = [
+        (owner["path"], owner["kind"], owner["symbol"], tuple(CHECKER["_owner_anchors"](owner)))
+        for item in CONTRACT["bounds"]
+        for owner in [item["owner"]]
+    ]
+    section = CONTRACT["completeness"]
+    excluded = [
+        (CHECKER["_scope_key"](holder), symbol)
+        for group in section["excluded"]
+        for holder in group.get("files", [group])
+        for symbol in holder["symbols"]
+    ]
+    sites = [
+        (holder["path"], text)
+        for group in section["literals"]["groups"]
+        for holder in group["files"]
+        for text in holder["sites"]
+    ]
+    for records in (owners, excluded, sites):
+        assert len(set(records)) == len(records)
+
+
 def test_state_scan_fee_records_and_sponsor_work_have_enforced_limits() -> None:
     """Retain both fee eligibility checks and the individual sponsor work caps."""
     for identifier, symbol, value, occurrences in (
         ("decoded_scratch.state_scan_instance_bytes", "MAX_INSTANCE_BYTES", 1024, 1),
-        ("transaction.swap_output_record_bytes", "MAX_RECORD_BYTES", 1024, 2),
-        ("work_budget.private_sponsor_close_page", "CLOSE_PAGE", 64, 3),
-        ("work_budget.private_sponsor_activations_per_height", "MAX_ACTIVATIONS_PER_HEIGHT", 16, 2),
-        ("work_budget.private_sponsor_revision_selectors", "MAX_REVISION_SELECTORS", 256, 1),
+        ("decoded_scratch.swap_record_bytes", "MAX_RECORD_BYTES", 1024, 2),
+        ("work.sponsor_close_page", "CLOSE_PAGE", 64, 3),
+        ("work.sponsor_activations_per_height", "MAX_ACTIVATIONS_PER_HEIGHT", 16, 2),
+        ("work.sponsor_revision_selectors", "MAX_REVISION_SELECTORS", 256, 1),
     ):
         item = bound(CONTRACT, identifier)
         assert item["class"] == "consensus" and item["inclusive"] is True
@@ -5452,15 +5476,19 @@ def test_oracle_window_and_proxy_capacity_limits_are_distinct() -> None:
     for symbol, expression in (("MAX_WINDOWS", "64"), ("MAX_PROVIDER_ROWS", "1024")):
         assert pinned[symbol] == CHECKER["scope_expression"](source, scope, symbol, "test") == expression
     recorded = _recorded_literal_sites()
-    minimum = CONTRACT["completeness"]["literals"]["minimum"]
     growth = "body.capacity().saturating_mul(2).clamp(next_len, ceiling)"
-    for owner, site in (
+    proxy = "crates/iroha_torii/src/torii_proxy_response_bounds.rs"
+    assert (proxy, growth) not in recorded
+    assert "append_admitted_http_frame(body, chunk, next_len, ceiling)" in CHECKER["_read"](ROOT, proxy, "test")
+    minimum = CONTRACT["completeness"]["literals"]["minimum"]
+    for owner, expression in (
         ("crates/iroha_torii/src/lib.rs", growth),
+        ("crates/iroha_torii/src/routing.rs", "out.capacity().saturating_mul(2).max(512)"),
         ("crates/iroha_data_model/src/identifier.rs", "expires - self.verified_at_ms <= 120_000"),
     ):
         source = CHECKER["_read"](ROOT, owner, "test")
-        assert recorded[owner, site] == CHECKER["literal_occurrences"](source, minimum)[site] == 1
-    assert ("crates/iroha_torii/src/torii_proxy_response_bounds.rs", growth) not in recorded
+        assert source.count(expression) == 1
+        assert recorded[owner, expression] == CHECKER["literal_occurrences"](source, minimum)[expression] == 1
 
 
 def test_a_literal_at_the_end_of_a_line_is_read_at_any_indentation() -> None:
@@ -7626,15 +7654,15 @@ def test_private_sponsorship_and_swap_limits_remain_enforced() -> None:
     catalog = "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs"
     swap = "crates/iroha_core/src/executor/swap_output.rs"
     expected = {
-        "work_budget.private_sponsor_close_page": (world, "CLOSE_PAGE", 64, {"vm": 3}),
+        "work.sponsor_close_page": (world, "CLOSE_PAGE", 64, {"vm": 3}),
         # The second check runs in check_snapshot during World restoration.
-        "work_budget.private_sponsor_activations_per_height": (
+        "work.sponsor_activations_per_height": (
             catalog, "MAX_ACTIVATIONS_PER_HEIGHT", 16, {"vm": 1, "storage": 1}
         ),
-        "work_budget.private_sponsor_revision_selectors": (
+        "work.sponsor_revision_selectors": (
             catalog, "MAX_REVISION_SELECTORS", 256, {"vm": 1}
         ),
-        "transaction.swap_output_record_bytes": (swap, "MAX_RECORD_BYTES", 1024, {"queue": 2}),
+        "decoded_scratch.swap_record_bytes": (swap, "MAX_RECORD_BYTES", 1024, {"queue": 2}),
     }
     for identifier, (path, symbol, maximum, counts) in expected.items():
         item = bound(CONTRACT, identifier)

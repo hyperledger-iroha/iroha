@@ -30,6 +30,7 @@ TEST_ARGS = ("test --locked --no-fail-fast -p iroha_core -p integration_tests "
              "--test ivm_group_01 --test ivm_group_03 --test ivm_group_04 --test ivm_group_06 "
              "--test iroha_core_group_03 --test core_api --test sumeragi --no-run")
 TRANSPORT_HOLD = "observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality"
+COUNTER = "contracts::dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers"
 SCENARIOS = {
     "ivm": ("schedule_hash_binds_", "oracle_schedule_", "state_scan::tests::",
             "state_map_key_at_", "state_map_path_", "value_record::capture::tests::",
@@ -68,6 +69,8 @@ SCENARIOS = {
         "pointer_abi_tests::axt_touch_rejects_manifest_prefix_violation_with_context",
         "resolve_account_alias_syscall_",
         "oracle_native_reservations_cover_metered_queues_and_refund_the_difference",
+        "get_account_balance_syscall_",
+        "oracle_balance_query_matches_the_measured_budget_and_refund",
         "network::contract_events::kotodama_settlement::",
         "network::contract_events::actual_", "network::nexus_receipts::", "network::fees::",
         "executor::root_fees::tests::", "dispatched_call_contract_", "call_contract_syscall_rolls_back_",
@@ -82,7 +85,7 @@ SCENARIOS = {
         "contracts::contract_v1_executes_and_survives_four_peer_native_finality_restart",
         "contracts::contract_v1_genesis_registered_artifact_executes_and_survives_four_peer_native_finality_restart",
         "contracts::contract_owner_lifecycle_cas_and_transfer_converge_on_four_peers",
-        "contracts::dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers",
+        COUNTER,
         "contracts::typed_core_query_pagination_is_deterministic_on_four_peers",
         "contracts::ivm_proved::four_validator_ivm_proved_rejects_unavailable_execution_and_preserves_state",
     ),
@@ -166,12 +169,27 @@ def revision() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 
+# Inputs outside the workspace source roots below. Keep these aligned with
+# Cargo dep-info for deploy and the contract, Core and network test binaries.
+EXTERNAL_SOURCE_INPUTS = (
+    "artifacts/poseidon/constants.ron", "codec/rans/tables/rans_seed0.toml",
+    "fixtures/oracle", "scripts/contract_tooling/artifact-lock.json",
+    # The shipping dependency has its own workspace. Exclude device builds and outputs.
+    "experiments/kagemusha-spartan/Cargo.toml", "experiments/kagemusha-spartan/src",
+    "experiments/kagemusha-spartan/fixtures/credential-source-vectors.txt",
+    # Direct core_api embeds, integration library fixtures and Kotodama test inputs.
+    "defaults/executor.to", "fixtures/sorafs_manifest/provider_admission/envelope_v1.to",
+    "fixtures/sorafs_manifest/por/challenge_v1.to", "fixtures/sorafs_manifest/por/proof_v1.to",
+    "examples/hello/hello.ko", "fixtures/kotodama/entrypoint_argument_record_v1.json",
+)
+
+
 def sources() -> str:
     """Hash tracked and new source files, including dirty content and names."""
     names = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--",
          "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "crates", "integration_tests",
-         "formal/lean", "vendor", "scripts/qualify_kotodama.py"], cwd=ROOT,
+         "formal/lean", "vendor", "scripts/qualify_kotodama.py", *EXTERNAL_SOURCE_INPUTS], cwd=ROOT,
     )
     result = hashlib.sha256()
     for name in sorted(set(names.split(b"\0")) - {b""}):
@@ -417,6 +435,34 @@ def publication(koto: Path, output: Path, env: dict[str, str], driver: str, proo
     return maximum
 
 
+def captured_output(log: str, owner: str) -> str:
+    """Read one libtest capture, excluding the closing list of passed tests."""
+    sections = re.split(r"^successes:$", log, flags=re.M)
+    if len(sections) != 3:
+        raise ValueError("missing or ambiguous libtest output")
+    blocks = re.split(r"^---- (.+) stdout ----$", sections[1], flags=re.M)
+    matches = [text for name, text in zip(blocks[1::2], blocks[2::2], strict=True) if name == owner]
+    if len(matches) != 1:
+        raise ValueError(f"missing or duplicate output for {owner}")
+    return matches[0]
+
+
+def validate_counter(planned: set[str], log: str, paid_ids: set[str]) -> None:
+    """Require both finalized pairs in this test's own libtest output."""
+    captured = captured_output(log, COUNTER)
+    if COUNTER not in planned or log.count("KOTODAMA_COUNTER") != 2:
+        raise ValueError("missing or duplicate counter evidence")
+    tx = r"([a-f0-9]{63}[13579bdf])"
+    pairs = re.findall(r"^KOTODAMA_COUNTER height=([1-9][0-9]{0,19}) "
+                       rf"alice={tx} bob={tx} keys=([0-9]+,[0-9]+) values=([0-9]+,[0-9]+) validators=4$",
+                       captured, re.M)
+    if [(row[3], row[4]) for row in pairs] != [("7,7", "8,8"), ("8,9", "11,13")]:
+        raise ValueError("missing ordered shared and disjoint counter results")
+    ids = {txid for row in pairs for txid in row[1:3]}
+    if len(ids) != 4 or ids & paid_ids or not 1 < int(pairs[0][0]) < int(pairs[1][0]) < 2**64:
+        raise ValueError("reused counter transaction or invalid block order")
+
+
 def validate(name: str, planned: set[str], log: str, driver: str | None = None) -> None:
     """A skipped process or missing observation must never count as acceptance."""
     # The logger may write to stderr between the test name and its "ok".
@@ -433,34 +479,49 @@ def validate(name: str, planned: set[str], log: str, driver: str | None = None) 
     if "skipping network startup" in log or "sandboxed network restriction" in log:
         raise ValueError("network startup was skipped")
     if name == "sumeragi":
-        exits = re.findall(r"^SUMERAGI_CLEAN_EXITS (\d+)$", log, re.M)
-        if sorted(exits) != ["4", "4", "9"] or len(re.findall(r"^SUMERAGI_CLEAN_EXITS\b", log, re.M)) != 3:
-            raise ValueError("missing validator process closure")
+        # The restart case boots one validator twice more and the other three
+        # once more. A clean exit from a different network cannot replace it.
+        boots = {"four_validators_commit_a_transaction": 4,
+                 "validators_restart_one_and_all": 9,
+                 "a_crashed_leader_is_replaced": 4}
+        if log.count("SUMERAGI_CLEAN_EXITS") != len(boots):
+            raise ValueError("missing or duplicate validator process closure")
+        for test, count in boots.items():
+            exits = re.findall(r"^SUMERAGI_CLEAN_EXITS\b.*$", captured_output(log, test), re.M)
+            if test not in planned or exits != [f"SUMERAGI_CLEAN_EXITS {count}"]:
+                raise ValueError(f"missing validator process closure for {test}")
         if TRANSPORT_HOLD in planned or os.name == "posix":
-            held = re.findall(r"^RS16_TRANSPORT_HOLD height=(\d+) held_ms=(\d+) observer_pid=(\d+) "
-                              r"admitted_rows=(\d+) audit_lines=(\d+)$", log, re.M)
-            closed = re.findall(r"^RS16_TRANSPORT_HOLD_CLEAN_EXITS\b.*$", log, re.M)
+            captured = captured_output(log, TRANSPORT_HOLD)
+            held = re.findall(r"^RS16_TRANSPORT_HOLD height=([0-9]+) held_ms=([0-9]+) observer_pid=([0-9]+) "
+                              r"admitted_rows=([0-9]+) audit_lines=([0-9]+)$", captured, re.M)
+            closed = re.findall(r"^RS16_TRANSPORT_HOLD_CLEAN_EXITS\b.*$", captured, re.M)
             if (TRANSPORT_HOLD not in planned or len(held) != 1
-                    or len(re.findall(r"^RS16_TRANSPORT_HOLD\b", log, re.M)) != 1
+                    or log.count("RS16_TRANSPORT_HOLD") != 2
                     or closed != ["RS16_TRANSPORT_HOLD_CLEAN_EXITS 5"]):
                 raise ValueError("missing delayed observer or process closure")
             height, duration, pid, rows, audit = map(int, held[0])
             if height < 3 or duration < 1000 or min(pid, rows, audit) <= 0:
                 raise ValueError("incomplete delayed observer evidence")
+        elif "RS16_TRANSPORT_HOLD" in log:
+            raise ValueError("unexpected delayed observer evidence")
     if name == "core_api":
-        profiles = re.findall(r"^KOTODAMA_PROFILE\b.*$", log, re.M)
+        paid = captured_output(log, PAID)
+        for tag in ("KOTODAMA_PROFILE", "KOTODAMA_DRIVER", "KOTODAMA_SETTLED", "KOTODAMA_REPLAYED"):
+            if log.count(tag) != paid.count(tag):
+                raise ValueError(f"{tag} outside the paid fixture")
+        profiles = re.findall(r"^KOTODAMA_PROFILE\b.*$", paid, re.M)
         if profiles != [f"KOTODAMA_PROFILE abi={ABI_V1} schedule={SCHEDULE} policy={POLICY} "
                         f"transfer={TRANSFER_GAS} codec={CODEC_BASE} arguments={MAX_ARGUMENT_RECORD_GAS} "
                         f"utility={VALUE_UTILITY_BASE} return_bytes={MAX_RETURN_RECORD_BYTES} "
                         f"pricing={pricing_hash()}"]:
             raise ValueError("integration profile differs from the checked compiler and gas policy")
-        images = re.findall(r"^KOTODAMA_DRIVER image_hash=([a-f0-9]{64}) gas_limit=(\d+)$", log, re.M)
+        images = re.findall(r"^KOTODAMA_DRIVER image_hash=([a-f0-9]{64}) gas_limit=(\d+)$", paid, re.M)
         if (not driver or images != [(driver, str(GAS_LIMIT))]
-                or len(re.findall(r"^KOTODAMA_DRIVER\b", log, re.M)) != 1):
+                or len(re.findall(r"^KOTODAMA_DRIVER\b", paid, re.M)) != 1):
             raise ValueError("deployed driver differs from the proof")
         # The paid fixture emits profile and image, all live calls, then the
         # stopped-store audit. Hash::from_marked_bytes requires an odd low byte.
-        markers = re.findall(r"^KOTODAMA_(PROFILE|DRIVER|SETTLED|REPLAYED)\b", log, re.M)
+        markers = re.findall(r"^KOTODAMA_(PROFILE|DRIVER|SETTLED|REPLAYED)\b", paid, re.M)
         if markers != ["PROFILE", "DRIVER"] + ["SETTLED"] * len(CHARGES) + ["REPLAYED"] * 3:
             raise ValueError("paid and replayed observations are out of order")
         # Quantity displays canonical decimal. The fixture's only nonintegral
@@ -468,9 +529,9 @@ def validate(name: str, planned: set[str], log: str, driver: str | None = None) 
         quantity = r"((?:0|[1-9][0-9]{0,2})(?:\.[0-9]{0,4}[1-9])?)"
         rows = re.findall(r"^KOTODAMA_SETTLED method=(\w+) tx=([a-f0-9]{63}[13579bdf]) "
                           r"height=([1-9][0-9]?) status=(\w+) validators=4 fee=" + quantity
-                          + r" gas=([1-9][0-9]{0,7})$", log, re.M)
+                          + r" gas=([1-9][0-9]{0,7})$", paid, re.M)
         if (PAID not in planned or [(r[0], r[3]) for r in rows] != CHARGES
-                or len(re.findall(r"^KOTODAMA_SETTLED\b", log, re.M)) != len(rows)):
+                or len(re.findall(r"^KOTODAMA_SETTLED\b", paid, re.M)) != len(rows)):
             raise ValueError("missing authenticated paid call")
         for *_, fee, gas in rows:
             if not 0 < int(gas) <= GAS_LIMIT or Decimal(fee) != 1 + int(gas) * Decimal("0.00005"):
@@ -478,13 +539,14 @@ def validate(name: str, planned: set[str], log: str, driver: str | None = None) 
         heights = [int(r[2]) for r in rows]
         if len({r[1] for r in rows}) != len(rows) or heights != sorted(set(heights)) or min(heights) <= 1:
             raise ValueError("duplicate or out-of-order paid transaction")
+        validate_counter(planned, log, {r[1] for r in rows})
         if heights[-1] > 32:  # retained_state::replay_inputs
             raise ValueError("escrow tip exceeds the retained replay bound")
         replay = re.findall(r"^KOTODAMA_REPLAYED method=(\w+) tx=([a-f0-9]{64}) height=(\d+) "
                             r"tip=(\d+) principal=(\d+) fee=" + quantity
-                            + " limit=" + quantity + " unused=" + quantity + "$", log, re.M)
+                            + " limit=" + quantity + " unused=" + quantity + "$", paid, re.M)
         payments = [row for row in rows if row[0] in ("deposit", "release_if_ready")]
-        if len(replay) != len(payments) or len(re.findall(r"^KOTODAMA_REPLAYED\b", log, re.M)) != len(replay):
+        if len(replay) != len(payments) or len(re.findall(r"^KOTODAMA_REPLAYED\b", paid, re.M)) != len(replay):
             raise ValueError("incomplete or unexpected escrow replay")
         for receipt, audit in zip(payments, replay, strict=True):
             method, tx, height, status, fee, _ = receipt

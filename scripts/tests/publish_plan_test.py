@@ -185,6 +185,24 @@ def _validate(
     )
 
 
+def test_release_runbook_targets_cover_bundles_and_shared_evidence() -> None:
+    runbook = Path(__file__).resolve().parents[2] / "specs" / "release_runbook.md"
+    command = runbook.read_text(encoding="utf-8").split("## 4. Run the coordinator", 1)[1]
+    command = command.split("```bash", 1)[1].split("```", 1)[0]
+    example = command.replace("<REVIEWED_TARGET_URI>", "sorafs://releases/product")
+    example = example.replace("<REVIEWED_SHARED_TARGET_URI>", "sorafs://releases/shared")
+    targets = [
+        line.split()[1]
+        for line in example.splitlines()
+        if line.strip().startswith("--publish-target ")
+    ]
+    mapping = publish_plan.parse_target_map(targets)
+    assert publish_plan._normalize_target_map(mapping, {"iroha3", "shared"}) == {
+        "iroha3": "sorafs://releases/product",
+        "shared": "sorafs://releases/shared",
+    }
+
+
 def test_parse_target_map_is_canonical_and_duplicate_closed() -> None:
     assert publish_plan.parse_target_map(["sorafs://releases"]) == {
         "iroha3": "sorafs://releases",
