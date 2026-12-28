@@ -728,7 +728,7 @@ pub struct SemanticContext {
     resolved_arenas: RefCell<BTreeMap<SourceId, Arc<crate::resolved::ResolvedArena>>>,
     resolved_declaration_sources: RefCell<BTreeMap<String, SourceRange>>,
     resolved_binding_types: RefCell<BTreeMap<(SourceId, crate::resolved::BindingId), Type>>,
-    typed_hir_nodes: RefCell<BTreeMap<TypedHirNodeId, Type>>,
+    typed_hir_nodes: RefCell<BTreeMap<TypedHirNodeId, TypedHirNode>>,
     pending_diagnostic: RefCell<Option<crate::semantic_diagnostics::SemanticDiagnostic>>,
     /// Unannotated locals of the current function and their `let` statements.
     inferred_locals: RefCell<HashMap<String, crate::source::SourceRange>>,
@@ -1224,30 +1224,23 @@ impl SemanticContext {
             attach_pending_diagnostic(failures, pending);
         }
         let primary_source = program.arena().source();
-        let bindings = self
-            .resolved_binding_types
-            .borrow()
-            .iter()
-            .filter(|((source, _), _)| retain_editor_facts && *source == primary_source)
-            .map(|((_, id), ty)| (*id, ty.clone()))
-            .collect();
-        let arenas = self.resolved_arenas.borrow();
-        let nodes = self
-            .typed_hir_nodes
-            .borrow()
-            .iter()
-            .filter(|_| retain_editor_facts)
-            .filter_map(|(id, ty)| {
-                let node = arenas.get(&id.source)?.node(id.local)?;
-                Some(TypedHirNode {
-                    id: *id,
-                    source: node.source,
-                    target: node.target,
-                    ty: ty.clone(),
-                })
-            })
-            .collect();
-        drop(arenas);
+        let (bindings, nodes) = if retain_editor_facts {
+            let bindings = self
+                .resolved_binding_types
+                .borrow()
+                .iter()
+                .filter(|((source, _), _)| *source == primary_source)
+                .map(|((_, id), ty)| (*id, ty.clone()))
+                .collect();
+            // On failure the context still owns the successfully typed prefix.
+            let nodes = match &result {
+                Ok(program) => program.hir_nodes.values().cloned().collect(),
+                Err(_) => self.typed_hir_nodes.take().into_values().collect(),
+            };
+            (bindings, nodes)
+        } else {
+            (BTreeMap::new(), Vec::new())
+        };
         self.resolved_arenas.borrow_mut().clear();
         self.source_files.borrow_mut().clear();
         self.resolved_declaration_sources.borrow_mut().clear();
@@ -1370,6 +1363,17 @@ impl SemanticContext {
         kind: crate::resolved::ResolvedNodeKind,
         source: Option<crate::source::SourceRange>,
     ) -> Result<Option<crate::resolved::ResolvedNode>, SemanticError> {
+        Ok(self
+            .resolved_node_with_source(id, kind, source)?
+            .map(|(_, node)| node))
+    }
+    fn resolved_node_with_source(
+        &self,
+        id: Option<HirId>,
+        kind: crate::resolved::ResolvedNodeKind,
+        source: Option<crate::source::SourceRange>,
+    ) -> Result<Option<(crate::source::SourceId, crate::resolved::ResolvedNode)>, SemanticError>
+    {
         let Some(arena) = self.arena_for_source(source)? else {
             return Ok(None);
         };
@@ -1393,7 +1397,7 @@ impl SemanticContext {
                 ),
             });
         }
-        Ok(Some(node))
+        Ok(Some((arena.source(), node)))
     }
     fn expression_target(
         &self,
@@ -1851,7 +1855,7 @@ impl SemanticContext {
         // the typed expression boundary before downstream ABI and lowering
         // walks can revisit that graph.
         validate_use_site_type_resolution_budget(self, ty)?;
-        let Some(node) = self.resolved_node(
+        let Some((source, node)) = self.resolved_node_with_source(
             expression.hir_id(),
             crate::resolved::ResolvedNodeKind::Expression,
             expression.source(),
@@ -1859,16 +1863,18 @@ impl SemanticContext {
         else {
             return Ok(());
         };
-        let mut typed = self.typed_hir_nodes.borrow_mut();
-        let arena = self
-            .arena_for_source(expression.source())?
-            .expect("resolved node requires arena");
         let id = TypedHirNodeId {
-            source: arena.source(),
+            source,
             local: node.id,
         };
-        if let Some(previous) = typed.insert(id, ty.clone())
-            && resolve_struct_type(&previous) != resolve_struct_type(ty)
+        let fact = TypedHirNode {
+            id,
+            source: node.source,
+            target: node.target,
+            ty: ty.clone(),
+        };
+        if let Some(previous) = self.typed_hir_nodes.borrow_mut().insert(id, fact)
+            && resolve_struct_type(&previous.ty) != resolve_struct_type(ty)
         {
             return Err(SemanticError {
                 code: "E_INTERNAL_RESOLUTION",
@@ -4137,26 +4143,7 @@ fn analyze_with_context(
         });
     }
     validate_scalar_state_initialization(context, &items, &states)?;
-    let arenas = context.resolved_arenas.borrow();
-    let hir_nodes = context
-        .typed_hir_nodes
-        .borrow()
-        .iter()
-        .filter_map(|(id, ty)| {
-            let node = arenas.get(&id.source)?.node(id.local)?;
-            Some((
-                *id,
-                TypedHirNode {
-                    id: *id,
-                    source: node.source,
-                    target: node.target,
-                    ty: ty.clone(),
-                },
-            ))
-        })
-        .collect();
-    drop(arenas);
-    let typed_program = TypedProgram {
+    let mut typed_program = TypedProgram {
         unit: program.unit.clone(),
         items,
         permissions,
@@ -4180,7 +4167,7 @@ fn analyze_with_context(
         triggers,
         invariants,
         message_entries: Vec::new(),
-        hir_nodes,
+        hir_nodes: BTreeMap::new(),
         source_files: BTreeMap::new(),
         test_support_enabled: context.test_builtins_enabled,
     };
@@ -4189,6 +4176,9 @@ fn analyze_with_context(
     crate::secret::validate_program(&typed_program, context.zk_enabled)?;
     effect_sites::enforce_permission_requirements(context, &typed_program.items)?;
     specification::enforce(context, &typed_program.items, &typed_program.invariants)?;
+    // Transfer the authoritative node table only after all fallible validation.
+    // Editors can still obtain facts from the context when validation fails.
+    typed_program.hir_nodes = context.typed_hir_nodes.take();
     Ok(typed_program)
 }
 
@@ -6834,8 +6824,8 @@ fn analyze_block(
         .replace(mutable_bindings.clone());
     let result = (|| {
         let _ = loop_depth;
-        let mut statements = Vec::new();
-        let mut statement_sources = Vec::new();
+        let mut statements = Vec::with_capacity(block.statements.len());
+        let mut statement_sources = Vec::with_capacity(block.statements.len());
         for stmt in &block.statements {
             let mut v = match reject_provably_full_push(stmt, statements.last()).and_then(|()| {
                 analyze_statement(
@@ -7239,8 +7229,6 @@ fn analyze_binding_pattern(
                 }]);
             }
             ensure_new_local_binding(context, name, vars)?;
-            // Bind the name and, if it's a tuple, also synthesize per-field bindings name#i.
-            let mut out = Vec::new();
             vars.insert(name.clone(), expr.ty.clone());
             if mutable {
                 mutable_bindings.insert(name.clone());
@@ -7249,10 +7237,18 @@ fn analyze_binding_pattern(
                     .borrow_mut()
                     .insert(name.clone());
             }
-            out.push(TypedStatement::Let {
+            // Only products need synthetic field bindings. Move every other
+            // initializer, including arbitrarily nested lists, into its sole use.
+            if !matches!(expr.ty, Type::Tuple(_) | Type::Struct { .. }) {
+                return Ok(vec![TypedStatement::Let {
+                    name: name.clone(),
+                    value: expr,
+                }]);
+            }
+            let mut out = vec![TypedStatement::Let {
                 name: name.clone(),
                 value: expr.clone(),
-            });
+            }];
             match &expr.ty {
                 Type::Tuple(_) => {
                     bind_tuple_fields_rec(&mut out, vars, name, &expr, &expr.ty);

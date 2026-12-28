@@ -318,6 +318,7 @@
     "\"internal error: event emission requires its ordinal and typed record\"",
     "\"internal error: event payload differs from its canonical value schema\"",
     "\"internal error: invalid List layout\"",
+    "\"internal error: invalid List literal slot\"",
     "\"internal error: invalid propagation return layout\"",
     "\"internal error: lazy sum method `{target}` has an invalid argument order\"",
     "\"internal error: loop product word count mismatch\"",
@@ -438,6 +439,8 @@
     "scalar_protocol_literals_outside_u64_fail_lowering",
     "state_map_int_keys_use_the_canonical_state_record",
     "scalar_state_paths_lower_to_framed_state_path_bytes",
+    "full_list_literal_stores_each_exact_integer_at_its_checked_offset",
+    "literal_slot_optimization_rejects_excess_elements_and_projects_singletons",
     "list_literal_and_comprehension_use_only_contiguous_ir_operations",
     "identity_comprehension_does_not_exceed_bounded_copy_baseline",
     "every_list_method_lowers_without_runtime_helper_calls",
@@ -550,6 +553,8 @@
     "scalar_protocol_literals_outside_u64_fail_lowering",
     "state_map_int_keys_use_the_canonical_state_record",
     "scalar_state_paths_lower_to_framed_state_path_bytes",
+    "full_list_literal_stores_each_exact_integer_at_its_checked_offset",
+    "literal_slot_optimization_rejects_excess_elements_and_projects_singletons",
     "list_literal_and_comprehension_use_only_contiguous_ir_operations",
     "identity_comprehension_does_not_exceed_bounded_copy_baseline",
     "every_list_method_lowers_without_runtime_helper_calls",
@@ -1021,7 +1026,7 @@
     {
       "name": "emit_store64_imm",
       "sha256": "a24a5988a8ca824547c1a56a87a12b0a01747334a249178178833312393c9c59",
-      "calls": 11
+      "calls": 12
     },
     {
       "name": "emit_tuple_get",
@@ -1244,6 +1249,11 @@
       "emit_list_index_is_present",
       "emit_binary",
       "emit_binary(ctx,BinaryOp::And,non_negative,below_len)"
+    ],
+    [
+      "lower_list_literal",
+      "emit_store64_imm",
+      "emit_store64_imm(ctx,list,offset,value)"
     ],
     [
       "lower_list_comprehension",
@@ -1843,7 +1853,7 @@
     [
       "lower_expr",
       "emit_data_ref_into",
-      "emit_data_ref_into(ctx,t,kind,n.to_string())"
+      "emit_data_ref_into(ctx,t,kind,literal)"
     ],
     [
       "lower_expr",
@@ -1964,7 +1974,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 446965,
-    "sha256": "8bcd14bd258b7b86914b4e02458c439e82dc081d48a3454b42600fd229d51d7c"
+    "bytes": 451330,
+    "sha256": "1a643490474b9152e8bb74f24aea2edacf28c76c3f9603a1793d1473858d6fa3"
   }
 }

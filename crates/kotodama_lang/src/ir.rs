@@ -1874,11 +1874,11 @@ fn emit_int_to_u64(ctx: &mut LowerCtx, value: Temp) -> Temp {
     ctx.current_instr(Instr::IntToU64 { dest, value });
     dest
 }
-fn emit_list_allocation(ctx: &mut LowerCtx, list_ty: &Type, initial_len: u64) -> Temp {
-    let Some((_, layout)) = list_layout_for_type(list_ty) else {
-        ctx.record_error("internal error: invalid List layout".into());
-        return emit_i64_const(ctx, 0);
-    };
+fn emit_list_allocation(
+    ctx: &mut LowerCtx,
+    layout: ivm_abi::list::ListLayoutV1,
+    initial_len: u64,
+) -> Temp {
     if initial_len > u64::from(layout.capacity()) {
         ctx.record_error("internal error: List initial length exceeds capacity".into());
     }
@@ -2008,24 +2008,40 @@ fn lower_list_literal(
         ctx.record_error("internal error: typed List literal lacks List type".into());
         return emit_i64_const(ctx, 0);
     };
-    let list = emit_list_allocation(
-        ctx,
-        list_ty,
-        u64::try_from(elements.len()).unwrap_or(u64::MAX),
-    );
-    // A one-word literal emits a value, its index, three slot operations,
-    // two address operations and the store. Reserve once for these common
-    // instructions without constraining control flow or larger products.
+    // A scalar or handle is already its storage word. Products still need
+    // projection, even if they flatten to exactly one word.
+    let direct = !matches!(element_ty, Type::Struct { .. } | Type::Tuple(_));
     if let Some(block) = &mut ctx.current {
         let count = elements.len().min(usize::from(layout.capacity()));
-        // Match normal geometric growth so the next statement also fits.
-        let required = (block.instrs.len() + count * 8).next_power_of_two();
+        // Six instructions allocate the list and write both header words.
+        // A simple scalar then needs only its value and one immediate store.
+        let estimate = 6 + count * if direct { 2 } else { 8 };
+        let required = (block.instrs.len() + estimate).next_power_of_two();
         block.instrs.reserve(required - block.instrs.len());
     }
+    let list = emit_list_allocation(
+        ctx,
+        layout,
+        u64::try_from(elements.len()).unwrap_or(u64::MAX),
+    );
     for (index, element) in elements.iter().enumerate() {
         let value = lower_expr(ctx, element, vars);
-        let index = emit_i64_const(ctx, i64::try_from(index).unwrap_or(i64::MAX));
-        store_list_element(ctx, list, index, value, element_ty);
+        if direct {
+            // Every single-word V1 slot fits an immediate. Use the canonical
+            // layout to check capacity and account for the header.
+            let offset = u64::try_from(index)
+                .ok()
+                .and_then(|index| layout.slot_offset(index).ok())
+                .and_then(|offset| i16::try_from(offset).ok());
+            let Some(offset) = offset else {
+                ctx.record_error("internal error: invalid List literal slot".into());
+                return list;
+            };
+            emit_store64_imm(ctx, list, offset, value);
+        } else {
+            let index = emit_i64_const(ctx, i64::try_from(index).unwrap_or(i64::MAX));
+            store_list_element(ctx, list, index, value, element_ty);
+        }
     }
     list
 }
@@ -2043,11 +2059,11 @@ fn lower_list_comprehension(
         ctx.record_error("internal error: List comprehension source lost its List type".into());
         return emit_i64_const(ctx, 0);
     };
-    let Some((result_element, _)) = list_layout_for_type(list_ty) else {
+    let Some((result_element, layout)) = list_layout_for_type(list_ty) else {
         ctx.record_error("internal error: List comprehension result lost its List type".into());
         return emit_i64_const(ctx, 0);
     };
-    let result = emit_list_allocation(ctx, list_ty, 0);
+    let result = emit_list_allocation(ctx, layout, 0);
     let source_len = emit_load64_imm(ctx, source_list, 0);
     let index = emit_i64_const(ctx, 0);
     let one = emit_i64_const(ctx, 1);
@@ -2614,11 +2630,11 @@ fn lower_list_take(
         ctx.record_error("internal error: List.take receiver lost List type".into());
         return emit_i64_const(ctx, 0);
     };
-    let Some((result_element, _)) = list_layout_for_type(result_ty) else {
+    let Some((result_element, layout)) = list_layout_for_type(result_ty) else {
         ctx.record_error("internal error: List.take result lost List type".into());
         return emit_i64_const(ctx, 0);
     };
-    let result = emit_list_allocation(ctx, result_ty, 0);
+    let result = emit_list_allocation(ctx, layout, 0);
     let source_len = emit_load64_imm(ctx, source, 0);
     let index = emit_i64_const(ctx, 0);
     let one = emit_i64_const(ctx, 1);
@@ -2656,11 +2672,11 @@ fn lower_list_enumerate(
         ctx.record_error("internal error: List.enumerate receiver lost List type".into());
         return emit_i64_const(ctx, 0);
     };
-    let Some((result_element, _)) = list_layout_for_type(result_ty) else {
+    let Some((result_element, layout)) = list_layout_for_type(result_ty) else {
         ctx.record_error("internal error: List.enumerate result lost List type".into());
         return emit_i64_const(ctx, 0);
     };
-    let result = emit_list_allocation(ctx, result_ty, 0);
+    let result = emit_list_allocation(ctx, layout, 0);
     let source_len = emit_load64_imm(ctx, source, 0);
     let index = emit_i64_const(ctx, 0);
     let one = emit_i64_const(ctx, 1);
@@ -4491,7 +4507,11 @@ fn lower_state_page_intrinsic(
             max_keys: 64,
         },
     });
-    let items = emit_list_allocation(ctx, &list_ty, 0);
+    let Some((_, layout)) = list_layout_for_type(&list_ty) else {
+        ctx.record_error("internal error: invalid List layout".into());
+        return Some(emit_i64_const(ctx, 0));
+    };
+    let items = emit_list_allocation(ctx, layout, 0);
     emit_store64_imm(ctx, items, 0, count);
     let index = emit_i64_const(ctx, 0);
     let one = emit_i64_const(ctx, 1);
@@ -6792,7 +6812,12 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                     ));
                     DataRefKind::Int
                 });
-            emit_data_ref_into(ctx, t, kind, n.to_string());
+            // The native formatter writes directly into the result string.
+            // Keep the full canonical decimal form for wider integers.
+            let literal = n
+                .try_to_i64()
+                .map_or_else(|| n.to_string(), |value| value.to_string());
+            emit_data_ref_into(ctx, t, kind, literal);
             t
         }
         semantic::ExprKind::DecimalLiteral { value, .. } => {
@@ -9411,6 +9436,81 @@ mod tests {
         }));
     }
     #[test]
+    fn full_list_literal_stores_each_exact_integer_at_its_checked_offset() {
+        let literals: Vec<_> = (0..64)
+            .map(|i| match i {
+                0 => i128::MIN,
+                1 => i128::from(i64::MIN),
+                2 => i128::from(i64::MAX),
+                3 => i128::MAX,
+                _ => i128::from(i),
+            })
+            .collect();
+        let elements = literals
+            .iter()
+            .map(|&value| TypedExpr {
+                expr: semantic::ExprKind::IntLiteral(value.into()),
+                ty: Type::Int,
+            })
+            .collect::<Vec<_>>();
+        let ty = Type::List(Box::new(Type::Int), 64);
+        let (_, layout) = list_layout_for_type(&ty).unwrap();
+        let mut ctx = LowerCtx::new(Type::Unit, 64, HashMap::new(), HashMap::new());
+        let entry = ctx.new_label();
+        ctx.start_block(entry);
+        let list = lower_list_literal(&mut ctx, &elements, &ty, &mut HashMap::new());
+        assert_eq!(ctx.error, None);
+        let instructions = ctx.current.unwrap().instrs;
+        let payload = &instructions[6..]; // Allocation and two header writes precede the payload.
+        assert_eq!(payload.len(), 2 * elements.len());
+        for (index, pair) in payload.chunks_exact(2).enumerate() {
+            assert!(matches!(pair, [
+                Instr::DataRef { dest, kind: DataRefKind::Int, value },
+                Instr::Store64Imm { base, imm, value: stored },
+            ] if *base == list && dest == stored && value == &literals[index].to_string()
+                && u64::try_from(*imm).ok() == layout.slot_offset(index as u64).ok()));
+        }
+    }
+    #[test]
+    fn literal_slot_optimization_rejects_excess_elements_and_projects_singletons() {
+        let item = TypedExpr {
+            expr: semantic::ExprKind::Bool(true),
+            ty: Type::Bool,
+        };
+        let mut ctx = LowerCtx::new(Type::Unit, 64, HashMap::new(), HashMap::new());
+        let entry = ctx.new_label();
+        ctx.start_block(entry);
+        let product = Type::Tuple(vec![Type::Bool].into());
+        lower_list_literal(
+            &mut ctx,
+            &[TypedExpr {
+                expr: semantic::ExprKind::Tuple(vec![item.clone()]),
+                ty: product.clone(),
+            }],
+            &Type::List(Box::new(product), 1),
+            &mut HashMap::new(),
+        );
+        assert_eq!(ctx.error, None);
+        assert!(
+            ctx.current
+                .as_ref()
+                .unwrap()
+                .instrs
+                .iter()
+                .any(|op| matches!(op, Instr::TupleGet { index: 0, .. }))
+        );
+        lower_list_literal(
+            &mut ctx,
+            &[item.clone(), item],
+            &Type::List(Box::new(Type::Bool), 1),
+            &mut HashMap::new(),
+        );
+        assert_eq!(
+            ctx.error.as_deref(),
+            Some("internal error: List initial length exceeds capacity")
+        );
+    }
+    #[test]
     fn list_literal_and_comprehension_use_only_contiguous_ir_operations() {
         let source = include_str!("ir/fixtures/v1/i020.ko");
         let lowered = lower(
@@ -9444,13 +9544,21 @@ mod tests {
         assert!(instructions.iter().all(|instruction| {
             !matches!(instruction, Instr::Call { callee, .. } if callee.contains("list"))
         }));
-        let stores = instructions
+        let offsets = instructions
             .iter()
-            .filter(|op| matches!(op, Instr::Store64 { .. }))
-            .count();
+            .filter_map(|op| match op {
+                Instr::Store64Imm { imm, .. } if *imm >= 16 => Some(*imm),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(offsets, [16, 24, 32], "three contiguous literal slots");
         assert_eq!(
-            stores, 4,
-            "three literal stores and one comprehension store"
+            instructions
+                .iter()
+                .filter(|op| matches!(op, Instr::Store64 { .. }))
+                .count(),
+            1,
+            "the comprehension store uses its dynamic index"
         );
     }
     #[test]

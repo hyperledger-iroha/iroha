@@ -4874,6 +4874,8 @@
         "scalar_protocol_literals_outside_u64_fail_lowering",
         "state_map_int_keys_use_the_canonical_state_record",
         "scalar_state_paths_lower_to_framed_state_path_bytes",
+        "full_list_literal_stores_each_exact_integer_at_its_checked_offset",
+        "literal_slot_optimization_rejects_excess_elements_and_projects_singletons",
         "list_literal_and_comprehension_use_only_contiguous_ir_operations",
         "identity_comprehension_does_not_exceed_bounded_copy_baseline",
         "every_list_method_lowers_without_runtime_helper_calls",
@@ -4953,8 +4955,8 @@
         "wrapping_builtins_have_distinct_ir",
         "durable_list_reads_are_not_cached"
       ],
-      "test_names_sha256": "d328abce6858b58a7be51579266a30a2a236f07e84657ea5a80a84ccd50d7a3e"
+      "test_names_sha256": "53270037aeb44e81f29042a18ef4504277e474a93a89b2bd4d07f31a067d6cc0"
     }
   ],
-  "test_inventory_sha256": "f2f7f25855d3e660a5d34b2a77f5c442b0d141be29c4e0ddebaac13997873a8f"
+  "test_inventory_sha256": "479ccd0de0a3cc23205d2618d5ed3c84488440464e4319fb7677165d7e681705"
 }
