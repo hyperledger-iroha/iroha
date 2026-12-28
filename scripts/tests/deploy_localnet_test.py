@@ -102,7 +102,8 @@ esac
         root, first = self._run_network("--no-build")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         failed = subprocess.run(
-            [str(SCRIPT), "--iroha-dir", "workspace", "--out-dir", "network", "--force", "--fast"],
+            [str(SCRIPT), "--iroha-dir", "workspace", "--out-dir", "network",
+             "--target-dir", "target", "--force", "--fast"],
             cwd=root, capture_output=True, text=True, timeout=20,
             env={**os.environ, "STUB_ROOT": str(root), "SKIP_TOOL_BUILD": "false", "BUILD_STATUS": "89"},
         )
@@ -116,7 +117,8 @@ esac
         build = root / "workspace/scripts/cargo_fast.sh"
         build.write_text("#!/bin/sh\nset -e\nmv ../network ../original\nmkdir ../network\n")
         result = subprocess.run(
-            [str(SCRIPT), "--iroha-dir", "workspace", "--out-dir", "network", "--force", "--fast"],
+            [str(SCRIPT), "--iroha-dir", "workspace", "--out-dir", "network",
+             "--target-dir", "target", "--force", "--fast"],
             cwd=root, capture_output=True, text=True, timeout=20,
             env={**os.environ, "SKIP_TOOL_BUILD": "false"},
         )

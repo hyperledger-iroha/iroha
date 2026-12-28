@@ -2014,6 +2014,7 @@ fn reject_irrelevant_taira_doctor_globals(args: &Args) -> ReportResult<(), MainE
     ))))
 }
 
+#[cfg(any(unix, test))]
 fn reject_irrelevant_taira_public_reset_globals(args: &Args) -> ReportResult<(), MainError> {
     let mut flags = Vec::new();
     if args.config.is_some() {

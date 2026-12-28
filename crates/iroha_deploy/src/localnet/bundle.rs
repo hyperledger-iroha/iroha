@@ -2,7 +2,6 @@
 //! runtime operator signer, POSIX-shell lifecycle scripts, guide and command summary.
 
 use super::*;
-use std::fs;
 
 /// Deterministic rANS table loaded by the mandatory streaming codec at node startup.
 const RANS_SEED0_TABLE: &[u8] = include_bytes!(concat!(
@@ -46,7 +45,7 @@ pub(super) fn write_lifecycle(out_dir: &Path, request: &Request<'_>) -> Result<(
     custody::write(&stop, stop_script(peers)).wrap_err("write stop.sh")?;
     #[cfg(unix)]
     for script in [&start, &stop] {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::{fs, os::unix::fs::PermissionsExt as _};
         fs::set_permissions(script, fs::Permissions::from_mode(0o700))
             .wrap_err_with(|| format!("failed to mark {} executable", script.display()))?;
     }

@@ -1370,6 +1370,28 @@ fn trusted_budget_digest_is_required_and_validated_before_any_output_owner() {
     }
 }
 
+#[cfg(not(unix))]
+#[test]
+fn validated_budget_and_geometry_cannot_start_an_unsupported_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = arguments(dir.path());
+    args.measurement_seconds = "20".to_owned();
+    let schedule = Schedule::from_args(&args).unwrap();
+    let bounds = Bounds::from_args(&args).unwrap();
+    let plan = resource::Plan::new(&args.resource, &schedule, &bounds).unwrap();
+    let expected = allocation::Expected::new(&args, &schedule, plan.interval_ns).unwrap();
+    let result = runtime().block_on(resource::Session::admit(&args.resource, plan, expected));
+    let Err(error) = result else {
+        panic!("unsupported resource probe admitted writers");
+    };
+    assert_eq!(
+        error.to_string(),
+        "bounded resource probe requires supported descriptor ownership"
+    );
+    assert!(!args.trace_out.exists());
+    assert!(!args.diagnostic_out.exists());
+}
+
 #[test]
 fn invalid_client_context_fails_before_collection_or_output_admission() {
     use iroha_i18n::{Bundle, Language, Localizer};

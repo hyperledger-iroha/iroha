@@ -12,10 +12,15 @@ mod ipc;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(unix, test))]
 const REQUEST_SCHEMA: &str = "iroha.sumeragi.resource_probe.request.v1";
+#[cfg(any(unix, test))]
 pub(super) const RESPONSE_SCHEMA: &str = "iroha.sumeragi.resource_probe.response.v1";
+#[cfg(unix)]
 const CAPTURE_SCHEMA: &str = "iroha.sumeragi.resource_probe.capture.v1";
+#[cfg(any(unix, test))]
 pub(super) const MAX_IPC_BYTES: usize = 16 * 1024;
+#[cfg(any(unix, test))]
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_SAMPLES: u64 = 100_000;
 
@@ -53,6 +58,7 @@ pub(super) struct Args {
     resource_max_start_lag_ms: u64,
 }
 
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plan {
     pub(super) interval_ns: i64,
@@ -62,6 +68,15 @@ pub(super) struct Plan {
     samples: u64,
     lifetime: Duration,
 }
+
+// All hosts check the same geometry before admitting a session. Without a
+// descriptor-owned probe, only the interval feeds the remaining input checks.
+#[cfg(not(any(unix, test)))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Plan {
+    pub(super) interval_ns: i64,
+}
+
 impl Plan {
     pub(super) fn new(args: &Args, schedule: &Schedule, bounds: &Bounds) -> Result<Self> {
         fn milliseconds(value: u64) -> Result<i64> {
@@ -98,6 +113,12 @@ impl Plan {
             .and_then(|v| v.checked_add(3 * timeout_ns))
             .and_then(|v| v.checked_add(start_lag_ns))
             .ok_or_else(|| eyre!("resource child lifetime overflow"))?;
+        #[cfg(not(any(unix, test)))]
+        {
+            u64::try_from(lifetime_ns)?;
+            Ok(Self { interval_ns })
+        }
+        #[cfg(any(unix, test))]
         Ok(Self {
             interval_ns,
             timeout_ns,
@@ -107,6 +128,10 @@ impl Plan {
             lifetime: Duration::from_nanos(u64::try_from(lifetime_ns)?),
         })
     }
+}
+
+#[cfg(any(unix, test))]
+impl Plan {
     fn request(self, kind: Kind, sequence: u64) -> Request {
         Request {
             kind,
@@ -122,6 +147,7 @@ impl Plan {
     }
 }
 
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Admit,
@@ -129,6 +155,7 @@ enum Kind {
     Sample,
     Finish,
 }
+#[cfg(any(unix, test))]
 impl Kind {
     fn text(self) -> &'static str {
         match self {
@@ -142,12 +169,14 @@ impl Kind {
         format!("{}-{sequence:010}.json", self.text())
     }
 }
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug)]
 struct Request {
     kind: Kind,
     sequence: u64,
     timeout_ms: u64,
 }
+#[cfg(any(unix, test))]
 impl Request {
     fn line(self) -> Result<Vec<u8>> {
         let mut bytes = json::to_vec(&norito::json!({"schema": REQUEST_SCHEMA,
@@ -160,23 +189,27 @@ impl Request {
         Ok(bytes)
     }
 }
+#[cfg(any(unix, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Manifest {
     name: String,
     sha256: String,
     bytes: u64,
 }
+#[cfg(any(unix, test))]
 impl Manifest {
     fn value(&self) -> Value {
         norito::json!({"name": (self.name), "sha256": (self.sha256), "bytes": (self.bytes)})
     }
 }
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
     Complete,
     Unavailable,
     Failed,
 }
+#[cfg(any(unix, test))]
 impl Outcome {
     fn text(self) -> &'static str {
         match self {
@@ -186,11 +219,13 @@ impl Outcome {
         }
     }
 }
+#[cfg(any(unix, test))]
 #[derive(Clone, Debug)]
 struct Response {
     outcome: Outcome,
     manifest: Option<Manifest>,
 }
+#[cfg(any(unix, test))]
 fn parse_response(request: Request, line: &[u8]) -> Result<Response> {
     if request.kind == Kind::Admit {
         bail!("admission requires its typed receipt decoder");
@@ -266,6 +301,7 @@ fn parse_response(request: Request, line: &[u8]) -> Result<Response> {
     Ok(Response { outcome, manifest })
 }
 
+#[cfg(any(unix, test))]
 trait Probe: Send + Sync {
     fn exchange(&self, request: Request) -> BoxFuture<'_, Result<Response>>;
     fn abort(&self);
@@ -341,6 +377,7 @@ impl Session {
     }
 }
 
+#[cfg(any(unix, test))]
 async fn wait_until<C: Clock>(clock: Arc<C>, target: i64) {
     while clock.now() < target {
         let reached = clock.clone().sleep(target).await;
@@ -348,6 +385,7 @@ async fn wait_until<C: Clock>(clock: Arc<C>, target: i64) {
     }
 }
 
+#[cfg(any(unix, test))]
 async fn timed_exchange<P: Probe, C: Clock>(
     probe: &P,
     clock: Arc<C>,
@@ -367,6 +405,7 @@ async fn timed_exchange<P: Probe, C: Clock>(
     }
 }
 
+#[cfg(any(unix, test))]
 async fn collect<P: Probe, C: Clock, R: Recorder>(
     probe: &P,
     clock: Arc<C>,

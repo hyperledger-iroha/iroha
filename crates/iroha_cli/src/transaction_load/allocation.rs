@@ -6,6 +6,7 @@
 
 use super::*;
 
+#[cfg(any(unix, test))]
 const ADMISSION_SCHEMA: &str = "iroha.sumeragi.resource_probe.admission.v1";
 
 pub(super) struct JournalAllocation {
@@ -29,6 +30,7 @@ impl Writers {
             "trace": {"label": (self.trace.label), "max_bytes": (self.trace.max_bytes)}})
     }
 }
+#[cfg(any(unix, test))]
 #[derive(Clone)]
 pub(super) struct Expected {
     digest: String,
@@ -38,12 +40,24 @@ pub(super) struct Expected {
     measurement_ns: i64,
     drain_ns: i64,
 }
+
+// Keep digest validation on every host. Only the Unix pipe worker and
+// the portable receipt tests need to retain the expected response fields.
+#[cfg(not(any(unix, test)))]
+pub(super) struct Expected;
+
 impl Expected {
     pub(super) fn new(args: &Args, schedule: &Schedule, interval_ns: i64) -> Result<Self> {
         let digest = &args.resource.resource_budget_sha256;
         if !digest_valid(digest) {
             bail!("resource budget requires the trusted canonical SHA-256 identity");
         }
+        #[cfg(not(any(unix, test)))]
+        {
+            let _ = (schedule, interval_ns);
+            Ok(Self)
+        }
+        #[cfg(any(unix, test))]
         Ok(Self {
             digest: digest.clone(),
             pair: args.pair_index,
@@ -60,6 +74,7 @@ fn digest_valid(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+#[cfg(any(unix, test))]
 fn exact<'a>(value: &'a Value, fields: &[&str]) -> Result<&'a norito::json::Map> {
     let object = value
         .as_object()
@@ -69,6 +84,7 @@ fn exact<'a>(value: &'a Value, fields: &[&str]) -> Result<&'a norito::json::Map>
     }
     Ok(object)
 }
+#[cfg(any(unix, test))]
 fn allocation(value: &Value) -> Result<(String, usize)> {
     let object = exact(value, &["label", "max_bytes"])?;
     let label = object["label"]
@@ -90,6 +106,7 @@ fn allocation(value: &Value) -> Result<(String, usize)> {
         .ok_or_else(|| eyre!("resource writer allocation exceeds its byte bound"))?;
     Ok((label.to_owned(), cap))
 }
+#[cfg(any(unix, test))]
 pub(super) fn parse(expected: &Expected, line: &[u8]) -> Result<Writers> {
     if line.is_empty()
         || line.len() > resource::MAX_IPC_BYTES

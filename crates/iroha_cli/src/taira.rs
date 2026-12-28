@@ -60,6 +60,7 @@ const DEFAULT_PUBLIC_ROOT: &str = "https://taira.sora.org";
 const DEFAULT_CHAIN_ID: &str = iroha_torii_shared::TAIRA_CHAIN_ID;
 const DEFAULT_CHAIN_DISCRIMINANT: u16 = iroha_torii_shared::TAIRA_CHAIN_DISCRIMINANT;
 /// Canonical first-release Taira fee/faucet asset definition.
+#[cfg(any(unix, test))]
 pub const DEFAULT_GAS_ASSET_ID: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
 /// Guest release order for reset and preserved-state runtime updates.
 /// Each tuple identifies an artifact role, installed filename and Cargo package.
@@ -90,7 +91,6 @@ const CANARY_ALIAS_PREFIX: &str = "tairarolloutcanary";
 const DEFAULT_WRITE_TTL_MS: u64 = 120_000;
 const DEFAULT_WRITE_STATUS_TIMEOUT_MS: u64 = 120_000;
 const PREPARED_ENVELOPE_SCHEMA_V1: &str = "iroha.taira.prepared-mutation-envelope.v1";
-const PREPARED_BINDING_SCHEMA_V1: &str = "iroha.taira.public-reset.mutation-binding.v1";
 const PREPARED_OPERATION_SCHEMA_V1: &str = "iroha.taira.prepared-transaction.v1";
 const PREPARED_ONBOARDING_PROOF_REQUIRED_SCHEMA_V1: &str =
     "iroha.taira.prepared-onboarding-proof-required.v1";
@@ -867,7 +867,7 @@ impl WriteCanary {
             eyre::bail!("execution expiry must be a positive Unix millisecond instant");
         }
         Ok(PreparedMutationBindingV1 {
-            schema: PREPARED_BINDING_SCHEMA_V1.to_owned(),
+            schema: PreparedMutationBindingV1::SCHEMA.to_owned(),
             authorization_sha256: self.authorization_sha256.clone(),
             authorization_nonce: self.authorization_nonce.clone(),
             kind: self.operation.mutation_kind().to_owned(),
@@ -4860,7 +4860,7 @@ fn current_unix_ms() -> Result<u64> {
 }
 
 fn validate_prepared_binding(binding: &PreparedMutationBindingV1) -> Result<()> {
-    if binding.schema != PREPARED_BINDING_SCHEMA_V1 {
+    if binding.schema != PreparedMutationBindingV1::SCHEMA {
         eyre::bail!("prepared mutation binding has an unsupported schema");
     }
     validate_sha256_argument(&binding.authorization_sha256).map_err(|error| eyre!(error))?;
@@ -9546,7 +9546,7 @@ mod tests {
             let retired = norito::json!({
                 "schema": PREPARED_ENVELOPE_SCHEMA_V1,
                 "binding": {
-                    "schema": PREPARED_BINDING_SCHEMA_V1,
+                    "schema": (PreparedMutationBindingV1::SCHEMA),
                     "authorization_sha256": ("ab".repeat(32)),
                     "authorization_nonce": ("n".repeat(32)),
                     "kind": "onboarding",
@@ -9665,7 +9665,7 @@ mod tests {
         let account = AccountId::new(fixture_key_pair(0x45).public_key().clone());
         let fee_payment = FeePaymentIntent::authority(Vec::new(), None);
         let binding = PreparedMutationBindingV1 {
-            schema: PREPARED_BINDING_SCHEMA_V1.to_owned(),
+            schema: PreparedMutationBindingV1::SCHEMA.to_owned(),
             authorization_sha256: "ab".repeat(32),
             authorization_nonce: "n".repeat(32),
             kind: "write_canary".to_owned(),
@@ -12858,7 +12858,10 @@ mod tests {
         ] {
             assert!(!fields.contains_key(private_field));
         }
-        assert_eq!(native.schema, PREPARED_BINDING_SCHEMA_V1);
+        assert_eq!(
+            native.schema,
+            "iroha.taira.public-reset.mutation-binding.v1"
+        );
         let mut different = native.clone();
         different.idempotency_key = "aa".repeat(32);
         assert_ne!(

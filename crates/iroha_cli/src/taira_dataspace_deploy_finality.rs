@@ -16,6 +16,8 @@ use std::{
     num::NonZeroU64,
 };
 
+// Native height polling belongs to public reset. Replay tests run on every host.
+#[cfg(any(unix, test))]
 #[path = "taira_authenticated_height.rs"]
 pub mod authenticated_height;
 

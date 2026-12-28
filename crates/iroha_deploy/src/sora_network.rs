@@ -4580,6 +4580,7 @@ fn validate_beacon_credential_seat(
     Ok(())
 }
 
+#[cfg(unix)]
 fn validate_beacon_config_projection(initial: &str, projected: &str) -> Result<()> {
     let original =
         crate::secret_toml::Table::new(crate::secret_toml::parse_table(initial, "initial config")?);

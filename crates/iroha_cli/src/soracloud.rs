@@ -14834,13 +14834,14 @@ impl SoracloudTempDir {
                 eyre!("Soracloud temporary directory suffix OS RNG failed: {error}")
             })?;
             let path = std::env::temp_dir().join(format!("{prefix}-{}", hex::encode(suffix)));
-            let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let created = {
                 use std::os::unix::fs::DirBuilderExt as _;
-                builder.mode(0o700);
-            }
-            match builder.create(&path) {
+                fs::DirBuilder::new().mode(0o700).create(&path)
+            };
+            #[cfg(not(unix))]
+            let created = fs::create_dir(&path);
+            match created {
                 Ok(()) => return Ok(Self { path }),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
@@ -15845,6 +15846,7 @@ struct ValidatedInrouOperatorPreseedTarget {
 struct ValidatedInrouOperatorPreseed {
     targets: Vec<ValidatedInrouOperatorPreseedTarget>,
     max_capacity_bytes: NonZeroU64,
+    #[cfg(unix)]
     helper_path: PathBuf,
     helper_sha256: String,
 }
@@ -16363,12 +16365,13 @@ fn validate_inrou_operator_preseed(
     let helper_sha256 = helper_sha256.ok_or_else(|| {
         eyre!("HttpService + Inrou publication requires --inrou-preseed-helper-sha256")
     })?;
-    let (helper_path, helper_sha256) = canonical_inrou_preseed_helper(helper_path, helper_sha256)?;
+    let helper = canonical_inrou_preseed_helper(helper_path, helper_sha256)?;
     Ok(Some(ValidatedInrouOperatorPreseed {
         targets: canonical_targets,
         max_capacity_bytes,
-        helper_path,
-        helper_sha256,
+        #[cfg(unix)]
+        helper_path: helper.0,
+        helper_sha256: helper.1,
     }))
 }
 
@@ -16828,33 +16831,60 @@ fn write_inrou_preseed_qualification_file(
             destination.display()
         ));
     }
-    write_taira_stage_file(&stage, &bytes)?;
     #[cfg(unix)]
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        &stage,
-        rustix::fs::CWD,
-        destination,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .map_err(|error| {
-        eyre!(
-            "failed to install immutable Inrou qualification {}: {error}",
-            destination.display()
+    {
+        write_taira_stage_file(&stage, &bytes)?;
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &stage,
+            rustix::fs::CWD,
+            destination,
+            rustix::fs::RenameFlags::NOREPLACE,
         )
-    })?;
-    #[cfg(not(unix))]
-    return Err(eyre!("Inrou qualification installation requires Unix"));
-    fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .wrap_err("synchronize Inrou qualification output directory")?;
-    let installed = read_inrou_preseed_qualification_file(destination)?;
-    if installed != bytes {
-        return Err(eyre!(
-            "installed Inrou preseed qualification differs from its canonical bytes"
-        ));
+        .map_err(|error| {
+            eyre!(
+                "failed to install immutable Inrou qualification {}: {error}",
+                destination.display()
+            )
+        })?;
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .wrap_err("synchronize Inrou qualification output directory")?;
+        let installed = read_inrou_preseed_qualification_file(destination)?;
+        if installed != bytes {
+            return Err(eyre!(
+                "installed Inrou preseed qualification differs from its canonical bytes"
+            ));
+        }
+        Ok((destination.to_path_buf(), bytes))
     }
-    Ok((destination.to_path_buf(), bytes))
+    #[cfg(not(unix))]
+    Err(eyre!("Inrou qualification installation requires Unix"))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_rejects_offline_inrou_qualification_installation() {
+    let root = tempfile::tempdir().expect("qualification root");
+    let directory = root.path().join("private");
+    iroha_fs::PrivateDirectory::open_or_create(&directory).expect("private receipt directory");
+    let destination = directory.join("qualification.json");
+    let error = write_inrou_preseed_qualification_file(&destination, &json::Value::Null)
+        .expect_err("offline installation requires Unix");
+    assert_eq!(
+        error.to_string(),
+        "Inrou qualification installation requires Unix"
+    );
+    assert!(
+        !destination
+            .try_exists()
+            .expect("inspect receipt destination")
+    );
+    assert_eq!(
+        fs::read_dir(&directory).expect("inspect stage").count(),
+        0,
+        "unsupported installation must not leave a staging file"
+    );
 }
 
 #[cfg(unix)]
@@ -23986,6 +24016,8 @@ fn normalize_template_shell_vars(body: &str) -> String {
     body.replace("${{BASH_SOURCE[0]}}", "${BASH_SOURCE[0]}")
 }
 fn mark_template_file_executable(path: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
