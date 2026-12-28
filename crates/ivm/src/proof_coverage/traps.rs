@@ -331,6 +331,7 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         SyscallTrap: [DecodeError, InvalidMetadata, Metered, PermissionDenied],
         LocalDeferral: [ExecutionDeferred],
     ),
+    // The reading syscall needs both query state and its authenticated block time.
     producer!(
         "crates/iroha_core/src/smartcontracts/ivm/host/oracle_reading.rs",
         SyscallTrap: [NotImplemented],
@@ -688,6 +689,7 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         "crates/ivm/src/numeric_v1.rs",
         SyscallTrap: [GasCostOverflow, NumericFault, PointerAbiFault, UnknownSyscall],
     ),
+    // Event projection, result layout and gas checks run inside the reading syscall.
     producer!(
         "crates/ivm/src/oracle.rs",
         SyscallTrap: [DecodeError, OutOfGas],
