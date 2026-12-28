@@ -606,4 +606,6 @@ session_lifetime_blocks = 7200
 require_council_signatures = false
 
 [gov.sorafs_telemetry]
-submitters = ["testQﾌ2AｻﾜﾓHﾀｻMVi2XﾕﾕﾄﾀｸQﾐmﾔLmkkﾋR21ARヱPﾀﾜｳヱﾔ4ﾇﾍ3ｶ8poKﾓ7hﾗoWCﾜﾗQ8TKVC"]
+submitters = [
+  "testQﾌ2AｻﾜﾓHﾀｻMVi2XﾕﾕﾄﾀｸQﾐmﾔLmkkﾋR21ARヱPﾀﾜｳヱﾔ4ﾇﾍ3ｶ8poKﾓ7hﾗoWCﾜﾗQ8TKVC",
+]

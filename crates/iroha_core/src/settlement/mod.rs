@@ -1,6 +1,7 @@
 //! Deterministic settlement pricing helpers.
 //!
-//! [`SettlementEngine`](crate::settlement::SettlementEngine) uses `settlement_router` to produce XOR quotes and
+//! [`crate::settlement::SettlementEngine`] uses
+//! `settlement_router` to produce XOR quotes and
 //! classify caller-supplied buffer levels. Pricing results never authorize
 //! an XOR balance or reserve change.
 use iroha_config::parameters::actual as config;

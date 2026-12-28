@@ -38,7 +38,6 @@ hex = { workspace = true }
 base64 = { workspace = true }
 ed25519-dalek = "3.0.0"
 curve25519-dalek = "5.0.0"
-rand_core = "0.10.1"
 blstrs = "0.7.1"
 group = "0.13"
 pairing = "0.23"
@@ -59,6 +58,7 @@ dispatch2 = { version = "0.3.1", optional = true }
 
 
 [dev-dependencies]
+rand_core = "0.10.1"
 # Driverless admission tests use the real failure type and runtime-loaded owner.
 # This does not itself enable IVM's optional authenticated CUDA build path.
 iroha_accel = { workspace = true, features = ["cuda"] }

@@ -716,6 +716,53 @@ def test_isolated_pipeline_ignores_shadow_modules_and_hostile_python_env(
     assert not marker.exists()
 
 
+def test_pipeline_authenticates_compiler_inventory_except_the_review_seal(
+    tmp_path: Path,
+) -> None:
+    """Only the seal value can change without reviewing the loader's helper pin."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in (
+        "run_release_pipeline.py",
+        "release_artifact_contract.py",
+        "release_manifest_signing.py",
+        "publish_plan.py",
+        "check_release_feature_graph.py",
+    ):
+        shutil.copyfile(REPO / "scripts" / name, scripts / name)
+
+    def bootstrap() -> subprocess.CompletedProcess[str]:
+        # Help passes through helper authentication without running any release stages.
+        return subprocess.run(
+            [sys.executable, "-I", "-S", str(scripts / "run_release_pipeline.py"), "--help"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    checker = scripts / "check_release_feature_graph.py"
+    original = checker.read_bytes()
+    seal, = re.finditer(rb'TRUSTED_RELEASE_SURFACE_SHA256\s*=\s*\(\s*"([0-9a-f]{64})"\s*\)', original)
+    resealed = original[:seal.start(1)] + b"0" * 64 + original[seal.end(1):]
+    assert resealed != original
+    for content in (original, resealed):
+        checker.write_bytes(content)
+        result = bootstrap()
+        assert result.returncode == 0, result.stderr
+    for owner in (b"kotodama_lang", b"kotodama_toolchain", b"kotodama_verify"):
+        glob = b":(top,glob)crates/" + owner + b"/**"
+        assert resealed.count(glob) == 1
+        checker.write_bytes(resealed.replace(glob, glob + b".rs"))
+        result = bootstrap()
+        assert result.returncode != 0
+        assert "bootstrap helper differs from review: check_release_feature_graph.py" in result.stderr
+    checker.write_bytes(original + b'\nTRUSTED_RELEASE_SURFACE_SHA256 = ("' + b"0" * 64 + b'")\n')
+    result = bootstrap()
+    assert result.returncode != 0
+    assert "bootstrap checker seal declaration is ambiguous" in result.stderr
+
+
 def test_nested_release_helper_uses_safe_path_and_ignores_stdlib_shadow(
     tmp_path: Path,
 ) -> None:

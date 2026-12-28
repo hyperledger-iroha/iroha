@@ -1417,6 +1417,21 @@ def test_cli_runtime_features_are_mandatory_normal_dependencies() -> None:
                        for error in _guarded_errors("iroha_cli_lib", changed)), (name, mutation)
 
 
+def test_cli_visual_codecs_retain_the_default_and_use_only_the_gif_dependency() -> None:
+    document = _guarded_document("iroha_cli_lib")
+    assert _guarded_errors("iroha_cli_lib", document) == []
+    assert set(document["features"]["default"]) == {"bridge", "offline-visual-codecs"}
+    assert document["features"]["offline-visual-codecs"] == ["dep:gif"]
+    assert document["dependencies"]["gif"]["optional"] is True
+    for members in ([], ["dep:image"], ["dep:gif", "dep:image"]):
+        changed = copy.deepcopy(document)
+        changed["features"]["offline-visual-codecs"] = members
+        assert any(
+            "feature `offline-visual-codecs` must be" in error
+            for error in _guarded_errors("iroha_cli_lib", changed)
+        )
+
+
 def test_cli_library_rejects_retired_target_gate_aliases() -> None:
     for feature in ("cli", "dev-tools"):
         document = copy.deepcopy(_guarded_document("iroha_cli_lib"))

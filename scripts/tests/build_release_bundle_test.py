@@ -477,6 +477,105 @@ def _koto_argument_report() -> dict:
     }
 
 
+def test_compare_native_requires_all_five_matching_release_inventories(tmp_path: Path) -> None:
+    """Synthetic reports exercise reconciliation only. No native binary runs here."""
+    targets = {
+        "aarch64-apple-darwin": ("mac", "aarch64"),
+        "x86_64-apple-darwin": ("mac", "x86_64"),
+        "aarch64-unknown-linux-gnu": ("linux", "aarch64"),
+        "x86_64-unknown-linux-gnu": ("linux", "x86_64"),
+        "x86_64-pc-windows-msvc": ("win", "x86_64"),
+    }
+    artifacts = tmp_path / "artifacts"
+    native = tmp_path / "native"
+    artifacts.mkdir()
+    native.mkdir()
+    rows = []
+    common = {"version": VERSION, "commit": SOURCE_COMMIT, "built_at": "2009-02-13T23:31:30Z"}
+    gas = {"zero": 3685, "any": 3930}
+    for target, (system, arch) in targets.items():
+        stem = f"iroha3-{VERSION}-{system}-{arch}"
+        inventory = f"release_bundle_inventory-{system}-{arch}.json"
+        suffix = ".exe" if system == "win" else ""
+        names = ["iroha3d", "iroha", "kagami", "koto", "sorafs_governance_dag", "attachment_sanitizer"]
+        paths = [f"bin/{name}{suffix}" for name in names]
+        if not suffix:
+            paths.extend(["bin/sorafs_external_software_signer", "libexec/iroha-runtime-provider-broker-v1"])
+        binaries = [{"name": Path(path).name, "path": path, "size": 10,
+                     "sha256": hashlib.sha256(target.encode()).hexdigest()} for path in paths]
+        entry = {**common, "profile": "iroha3", "config": "nexus", "features": "",
+                 "target": target, "os": system, "arch": arch, "profile_dir": stem,
+                 "bundle": f"/builder/{stem}.tar.zst", "bundle_size": 100,
+                 "bundle_sha256": hashlib.sha256(stem.encode()).hexdigest(),
+                 "executables": binaries, "native_probes": "not_run_foreign_target"}
+        report = {"entries": [entry]}
+        payload = json.dumps(report).encode()
+        (artifacts / inventory).write_bytes(payload)
+        rows.extend([
+            {"profile": "iroha3", "target": target, "kind": "bundle", "format": "tar.zst",
+             "path": f"{stem}.tar.zst", "sha256": entry["bundle_sha256"], "size": 100},
+            {"profile": "shared", "target": target, "kind": "bundle-inventory", "format": "json",
+             "path": inventory, "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)},
+        ])
+        entry.update(native_probes="passed", bundle=f"/runner/{stem}.tar.zst")
+        for row, flag in zip(binaries, ["--version", "--help", "--help", "--version"]):
+            row.update(command=f"{row['name']} {flag}", command_output=["ok"])
+        binaries[3].update(argument_probe_gas=gas, command_output=_koto_version_lines())
+        (native / inventory).write_text(json.dumps(report))
+
+    manifest = {**common, "schema": "iroha.release_manifest", "schema_version": 1,
+                "source_date_epoch": EPOCH, "os": "multi", "arch": "multi",
+                "artifacts": sorted(rows, key=lambda item: item["path"])}
+    manifest_path = tmp_path / "release_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    pin = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+
+    def run(digest=pin):
+        return subprocess.run(
+            [sys.executable, "-I", "-B", "-S", "scripts/run_isolated_release_tool.py", "--stdin",
+             "compare-native", "--manifest", manifest_path, "--verified-manifest-sha256", digest,
+             "--native-dir", native], cwd=REPO_ROOT, text=True, capture_output=True,
+            input=(REPO_ROOT / "ci/release_bundle.py").read_text(), timeout=30,
+        )
+
+    valid = run()
+    assert valid.returncode == 0, valid.stderr
+    result = json.loads(valid.stdout)
+    assert set(result["targets"]) == set(targets)
+    assert result["argument_probe_gas"] == gas and result["manifest_sha256"] == pin
+    for target, (system, arch) in targets.items():
+        receipt = result["targets"][target]
+        name = "bin/koto.exe" if system == "win" else "bin/koto"
+        assert receipt["executables"][name] == hashlib.sha256(target.encode()).hexdigest()
+        path = native / f"release_bundle_inventory-{system}-{arch}.json"
+        assert receipt["inventory_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert run("0" * 64).returncode
+    path = native / "release_bundle_inventory-win-x86_64.json"
+    original = path.read_text()
+    path.unlink()
+    assert run().returncode
+    for change in (
+        lambda item: item.update(target="aarch64-apple-darwin"),
+        lambda item: item.update(native_probes="not_run_foreign_target"),
+        lambda item: item.update(commit="1" * 40),
+        lambda item: item.update(bundle_sha256="0" * 64),
+        lambda item: item["executables"][3].update(sha256="2" * 64),
+        lambda item: item["executables"][3].update(command_output=["koto 1"]),
+        lambda item: item["executables"][3].update(argument_probe_gas={"zero": 3686, "any": 3929}),
+        lambda item: item["executables"][3].update(argument_probe_gas={"zero": True, "any": 3930}),
+        lambda item: item["executables"][0].pop("command"),
+        lambda item: item["executables"][1].update(command_output=["  "]),
+        lambda item: item["executables"].append(item["executables"][3]),
+    ):
+        document = json.loads(original)
+        change(document["entries"][0])
+        path.write_text(json.dumps(document))
+        assert run().returncode
+    path.write_text(original)
+    (artifacts / path.name).write_text(original)
+    assert run().returncode
+
+
 def test_native_koto_probe_requires_executed_calls() -> None:
     raw = json.dumps(_koto_argument_report())
     valid = _check_koto_output(raw)

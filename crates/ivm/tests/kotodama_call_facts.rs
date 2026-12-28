@@ -158,6 +158,102 @@ fn a_function_reached_directly_and_through_another_keeps_both_arguments() {
 }
 
 #[test]
+fn branch_and_loop_joins_preserve_each_word_of_a_private_call() {
+    // Swap the two loop-carried values an odd number of times. A sequential
+    // copy in the back edge would incorrectly give both positions one value.
+    for order in orders(&[
+        "view fn fixed() authorize(anyone) -> quantity { return mix(0, 0, false); }",
+        "fn pair(quantity _ x, quantity _ y) -> (quantity, quantity) { return (x + 1, y + 2); }",
+        "fn mix(quantity _ x, quantity _ y, bool _ swap) -> quantity {
+            var left = if swap { y } else { x };
+            var right = if swap { x } else { y };
+            for index in range(3) {
+                let saved = left;
+                left = right;
+                right = saved;
+            }
+            let distinct = pair(left, right);
+            let repeated = pair(left, left);
+            return distinct.0 * 1000 + distinct.1 * 100 + repeated.0 * 10 + repeated.1;
+        }",
+        "view fn dynamic(quantity x, quantity y, bool swap) authorize(anyone) -> quantity {
+            return mix(x, y, swap);
+        }",
+    ]) {
+        let program = compile(&order);
+        assert_eq!(
+            call(&program, "fixed", json!({})),
+            json!("1212"),
+            "{order:?}"
+        );
+        for (swap, expected) in [(false, "8689"), (true, "5956")] {
+            let args = json!({ "x": "4", "y": "7", "swap": swap });
+            assert_eq!(
+                call(&program, "dynamic", args),
+                json!(expected),
+                "{order:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_private_list_argument_aliases_only_the_handle_selected_at_runtime() {
+    for order in orders(&[
+        "view fn fixed() authorize(anyone) -> int {
+            let List<int, 1> own = [0];
+            let List<int, 1> other = [3];
+            return combine(own, other);
+        }",
+        "fn combine(List<int, 1> _ left, List<int, 1> _ right) -> int {
+            var target = left;
+            target.set(index: 0, value: left.get(0).unwrap_or(0) + 1);
+            return left.get(0).unwrap_or(0) * 100 + right.get(0).unwrap_or(0);
+        }",
+        "view fn dynamic(int x, bool shared) authorize(anyone) -> int {
+            let List<int, 1> source = [x];
+            let List<int, 1> other = [3];
+            let selected = if shared { source } else { other };
+            return combine(source, selected);
+        }",
+    ]) {
+        let program = compile(&order);
+        assert_eq!(
+            call(&program, "fixed", json!({})),
+            json!("103"),
+            "{order:?}"
+        );
+        for (shared, expected) in [(true, "505"), (false, "503")] {
+            let args = json!({ "x": "4", "shared": shared });
+            assert_eq!(
+                call(&program, "dynamic", args),
+                json!(expected),
+                "{order:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_literal_caller_cannot_make_a_recursive_chain_compilable() {
+    for order in orders(&[
+        "view fn fixed() authorize(anyone) -> quantity { return left(0); }",
+        "fn left(quantity _ x) -> quantity { return right(x); }",
+        "fn right(quantity _ x) -> quantity { return left(x); }",
+        "view fn dynamic(quantity x) authorize(anyone) -> quantity { return right(x); }",
+    ]) {
+        let source = format!("seiyaku CallFacts {{\n{}\n}}", order.join("\n"));
+        let error = KotodamaCompiler::new()
+            .compile_source(&source)
+            .expect_err("the compiler must reject a recursive function cycle");
+        assert!(
+            error.contains("K2006") && error.contains("recursive function calls"),
+            "{order:?}: {error}"
+        );
+    }
+}
+
+#[test]
 fn an_account_check_sees_the_caller_and_not_a_literal_from_elsewhere() {
     let literal = format!(
         "view fn known() authorize(anyone) -> bool {{ return allowed(AccountId::parse(\"{LITERAL_ACCOUNT}\")); }}"

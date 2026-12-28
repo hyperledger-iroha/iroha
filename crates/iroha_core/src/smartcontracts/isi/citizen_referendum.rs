@@ -1,7 +1,7 @@
 //! Referenda that citizens create, under the governed `iroha.governance.referenda.v1` addition
 //! (`specs/governance_pipeline.md`, "Citizen referenda").
 //!
-//! [`CreateCitizenReferendumV1`](iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1)
+//! [`iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1`]
 //! writes an ordinary standalone PLAIN referendum with its policy
 //! frozen, and beside it the author and the words. The opening, tally, decision and lock release
 //! stay with the first module. `dispatch` answers the two ballot instructions once a root

@@ -6,11 +6,15 @@
 
 use std::{env, fs, path::Path};
 
+#[path = "../build-support/macos_debug_link.rs"]
+mod macos_debug_link;
+
 const CFG: &str = "sumeragi_torii_mutation";
 const ENV: &str = "SUMERAGI_TORII_MUTATION";
 const IDS: &[&str] = &["TOR1", "TOR2", "TOR3", "TOR4", "TOR5", "TOR6", "TOR7"];
 
 fn main() {
+    macos_debug_link::configure();
     let values = IDS
         .iter()
         .map(|id| format!("{id:?}"))

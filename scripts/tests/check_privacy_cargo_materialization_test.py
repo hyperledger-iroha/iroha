@@ -57,6 +57,35 @@ privacy_sdk_materialize_canonical_cargo_lock "$2" "$3" "$state" "$4"
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertFalse(self.destination.exists())
 
+    def test_private_registry_link_retains_seal_across_metadata_writes(self):
+        """Cargo on Darwin sets a FileProvider xattr even for locked metadata."""
+        ambient = self.root / "ambient"
+        cache = ambient / "registry"
+        cache.mkdir(parents=True)
+        original = file_identity(cache.stat())
+        home = self.root / "private"
+        script = '''set -euo pipefail
+source "$1"
+privacy_sdk_prepare_private_cargo_home "$2" "$3"
+seal=$(privacy_sdk_capture_cargo_cache_component_state "$2" registry "$3")
+if [[ "$OSTYPE" == darwin* ]]; then
+  /usr/bin/xattr -ws com.apple.fileprovider.ignore#P 1 "$2/registry" 2>/dev/null || :
+fi
+privacy_sdk_assert_cargo_cache_component_state "$2" registry "$seal" "$3"
+'''
+        result = subprocess.run(
+            ["/bin/bash", "-c", script, "registry-seal", str(HELPER), str(home), sys.executable],
+            env=dict(os.environ, CARGO_HOME=str(ambient)), capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(file_identity(cache.stat()), original)
+        self.assertTrue((home / "registry").is_symlink())
+        self.assertEqual((home / "registry").resolve(strict=True), cache)
+        # The cache itself must stay writable and the link must support cleanup.
+        (home / "registry" / "entry").write_text("cached")
+        (home / "registry").unlink()
+        self.assertEqual((cache / "entry").read_text(), "cached")
+
     def manifest(self, selected=None):
         return subprocess.run(
             ["/bin/bash", "-c", 'source "$1"; privacy_sdk_assert_stock_cargo_manifest "$2" "$3" "$4"',
@@ -442,6 +471,17 @@ class CanonicalGraphWorkflowOrderTests(unittest.TestCase):
         errors = []
         self.check_workflow(self.workflow, errors)
         self.assertEqual(errors, [])
+
+    def test_swift_job_digest_rejects_the_retired_python_selector(self):
+        selector = '          echo "MOBILE_SDK_PYTHON_BINARY=$mobile_python" >> "$GITHUB_ENV"\n'
+        alias = '          echo "PRIVACY_SWIFT_SDK_PYTHON_BIN=$mobile_python" >> "$GITHUB_ENV"\n'
+        prefix, job = self.workflow.split("  privacy_swift_sdk_parse:\n", 1)
+        self.assertIn(selector, job)
+        self.assertNotIn(alias, job)
+        restored = job.replace(selector, selector + alias, 1)
+        errors = []
+        self.check_workflow(prefix + "  privacy_swift_sdk_parse:\n" + restored, errors)
+        self.assertIn("privacy_swift_sdk_parse must match its reviewed source-bound native lane", errors)
 
     def test_swift_tool_lookup_failure_preserves_runner_environment(self):
         name = "      - name: Bind the external privacy Swift Cargo envelope\n"

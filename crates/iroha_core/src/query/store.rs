@@ -330,8 +330,22 @@ struct QueryInfo {
     last_access_time: Instant,
     authority: AccountId,
     expected_cursor: NonZeroU64,
-    revalidation_request: Option<Arc<[u8]>>,
+    revalidation_request: Option<Arc<RevalidationArchive>>,
     ordinary_cursor_memory: Option<OrdinaryQueryCursorMemory>,
+}
+
+// The ordinary Start encoder already owns exactly the admitted bytes. Share
+// the owner so binding does not copy an entire frame into an Arc slice.
+#[derive(PartialEq, Eq)]
+struct RevalidationArchive {
+    bytes: Box<[u8]>,
+}
+impl fmt::Debug for RevalidationArchive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevalidationArchive")
+            .field("len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 impl QueryInfo {
     fn expired_at(&self, now: Instant, idle_time: Duration) -> bool {
@@ -596,7 +610,7 @@ impl LiveQueryStore {
         &self,
         query_id: &QueryId,
         authority: &AccountId,
-        archive: Arc<[u8]>,
+        archive: Arc<RevalidationArchive>,
     ) -> Result<(), QueryExecutionFail> {
         let mut entry = self
             .queries
@@ -604,7 +618,7 @@ impl LiveQueryStore {
             .ok_or(QueryExecutionFail::Expired)?;
         entry.check_access(authority, self.idle_time)?;
         if let Some(existing) = &entry.revalidation_request {
-            return if existing.as_ref() == archive.as_ref() {
+            return if existing == &archive {
                 Ok(())
             } else {
                 Err(QueryExecutionFail::CursorMismatch)
@@ -617,7 +631,7 @@ impl LiveQueryStore {
         &self,
         query_id: &QueryId,
         authority: &AccountId,
-    ) -> Result<Arc<[u8]>, QueryExecutionFail> {
+    ) -> Result<Arc<RevalidationArchive>, QueryExecutionFail> {
         let entry = self
             .queries
             .get(query_id)
@@ -850,8 +864,12 @@ impl LiveQueryStoreHandle {
         authority: &AccountId,
         archive: Vec<u8>,
     ) -> Result<(), QueryExecutionFail> {
+        // Discard spare capacity from other encoders before taking the shard lock.
+        let archive = Arc::new(RevalidationArchive {
+            bytes: archive.into_boxed_slice(),
+        });
         self.store
-            .bind_revalidation_request(&cursor.query, authority, Arc::<[u8]>::from(archive))
+            .bind_revalidation_request(&cursor.query, authority, archive)
     }
     /// Decode the original query bound to a stored cursor without advancing it.
     ///
@@ -867,8 +885,8 @@ impl LiveQueryStoreHandle {
     ) -> Result<QueryRequest, QueryExecutionFail> {
         let archive = self.store.revalidation_request(&cursor.query, authority)?;
         let request: QueryRequest =
-            norito::decode_from_bytes(archive.as_ref()).map_err(|_| QueryExecutionFail::Expired)?;
-        Self::verify_archived_start(request, &archive)
+            norito::decode_from_bytes(&archive.bytes).map_err(|_| QueryExecutionFail::Expired)?;
+        Self::verify_archived_start(request, &archive.bytes)
     }
     /// Decode an ordinary cursor's archived Start under explicit schema limits
     /// and verify that it re-encodes to exactly the retained canonical bytes.
@@ -890,13 +908,13 @@ impl LiveQueryStoreHandle {
         let archive = self.store.revalidation_request(&cursor.query, authority)?;
         let max_archive_bytes =
             usize::try_from(max_archive_bytes).map_err(|_| QueryExecutionFail::Expired)?;
-        if archive.len() > max_archive_bytes {
+        if archive.bytes.len() > max_archive_bytes {
             return Err(QueryExecutionFail::Expired);
         }
         let request: QueryRequest =
-            norito::decode_from_bytes_with_limits(archive.as_ref(), decode_limits)
+            norito::decode_from_bytes_with_limits(&archive.bytes, decode_limits)
                 .map_err(|_| QueryExecutionFail::Expired)?;
-        Self::verify_archived_start(request, &archive)
+        Self::verify_archived_start(request, &archive.bytes)
     }
     fn verify_archived_start(
         request: QueryRequest,
@@ -1589,6 +1607,45 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(handle.store.query_slots.load(Ordering::Acquire), 0);
         assert!(handle.store.queries_per_user.is_empty());
+    }
+    #[test]
+    fn revalidation_archive_reuses_exact_storage_and_hides_request_bytes() {
+        let handle = LiveQueryStore::start_test();
+        let (_, _, cursor) = handle
+            .handle_iter_start(two_item_permission_iterator(), &ALICE_ID, None)
+            .unwrap()
+            .into_parts();
+        let cursor = cursor.unwrap();
+        let archive = vec![0xa5; 64 * 1024];
+        let original = archive.as_ptr();
+        handle
+            .bind_revalidation_request(&cursor, &ALICE_ID, archive)
+            .unwrap();
+        let retained = handle
+            .store
+            .revalidation_request(&cursor.query, &ALICE_ID)
+            .unwrap();
+        assert_eq!(retained.bytes.as_ptr(), original);
+        assert_eq!(
+            format!("{retained:?}"),
+            "RevalidationArchive { len: 65536, .. }"
+        );
+
+        // A second encoder may have spare capacity. Its bytes compare equal
+        // and must leave the original allocation and cursor intact.
+        let mut duplicate = Vec::with_capacity(retained.bytes.len() * 2);
+        duplicate.extend_from_slice(&retained.bytes);
+        handle
+            .bind_revalidation_request(&cursor, &ALICE_ID, duplicate)
+            .unwrap();
+        let rebound = handle
+            .store
+            .revalidation_request(&cursor.query, &ALICE_ID)
+            .unwrap();
+        assert!(Arc::ptr_eq(&retained, &rebound));
+        handle.drop_query(&cursor.query);
+        assert_eq!(retained.bytes.as_ptr(), original);
+        assert!(retained.bytes.iter().all(|&byte| byte == 0xa5));
     }
     #[test]
     fn revalidation_binding_is_authority_bound_immutable_and_non_consuming() {

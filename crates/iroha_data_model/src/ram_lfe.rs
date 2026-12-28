@@ -1,7 +1,7 @@
 //! RAM-LFE policy, request, receipt and opening statements.
 //!
-//! [`RamLfeReceiptV1`](crate::ram_lfe::RamLfeReceiptV1) and
-//! [`RamLfeOpeningV1`](crate::ram_lfe::RamLfeOpeningV1) bind the request and
+//! [`crate::ram_lfe::RamLfeReceiptV1`] and
+//! [`crate::ram_lfe::RamLfeOpeningV1`] bind the request and
 //! `iroha_crypto::RamLfePolicyV1` as specified in `specs/ram_lfe_execution_proof.md`.
 //! A verifier still needs execution and opening proofs. The owner PRF and
 //! Taira BFV services use separate signed attestations.

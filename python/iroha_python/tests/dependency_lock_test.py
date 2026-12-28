@@ -361,7 +361,9 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
         "--offline",
         "--jobs 1",
         '--target-dir "${PRIVATE_CARGO_TARGET_DIR}"',
-        "-I -m maturin build",
+        'MATURIN_BIN="${VENV_DIR}/bin/maturin"',
+        '"${MATURIN_BIN}" --version',
+        '"${MATURIN_BIN}" build',
         '--out "${PRIVATE_WHEEL_DIR}"',
         '"${VENV_DIR}/bin/python" -I -B -m pip',
         "--no-compile",
@@ -461,6 +463,7 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
     ):
         assert marker in wheel_verifier
     assert "-m maturin develop" not in gate
+    assert "-m maturin build" not in gate
     for rejected_environment_name in (
         "CARGO_BUILD_TARGET",
         "CARGO_BUILD_RUSTC",

@@ -29,7 +29,7 @@ maintenance = { status = "actively-developed" }
 
 [features]
 default = ["bridge", "offline-visual-codecs"]
-offline-visual-codecs = ["dep:image"]
+offline-visual-codecs = ["dep:gif"]
 # Hooks used only by integration tests.
 cli_integration_harness = []
 bridge = []
@@ -93,7 +93,7 @@ rustix = { version = "1.1.4", features = ["event", "fs", "process"] }
 toml = { workspace = true }
 tiny-keccak = { workspace = true }
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
-image = { version = "0.25.9", default-features = false, features = ["png", "gif"], optional = true }
+gif = { version = "0.14.2", optional = true }
 png = "0.18.0"
 tempfile = { workspace = true }
 

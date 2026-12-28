@@ -108,8 +108,18 @@ NATIVE_WHEELS="${SDK_SESSION}/native-wheels"
 SDK_WHEELS="${SDK_SESSION}/sdk-wheels"
 mkdir -m 700 "${NATIVE_WHEELS}" "${SDK_WHEELS}"
 cd "${ROOT_DIR}/python/iroha_native"
+# The module launcher also searches global sysconfig installation schemes.
+MATURIN_VERSION="$(capture_python "${VENV_PYTHON}" -I -c \
+  'from importlib.metadata import version; print(version("maturin"))')"
+MATURIN_BIN="${VENV_SCRIPTS}/maturin${NATIVE_HELPER_SUFFIX}"
+if [[ ! -f "${MATURIN_BIN}" || ! -x "${MATURIN_BIN}" || -L "${MATURIN_BIN}" ]] ||
+   ! MATURIN_REPORTED="$(capture_python "${MATURIN_BIN}" --version)" ||
+   [[ "${MATURIN_REPORTED}" != "maturin ${MATURIN_VERSION}" ]]; then
+  echo "error: expected the pinned Maturin executable in the private venv" >&2
+  exit 1
+fi
 IROHA_PYTHON_SKIP_RUNTIME_LINK=1 \
-"${VENV_PYTHON}" -m maturin build --release --locked --out "${NATIVE_WHEELS}"
+"${MATURIN_BIN}" build --release --locked --out "${NATIVE_WHEELS}"
 assert_build_source_unchanged
 cd "${ROOT_DIR}/python/iroha_python"
 "${VENV_PYTHON}" -I -B -m pip --isolated wheel --no-deps --no-index \

@@ -3,7 +3,10 @@ import Fastpq.Security.LedgerExecution
 /-! Ordinary user debits in the Rust numeric asset handler. Account,
 role and definition identifiers are equality atoms. The source has
 already been resolved to its canonical balance scope. Direct lookup
-failure and absent role records contribute no permissions. -/
+failure and absent role records contribute no permissions. The source
+guard passes `credit = false`. Thus `custody` is taken from the policy
+before the block and `privateFees` is the enabled sponsorship predicate.
+The genesis and protected-credit branches are outside this debit rule. -/
 
 -- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_not_private_fee_custody(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_user_numeric_asset_source_authority(

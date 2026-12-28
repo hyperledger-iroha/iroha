@@ -8,7 +8,7 @@ and is never linked into a node, an SDK or a contract.
 | --- | --- |
 | `Iroha.Core` | Exact quantities, the shared numeric ledger, ledger events, instruction programs, transactions and blocks |
 | `Iroha.Isi` | One model per registered instruction (and per variant of a boxed instruction) with its theorems |
-| `Kotodama` | The obligation logic, the certificate checker and its soundness proof |
+| `Kotodama` | Obligation logic, checker soundness, conditional progress, [metered path bounds](Kotodama/FlowBudget.lean) and direct payment accounting |
 | `Sumeragi` | Certificate and chain agreement, signed RS16 payload custody and repair, lost-record recovery and conditional consensus progress |
 | `Fastpq` | Complete-effect arithmetic, caller-bound bundles, q77 sampling, FRI algebra, conditional soundness and zero-knowledge reductions, and ordinary artifact progress |
 | `Amx` | Global decision progress, cross-root settlement agreement, and preservation of decision authority across committee handoffs |
@@ -18,9 +18,34 @@ and is never linked into a node, an SDK or a contract.
 Build and check:
 
 ```sh
-cd formal/lean && lake build
-python3 scripts/formal/isi_catalog.py --check   # from the repository root
+(cd formal/lean && lake build)
+python3 scripts/formal/isi_catalog.py --check
 ```
+
+To check the Kotodama meter in isolation, run the following from the
+repository root. Each mutation must fail the specified proof. A compiler
+startup error, a syntax error or a failure in another theorem does not count.
+
+```sh
+cd formal/lean
+lake build --wfail Kotodama
+lake env leanchecker Kotodama.FlowBudget
+lake env leanchecker Kotodama.GuardedWords
+lake env leanchecker Kotodama.GuardedFlow
+lake env leanchecker Kotodama.LoopBudget
+lake env leanchecker Kotodama
+lake env python3 -B ../../scripts/formal/kotodama_flow_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_loop_mutations.py
+```
+
+The [two-guard model](Kotodama/GuardedFlow.lean) checks every edge and price
+in one emitted image. Checking both successors separately detects removal
+of a cheaper path even if the maximum is unchanged. From the repository
+root, run `cargo test --locked -p kotodama_toolchain --bin koto terminal_`
+to compare the emitted words and suffix prices with the Lean input.
+The [loop model](Kotodama/LoopBudget.lean) assumes correct recognition,
+single entry and a counter that increases on every successful iteration.
+Its normal-return theorem alone cannot establish peak reservation or trap costs.
 
 ## Proof scope
 
@@ -401,8 +426,11 @@ occurrences across finite barrier histories.
 `python3 -B scripts/formal/sumeragi_exec_queue_mir.py --check` compiles
 `iroha_core`, slices the `sumeragi/driver/` bodies (`slice_driver`) and
 regenerates `ExecSched::done`, `commit`, `commit_step`, `take_events`, `new`
-and `Kernel::collect`; `--mir-core FILE` reads an emitted crate MIR and
-`--mir FILE` a slice instead. On every normal return `done` pushes
+and `Kernel::collect`. Use `--mir-core FILE` to read an emitted crate MIR
+or `--mir FILE` for a driver slice. The formal workflow runs
+`--mir-core FILE --slice OUT` on the same checked emission and sets
+`SUMERAGI_DRIVER_MIR=OUT` for the execution queue mutation tests.
+An explicit missing or empty slice fails those tests. On every normal return `done` pushes
 at most one `BlockApplied`, only for a `Committed(Ok)` completion of a running
 Commit stage with a front job. The notice carries that job's height, block hash
 and header, the job is popped and `applied` becomes its height. Every other
@@ -1062,7 +1090,11 @@ retry, successful primitive operations and delivery to a receptive Core.
   laws assume a single seal mint after `set_execution_outputs` accepted the value
   under write-once limits, and checks that read only certificate-free wire
   values. The driver checks pin the block-start capacity capture and both C10
-  helpers. The frozen limits must cover C10 results while the service is
+  helpers. When a signed runtime foundation selects lifecycle output,
+  coverage starts with the first ordinary block. The original genesis
+  overlay omits it. The proof treats the frozen limits as given
+  and assumes the producer and validator use the same limits throughout.
+  The frozen limits must cover C10 results while the service is
   selected or any registered C10 contract profile or trigger remains.
   The laws also assume a measurement that rechecks every cached internal
   node and the current archive cap, and collision resistance of the executed

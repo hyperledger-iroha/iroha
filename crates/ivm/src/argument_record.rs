@@ -47,9 +47,9 @@ use norito::json as njson;
 #[cfg(test)]
 use norito::{decode_from_bytes, to_bytes};
 use std::{mem::size_of, sync::Arc};
-const ARGUMENT_DECODE_GAS_BASE: u64 = 32;
-const ARGUMENT_DECODE_GAS_PER_BYTE: u64 = 1;
-const TLV_ENVELOPE_BYTES: usize = 7 + Hash::LENGTH;
+pub(crate) const ARGUMENT_DECODE_GAS_BASE: u64 = 32;
+pub(crate) const ARGUMENT_DECODE_GAS_PER_BYTE: u64 = 1;
+pub(crate) const TLV_ENVELOPE_BYTES: usize = 7 + Hash::LENGTH;
 #[cfg(any(test, debug_assertions))]
 thread_local! {
     static RECORD_DECODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -548,6 +548,21 @@ fn materialized_bytes_for_schema_bound(
         .saturating_add(aligned_allocation_bytes(decoded_table_bytes(word_count)))
         .saturating_add(bound.raw_heap_bytes)
 }
+/// Maximum V1 gas for one canonical argument record, before guest execution.
+///
+/// The raw decoder reserves the entire heap and the maximum aligned word
+/// table. A validated schema can only reduce those dimensions, the number of
+/// pointer copies and the two encoded lengths. Preparation rejects any plan
+/// whose actual gas exceeds its schema bound. This excludes transaction
+/// admission, JSON conversion and allocations outside the VM meter.
+#[must_use]
+pub fn max_argument_record_gas() -> u64 {
+    argument_record_runtime_gas_upper_bound(
+        MAX_ENTRYPOINT_ARGUMENT_RECORD_BYTES,
+        MAX_ENTRYPOINT_ARGUMENT_SCHEMA_BYTES,
+    )
+}
+
 fn argument_record_runtime_gas_upper_bound(record_bytes: usize, schema_bytes: usize) -> u64 {
     // Every pointer envelope is embedded in the record, so one additional
     // record-sized allowance bounds all VM copies before their shapes are
@@ -2153,6 +2168,37 @@ mod tests {
             "same-length schema substitution must fail exact identity before root installation"
         );
     }
+    #[test]
+    fn maximum_argument_gas_covers_the_full_schema_and_raw_decoder() {
+        let maximum = max_argument_record_gas();
+        assert_eq!(maximum, 3_465_034);
+        let full = SchemaMaterializationBound {
+            words: MAX_ENTRYPOINT_ARGUMENT_WORDS as u64,
+            pointer_envelopes: max_schema_pointer_envelopes(),
+            raw_heap_bytes: crate::Memory::HEAP_SIZE,
+        };
+        for bytes in [
+            0,
+            TLV_ENVELOPE_BYTES - 1,
+            TLV_ENVELOPE_BYTES,
+            MAX_ENTRYPOINT_ARGUMENT_RECORD_BYTES,
+        ] {
+            let reserve = argument_record_runtime_gas_upper_bound(
+                bytes,
+                MAX_ENTRYPOINT_ARGUMENT_SCHEMA_BYTES,
+            );
+            assert!(reserve <= maximum);
+            assert_eq!(
+                argument_record_gas_for_schema_bound(
+                    bytes,
+                    MAX_ENTRYPOINT_ARGUMENT_SCHEMA_BYTES,
+                    full
+                ),
+                reserve
+            );
+        }
+    }
+
     #[test]
     fn unaffordable_preparation_rejects_before_canonical_record_decode() {
         let schema = EntrypointArgumentSchemaV1 {

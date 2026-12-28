@@ -12,10 +12,14 @@
 
 use std::{env, fs, path::Path};
 
+#[path = "../build-support/macos_debug_link.rs"]
+mod macos_debug_link;
+
 const CFG: &str = "sumeragi_core_mutation";
 const ENV: &str = "SUMERAGI_CORE_MUTATION";
 
 fn main() {
+    macos_debug_link::configure();
     println!("cargo:rustc-check-cfg=cfg({CFG}, values(any()))");
     println!("cargo:rerun-if-env-changed={ENV}");
     println!("cargo:rerun-if-changed=build.rs");

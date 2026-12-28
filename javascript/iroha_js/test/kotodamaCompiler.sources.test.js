@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildCompilerRequest } from "../src/kotodamaCompiler/client.js";
+import { buildCompilerRequest, KotodamaCompilerClient } from "../src/kotodamaCompiler/client.js";
+import { compileKotodamaProgram } from "../src/kotodamaCompiler/browser.js";
+import { compileKotodamaProgram as compileInNode } from "../src/kotodamaCompiler/index.js";
 
 test("compiler source sets preserve complete named files for native and service dispatch", () => {
   const source = 'seiyaku App { include "parts/view.ko"; }';
@@ -33,6 +35,44 @@ test("compiler source set limits apply across all caller supplied files", () => 
   assert.throws(() => buildCompilerRequest("seiyaku App {}", {
     sourceName: "app.ko", sources: Array.from({ length: 16 }, (_, index) => ({ sourceName: `${index}.ko`, source: " ".repeat(1024 * 1024) })),
   }), /16777216-byte limit/u);
+});
+
+test("source graph accounts for UTF-8 root bytes before copying package artifacts", async () => {
+  const mib = 1024 * 1024;
+  const text = " ".repeat(mib);
+  const options = {
+    sourceName: "root.ko",
+    sources: Array.from({ length: 15 }, (_, index) => ({ sourceName: `${index}.ko`, source: text })),
+    packages: [{
+      identity: "math@1",
+      modules: [{ sourceName: "math.ko", source: text.slice(4) }],
+      exports: [],
+      artifacts: [{ sourceName: "other.to", artifact: [1] }],
+    }],
+  };
+  // Three UTF-8 root bytes and the one-byte import exactly fill the graph.
+  assert.deepEqual(buildCompilerRequest("雪", options).packages[0].artifacts[0].artifact, [1]);
+  // A sparse array would fail byte validation if the adapter traversed it first.
+  options.packages[0].artifacts[0].artifact = new Array(2);
+  const limit = /16777216-byte limit/u;
+  assert.throws(() => buildCompilerRequest("雪", options), limit);
+  await assert.rejects(compileInNode("雪", options), limit);
+  const compilerUrl = "https://compiler.invalid";
+  const fetchImpl = () => assert.fail("oversized graph reached transport");
+  const client = new KotodamaCompilerClient(compilerUrl, { fetchImpl });
+  await assert.rejects(client.compile("雪", options), limit);
+  await assert.rejects(compileKotodamaProgram("雪", { ...options, compilerUrl, fetchImpl }), limit);
+});
+
+test("source graph charges root, sources and artifacts before reading excess bytes", () => {
+  const options = {
+    sourceName: "app.ko",
+    sources: Array.from({ length: 510 }, (_, index) => ({ sourceName: `${index}.ko`, source: "" })),
+    artifacts: [{ sourceName: "root.to", artifact: [1] }],
+  };
+  assert.equal(buildCompilerRequest("", options).sources.length, 510);
+  options.artifacts.push({ sourceName: "extra.to", artifact: new Array(1) });
+  assert.throws(() => buildCompilerRequest("", options), /at most 512 files/u);
 });
 
 test("compiler source entries must be inert data objects", () => {
