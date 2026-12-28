@@ -6394,7 +6394,7 @@ mod tests {
     fn multisig_register_uaid_binds_the_derived_id_and_rejects_identity_changes_or_adoption() {
         use iroha_data_model::nexus::UniversalAccountId;
         tx!(state, block, tx, World::new(), "multisig-uaid-registration");
-        let domain_id = DomainId::try_new("bsp", "demo").expect("domain");
+        let domain_id = DomainId::try_new("banka", "demo").expect("domain");
         let owner = new_account_id(&checked_keypair());
         domain!(tx, owner, domain_id, "domain registration");
         account!(tx, owner, domain_id, owner, "owner registration");
@@ -6523,7 +6523,7 @@ mod tests {
             World::new(),
             "multisig-native-state-required"
         );
-        let domain_id = DomainId::try_new("bsp", "demo").expect("parse FI domain");
+        let domain_id = DomainId::try_new("banka", "demo").expect("parse FI domain");
         let owner_id = new_account_id(&checked_keypair());
         domain!(tx, owner_id, domain_id, "domain registration");
         account!(tx, owner_id, domain_id, owner_id, "register owner");
@@ -6572,7 +6572,7 @@ mod tests {
             World::new(),
             "multisig-metadata-native-state-consistency"
         );
-        let domain_id = DomainId::try_new("bsp", "demo").expect("parse FI domain");
+        let domain_id = DomainId::try_new("banka", "demo").expect("parse FI domain");
         let owner_id = new_account_id(&checked_keypair());
         domain!(tx, owner_id, domain_id, "domain registration");
         account!(tx, owner_id, domain_id, owner_id, "register owner");
