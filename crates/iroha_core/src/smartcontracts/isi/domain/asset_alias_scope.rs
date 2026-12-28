@@ -1366,12 +1366,13 @@ pub(crate) fn register_account(
         } else {
             precheck_register_account(state_transaction, &account, controller)?;
         }
-        if account.id().class() == iroha_data_model::account::AccountClass::Multisig
-            && record_gas != RegistrationRecordGas::SccpRefund
-        {
+        // The precheck established that this controller binds to the ID. An SCCP
+        // refund supplies no new controller and restores the retained record only.
+        if let Some(AccountController::Multisig(multisig)) = controller {
             crate::smartcontracts::isi::account_admission::apply_multisig_registration_limits(
                 authority,
                 account.id(),
+                multisig,
                 state_transaction,
             )?;
         }

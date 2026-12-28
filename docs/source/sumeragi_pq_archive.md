@@ -647,9 +647,26 @@ Unclassified SCCP validation errors remain blocking under 204.
 
 At 22,436 the next refusal was 261. The source and its undo lack a
 `public_lane_staking_v1` custom parameter. The original genesis instead
-commits the terms in its Nexus/AMX preimage. During the isolated custody
-check authenticate genesis, read its handshake and compare the complete
-preimage to the signed hash. Require the pre-policy layout and decode
+commits the terms in its Nexus/AMX preimage. Keep the original 11,617 bytes
+outside the checkout as `source-nexus-amx-context.bin` in the private
+`SOURCE` directory for `native-state --rehearse-custody` and in the private
+`LOCAL` directory for `commission-request` and `commission-approve`. The
+offline importer requires SHA-256
+`920ae00e40c01d264ab299b39afcb3838dbac1d6ba8caeaaaf777544013b2e7a`
+and the context hash from the authenticated genesis handshake. Missing,
+oversized or altered inputs fail with code 1314. The preimage stays out
+of generated records and release packages.
+
+Run the original archive replay separately on the isolated host. Only this
+test reads `TAIRA_MIGRATION_INPUT_DIR`.
+
+```sh
+TAIRA_MIGRATION_INPUT_DIR="$SOURCE" cargo test --offline -p iroha_adoption_import \
+  --features native-successor --bin taira-verify-history \
+  original_context_binds_the_complete_tail_and_only_the_original_staking_profile -- --ignored
+```
+
+Require the pre-policy layout and decode
 exactly eleven staking fields. Check both validator modes and the
 validator bound separately. Recover the monetary policy, requiring an
 exact conversion from nanoseconds to milliseconds. The historical

@@ -273,6 +273,9 @@ fn observer_expiry_during_key_io_does_not_renew_original_challenge() {
 fn observer_binding_refusal_retries_original_pool_signed_payload_and_deadline_once() {
     use iroha_core::query::final_promotion_authority::observation::NativeCheckBindingErrorV1;
 
+    // The same pool funds retired State generations. Pin before creating the
+    // fixture so refunds cannot change the baseline during the binding check.
+    let _retirement = crossbeam_epoch::pin();
     let f = Fixture::new();
     let observer = f.observer_transactions();
     let prepared = f.prepare_receipt_check(None, Duration::from_secs(60));
@@ -333,6 +336,9 @@ fn observer_binding_refusal_retries_original_pool_signed_payload_and_deadline_on
 
 #[test]
 fn observer_binding_capacity_expiry_is_local_unavailability_without_resigning() {
+    // The same pool funds retired State generations. Pin before creating the
+    // fixture so refunds cannot change the baseline during the binding check.
+    let _retirement = crossbeam_epoch::pin();
     let f = Fixture::new();
     let observer = f.observer_transactions();
     // The lifetime must cover payload preparation and the one signature on a loaded
@@ -364,8 +370,8 @@ fn observer_binding_capacity_expiry_is_local_unavailability_without_resigning() 
             assert_eq!(pool.reserved_bytes(), baseline);
             // Service delay crosses exactly the existing deadline; no replacement lifetime.
             std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
-            // The fixture pool may refund its own retired State generations during the
-            // delay; the expired retry below must leave exactly this level untouched.
+            // The expired retry must leave the original pool balance untouched.
+            assert_eq!(pool.reserved_bytes(), baseline);
             before_retry = Some(pool.reserved_bytes());
         },
     );

@@ -110,6 +110,36 @@ impl NexusAmxContextFixture {
     /// Panics if the lanes do not form a valid lane catalog.
     #[must_use]
     pub fn preimage(&self) -> Vec<u8> {
+        self.preimage_with_validator_bound(|writer| {
+            writer.field(tag::STAKING_MAX_VALIDATORS, &7_u64)
+        })
+    }
+
+    /// Complete retired staking tag sequence with synthetic opaque values.
+    /// The current decoder must reject its first extra tag before using any term.
+    #[cfg(test)]
+    pub(crate) fn retired_staking_preimage(&self) -> Vec<u8> {
+        self.preimage_with_validator_bound(|writer| {
+            for name in [
+                "nexus.staking.min_validator_stake",
+                tag::STAKING_MAX_VALIDATORS,
+                "nexus.staking.max_stake_shares_per_validator",
+                "nexus.staking.max_pending_unbonds_per_share",
+                "nexus.staking.unbonding_delay_ns",
+                "nexus.staking.max_slash_bps",
+                "nexus.staking.stake_asset_id",
+                "nexus.staking.stake_escrow_account_id",
+                "nexus.staking.slash_sink_account_id",
+            ] {
+                writer.field(name, &7_u64);
+            }
+        })
+    }
+
+    fn preimage_with_validator_bound(
+        &self,
+        write_bound: impl Fn(&mut NexusAmxContextWriterV1),
+    ) -> Vec<u8> {
         let catalog = LaneCatalog::new(
             NonZeroU32::new(self.lane_count).expect("non-zero fixture lane count"),
             self.lanes.clone(),
@@ -141,6 +171,7 @@ impl NexusAmxContextFixture {
         }
         for field in tag::TAIL {
             match field {
+                tag::STAKING_MAX_VALIDATORS => write_bound(&mut writer),
                 tag::AUTOSCALE_ENABLED => writer.field(field, &self.autoscale.0),
                 tag::AUTOSCALE_MIN_LANE_ID => writer.field(field, &self.autoscale.1),
                 tag::AUTOSCALE_MAX_LANE_ID_EXCLUSIVE => writer.field(field, &self.autoscale.2),

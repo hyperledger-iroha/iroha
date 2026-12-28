@@ -536,11 +536,11 @@ fn mixed_genesis_declares_public_lane_five() {
 }
 
 #[test]
-fn signed_genesis_cannot_select_the_archived_taira_context_layout() {
+fn signed_genesis_cannot_select_the_complete_retired_staking_layout() {
     use crate::{
         block::consensus::PublicLaneStakingPolicy, crypto_admission_policy::CryptoAdmissionPolicyV1,
     };
-    let preimage = include_bytes!("../../tests/fixtures/taira_20261022_nexus_amx_context_v1.bin");
+    let preimage = NexusAmxContextFixture::mixed_visibility().retired_staking_preimage();
     for id in [
         None,
         Some(CryptoAdmissionPolicyV1::parameter_id()),
@@ -558,13 +558,13 @@ fn signed_genesis_cannot_select_the_archived_taira_context_layout() {
         }
         let fixture = NativeFinalityFixture::start_with_genesis_extension(
             CHAIN,
-            Hash::new(preimage).into(),
+            Hash::new(&preimage).into(),
             instructions,
         );
         let (wire, pins) = pins(&fixture);
         let genesis = authenticate_signed_genesis_v1(&wire, &pins).unwrap();
         assert!(matches!(
-            verify_genesis_dataspace_v1(&genesis, preimage, &public_selector()),
+            verify_genesis_dataspace_v1(&genesis, &preimage, &public_selector()),
             Err(GenesisDataspaceError::Context(
                 NexusAmxContextError::UnexpectedTag {
                     expected: crate::nexus::tag::STAKING_MAX_VALIDATORS,

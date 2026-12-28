@@ -35904,6 +35904,17 @@
           ]
         },
         {
+          "reason": "Private roots with implicit receipt require at least two distinct members for a new multisig controller. This minimum determines account eligibility independently of the creation fee and per-transaction quota.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/account_admission.rs",
+              "sites": {
+                "multisig.members().len() < 2": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "An identifier claim must have an original lease of at most two minutes. Restoration checks the claimed interval without a local clock. This is a lease validity rule independent of work and payload budgets.",
           "files": [
             {

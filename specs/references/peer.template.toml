@@ -153,13 +153,13 @@ expected_hash_file = "genesis.expected_hash"
 
 ## Native AMX relay in flat node files only. Empty routes start no workers.
 ## See specs/native_amx_relay.md for signed trust inputs and bounded storage.
-## [amx_relay]
-## journal_dir = "./storage/amx/workflows"
-## poll_interval_ms = 2000
-## max_source_heights_per_pass = 32
-## max_finality_proof_reads = 64
-## max_pending_finality_walks = 16
-##
+[amx_relay]
+# journal_dir = "./storage/amx/workflows"
+# poll_interval_ms = 2000
+# max_source_heights_per_pass = 32
+# max_finality_proof_reads = 64
+# max_pending_finality_walks = 16
+
 ## One route per destination. Supply both JSON fields as exact Norito JSON strings.
 ## [[amx_relay.routes]]
 ## network_id = "<destination NetworkId>"

@@ -900,24 +900,18 @@ mod tests {
         }
     }
 
-    // The archived input remains byte-pinned for the offline Taira importer.
-    const TAIRA_PRE_POLICY_PREIMAGE: &[u8] =
-        include_bytes!("../../tests/fixtures/taira_20261022_nexus_amx_context_v1.bin");
-
     #[test]
-    fn current_context_rejects_the_archived_taira_staking_layout() {
-        let commitment: [u8; 32] = iroha_crypto::Hash::new(TAIRA_PRE_POLICY_PREIMAGE).into();
+    fn current_context_rejects_the_complete_retired_staking_layout() {
+        let context =
+            crate::sumeragi_finality::test_fixtures::NexusAmxContextFixture::mixed_visibility();
+        let preimage = context.retired_staking_preimage();
         assert_eq!(
-            hex::encode(commitment),
-            "0ece466e5e51a311ad24b95c28be07b7f6a448dc9a3294600cdfe46d6add0103"
-        );
-        assert!(matches!(
-            decode_nexus_amx_context_v1(TAIRA_PRE_POLICY_PREIMAGE),
+            decode_nexus_amx_context_v1(&preimage),
             Err(NexusAmxContextError::UnexpectedTag {
                 expected: tag::STAKING_MAX_VALIDATORS,
-                ..
+                found: Some("nexus.staking.min_validator_stake".to_owned()),
             })
-        ));
+        );
     }
 
     #[test]

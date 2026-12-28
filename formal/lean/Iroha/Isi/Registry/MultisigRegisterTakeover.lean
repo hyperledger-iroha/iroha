@@ -93,6 +93,7 @@ isi "iroha.custom" / "Register" where
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_registration_controller(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_revealed_controller_admitted(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(crate) fn apply_multisig_registration_limits(",
+    "crates/iroha_core/src/executor/root_scope.rs::pub fn execution_root_scope(",
     "crates/iroha_core/src/state.rs::pub(crate) fn record_account_controller("]
   model := exec
   characterization := [exec_ok]

@@ -172,6 +172,12 @@ and wire definitions below describe that candidate, not a claim of release or li
    those original checks remain mandatory. Confined balances use `Dataspace(H)` only;
    a bare asset identifier canonicalizes to H and does not create a Global bucket. Global
    definitions and general restricted homes on a Global root remain refused.
+   After genesis, the private root reviews `SetAssetTransferControl` and
+   `SetAssetTransferAvailability` for an existing local account and a definition
+   confined to H. Proposals, approvals and execution use the immutable home of
+   that definition. The native handler checks the owner or delegated permission
+   and, for availability, the expected revision. These controls apply to one
+   account and asset definition. They do not suspend the whole data space.
 
 Properties (per instance):
 - **Agreement:** no two honest nodes commit different `(block_hash, R)` at the same height.

@@ -10,10 +10,10 @@ async fn mounted_da_ingest_auth_and_size_errors_are_private_and_negotiated() {
 
     const CHAIN: &str = "da-ingest-http-rejections";
     let mut body_limit = 0;
-    let signer = checked_torii_test_ed25519_keypair(0xB2, "DA ingest request signer");
+    let signer = checked_torii_test_ed25519_keypair(0xA3, "DA body admission");
     let account = AccountId::new(signer.public_key().clone());
     let (kura, state) = RuntimeApiRouterFixture::native_state(CHAIN, world_with_account(&account));
-    let network_id = *state.network_id_ref();
+    let network = *state.network_id_ref();
     let fixture = RuntimeApiRouterFixture::with_configured_runtime(
         CHAIN,
         kura,
@@ -30,6 +30,8 @@ async fn mounted_da_ingest_auth_and_size_errors_are_private_and_negotiated() {
     let router = fixture.router.router();
     let oversized = Bytes::from(vec![b' '; body_limit + 1]);
     for path in ["/v1/da/ingest", "/v1/da/ingest/parts"] {
+        // Missing credentials are rejected before reading even an oversized body.
+        // A signed request must reach the bounded reader before payload decoding.
         for (body, signed, status, code) in [
             (
                 Bytes::from_static(b"{}"),
@@ -61,10 +63,10 @@ async fn mounted_da_ingest_auth_and_size_errors_are_private_and_negotiated() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::ACCEPT, accept)
                     .body(Body::from(body.clone()))
-                    .expect("DA ingest request");
+                    .expect("DA request");
                 if signed {
                     let headers = signed_network_app_headers(
-                        &network_id,
+                        &network,
                         &account,
                         &signer,
                         request.method(),
