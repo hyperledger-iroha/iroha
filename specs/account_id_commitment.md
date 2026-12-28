@@ -2719,8 +2719,14 @@ symbols).
     committed `CryptoAdmissionPolicyV1` (`AlgorithmNotAllowed`) and implemented
     by the build (a node without the implementation defers the transaction
     locally with `ExecutionDeferral::CryptoImplementationUnavailable`, as
-    execution does for every missing implementation, and never rejects it);
-    then the limits and fees of implicit
+    execution does for every missing implementation, and never rejects it).
+    On an independent private data space root with `ImplicitReceive`, a new
+    post-genesis multisig registration needs at least two distinct members.
+    A single member of any weight yields `InvalidAccountController` before
+    the creation fee or quota charge. This applies to both `Register<Account>`
+    and `MultisigRegister`. Initial genesis, restoration of the same retained
+    controller by SCCP, the global root and `ExplicitOnly` keep their existing
+    rules. After checking membership, apply the limits and fees of implicit
     creation: the implicit-creation fee charged to the registering authority
     (`apply_implicit_creation_fee`), the per-transaction creation count
     (`max_implicit_creations_per_tx`) and the record write's gas (section 7.1).

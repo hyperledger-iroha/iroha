@@ -51,6 +51,13 @@ struct ChangedSincePin {
 /// and all reachable changed Rust types in the fresh-genesis evidence.
 const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
     ChangedSincePin {
+        // A fresh revision can include a precise payment or beneficiary fee limit.
+        name: "iroha_data_model::nexus::fee_sponsor_program::FeeSponsorRuleSelector",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::FeeSponsorRuleSelector,
+        >,
+    },
+    ChangedSincePin {
         // The genesis-selected PqV1 variant reaches every stored epoch authorization.
         name: "iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1",
         reached_by: iroha_schema::MetaMap::contains_key::<
@@ -297,7 +304,7 @@ fn governed_table_programs_cover_the_exact_source_and_target_positions() {
             ((table, position), (old, new))
         })
         .collect();
-    assert_eq!(fresh.len(), 36);
+    assert_eq!(fresh.len(), 37);
     let pinned = std::fs::read_to_string(PINNED).unwrap();
     let installed: BTreeMap<_, _> = pinned
         .strip_prefix(HEADER)
@@ -347,8 +354,8 @@ fn governed_table_programs_cover_the_exact_source_and_target_positions() {
             writeln!(evidence, "{destination}\t{position}\t{successor}").unwrap();
         }
     }
-    assert_eq!(seen.len(), 54);
-    assert_eq!(evidence.lines().count(), 29);
+    assert_eq!(seen.len(), 56);
+    assert_eq!(evidence.lines().count(), 30);
     assert_eq!(
         evidence,
         include_str!(concat!(

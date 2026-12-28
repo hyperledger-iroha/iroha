@@ -10292,7 +10292,7 @@ fn governed_layout_successors_have_exact_instruction_name_owners() {
     let text = source(path);
     let scan = scan_sources([(path, text.as_str())]);
     let owners = domain_owners();
-    assert_eq!(LAYOUTS.len(), 19);
+    assert_eq!(LAYOUTS.len(), 20);
     for pair in LAYOUTS {
         assert_ne!(pair.installed, pair.successor);
         assert_eq!(

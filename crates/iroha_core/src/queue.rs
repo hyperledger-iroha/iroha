@@ -12188,7 +12188,9 @@ pub mod tests {
             default_world.parameters.view().get().root_fees(),
             Some(&defaults)
         );
-        assert_ne!(defaults.per_instruction_fee, Quantity::zero());
+        assert_eq!(defaults.base_fee, Quantity::zero());
+        assert_ne!(defaults.per_byte_fee, Quantity::zero());
+        assert_eq!(defaults.per_instruction_fee, Quantity::zero());
         assert_ne!(defaults.per_gas_unit_fee, Quantity::zero());
         let fixture = nexus_routing_fixture_with_nexus(Nexus::default(), fees.clone());
         assert_eq!(

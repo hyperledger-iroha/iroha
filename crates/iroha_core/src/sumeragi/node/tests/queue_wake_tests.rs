@@ -13,16 +13,16 @@ fn accepted_log(
     state: &State,
     message: &str,
 ) -> AcceptedTransaction<'static> {
+    let signed_fees = iroha_genesis::signed_genesis_root_fee_policy(&chain.genesis)
+        .expect("original signed queue fixture fee policy");
+    assert_eq!(
+        state.view().world().parameters().root_fees(),
+        Some(&signed_fees),
+        "queue admission must use the signed genesis fee policy"
+    );
     assert!(
-        state
-            .view()
-            .world()
-            .parameters()
-            .root_fees()
-            .expect("original signed queue fixture fee policy")
-            .per_byte_fee
-            .is_zero(),
-        "fixed fixture has no byte fee"
+        !signed_fees.per_byte_fee.is_zero() && !signed_fees.per_gas_unit_fee.is_zero(),
+        "queue fixture must charge for both bytes and execution gas"
     );
     accepted_log_as(chain, state, &ALICE_KEYPAIR, message)
 }

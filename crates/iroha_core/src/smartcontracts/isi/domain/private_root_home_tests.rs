@@ -99,7 +99,7 @@ fn seed_owner(world: &mut World) {
     );
 }
 
-fn original_private_chain() -> CertifiedTestChain {
+fn private_config() -> TestChainConfig {
     let home = home();
     let id = definition();
     let owning_domain = DomainId::try_new("fees", ALIAS).unwrap();
@@ -161,7 +161,12 @@ fn original_private_chain() -> CertifiedTestChain {
         )
         .into(),
     ];
-    CertifiedTestChain::start(config).expect("original restricted private genesis executes")
+    config
+}
+
+fn original_private_chain() -> CertifiedTestChain {
+    CertifiedTestChain::start(private_config())
+        .expect("original restricted private genesis executes")
 }
 
 fn header(chain: &CertifiedTestChain) -> BlockHeader {
@@ -177,6 +182,103 @@ fn header(chain: &CertifiedTestChain) -> BlockHeader {
 fn bind(tx: &mut StateTransaction<'_, '_>) {
     tx.current_dataspace_id = Some(home());
     tx.world.current_dataspace_id = Some(home());
+}
+
+#[test]
+fn private_implicit_registration_requires_two_distinct_multisig_members() {
+    use iroha_data_model::{
+        ValidationFail,
+        account::{MultisigMember, MultisigPolicy, NewAccount},
+        isi::error::AccountAdmissionError,
+    };
+    use iroha_executor_data_model::isi::multisig::{
+        MultisigInstructionBox, MultisigRegister, MultisigSpec,
+    };
+    use iroha_test_samples::BOB_KEYPAIR;
+
+    let chain = original_private_chain();
+    let mut block = chain.state().block(header(&chain));
+    let mut tx = block.transaction_for_callback_testing();
+    bind(&mut tx);
+    let member = MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap();
+    let one = MultisigPolicy::new(1, vec![member.clone()]).unwrap();
+    let id = AccountId::new_multisig(one.clone());
+    let native = MultisigRegister::from_spec(
+        None::<DomainId>,
+        MultisigSpec::new(one.clone(), std::num::NonZeroU64::new(3_600_000).unwrap()),
+    );
+    let expected = InstructionExecutionError::AccountAdmission(
+        AccountAdmissionError::InvalidAccountController(
+            "private roots with implicit receipt require at least two multisig members".into(),
+        ),
+    );
+    assert_eq!(
+        crate::smartcontracts::isi::multisig::execute_multisig_instruction(
+            &mut tx,
+            &ALICE_ID,
+            MultisigInstructionBox::Register(native),
+        ),
+        Err(ValidationFail::InstructionFailed(expected.clone()))
+    );
+    let registration = |policy| {
+        Register::account(
+            NewAccount::with_revealed_controller(AccountController::multisig(policy)).unwrap(),
+        )
+    };
+    assert_eq!(registration(one).execute(&ALICE_ID, &mut tx), Err(expected));
+    // Missing registration and missing controller are different refusals.
+    assert_eq!(
+        crate::smartcontracts::isi::account_admission::ensure_receiving_account(
+            &ALICE_ID, &id, None, &mut tx,
+        ),
+        Err(AccountAdmissionError::MultisigRegistrationRequired.into())
+    );
+    assert_eq!(
+        Register::account(Account::new(id.clone())).execute(&ALICE_ID, &mut tx),
+        Err(AccountAdmissionError::AccountControllerRequired.into())
+    );
+    assert!(tx.world.account(&id).is_err());
+    assert!(tx.world.account_controller(&id).is_none());
+    assert_eq!(tx.implicit_account_creations_in_tx, 0);
+
+    // Threshold one remains legal for two distinct members.
+    let second = MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 1).unwrap();
+    let two = MultisigPolicy::new(1, vec![member, second]).unwrap();
+    registration(two).execute(&ALICE_ID, &mut tx).unwrap();
+    assert_eq!(tx.implicit_account_creations_in_tx, 1);
+}
+
+#[test]
+fn single_member_registration_keeps_global_and_explicit_only_admission() {
+    use iroha_data_model::account::{
+        AccountAdmissionMode, AccountAdmissionPolicy, MultisigMember, MultisigPolicy, NewAccount,
+    };
+    let mut explicit = private_config();
+    explicit.genesis_parameters.push(Parameter::Custom(
+        AccountAdmissionPolicy {
+            mode: AccountAdmissionMode::ExplicitOnly,
+            ..AccountAdmissionPolicy::default()
+        }
+        .into_custom_parameter(),
+    ));
+    let mut global = TestChainConfig::new(World::default(), 1_000);
+    global.genesis_key = ALICE_KEYPAIR.clone();
+    for config in [global, explicit] {
+        let private = matches!(config.root_scope, SumeragiRootScope::Dataspace { .. });
+        let chain = CertifiedTestChain::start(config).unwrap();
+        let mut block = chain.state().block(header(&chain));
+        let mut tx = block.transaction_for_callback_testing();
+        if private {
+            bind(&mut tx);
+        }
+        let member = MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap();
+        let policy = MultisigPolicy::new(1, vec![member]).unwrap();
+        let controller = AccountController::multisig(policy);
+        Register::account(NewAccount::with_revealed_controller(controller).unwrap())
+            .execute(&ALICE_ID, &mut tx)
+            .unwrap();
+        assert_eq!(tx.implicit_account_creations_in_tx, 1);
+    }
 }
 
 #[test]

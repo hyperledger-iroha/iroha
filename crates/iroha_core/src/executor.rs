@@ -115,8 +115,8 @@ mod settlement_replay;
 #[cfg(test)]
 pub(crate) mod signed_source_observation;
 mod swap_output;
-pub(crate) use swap_output::SignedSwapDebit;
 pub(crate) use settlement_replay::reject_committed_direct_payment;
+pub(crate) use swap_output::SignedSwapDebit;
 pub(crate) mod root_fees;
 pub use root_fees::private_sponsorship_enabled;
 /// Authenticated root scope for native and contract-generated instruction effects.
