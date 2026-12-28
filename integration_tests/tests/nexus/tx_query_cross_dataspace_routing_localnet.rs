@@ -1130,28 +1130,61 @@ async fn torii_json_get_as_account(
         route_dataspace_id: routed_header_string(&headers, "x-iroha-route-dataspace-id"),
     })
 }
-async fn wait_for_torii_json_get(
-    client: &Client,
-    path_segments: &[String],
-    query_pairs: &[(String, String)],
-    context: &str,
-) -> Result<RoutedJsonResponse> {
-    let started = Instant::now();
-    let mut last_error: Option<String> = None;
-    while started.elapsed() <= STATUS_WAIT_TIMEOUT {
-        match torii_json_get(client, path_segments, query_pairs).await {
-            Ok(response) if !routed_json_response_is_transient(&response) => return Ok(response),
-            Ok(response) => {
+// The same capacity code also covers permanent size limits. Only the
+// admission deadline response invites a retry of this read after one second.
+const ROUTED_READ_DEADLINE: &str =
+    "The routed read did not complete within its admission deadline.";
+
+fn routed_read_retry_delay(response: &RoutedJsonResponse) -> Option<Duration> {
+    if routed_json_response_is_transient(response) {
+        return Some(STATUS_POLL_INTERVAL);
+    }
+    if response.status != HttpStatusCode::TOO_MANY_REQUESTS {
+        return None;
+    }
+    let envelope: iroha_torii_shared::ErrorEnvelope =
+        norito::json::from_str(&response.body_text).ok()?;
+    (envelope.code == "query_capacity_exceeded"
+        && envelope.message == ROUTED_READ_DEADLINE
+        && envelope.details?.retry_after_seconds == Some(1))
+    .then_some(Duration::from_secs(1))
+}
+
+async fn wait_for_routed_read<F, Fut>(context: &str, mut read: F) -> Result<RoutedJsonResponse>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<RoutedJsonResponse>>,
+{
+    use tokio::time::Instant;
+    let deadline = Instant::now() + STATUS_WAIT_TIMEOUT;
+    let mut last_error = None;
+    while Instant::now() < deadline {
+        let delay = match tokio::time::timeout_at(deadline, read()).await {
+            Ok(Ok(response)) if Instant::now() < deadline => {
+                let Some(delay) = routed_read_retry_delay(&response) else {
+                    return Ok(response);
+                };
                 last_error = Some(format!(
                     "transient routed JSON response status {} body `{}`",
                     response.status, response.body_text
                 ));
+                delay
             }
-            Err(err) => {
+            Ok(Err(err))
+                if err.downcast_ref::<reqwest::Error>().is_some_and(|cause| {
+                    cause.is_connect()
+                        || cause.is_timeout()
+                        || cause.is_body()
+                        || cause.is_request()
+                }) =>
+            {
                 last_error = Some(err.to_string());
+                STATUS_POLL_INTERVAL
             }
-        }
-        sleep(STATUS_POLL_INTERVAL).await;
+            Ok(Err(err)) => return Err(err.wrap_err(context.to_owned())),
+            _ => break,
+        };
+        tokio::time::sleep_until(deadline.min(Instant::now() + delay)).await;
     }
     let suffix = last_error
         .map(|err| format!("; last routed JSON error: {err}"))
@@ -1160,6 +1193,18 @@ async fn wait_for_torii_json_get(
         "{context}: timed out waiting for routed JSON response{suffix}"
     ))
 }
+
+async fn wait_for_torii_json_get(
+    client: &Client,
+    path_segments: &[String],
+    query_pairs: &[(String, String)],
+    context: &str,
+) -> Result<RoutedJsonResponse> {
+    wait_for_routed_read(context, || {
+        torii_json_get(client, path_segments, query_pairs)
+    })
+    .await
+}
 async fn wait_for_torii_json_get_as_account(
     client: &Client,
     account: &AccountId,
@@ -1167,29 +1212,11 @@ async fn wait_for_torii_json_get_as_account(
     query_pairs: &[(String, String)],
     context: &str,
 ) -> Result<RoutedJsonResponse> {
-    let started = Instant::now();
-    let mut last_error: Option<String> = None;
-    while started.elapsed() <= STATUS_WAIT_TIMEOUT {
-        match torii_json_get_as_account(client, account, path_segments, query_pairs).await {
-            Ok(response) if !routed_json_response_is_transient(&response) => return Ok(response),
-            Ok(response) => {
-                last_error = Some(format!(
-                    "transient routed JSON response status {} body `{}`",
-                    response.status, response.body_text
-                ));
-            }
-            Err(err) => {
-                last_error = Some(err.to_string());
-            }
-        }
-        sleep(STATUS_POLL_INTERVAL).await;
-    }
-    let suffix = last_error
-        .map(|err| format!("; last routed JSON error: {err}"))
-        .unwrap_or_default();
-    Err(eyre!(
-        "{context}: timed out waiting for routed JSON response{suffix}"
-    ))
+    // Re-sign each GET, including a new timestamp and nonce.
+    wait_for_routed_read(context, || {
+        torii_json_get_as_account(client, account, path_segments, query_pairs)
+    })
+    .await
 }
 async fn submit_transaction_raw(
     client: &Client,
@@ -4161,6 +4188,55 @@ mod tests {
             HttpStatusCode::OK,
             b""
         ));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn routed_read_retries_only_the_admission_deadline_within_one_budget() {
+        use tokio::time::{Duration, Instant};
+        let busy = |reason: &str, seconds: u64| {
+            let body = norito::json!({
+                "code": "query_capacity_exceeded",
+                "message": reason,
+                "details": {"retry_after_seconds": seconds}
+            });
+            let raw = norito::json::to_string(&body).unwrap();
+            routed_json_response(HttpStatusCode::TOO_MANY_REQUESTS, body, &raw)
+        };
+        let start = Instant::now();
+        let mut calls = 0;
+        let response = super::wait_for_routed_read("signed read", || {
+            calls += 1;
+            std::future::ready(Ok(if calls == 1 {
+                busy(super::ROUTED_READ_DEADLINE, 1)
+            } else {
+                routed_json_response(HttpStatusCode::OK, JsonValue::Null, "null")
+            }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status, HttpStatusCode::OK);
+        assert_eq!(calls, 2);
+        assert_eq!(Instant::now() - start, Duration::from_secs(1));
+        assert!(super::routed_read_retry_delay(&busy("response too large", 1)).is_none());
+        assert!(super::routed_read_retry_delay(&busy(super::ROUTED_READ_DEADLINE, 0)).is_none());
+        let mut denied = busy(super::ROUTED_READ_DEADLINE, 1);
+        denied.status = HttpStatusCode::FORBIDDEN;
+        assert!(super::routed_read_retry_delay(&denied).is_none());
+
+        let start = Instant::now();
+        let invalid = super::wait_for_routed_read("malformed response", || {
+            std::future::ready(Err(eyre::eyre!("decode JSON body")))
+        })
+        .await;
+        assert!(invalid.is_err());
+        assert_eq!(Instant::now(), start);
+
+        let start = Instant::now();
+        let result = super::wait_for_routed_read("persistent refusal", || {
+            std::future::ready(Ok(busy(super::ROUTED_READ_DEADLINE, 1)))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(Instant::now() - start, super::STATUS_WAIT_TIMEOUT);
     }
     #[test]
     fn routed_json_response_is_transient_only_for_empty_retryable_routed_failures() {

@@ -123,6 +123,7 @@ fn global_apply_ready(snapshot: &MetricsReader) -> eyre::Result<bool> {
     Ok(height >= 2.0)
 }
 
+// Bound each HTTP read by the shared deadline and return one complete scrape.
 async fn wait_for_metrics<F, Fut>(
     deadline: Instant,
     ready: fn(&MetricsReader) -> eyre::Result<bool>,
@@ -146,6 +147,7 @@ where
 
 #[tokio::test(start_paused = true)]
 async fn genesis_gauges_require_one_complete_scrape() -> eyre::Result<()> {
+    let start = Instant::now();
     let labels = GENESIS_ACCOUNT_KEYS
         .iter()
         .map(|key| format!("{key} 0"))
@@ -157,13 +159,12 @@ async fn genesis_gauges_require_one_complete_scrape() -> eyre::Result<()> {
         format!("domains 8\n{labels}\nmarker 3"),
     ]
     .into_iter();
-    let metrics = wait_for_metrics(
-        Instant::now() + Duration::from_secs(1),
-        genesis_gauges_ready,
-        || std::future::ready(Ok(samples.next().expect("unexpected metrics read"))),
-    )
+    let metrics = wait_for_metrics(start + Duration::from_secs(1), genesis_gauges_ready, || {
+        std::future::ready(Ok(samples.next().expect("unexpected metrics read")))
+    })
     .await?;
-    assert!(metrics.get("marker") > 2.0);
+    assert_eq!(Instant::now() - start, Duration::from_millis(200));
+    assert!(metrics.get("marker") >= 3.0);
     assert!(genesis_gauges_ready(&MetricsReader::new("domains NaN")).is_err());
     Ok(())
 }
