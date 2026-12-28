@@ -558,6 +558,17 @@ class KotodamaPerfGateTests(unittest.TestCase):
         self.assertLess(setup.index("World::with("), setup.index("state.block("))
         self.assertEqual(setup.count("Register::trigger("), 2)
 
+    def test_both_trigger_scans_keep_ten_thousand_rows_within_time_capacity(self) -> None:
+        source = PERF.BENCHMARK_SOURCES[2].read_text(encoding="utf-8")
+        setup = source.split("fn build_state_with_triggers()", 1)[1].split("\nfn ", 1)[0]
+        counts = dict(re.findall(r"const (ROWS|TIME_ROWS): usize = ([0-9_]+);", setup))
+        self.assertEqual(int(counts["ROWS"]), 10_000)
+        self.assertGreater(int(counts["TIME_ROWS"]), 0)
+        self.assertLessEqual(int(counts["TIME_ROWS"]), 4_096)
+        self.assertIn("for i in 0..TIME_ROWS", setup)
+        self.assertIn("for i in 0..(ROWS - TIME_ROWS)", setup)
+        self.assertEqual(source.count("let state = build_state_with_triggers();"), 2)
+
     def test_typed_query_raw_entity_baseline_drift_is_not_comparable(
         self,
     ) -> None:
