@@ -104,6 +104,11 @@ def test_cli_release_scopes_linux_stripping_and_keeps_apple_unwind_tables(
     stubs = r"""
         cargo() {
             [[ "$CARGO_BUILD_WARNINGS" == deny && -z "${RUSTFLAGS+x}" ]] || exit 90
+            if [[ "$target" == *-unknown-linux-gnu ]]; then
+                [[ "${CARGO_PROFILE_RELEASE_OPT_LEVEL-}" == z ]] || exit 96
+            else
+                [[ -z "${CARGO_PROFILE_RELEASE_OPT_LEVEL+x}" ]] || exit 97
+            fi
             echo "cargo $*"
             if [[ "$sections" == link-error ]]; then return 42; fi
         }
@@ -127,7 +132,10 @@ def test_cli_release_scopes_linux_stripping_and_keeps_apple_unwind_tables(
         }
     """
     result = subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", stubs + block],
+        [
+            "bash", "-euo", "pipefail", "-c",
+            stubs + block + '\n[[ -z "${CARGO_PROFILE_RELEASE_OPT_LEVEL+x}" ]] || exit 98',
+        ],
         text=True,
         capture_output=True,
         env={
