@@ -206,6 +206,7 @@ fn verify_target(
             &request,
             std::str::from_utf8(&approvals)?,
             next_committee,
+            &PrivateDirectory::open(local)?,
         )
         .map_err(parse)?;
     }
