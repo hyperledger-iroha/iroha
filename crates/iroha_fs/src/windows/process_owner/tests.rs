@@ -258,6 +258,20 @@ fn creation_installs_job_before_root_and_descendant_can_run() {
     assert!(line.is_empty());
 }
 
+// The root handle can signal before Windows updates the Job's active count.
+// Keep stdin open so the leaf must stay alive throughout the transition.
+fn wait_for_only_leaf(job: &Job) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match job.active_processes().unwrap() {
+            1 => return,
+            2 => assert!(Instant::now() < deadline, "root still counted in the Job"),
+            count => panic!("expected the leaf and at most its root, got {count} active processes"),
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn root_exit_does_not_report_whole_job_exit_while_descendant_holds_input() {
     let mut child = command("tree-exit").spawn().unwrap();
@@ -275,16 +289,7 @@ fn root_exit_does_not_report_whole_job_exit_while_descendant_holds_input() {
             .unwrap()
             .success()
     );
-    assert_eq!(
-        child
-            .originals
-            .as_ref()
-            .unwrap()
-            .job
-            .active_processes()
-            .unwrap(),
-        1
-    );
+    wait_for_only_leaf(&child.originals.as_ref().unwrap().job);
     assert!(
         child.try_wait().unwrap().is_none(),
         "root-only exit must not release whole-Job custody"
@@ -446,16 +451,7 @@ fn cancelled_wait_and_destroyed_runtime_leave_original_job_and_descendant_owned(
         );
     });
     drop(runtime);
-    assert_eq!(
-        child
-            .originals
-            .as_ref()
-            .unwrap()
-            .job
-            .active_processes()
-            .unwrap(),
-        1
-    );
+    wait_for_only_leaf(&child.originals.as_ref().unwrap().job);
     assert!(child.try_wait().unwrap().is_none());
     drop(input);
     line.clear();
