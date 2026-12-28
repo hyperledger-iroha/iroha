@@ -372,12 +372,14 @@ def _consumer_developer_directory() -> Path:
 
 
 def _validate_native_contents(root: Path, lockfile: Path, artifact_directory: Path,
-                              *, consumer_source_commit: str | None = None) -> dict[str, object]:
+                              *, consumer_source_commit: str | None = None,
+                              pr_loader_sha256: str | None = None) -> dict[str, object]:
     """Require the real source/tool/ABI/slice/export/pin owner before admission."""
     consumer_identity = (
         _consumer_source_identity(root, consumer_source_commit)
         if consumer_source_commit is not None else None
     )
+    loader = root / "IrohaSwift/Sources/IrohaSwift/NativeBridge.swift"
     validator = _load_native_owner(root, "validate_norito_bridge_xcframework.py")
     framework = artifact_directory / ARCHIVE_ROOT
     try:
@@ -388,9 +390,21 @@ def _validate_native_contents(root: Path, lockfile: Path, artifact_directory: Pa
             manifest_path=framework / "NoritoBridge.artifacts.json",
             manifest_link=artifact_directory / "NoritoBridge.artifacts.json",
             expected_link_target=EMBEDDED_MANIFEST,
-            swift_loader=root / "IrohaSwift/Sources/IrohaSwift/NativeBridge.swift",
+            swift_loader=loader if pr_loader_sha256 is None else None,
             verify_repository_provenance=consumer_identity is None,
         )
+        if pr_loader_sha256 is not None:
+            # Reproduce only the three fallback pins from the authenticated ZIP.
+            # The builder checked the same projection before discarding its copy.
+            if (consumer_identity is not None or manifest["source_tree_dirty"] is not False
+                    or manifest["source_commit"] != os.environ["GITHUB_SHA"]):
+                fail("PR archive must match the clean current PR checkout")
+            seal = _load_native_owner(root, "norito_bridge_source_seal.py")
+            contents = read_regular(loader, "Swift native bridge loader", max_bytes=16 * CHUNK_SIZE)
+            projected = seal.rewrite_swift_native_bridge_hash_pins(contents, manifest["hashes"])
+            if (seal.swift_native_bridge_hash_pins(projected) != manifest["hashes"]
+                    or hashlib.sha256(projected).hexdigest() != pr_loader_sha256):
+                fail("PR archive Swift loader projection does not match the builder")
         if consumer_identity is not None:
             if manifest["source_tree_dirty"] is not False:
                 fail("consumer installation refuses dirty-source artifacts")
@@ -475,6 +489,7 @@ def authenticate_archive(
     scratch_directory: Path | None = None,
     consumer: bool = False,
     expected_source_commit: str | None = None,
+    pr_loader_sha256: str | None = None,
 ) -> dict[str, object]:
     """Authenticate original ZIP bytes and optionally install the exact generation."""
     if os.environ.get("MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG"):
@@ -487,6 +502,20 @@ def authenticate_archive(
     elif expected_source_commit is not None:
         fail("--expected-source-commit requires --consumer")
     root = canonical_directory(root, "repository root")
+    if pr_loader_sha256 is not None:
+        if (consumer or install_directory is not None or scratch_directory is None
+                or scratch_directory.is_relative_to(root) or archive.is_relative_to(root)
+                or os.environ.get("GITHUB_ACTIONS") != "true"
+                or os.environ.get("GITHUB_EVENT_NAME") != "pull_request"
+                or os.environ.get("GITHUB_WORKFLOW") != "Mobile SDK Artifacts"
+                or os.environ.get("GITHUB_JOB") != "apple-mobile-sdk"
+                or os.environ.get("MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT") != "1"
+                or re.fullmatch(r"[0-9a-f]{64}", pr_loader_sha256) is None):
+            fail("PR Swift loader projection requires external Apple PR producer verification")
+        commit = os.environ.get("GITHUB_SHA", "")
+        if (re.fullmatch(r"[0-9a-f]{40}", commit) is None
+                or _consumer_git(root, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip() != commit):
+            fail("PR checkout must match the current GitHub commit")
     payload = validate_archive(archive, parse_version(root))
     digest = hashlib.sha256(payload).hexdigest()
     if expected_sha256 is not None:
@@ -505,6 +534,8 @@ def authenticate_archive(
     validation_arguments = (
         {"consumer_source_commit": expected_source_commit} if consumer else {}
     )
+    if pr_loader_sha256 is not None:
+        validation_arguments["pr_loader_sha256"] = pr_loader_sha256
     try:
         _extract_archive(payload, stage)
         manifest = _validate_native_contents(root, lockfile, stage, **validation_arguments)
@@ -543,6 +574,8 @@ def main() -> int:
                         help="verify a trusted release on a consumer Mac without producer tool equality")
     parser.add_argument("--expected-source-commit",
                         help="full producing commit from the same trusted release evidence as the SHA-256")
+    parser.add_argument("--pr-loader-sha256",
+                        help="builder projection digest for the Apple pull request producer only")
     parser.add_argument("--scratch-dir", type=Path)
     parser.add_argument("--install-dir", type=Path)
     arguments = parser.parse_args()
@@ -553,6 +586,7 @@ def main() -> int:
         scratch_directory=arguments.scratch_dir,
         consumer=arguments.consumer,
         expected_source_commit=arguments.expected_source_commit,
+        pr_loader_sha256=arguments.pr_loader_sha256 or None,
     )
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     return 0

@@ -756,7 +756,8 @@ check_pr_swift_loader() {
   local artifact_root="$1" manifest="$2" checked_in="$3" projected="$4"
   local preimage digest commit
   case "${GITHUB_WORKFLOW:-}/${GITHUB_JOB:-}" in
-    "SoraFS orchestrator SDK parity/sdk-parity"|"Numeric V1 SDK parity/swift"|"Privacy SDK Guard/privacy_swift_sdk_parse") ;;
+    "SoraFS orchestrator SDK parity/sdk-parity"|"Numeric V1 SDK parity/swift"|"Privacy SDK Guard/privacy_swift_sdk_parse"|\
+    "Mobile SDK Artifacts/apple-mobile-sdk") ;;
     *) echo "unexpected Swift parity job" >&2; return 1 ;;
   esac
   if [[ "${GITHUB_ACTIONS:-}" != true || "${GITHUB_EVENT_NAME:-}" != pull_request \

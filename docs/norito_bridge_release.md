@@ -334,14 +334,14 @@ do not establish physical-device qualification.
 
 ## CI considerations
 
-- For pull requests, the Numeric V1, SoraFS and privacy Swift parity jobs
-  compare the digest of the validated builder projection with an independent
-  projection from the authenticated external XCFramework. Both must use the
-  PR checkout. The checker rejects differences beyond the three fallback pins
-  and still verifies the native exports, build provenance and lock. Neither
-  projection replaces the tracked loader. This tests the PR build only.
-  The Mobile SDK Artifacts packaging job and release consumers continue to
-  require the checked-in pins.
+- On pull requests, the Numeric V1, SoraFS and privacy Swift parity jobs and
+  the Mobile SDK Artifacts Apple job reproduce the builder’s Swift loader
+  projection from the authenticated external XCFramework. The Apple job
+  repeats this check on the packaged ZIP before exercising Swift consumers.
+  Each projection must match the builder’s digest and the clean PR checkout
+  apart from the three fallback pins. The checkout remains read-only. Native
+  exports, build provenance and the lock are still verified. Release builds,
+  consumer authentication and installation always require the checked-in pins.
 
 - The Mobile SDK Artifacts workflow (`.github/workflows/mobile_sdk_artifacts.yml`)
   alone may invoke the restricted CI producer modes.
