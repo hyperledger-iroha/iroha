@@ -279,16 +279,16 @@ jobs:
         env:
           SHARD_COUNT: ${{ needs.coverage.outputs.shard_count }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lcov
-          args=()
+          # LLVM can report a Rust branch and its expression on different lines.
+          # Merge each kind of observation by its own key without inventing DA rows.
+          reports=()
           [[ "$SHARD_COUNT" =~ ^[1-9][0-9]*$ ]]
           for ((i = 0; i < SHARD_COUNT; ++i)); do
             report="coverage/coverage-$i.info"
             test -s "$report"
-            args+=(--add-tracefile "$report")
+            reports+=("$report")
           done
-          lcov --branch-coverage "${args[@]}" --output-file lcov.info
+          python3 ci/merge_coverage.py "${reports[@]}" > lcov.info
           test -s lcov.info
       - name: Upload lcov report
         uses: actions/upload-artifact@v4
