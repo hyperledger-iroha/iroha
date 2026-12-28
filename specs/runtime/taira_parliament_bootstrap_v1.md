@@ -7,13 +7,16 @@ dependencies. Other certified installation paths retain their original genesis c
 
 ## Public Taira 2536
 
-On 2026-12-26 the owner confirmed the [limited 2536 decision](owner-authorization-parliament-bootstrap-2536-20261226.json).
-Its exact SHA-256 is `faabe5d361e065695f1f0592bbae86fe9969ebdfbe7bacdaab61528c1073aa36`.
+On 2026-12-28 the owner replaced the [unspent 26 December decision](owner-authorization-parliament-bootstrap-2536-20261226.json)
+with the [30-minute 2536 decision](owner-authorization-parliament-bootstrap-2536-20261228.json).
+The replacement keeps the original scope and one-use limit. Reject all prior drafts
+and signatures and check that no prior schedule committed before installing this release.
+The replacement SHA-256 is `1905168a84688aab19aabdc64edc9bb965674cfbf9e5c3e3cec20e30636b8840`.
 The model pins the digest, the complete genesis and chain, the predecessor selection
 and the SHA-256 of the 50 canonical account ID bytes of the signer of the sole
 committed transaction in [block 1,860](https://taira.sora.org/v1/explorer/blocks/1860).
 Only that account may exercise the bootstrap proposer authority. The signed notice
-is 100 blocks, 86,400,000 ms from scheduling and a 3,600,000 ms approval cushion.
+is one block and 1,800,000 ms from scheduling with no additional approval cushion.
 The certified schedule uses a single effective height. A subsequent ordinary runtime
 proposal takes its own notice and support window from committed policy.
 

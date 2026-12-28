@@ -320,11 +320,20 @@ RULES = {
 
 def check_decision_2536(code):
     """The signed plan must check the commitments retained in the owner decision."""
-    record = (ROOT / "specs/runtime/owner-authorization-parliament-bootstrap-2536-20261226.json").read_bytes()
+    record = (ROOT / "specs/runtime/owner-authorization-parliament-bootstrap-2536-20261228.json").read_bytes()
     decision = json.loads(record)
     digest = hashlib.sha256(record).hexdigest()
-    if digest != "faabe5d361e065695f1f0592bbae86fe9969ebdfbe7bacdaab61528c1073aa36":
+    if digest != "1905168a84688aab19aabdc64edc9bb965674cfbf9e5c3e3cec20e30636b8840":
         raise ValueError("review the Taira 2536 owner decision before changing its scope")
+    superseded = (ROOT / "specs/runtime/owner-authorization-parliament-bootstrap-2536-20261226.json").read_bytes()
+    if hashlib.sha256(superseded).hexdigest() != decision["supersedes_unspent_sha256"]:
+        raise ValueError("the replaced Taira 2536 decision must remain intact")
+    prior = json.loads(superseded)
+    if any(decision[key] != value for key, value in prior.items()
+           if key not in ("date_utc", "owner_confirmation", "notice")):
+        raise ValueError("the 2536 replacement can change only the notice")
+    if decision["notice"] != {"blocks": 1, "ms": 1_800_000, "approval_cushion_ms": 0}:
+        raise ValueError("the Taira 2536 owner decision must bind the exact notice")
     for src, name, expected in [
         (_source_code((ROOT / PURPOSE).read_text()), "TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1", digest),
         (code, "TAIRA_2536_NETWORK", decision["genesis"].split(":")[1].split("#")[0]),
@@ -335,7 +344,7 @@ def check_decision_2536(code):
         values = ", ".join(f"0x{v:02x}" for v in bytes.fromhex(expected))
         _declaration(src, f"{declaration}const {name}: [u8; 32] = [{values},];", None, name)
     _declaration(code, """const TAIRA_2536_NOTICE: RuntimeNoticeV1 = RuntimeNoticeV1 {
-        blocks: 100, ms: 86_400_000, approval_cushion_ms: 3_600_000,
+        blocks: 1, ms: 1_800_000, approval_cushion_ms: 0,
     };""", None, DATA)
 
 

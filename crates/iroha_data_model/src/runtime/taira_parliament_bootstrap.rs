@@ -34,9 +34,9 @@ const TAIRA_2536_PROPOSER_SHA256: [u8; 32] = [
     0x54, 0x80, 0x0f, 0xd1, 0xb9, 0x85, 0x91, 0x4e, 0xf1, 0x0e, 0x16, 0x32, 0x75, 0xcd, 0x84, 0x3a,
 ];
 const TAIRA_2536_NOTICE: RuntimeNoticeV1 = RuntimeNoticeV1 {
-    blocks: 100,
-    ms: 86_400_000,
-    approval_cushion_ms: 3_600_000,
+    blocks: 1,
+    ms: 1_800_000,
+    approval_cushion_ms: 0,
 };
 
 /// Exact network covered by the 2536 Parliament decision.

@@ -298,9 +298,22 @@ fn taira_2536_scope_is_bound_to_one_owner_decision() {
     use crate::governance::anonymous_ballot::ParliamentNetworkBootstrapV1;
     use sha2::{Digest, Sha256};
     let decision = include_bytes!(
-        "../../../../../specs/runtime/owner-authorization-parliament-bootstrap-2536-20261226.json"
+        "../../../../../specs/runtime/owner-authorization-parliament-bootstrap-2536-20261228.json"
     );
     let digest: [u8; 32] = Sha256::digest(decision).into();
+    let superseded = include_bytes!(
+        "../../../../../specs/runtime/owner-authorization-parliament-bootstrap-2536-20261226.json"
+    );
+    let revoked: [u8; 32] = Sha256::digest(superseded).into();
+    assert_ne!(digest, revoked);
+    assert_eq!(
+        TAIRA_2536_NOTICE,
+        RuntimeNoticeV1 {
+            blocks: 1,
+            ms: 1_800_000,
+            approval_cushion_ms: 0,
+        }
+    );
     assert_eq!(digest, TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1);
     let recorded = ParliamentNetworkBootstrapV1 {
         authorization_digest: digest,
@@ -326,6 +339,24 @@ fn taira_2536_scope_is_bound_to_one_owner_decision() {
     p.notice = TAIRA_2536_NOTICE;
     // Compare the public commitment without retaining the live account in this fixture.
     assert!(p.matches_2536_decision(TAIRA_2536_PROPOSER_SHA256));
+    let mut stale = p.clone();
+    stale.authorization_digest = revoked;
+    assert!(!stale.matches_2536_decision(TAIRA_2536_PROPOSER_SHA256));
+    assert!(
+        !ParliamentNetworkBootstrapV1 {
+            authorization_digest: revoked,
+            plan: [1; 32]
+        }
+        .is_recognized()
+    );
+    stale.notice = RuntimeNoticeV1 {
+        blocks: 100,
+        ms: 86_400_000,
+        approval_cushion_ms: 3_600_000,
+    };
+    assert!(!stale.matches_2536_decision(TAIRA_2536_PROPOSER_SHA256));
+    stale.authorization_digest = digest;
+    assert!(!stale.matches_2536_decision(TAIRA_2536_PROPOSER_SHA256));
     assert!(
         p.signing_bytes().is_err(),
         "synthetic proposer cannot sign a live plan"
@@ -334,6 +365,8 @@ fn taira_2536_scope_is_bound_to_one_owner_decision() {
         |p: &mut TairaParliamentBootstrapPlanV1| p.chain_id = ChainId::from("other-chain"),
         |p: &mut TairaParliamentBootstrapPlanV1| p.network_id = network(9),
         |p: &mut TairaParliamentBootstrapPlanV1| p.notice.ms -= 1,
+        |p: &mut TairaParliamentBootstrapPlanV1| p.notice.blocks += 1,
+        |p: &mut TairaParliamentBootstrapPlanV1| p.notice.approval_cushion_ms += 1,
         |p: &mut TairaParliamentBootstrapPlanV1| p.change_set.predecessor.0[1] ^= 1,
         |p: &mut TairaParliamentBootstrapPlanV1| {
             p.authorization_digest = TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1

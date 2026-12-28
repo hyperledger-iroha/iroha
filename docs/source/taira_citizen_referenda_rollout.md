@@ -22,7 +22,7 @@ with `creation.refusal: "FEATURE_NOT_ACTIVE"`.
 ## Preserve the public 2536 ledger
 
 As of 2026-12-27 the official endpoint serves the 2536 genesis. Compare both account
-capabilities and block one with the [owner decision](../../specs/runtime/owner-authorization-parliament-bootstrap-2536-20261226.json).
+capabilities and block one with the [owner decision](../../specs/runtime/owner-authorization-parliament-bootstrap-2536-20261228.json).
 At height 2164 the four validators agreed on the predecessor in that decision. An
 operator check of the installed configurations found the citizenship escrow explicitly
 set and both ballot roles omitted on every validator. Their shared default has a
@@ -49,7 +49,7 @@ capabilities route returns only the escrow for new citizen ballots.
 2. Follow the [2536 bootstrap](../../specs/runtime/taira_parliament_bootstrap_v1.md). It
    installs anonymous Parliament alone. Obtain independent signatures from all four scheduled
    validators for one reviewed plan. The first committed schedule spends the authorization
-   even on lapse. Check the expiry, 100-block and 24-hour notice, one-hour approval cushion,
+   even on lapse. Check the fresh plan expiry, one-block and 30-minute notice, zero approval cushion,
    support attestations and the single effective height. Require the activated receipt.
 3. Re-read the selection and policy. The block-1860 proposer can open the separate
    anonymous runtime-upgrade attempt. Parliament must approve the keyless module.
