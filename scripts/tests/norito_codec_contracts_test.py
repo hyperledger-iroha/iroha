@@ -94,11 +94,18 @@ class NoritoCodecContractsTest(unittest.TestCase):
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "EncoderSink::Writer(_) | EncoderSink::Compare(_) => {", "EncoderSink::Compare(_) => {", "encoding.framed_child_declines_streams"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "value.serialize(self)?;", "let _ = value;", "encoding.framed_child_single_emission"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "if self.rejected_write {", "if false {", "encoding.framed_child_rejects_overrun"),
-            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "self.patch_prefix(body_at, compact)?", "()", "encoding.framed_child_patches_written_length"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "self.patch_prefix(body_at, reserved)?", "()", "encoding.framed_child_patches_written_length"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "(buffer.len(), reserved)", "(buffer.len(), 1)", "encoding.framed_child_patches_written_length"),
+            (GATE.validate_encoding, GATE.ENCODER, "reserve_prefix", "*wide_left -= 1;", "", "encoding.prefix_reservation_matches_width"),
+            (GATE.validate_encoding, GATE.ENCODER, "reserve_prefix", "buffer.capacity() - buffer.len()", "buffer.capacity()", "encoding.prefix_reservation_matches_width"),
+            (GATE.validate_encoding, GATE.ENCODER, "patch_prefix", "reserved == 1 && length < 128", "length < 128", "encoding.prefix_patch_uses_written_length"),
+            (GATE.validate_encoding, GATE.ENCODER, "patch_varint", "body_at - reserved", "body_at - 1", "encoding.compact_prefix_preserves_body"),
+            (GATE.validate_encoding, GATE.ENCODER, "patch_varint", "if width != reserved", "if width > reserved", "encoding.compact_prefix_preserves_body"),
+            (GATE.validate_encoding, GATE.ENCODER, "patch_varint", "buffer.truncate(new_end);", "", "encoding.compact_prefix_preserves_body"),
             (GATE.validate_encoding, GATE.ENCODER, "count_framed_child", ".checked_sub(start)", ".checked_sub(0)", "encoding.framed_child_counts_counted_length"),
             (GATE.validate_encoding, GATE.ENCODER, "patch_prefix", ".checked_sub(body_at)", ".checked_sub(0)", "encoding.prefix_patch_uses_written_length"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "field.begin_child(compact, measured)?;", "", "encoding.scratch_child_exact_fill"),
-            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "self.patch_prefix(start, compact)?", "()", "encoding.framed_child_patches_written_length"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "self.patch_prefix(start, if compact { 1 } else { FIXED_PREFIX_LEN })?", "()", "encoding.framed_child_patches_written_length"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "&self.sink else {\n                    return Err(Error::LengthMismatch);", "&self.sink else {\n                    return Ok(());", "encoding.scratch_child_exact_fill"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "if !matches!(self.sink, EncoderSink::Buffer(_))", "if false", "encoding.framed_child_patches_written_length"),
             (GATE.validate_encoding, GATE.ENCODER, "in_place_frame_bytes", "if self.limit.is_some()\n            || self.rejected_write", "if self.rejected_write", "encoding.in_place_declines_untrusted"),
@@ -195,6 +202,7 @@ class NoritoCodecContractsTest(unittest.TestCase):
         factory = re.fullmatch(r"Self::(\w+)\(EncoderSink::Counting\(counter\)\)", roles["count_constructor"].code).group(1)
         guard_type = re.search(r"let\w+=(\w+)\{encoder:self,previous_limit,\};", roles["exact_scope"].code).group(1)
         names = [item.name for item in roles.values()] + [owner.name, factory, guard_type]
+        names += ["reserve_prefix", "patch_prefix", "patch_varint"]
         names += ["charge", "ValueGuard", "frame_hash_memo", "cached", "uncached_frame_hash"]
         # The measured-field helpers are found from their owners' bodies, not by name.
         framed = GATE.validate_framed_child(self.sources, roles["framed_child"])
@@ -221,6 +229,7 @@ class NoritoCodecContractsTest(unittest.TestCase):
             (GATE.ENCODER, roles["count_destination"].name, "super::encode_work::charge(0)?;", "self.written = length;", "encoding.count_destination_isolation"),
             (GATE.ENCODER, roles["count_constructor"].name, "EncoderSink::Counting(counter)", "EncoderSink::Writer(counter)", "encoding.count_constructor_destination"),
             (GATE.ENCODER, roles["buffer_constructor"].name, "EncoderSink::Buffer(buffer)", "EncoderSink::Writer(buffer)", "encoding.buffer_constructor_destination"),
+            (GATE.ENCODER, roles["byte_sink_constructor"].name, "if preallocated {", "if true {", "encoding.byte_sink_uses_buffer"),
             (GATE.ENCODER, roles["byte_sink_constructor"].name, "Self::for_buffer(&mut sink.buf)", "Self::new(sink)", "encoding.byte_sink_uses_buffer"),
             (GATE.CORE, "write_counted_payload", f"writer.{roles['exact_scope'].name}(measured_len, |writer| {{\n            let _work = encode_work::ValueGuard::enter()?;\n            value.serialize(writer)\n        }})", "value.serialize(writer)", "encoding.measured_emission_uses_scope"),
             (GATE.CORE, "serialize_to_writer_exact", "serialize_to_writer(value, &mut exact)", "Ok(())", "encoding.public_exact_checks_output"),
