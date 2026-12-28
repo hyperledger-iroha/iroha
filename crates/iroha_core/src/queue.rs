@@ -2397,7 +2397,8 @@ impl Queue {
     fn pending_status(&self, tx: &CheckedTransaction<'static>, state_view: &StateView<'_>) -> bool {
         !tx.is_in_blockchain(state_view)
             && !self.is_expired(tx.as_accepted())
-            && !self.anonymous_ballot_decided(&tx.hash_as_entrypoint(), state_view)
+            && (!matches!(tx.entrypoint(), TransactionEntrypoint::AnonymousBallot(_))
+                || !self.anonymous_ballot_decided(&tx.hash_as_entrypoint(), state_view))
     }
 
     /// The signed transaction whose SCCP exemption admission classifies: the transaction of an
@@ -4180,26 +4181,30 @@ impl Queue {
     /// index. A terminal transition keeps its per-hash marker live while removing the
     /// transaction; taking the locks in the opposite order here could otherwise make
     /// enumeration wait on that marker while the remover waits for a shard read guard.
-    fn pending_handles(&self, state_view: &StateView<'_>) -> Vec<QueuedTransaction> {
-        let tracked = self
+    fn pending_handles(
+        &self,
+        state_view: &StateView<'_>,
+        authority: Option<&AccountId>,
+    ) -> Vec<QueuedTransaction> {
+        // Only inspect immutable identity under a shard guard. Neither State
+        // lookups nor a caller's predicate can run until the snapshot is owned.
+        let mut tracked = self
             .txs
             .iter()
+            .filter(|entry| {
+                authority.is_none_or(|id| entry.value().as_accepted().authority_opt() == Some(id))
+            })
             .map(|entry| entry.value().clone())
             .collect::<Vec<_>>();
-        let mut pending = Vec::with_capacity(tracked.len());
-        for tx in tracked {
-            if self.pending_status(tx.as_ref(), state_view) {
-                pending.push(tx);
-            }
-        }
-        pending
+        tracked.retain(|tx| self.pending_status(tx.as_ref(), state_view));
+        tracked
     }
     /// Returns copies of all pending transactions.
     pub fn all_transactions<'state>(
         &'state self,
         state_view: &'state StateView,
     ) -> impl Iterator<Item = AcceptedTransaction<'static>> + 'state {
-        self.pending_handles(state_view)
+        self.pending_handles(state_view, None)
             .iter()
             .map(|tx| tx.as_accepted().clone())
             .collect::<Vec<_>>()
@@ -4211,7 +4216,21 @@ impl Queue {
         state_view: &StateView<'_>,
         mut predicate: impl FnMut(&AcceptedTransaction<'static>) -> bool,
     ) -> usize {
-        self.pending_handles(state_view)
+        self.pending_handles(state_view, None)
+            .iter()
+            .filter(|tx| predicate(tx.as_accepted()))
+            .count()
+    }
+    /// Count pending inputs of one authority without retaining other users'
+    /// handles or consulting State for them. Signerless inputs never match.
+    /// The predicate runs outside the queue's shard locks.
+    pub fn count_pending_transactions_for_authority(
+        &self,
+        state_view: &StateView<'_>,
+        authority: &AccountId,
+        mut predicate: impl FnMut(&AcceptedTransaction<'static>) -> bool,
+    ) -> usize {
+        self.pending_handles(state_view, Some(authority))
             .iter()
             .filter(|tx| predicate(tx.as_accepted()))
             .count()
@@ -11544,6 +11563,49 @@ pub mod tests {
         );
         assert_eq!(queue.count_pending_transactions(&view, selected), 2);
         assert_eq!(queue.active_len(), 3, "counting never transfers ownership");
+    }
+    #[test]
+    fn count_pending_transactions_for_authority_filters_before_the_predicate() {
+        let state = State::new(
+            world_with_test_domains(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let (other, key_pair) = gen_account_in("wonderland");
+        register_test_authority(&state, &other);
+        let (clock, time) = TimeSource::new_mock(Duration::default());
+        let queue = Queue::test(config_factory(), &time);
+        queue
+            .push(accepted_tx_by_someone(&time), state.view())
+            .unwrap();
+        let tx = accepted_tx_by(other.clone(), &key_pair, &time);
+        let hash = tx.hash_as_entrypoint();
+        queue.push(tx, state.view()).unwrap();
+        let view = state.view();
+        assert_eq!(queue.count_pending_transactions(&view, |_| true), 2);
+        let mut visited = Vec::new();
+        let matches = queue.count_pending_transactions_for_authority(&view, &other, |tx| {
+            visited.push(tx.hash_as_entrypoint());
+            false
+        });
+        assert_eq!(matches, 0);
+        assert_eq!(visited, [hash]);
+        assert_eq!(
+            queue.count_pending_transactions_for_authority(&view, &other, |_| true),
+            1
+        );
+        clock.advance(Duration::from_secs(101));
+        assert_eq!(
+            queue.count_pending_transactions_for_authority(&view, &other, |_| {
+                panic!("expired input reached predicate")
+            }),
+            0
+        );
+        assert_eq!(
+            queue.active_len(),
+            2,
+            "enumeration does not remove residents"
+        );
     }
     #[test]
     fn admission_privacy_registry_is_rebuilt_only_for_a_new_manifest_snapshot() {

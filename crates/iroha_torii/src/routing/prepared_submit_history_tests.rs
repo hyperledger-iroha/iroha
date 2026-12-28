@@ -94,6 +94,9 @@ async fn faucet_prepared_submit_replays_committed_outcome_past_fetch_budget() {
         pow_adaptive_max_extra_bits: 1,
         pow_beacon_seed_enabled: false,
     });
+    let faucet = app.account_faucet.as_ref().expect("configured faucet");
+    assert_eq!(faucet_pow_recent_claims(&app, faucet, 501).unwrap(), 1);
+    assert_eq!(faucet_pow_recent_claims(&app, faucet, 502).unwrap(), 0);
     let transaction = &transactions[0];
     let (transaction_hash_hex, signed_transaction_wire_hex, signed_transaction_wire_sha256) =
         canonical_prepared_transaction_wire(transaction).expect("canonical faucet wire");

@@ -8253,8 +8253,36 @@ impl UnverifiedBody {
 #[derive(Debug)]
 enum UnverifiedBodyError {
     Read(BoundedBodyReadError),
-    /// Other unverified bodies hold the pool.
+    /// The pool, client share, or allocator could not accommodate this body.
     Capacity,
+}
+/// Append an HTTP frame after the caller checks the cumulative length and
+/// admits it under the applicable quotas. Only grow within that caller's limit.
+fn append_admitted_http_frame(
+    body: &mut Vec<u8>,
+    chunk: Bytes,
+    next_len: usize,
+    ceiling: usize,
+) -> Result<(), std::collections::TryReserveError> {
+    // A short slice can own a much larger allocation. Reuse only a uniquely
+    // owned first frame whose backing allocation exactly fits its payload.
+    let owned;
+    let chunk = if body.capacity() == 0 && chunk.is_unique() {
+        owned = Vec::from(chunk);
+        if owned.capacity() == next_len {
+            *body = owned;
+            return Ok(());
+        }
+        owned.as_slice()
+    } else {
+        chunk.as_ref()
+    };
+    if next_len > body.capacity() {
+        let target = body.capacity().saturating_mul(2).clamp(next_len, ceiling);
+        body.try_reserve_exact(target - body.len())?;
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
 }
 /// Read a body that nobody has authenticated yet.
 ///
@@ -8281,13 +8309,18 @@ async fn read_unverified_body(
             if data.is_empty() {
                 continue;
             }
-            if data.len() > max_bytes - received.len() {
+            let Some(next_len) = received
+                .len()
+                .checked_add(data.len())
+                .filter(|&n| n <= max_bytes)
+            else {
                 return Err(UnverifiedBodyError::Read(BoundedBodyReadError::TooLarge));
-            }
+            };
             if !reservation.try_grow(app, data.len()) {
                 return Err(UnverifiedBodyError::Capacity);
             }
-            received.extend_from_slice(&data);
+            append_admitted_http_frame(&mut received, data, next_len, max_bytes)
+                .map_err(|_| UnverifiedBodyError::Capacity)?;
         }
         Ok(UnverifiedBody {
             bytes: Bytes::from(received),
@@ -8299,6 +8332,65 @@ async fn read_unverified_body(
         .unwrap_or(Err(UnverifiedBodyError::Read(
             BoundedBodyReadError::TimedOut,
         )))
+}
+#[cfg(test)]
+mod unverified_body_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn owned_frame_is_reused_but_charged_until_handoff() {
+        let app = tests_runtime_handlers::mk_app_state_for_tests();
+        let available = app.unverified_body_memory.available_bytes();
+        let frame = vec![7_u8; 4096];
+        let original = frame.as_ptr();
+        let read = read_unverified_body(&app, &HeaderMap::new(), Body::from(frame), 4096)
+            .await
+            .expect("exact-limit upload");
+        assert_eq!(read.bytes.as_ptr(), original);
+        assert_eq!(app.unverified_body_shares.held(""), 4096);
+        assert_eq!(
+            app.unverified_body_memory.available_bytes(),
+            available - 4096
+        );
+        let bytes = read.into_reserved();
+        assert_eq!(bytes.as_ptr(), original);
+        assert_eq!(app.unverified_body_shares.held(""), 0);
+        assert_eq!(app.unverified_body_memory.available_bytes(), available);
+    }
+
+    #[tokio::test]
+    async fn partial_upload_refunds_both_quotas_on_refusal_or_cancellation() {
+        let mut app = tests_runtime_handlers::mk_app_state_for_tests();
+        let state = Arc::get_mut(&mut app).expect("unique app state");
+        state.unverified_body_shares = shares::Shares::new(5);
+        state.unverified_body_memory = ByteWeightedMemoryPool::new(8).expect("test pool");
+        let headers = HeaderMap::new();
+        let frames = || {
+            futures::stream::iter([
+                Ok::<_, std::io::Error>(Bytes::from(vec![1_u8; 3])),
+                Ok(Bytes::from_static(b"ab")),
+            ])
+        };
+        let stalled = Body::from_stream(frames().chain(futures::stream::pending()));
+        let mut read = Box::pin(read_unverified_body(&app, &headers, stalled, 5));
+        assert!(futures::poll!(read.as_mut()).is_pending());
+        assert_eq!(app.unverified_body_shares.held(""), 5);
+        assert_eq!(app.unverified_body_memory.available_bytes(), 3);
+        assert!(matches!(
+            read_unverified_body(&app, &headers, Body::from(vec![1_u8]), 5).await,
+            Err(UnverifiedBodyError::Capacity)
+        ));
+        assert_eq!(app.unverified_body_memory.available_bytes(), 3);
+        drop(read);
+        assert_eq!(app.unverified_body_shares.held(""), 0);
+        assert_eq!(app.unverified_body_memory.available_bytes(), 8);
+        assert!(matches!(
+            read_unverified_body(&app, &headers, Body::from_stream(frames()), 4).await,
+            Err(UnverifiedBodyError::Read(BoundedBodyReadError::TooLarge))
+        ));
+        assert_eq!(app.unverified_body_shares.held(""), 0);
+        assert_eq!(app.unverified_body_memory.available_bytes(), 8);
+    }
 }
 /// Report an incomplete body for what it is, so that a disconnect is not called an oversize.
 fn unverified_body_error_response(error: &UnverifiedBodyError, format: ResponseFormat) -> Response {
