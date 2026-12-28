@@ -32,7 +32,8 @@ use super::finalized_archive_fs::{
 };
 #[cfg(unix)]
 use super::finalized_archive_fs::{
-    create_unix_staged_file, unix_staged_file_has_canonical_target, unix_stat_matches_metadata,
+    archive_file_metadata_unchanged, create_unix_staged_file, published_file_matches,
+    unix_staged_file_has_canonical_target, unix_stat_matches_metadata, verify_unix_named_file,
 };
 #[cfg(not(windows))]
 use crate::secure_file_metadata::{self, SecureMetadata};
@@ -8450,7 +8451,6 @@ where
         &staged.name,
         &staged_metadata,
         bounded_bytes_len(bytes),
-        1,
     )
     .map_err(|source| ReputationFinalizedArchiveError::InvalidStorage {
         path: staged_path.clone(),
@@ -8541,13 +8541,17 @@ where
             path: directory.to_path_buf(),
             source,
         })?;
-    let published =
-        read_bounded_archive_file_at_unix(&directory_file, target_name, bounded_bytes_len(bytes))
-            .map_err(|source| ReputationFinalizedArchiveError::Read {
-            path: target.to_path_buf(),
-            source,
-        })?;
-    if published != bytes {
+    let matches = published_file_matches(
+        &directory_file,
+        target_name,
+        bytes,
+        published_new.then_some(&staged_metadata),
+    )
+    .map_err(|source| ReputationFinalizedArchiveError::Read {
+        path: target.to_path_buf(),
+        source,
+    })?;
+    if !matches {
         return Err(ReputationFinalizedArchiveError::InvalidStorage {
             path: target.to_path_buf(),
             reason: "immutable archive target already contains different bytes",
@@ -8597,85 +8601,6 @@ fn verify_unix_directory_handle(
         });
     }
     Ok(())
-}
-#[cfg(unix)]
-fn verify_unix_named_file(
-    directory: &fs::File,
-    name: &OsStr,
-    metadata: &fs::Metadata,
-    expected_len: u64,
-    expected_links: u64,
-) -> io::Result<()> {
-    let entry = rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(io::Error::from)?;
-    if !metadata.is_file()
-        || metadata.len() != expected_len
-        || !unix_stat_matches_metadata(&entry, metadata, expected_links)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "descriptor-relative archive artifact identity mismatch",
-        ));
-    }
-    Ok(())
-}
-#[cfg(unix)]
-fn read_bounded_archive_file_at_unix(
-    directory: &fs::File,
-    name: &OsStr,
-    max_bytes: u64,
-) -> io::Result<Vec<u8>> {
-    let before = rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(io::Error::from)?;
-    if rustix::fs::FileType::from_raw_mode(before.st_mode) != rustix::fs::FileType::RegularFile
-        || u64::from(before.st_nlink) != 1
-        || u64::try_from(before.st_size)
-            .ok()
-            .is_none_or(|size| size > max_bytes)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "descriptor-relative archive artifact is not a bounded direct regular file",
-        ));
-    }
-    let mut file = fs::File::from(
-        rustix::fs::openat(
-            directory,
-            name,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(io::Error::from)?,
-    );
-    let opened_before = file.metadata()?;
-    verify_unix_named_file(directory, name, &opened_before, opened_before.len(), 1)?;
-    if crate::kura::unix_device_identity(before.st_dev) != archive_file_identity(&opened_before).0
-        || before.st_ino != archive_file_identity(&opened_before).1
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "descriptor-relative archive artifact changed while opening",
-        ));
-    }
-    let capacity = usize::try_from(opened_before.len()).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(capacity);
-    Read::by_ref(&mut file)
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    let opened_after = file.metadata()?;
-    let after = rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(io::Error::from)?;
-    if bounded_bytes_len(&bytes) > max_bytes
-        || !archive_file_metadata_unchanged(&opened_before, &opened_after)
-        || !unix_stat_matches_metadata(&after, &opened_after, 1)
-        || opened_after.len() != bounded_bytes_len(&bytes)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "descriptor-relative archive artifact changed while reading",
-        ));
-    }
-    Ok(bytes)
 }
 #[cfg(not(windows))]
 fn create_direct_directory(path: &Path) -> Result<(), ReputationFinalizedArchiveError> {
@@ -8870,18 +8795,6 @@ fn verify_archive_directory_identity(path: &Path, expected: ArchiveFileIdentity)
         ));
     }
     Ok(())
-}
-#[cfg(unix)]
-fn archive_file_metadata_unchanged(left: &SecureMetadata, right: &SecureMetadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    archive_file_identity(left) == archive_file_identity(right)
-        && left.nlink() == 1
-        && right.nlink() == 1
-        && left.len() == right.len()
-        && left.mtime() == right.mtime()
-        && left.mtime_nsec() == right.mtime_nsec()
-        && left.ctime() == right.ctime()
-        && left.ctime_nsec() == right.ctime_nsec()
 }
 #[cfg(windows)]
 fn archive_file_metadata_unchanged(left: &SecureMetadata, right: &SecureMetadata) -> bool {

@@ -17,6 +17,12 @@ structure Payload extends LifecycleAccount.Identity where
   /-- The controller the registration reveals (`NewAccount::controller`). -/
   controller : Option Rekey.Admission.Controller
 
+/-- The canonical controller has distinct members. Their weights do not change the count. -/
+def Payload.multisigSize (i : Payload) : Option Nat :=
+  match i.controller with
+  | some (.multisig _ ms) => some ms.length
+  | _ => none
+
 structure State where
   ctx : Metadata.Context
   header : Nat
@@ -37,6 +43,8 @@ structure State where
   /-- The account admission chain parameter: absence selects the Rust default, a failed decode
   is an error. -/
   admission : Except Err (Option Iroha.Isi.Asset.Admission.Policy)
+  /-- `execution_root_scope` is a data space root. Missing authority fails the read. -/
+  privateRoot : Check Bool
   /-- `implicit_account_creations_in_tx`. -/
   createdTx : Nat
   /-- The controller records (`World::account_controllers`). -/

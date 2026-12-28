@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3971,
+  "proved": 3972,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -41474,7 +41474,7 @@
      "id": "Iroha.Isi.Registry.AccountCreation.label_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {charge : Iroha.Isi.Registry.AccountCreation.Charge} {who : Iroha.AccountId}\n  {i : Iroha.Isi.Registry.AccountCreation.Payload} {w v : Iroha.World Iroha.Isi.Registry.AccountCreation.State},\n  (Iroha.Isi.Registry.AccountCreation.exec charge who i).run w = Except.ok ((), v) →\n    ∀ {k : Iroha.Isi.Account.Alias.Label},\n      i.label = some k →\n        ∃ l,\n          Iroha.Isi.Registry.AccountCreation.Limited (charge who i.account) i.account w l ∧\n            Iroha.Isi.Registry.AccountCreation.manage (Iroha.Isi.Registry.AccountCreation.bindingWorld l) l.fam.codec\n                  who k =\n                Except.ok true ∧\n              Iroha.Isi.Registry.AccountCreation.requireLease l.fam.dir.bindings k i.account = Except.ok ()",
+     "title": "∀ {charge : Iroha.Isi.Registry.AccountCreation.Charge} {who : Iroha.AccountId}\n  {i : Iroha.Isi.Registry.AccountCreation.Payload} {w v : Iroha.World Iroha.Isi.Registry.AccountCreation.State},\n  (Iroha.Isi.Registry.AccountCreation.exec charge who i).run w = Except.ok ((), v) →\n    ∀ {k : Iroha.Isi.Account.Alias.Label},\n      i.label = some k →\n        ∃ l,\n          Iroha.Isi.Registry.AccountCreation.Limited (charge who i.account) i.multisigSize w l ∧\n            Iroha.Isi.Registry.AccountCreation.manage (Iroha.Isi.Registry.AccountCreation.bindingWorld l) l.fam.codec\n                  who k =\n                Except.ok true ∧\n              Iroha.Isi.Registry.AccountCreation.requireLease l.fam.dir.bindings k i.account = Except.ok ()",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -41488,7 +41488,7 @@
      "id": "Iroha.Isi.Registry.AccountCreation.unlabelled_permissionless",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {charge : Iroha.Isi.Registry.AccountCreation.Charge} {i : Iroha.Isi.Registry.AccountCreation.Payload}\n  {w v : Iroha.World Iroha.Isi.Registry.AccountCreation.State} (who other : Iroha.AccountId),\n  i.label = none →\n    ¬(w.fam.accountClass i.account = Iroha.Isi.Asset.Admission.AccountClass.multisig ∧ w.fam.initialGenesis = false) ∨\n        charge who i.account = charge other i.account →\n      (Iroha.Isi.Registry.AccountCreation.exec charge who i).run w = Except.ok ((), v) →\n        (Iroha.Isi.Registry.AccountCreation.exec charge other i).run w = Except.ok ((), v)",
+     "title": "∀ {charge : Iroha.Isi.Registry.AccountCreation.Charge} {i : Iroha.Isi.Registry.AccountCreation.Payload}\n  {w v : Iroha.World Iroha.Isi.Registry.AccountCreation.State} (who other : Iroha.AccountId),\n  i.label = none →\n    ¬(i.multisigSize.isSome = true ∧ w.fam.initialGenesis = false) ∨ charge who i.account = charge other i.account →\n      (Iroha.Isi.Registry.AccountCreation.exec charge who i).run w = Except.ok ((), v) →\n        (Iroha.Isi.Registry.AccountCreation.exec charge other i).run w = Except.ok ((), v)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -41611,10 +41611,24 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Registry.AccountCreation.singleton_requires_public_scope",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {charge : Iroha.Isi.Registry.AccountCreation.Charge} {who : Iroha.AccountId}\n  {i : Iroha.Isi.Registry.AccountCreation.Payload} {w v : Iroha.World Iroha.Isi.Registry.AccountCreation.State},\n  (Iroha.Isi.Registry.AccountCreation.exec charge who i).run w = Except.ok ((), v) →\n    i.multisigSize = some 1 →\n      w.fam.initialGenesis = false →\n        (∀ (o : Option Iroha.Isi.Asset.Admission.Policy),\n            w.fam.admission = Except.ok o → (o.getD { }).implicitReceive = true) →\n          w.fam.privateRoot = Except.ok false",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Registry.AccountCreation.fee_free",
      "kind": "property",
      "status": "proved",
-     "title": "∀ {charge charge' : Iroha.Isi.Registry.AccountCreation.Charge} {who : Iroha.AccountId}\n  {i : Iroha.Isi.Registry.AccountCreation.Payload} {w v : Iroha.World Iroha.Isi.Registry.AccountCreation.State},\n  ¬(w.fam.accountClass i.account = Iroha.Isi.Asset.Admission.AccountClass.multisig ∧ w.fam.initialGenesis = false) →\n    ((Iroha.Isi.Registry.AccountCreation.exec charge who i).run w = Except.ok ((), v) ↔\n      (Iroha.Isi.Registry.AccountCreation.exec charge' who i).run w = Except.ok ((), v))",
+     "title": "∀ {charge charge' : Iroha.Isi.Registry.AccountCreation.Charge} {who : Iroha.AccountId}\n  {i : Iroha.Isi.Registry.AccountCreation.Payload} {w v : Iroha.World Iroha.Isi.Registry.AccountCreation.State},\n  ¬(i.multisigSize.isSome = true ∧ w.fam.initialGenesis = false) →\n    ((Iroha.Isi.Registry.AccountCreation.exec charge who i).run w = Except.ok ((), v) ↔\n      (Iroha.Isi.Registry.AccountCreation.exec charge' who i).run w = Except.ok ((), v))",
      "location": null,
      "axioms": [
       "Classical.choice",

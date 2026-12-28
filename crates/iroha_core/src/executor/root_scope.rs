@@ -313,6 +313,23 @@ fn review_private_instruction(
         // bootstrap initializes its own alias registry, never a foreign dataspace or parent registry.
         return Ok(());
     }
+    if let Some((account, definition)) = transfer_control_target(instruction) {
+        // A control changes a local account's policy for every balance bucket of
+        // this definition. Neither an account alias nor the signer's route can
+        // prove that all those buckets belong to this root. Review the immutable
+        // home again at proposal, approval and execution. Native owner/delegate
+        // authorization and the availability revision are still mandatory.
+        let asset = crate::state::stored_asset_definition(&state.world, definition)
+            .map_err(|_| denied("transfer control requires a registered asset definition"))?;
+        let home = crate::read_scope::confined_home(&state.world, asset)
+            .map_err(|_| denied("transfer control requires a valid asset definition home"))?;
+        if home != Some(dataspace) || state.world.accounts.get(account).is_none() {
+            return Err(denied(
+                "transfer control requires a local account and an asset confined to this private root",
+            ));
+        }
+        return Ok(());
+    }
     // One observer covers the parse and its classification (B15): a local refusal inside a
     // nested tolerant envelope defers instead of skipping the proposal's private-root review.
     let multisig = match crate::tx::multisig_instruction_attempt(
@@ -517,6 +534,19 @@ fn is_global_amx_coordinator_instruction(instruction: &InstructionBox) -> bool {
         || instruction.is::<ExpireAmxV1>()
         || instruction.is::<RelayAmxPreparedV1>()
         || instruction.is::<RelayAmxHandoffV1>()
+}
+
+/// The two reviewed account transfer controls share an exact account/definition target.
+fn transfer_control_target(
+    instruction: &InstructionBox,
+) -> Option<(&AccountId, &iroha_data_model::asset::AssetDefinitionId)> {
+    use iroha_data_model::isi::{SetAssetTransferAvailability, SetAssetTransferControl};
+    let any = instruction.as_any();
+    if let Some(control) = any.downcast_ref::<SetAssetTransferControl>() {
+        return Some((&control.account_id, &control.asset_definition_id));
+    }
+    any.downcast_ref::<SetAssetTransferAvailability>()
+        .map(|control| (&control.account_id, &control.asset_definition_id))
 }
 
 fn is_reviewed_root_local_instruction(instruction: &InstructionBox) -> bool {

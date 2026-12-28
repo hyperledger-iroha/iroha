@@ -2,7 +2,8 @@
 use iroha_crypto::Hash;
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, hash_map::Entry},
+    fmt,
     num::NonZeroUsize,
     sync::Mutex,
     time::{Duration, Instant},
@@ -19,7 +20,6 @@ pub enum InsertError {
     /// The configured lifetime cannot be represented by the monotonic clock.
     LifetimeOverflow,
 }
-#[derive(Debug)]
 struct Inner {
     ttl: Duration,
     capacity: NonZeroUsize,
@@ -48,12 +48,10 @@ impl Inner {
             let Some(Reverse((expires_at, key))) = self.expirations.pop() else {
                 break;
             };
-            if self
-                .entries
-                .get(&key)
-                .is_some_and(|entry| entry.expires_at == Some(expires_at))
+            if let Entry::Occupied(entry) = self.entries.entry(key)
+                && entry.get().expires_at == Some(expires_at)
             {
-                self.entries.remove(&key);
+                entry.remove();
                 self.has_discarded_evidence = true;
             }
         }
@@ -72,7 +70,11 @@ impl Inner {
         if ttl <= self.ttl {
             return;
         }
-        for entry in self.entries.values_mut() {
+        // There is one queued deadline per finite entry and widening can
+        // only reduce that count. Reuse its storage and heapify once.
+        let mut deadlines = std::mem::take(&mut self.expirations).into_vec();
+        deadlines.clear();
+        for (&key, entry) in &mut self.entries {
             let Some(current) = entry.expires_at else {
                 continue;
             };
@@ -82,22 +84,11 @@ impl Inner {
                 entry.expires_at = None;
                 continue;
             };
-            entry.expires_at = Some(current.max(widened));
+            let expires_at = current.max(widened);
+            entry.expires_at = Some(expires_at);
+            deadlines.push(Reverse((expires_at, key)));
         }
-
-        // Every live finite entry already had a queued expiration, so clearing
-        // and rebuilding in place cannot grow the heap allocation.
-        self.expirations.clear();
-        let Self {
-            entries,
-            expirations,
-            ..
-        } = self;
-        for (key, entry) in entries {
-            if let Some(expires_at) = entry.expires_at {
-                expirations.push(Reverse((expires_at, *key)));
-            }
-        }
+        self.expirations = BinaryHeap::from(deadlines);
     }
 
     fn quarantine_for_ttl_widening(&mut self, ttl: Duration, now: Instant) {
@@ -130,9 +121,15 @@ impl Inner {
     }
 }
 /// Bounded replay cache that never evicts an unexpired nonce.
-#[derive(Debug)]
 pub struct ReplayCache {
     inner: Mutex<Inner>,
+}
+impl fmt::Debug for ReplayCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Formatting an enclosing auth service must not dump replay digests,
+        // reveal request timings, or contend with admission for the lock.
+        f.debug_struct("ReplayCache").finish_non_exhaustive()
+    }
 }
 impl ReplayCache {
     /// Create a cache with a fixed nonce lifetime and capacity.
@@ -154,15 +151,16 @@ impl ReplayCache {
     /// Widening after any evidence was pruned temporarily fails closed for the
     /// TTL delta so that discarded history cannot become admissible again.
     pub(crate) fn configure(&self, ttl: Duration, capacity: NonZeroUsize) {
-        self.configure_at(ttl, capacity, Instant::now());
+        self.configure_at(ttl, capacity, Instant::now);
     }
 
-    fn configure_at(&self, ttl: Duration, capacity: NonZeroUsize, now: Instant) {
+    fn configure_at(&self, ttl: Duration, capacity: NonZeroUsize, clock: impl FnOnce() -> Instant) {
         debug_assert!(!ttl.is_zero());
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = clock();
         inner.prune_expired(now);
         inner.extend_live_expirations(ttl);
         inner.quarantine_for_ttl_widening(ttl, now);
@@ -179,7 +177,7 @@ impl ReplayCache {
     /// Protocol paths that can stream their structured replay identity should
     /// use this seam instead of first formatting an attacker-sized `String`.
     pub(crate) fn check_and_insert_digest(&self, key: Hash) -> Result<(), InsertError> {
-        self.check_and_insert_digest_at(key, Instant::now())
+        self.check_and_insert_digest_with_minimum_ttl(key, Duration::ZERO)
     }
 
     /// Admit a fixed-size replay digest while retaining it for at least the
@@ -193,7 +191,7 @@ impl ReplayCache {
         key: Hash,
         minimum_ttl: Duration,
     ) -> Result<(), InsertError> {
-        self.check_and_insert_digest_at_with_minimum_ttl(key, Instant::now(), minimum_ttl)
+        self.check_and_insert_digest_at_with_minimum_ttl(key, Instant::now, minimum_ttl)
     }
     #[cfg(test)]
     fn check_and_insert_at(&self, key: &str, now: Instant) -> Result<(), InsertError> {
@@ -204,20 +202,24 @@ impl ReplayCache {
         let key = Hash::new_from_chunks(&[REPLAY_KEY_DIGEST_DOMAIN_V1, key.as_bytes()]);
         self.check_and_insert_digest_at(key, now)
     }
+    #[cfg(test)]
     fn check_and_insert_digest_at(&self, key: Hash, now: Instant) -> Result<(), InsertError> {
-        self.check_and_insert_digest_at_with_minimum_ttl(key, now, Duration::ZERO)
+        self.check_and_insert_digest_at_with_minimum_ttl(key, || now, Duration::ZERO)
     }
 
     fn check_and_insert_digest_at_with_minimum_ttl(
         &self,
         key: Hash,
-        now: Instant,
+        clock: impl FnOnce() -> Instant,
         minimum_ttl: Duration,
     ) -> Result<(), InsertError> {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Time spent waiting behind a prune or reconfiguration must not
+        // consume any of the verifier's requested retention interval.
+        let now = clock();
         inner.prune_expired(now);
         if inner.entries.contains_key(&key) {
             return Err(InsertError::Replay);
@@ -247,6 +249,66 @@ impl ReplayCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn admission_and_configuration_sample_time_under_the_lock_and_redact_debug() {
+        let capacity = NonZeroUsize::MIN;
+        let ttl = Duration::from_secs(10);
+        let cache = ReplayCache::new(ttl, capacity);
+        let start = Instant::now();
+        let clock = || {
+            assert!(matches!(
+                cache.inner.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            start
+        };
+        cache.configure_at(ttl, capacity, clock);
+        let key = Hash::new(b"private-replay-identity");
+        cache
+            .check_and_insert_digest_at_with_minimum_ttl(key, clock, ttl)
+            .unwrap();
+        assert_eq!(format!("{cache:?}"), "ReplayCache { .. }");
+        assert_eq!(
+            cache.check_and_insert_digest_at(key, start),
+            Err(InsertError::Replay)
+        );
+    }
+
+    #[test]
+    fn widened_heap_reuses_storage_and_keeps_longer_verifier_deadlines() {
+        let capacity = NonZeroUsize::new(3).unwrap();
+        let cache = ReplayCache::new(Duration::from_secs(10), capacity);
+        let start = Instant::now();
+        let first = Hash::new(b"first");
+        let second = Hash::new(b"second");
+        let third = Hash::new(b"third");
+        cache
+            .check_and_insert_digest_at_with_minimum_ttl(first, || start, Duration::from_secs(60))
+            .unwrap();
+        cache
+            .check_and_insert_digest_at(second, start + Duration::from_secs(1))
+            .unwrap();
+        cache
+            .check_and_insert_digest_at(third, start + Duration::from_secs(2))
+            .unwrap();
+        let storage = cache.inner.lock().unwrap().expirations.as_slice().as_ptr();
+        cache.configure_at(Duration::from_secs(20), capacity, || {
+            start + Duration::from_secs(3)
+        });
+        let mut inner = cache.inner.lock().unwrap();
+        assert_eq!(inner.expirations.as_slice().as_ptr(), storage);
+        assert_eq!(inner.expirations.len(), 3);
+        inner.prune_expired(start + Duration::from_secs(21));
+        assert!(!inner.entries.contains_key(&second));
+        assert!(inner.entries.contains_key(&third));
+        inner.prune_expired(start + Duration::from_secs(22));
+        assert_eq!(inner.entries.len(), 1);
+        assert!(inner.entries.contains_key(&first));
+        inner.prune_expired(start + Duration::from_secs(60));
+        assert!(inner.entries.is_empty());
+        assert!(inner.expirations.is_empty());
+    }
+
     #[test]
     fn full_cache_preserves_every_live_nonce() {
         let cache = ReplayCache::new(
@@ -346,7 +408,7 @@ mod tests {
         cache.configure_at(
             Duration::from_secs(30),
             NonZeroUsize::new(1).expect("non-zero"),
-            start + Duration::from_secs(5),
+            || start + Duration::from_secs(5),
         );
 
         assert_eq!(
@@ -386,7 +448,7 @@ mod tests {
         cache.configure_at(
             Duration::from_secs(30),
             NonZeroUsize::new(1).expect("non-zero"),
-            start + Duration::from_secs(11),
+            || start + Duration::from_secs(11),
         );
 
         assert_eq!(
@@ -418,7 +480,7 @@ mod tests {
         cache.configure_at(
             Duration::from_secs(10),
             NonZeroUsize::new(1).expect("non-zero"),
-            start + Duration::from_secs(5),
+            || start + Duration::from_secs(5),
         );
 
         assert_eq!(
@@ -440,13 +502,13 @@ mod tests {
         cache.configure_at(
             Duration::from_secs(10),
             NonZeroUsize::new(1).expect("non-zero"),
-            start,
+            || start,
         );
         let key = Hash::new(b"in-flight-before-shrink");
         cache
             .check_and_insert_digest_at_with_minimum_ttl(
                 key,
-                start + Duration::from_secs(1),
+                || start + Duration::from_secs(1),
                 verifier_snapshot_ttl,
             )
             .expect("in-flight verifier retains its snapshotted lifetime");

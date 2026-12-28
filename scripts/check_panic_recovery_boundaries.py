@@ -274,6 +274,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor/root_scope/tests/contract_permissions.rs",
         "executor/root_scope/tests/role_removal.rs",
         "executor/root_scope/tests/runtime_history.rs",
+        "executor/root_scope/tests/transfer_controls.rs",
         "executor/root_scope/tests/decode_refusal.rs",
         "executor/root_scope/tests/multisig_calls.rs",
         # Executor dispatch calls this State-owned unwind/restoration scope.

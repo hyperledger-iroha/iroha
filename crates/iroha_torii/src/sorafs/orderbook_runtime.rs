@@ -2368,12 +2368,13 @@ mod tests {
     }
     #[tokio::test]
     async fn an_orderbook_governance_has_not_activated_is_no_failure() {
-        // An unavailable tip and an inactive policy at a committed tip are distinct.
         let empty = crate::mk_app_state_for_tests();
         assert_eq!(
             refresh_sorafs_orderbook_finalized_telemetry(&empty, &mut Default::default()),
             Err(SorafsOrderbookFinalizedTelemetryErrorV1::FinalizedViewUnavailable)
         );
+        drop(empty);
+        // Only an authenticated tip can distinguish an inactive policy from missing finality.
         let app = crate::tests_runtime_handlers::mk_native_app_state_for_tests();
         assert!(!orderbook_is_activated(&app.state.view()).unwrap());
         assert_eq!(

@@ -159,7 +159,7 @@ expected_hash_file = "genesis.expected_hash"
 # max_source_heights_per_pass = 32
 # max_finality_proof_reads = 64
 # max_pending_finality_walks = 16
-#
+
 ## One route per destination. Supply both JSON fields as exact Norito JSON strings.
 ## [[amx_relay.routes]]
 ## network_id = "<destination NetworkId>"

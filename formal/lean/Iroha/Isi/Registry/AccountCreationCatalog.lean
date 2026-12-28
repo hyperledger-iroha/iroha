@@ -54,7 +54,7 @@ theorem limited_fam {charge a} {w l : World State} (h : Limited charge a w l) :
     ∃ n, l.fam = {w.fam with createdTx := n} := by
   unfold Limited at h
   split at h
-  · obtain ⟨_,_,_,_,_,rfl⟩ := h
+  · obtain ⟨_,_,_,_,_,_,rfl⟩ := h
     exact ⟨_,rfl⟩
   · rw [h]
     exact ⟨w.fam.createdTx,rfl⟩
@@ -64,7 +64,7 @@ theorem limited_accounts {charge : Fee → Prog Unit Unit} {a}
     l.ledger.account = w.ledger.account := by
   unfold Limited at h
   split at h
-  · obtain ⟨o,_,m,hm,_,rfl⟩ := h
+  · obtain ⟨o,_,_,m,hm,_,rfl⟩ := h
     revert hm
     cases (o.getD {}).fee with
     | none =>
@@ -359,6 +359,7 @@ isi "iroha.register" / "Account" where
   authority := [label_authority, unlabelled_permissionless]
   conservation := [conservation]
   invariant := [no_replay, uaid_fresh, uaid_stable, opaque_stable, reachable_once]
-  property := [registered_tables, registered_controller, fee_free, uaid_claim_counterexample]
+  property := [registered_tables, registered_controller, singleton_requires_public_scope, fee_free,
+    uaid_claim_counterexample]
 
 end Iroha.Isi.Registry.AccountCreation

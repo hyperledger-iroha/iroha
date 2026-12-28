@@ -1245,6 +1245,10 @@ fn attachment_discovery_work_and_time_boundaries_do_not_consume_later_entries() 
 fn oversized_first_attachment_cannot_starve_later_valid_work() {
     let _env = TestDataDirGuard::new();
     configure_test_cfg(Vec::new());
+    // Both files must be examined to test corruption handling and draining.
+    // A separate fixture advances this clock across the scan deadline.
+    let _clock_reset = SnapshotLoadClockReset;
+    super::TEST_SCAN_ELAPSED_MS.store(0, AtomicOrdering::SeqCst);
     let tenant_key = anon_tenant_key();
     ensure_tenant_dir(&tenant_key);
     let oversized_body = vec![

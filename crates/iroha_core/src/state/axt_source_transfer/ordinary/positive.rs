@@ -187,7 +187,7 @@ pub(super) fn prove_spends(
     assert_eq!(batch.transitions.len(), 4);
     let bytes = limits.allocation_bytes(4, 4).unwrap();
     let proof =
-        crate::unit_test_support::prove_axt_bound_batch_with_tree_budget(&batch, &binding, bytes);
+        crate::unit_test_support::prove_axt_bound_batch_with_tree_bytes(&batch, &binding, bytes);
     let artifact = FastpqAxtCompactArtifactV1::decode_canonical_with_limits(
         &proof,
         quantity_profile_id(),

@@ -1017,9 +1017,9 @@ fn dispatch_restricted_dataspace_read_successor(
         .and_then(|native| (native.handler)(instruction, authority, state_transaction))
 }
 
-/// These additions keep the registered typed handler. The selected rules are
-/// checked by the instruction's owner, including the private fee custody guard.
-fn dispatch_shared_native(
+/// SoraFS reliability, private sponsorship and custody reuse their predecessors'
+/// typed handlers. Each owner checks the governed binding group before acting.
+fn dispatch_shared_native_handler(
     instruction: &InstructionBox,
     authority: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1115,14 +1115,14 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     // handlers, which refuse them: a transfer then requires its certified reservation.
     let native_game_export: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
-    let shared_native_handler: InstructionHandler = dispatch_shared_native;
     let shared_native = |addition: crate::runtime::catalog::additions::Addition| {
+        let handler: InstructionHandler = dispatch_shared_native_handler;
         (
             addition.module,
             addition
                 .rebinds
                 .iter()
-                .map(|wire| (*wire, shared_native_handler))
+                .map(|wire| (*wire, handler))
                 .collect(),
         )
     };
@@ -1355,13 +1355,15 @@ mod registry_dispatch_tests {
                 );
             }
         }
-        for module in ADDITION_HANDLERS.keys() {
+        for (module, handlers) in ADDITION_HANDLERS.iter() {
+            let addition = catalog
+                .additions
+                .iter()
+                .find(|addition| addition.module == *module)
+                .unwrap_or_else(|| panic!("handlers registered for unknown addition {module}"));
             assert!(
-                catalog
-                    .additions
-                    .iter()
-                    .any(|addition| addition.module == *module),
-                "handlers registered for {module}, which is not an addition of this release"
+                handlers.keys().eq(addition.rebinds.keys()),
+                "handlers for {module} must cover exactly its governed rebindings"
             );
         }
     }
@@ -1375,15 +1377,36 @@ mod registry_dispatch_tests {
             .filter_map(|name| registry.wire_id(name))
             .collect();
         for addition in [PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP] {
-            let handlers = &ADDITION_HANDLERS[addition.module];
-            assert_eq!(handlers.len(), addition.rebinds.len());
             for &wire in addition.rebinds {
                 assert!(
                     native_wires.contains(wire),
                     "missing native handler for {wire}"
                 );
-                assert!(handlers.contains_key(wire), "{}: {wire}", addition.module);
             }
+        }
+    }
+    #[test]
+    fn private_fee_selections_dispatch_the_rebound_program_instruction() {
+        use crate::runtime::catalog::additions::{PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP};
+        use iroha_data_model::{isi::nexus::PauseFeeSponsorProgram, nexus::FeeSponsorProgramId};
+
+        let instruction = InstructionBox::from(PauseFeeSponsorProgram {
+            program_id: FeeSponsorProgramId::new(
+                iroha_test_samples::ALICE_ID.clone(),
+                "local".parse().unwrap(),
+            ),
+        });
+        let catalog = crate::runtime::release_catalog().expect("release catalog");
+        let expected: InstructionHandler = dispatch_shared_native_handler;
+        for addition in [PRIVATE_SPONSORSHIP, PRIVATE_FEE_CUSTODY] {
+            let selected = catalog
+                .additions
+                .iter()
+                .find(|entry| entry.module == addition.module)
+                .expect("private fee implementation");
+            let handler = native_handler(Some(selected.implementation), &instruction)
+                .expect("registered program handler");
+            assert!(std::ptr::fn_addr_eq(handler, expected));
         }
     }
     #[test]

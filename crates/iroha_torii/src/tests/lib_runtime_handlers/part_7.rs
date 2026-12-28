@@ -826,10 +826,21 @@ fn hosted_tenant_request(
         deadline: tokio::time::Instant::now() + Duration::from_secs(20),
     }
 }
-/// Assert a typed failure. Only one that proves the application did not receive the request may
-/// advise a retry.
+/// Public error negotiation supplies a retry delay on pre-dispatch 503s.
 #[cfg(feature = "app_api")]
 fn assert_hosted_http_failure(response: &Response, status: StatusCode, code: &str) {
+    let delay = (status == StatusCode::SERVICE_UNAVAILABLE).then_some("1");
+    assert_hosted_http_failure_headers(response, status, code, delay);
+}
+
+/// Local dispatch and peer responses have not passed through error negotiation.
+#[cfg(feature = "app_api")]
+fn assert_hosted_http_failure_headers(
+    response: &Response,
+    status: StatusCode,
+    code: &str,
+    retry_after: Option<&str>,
+) {
     assert_eq!(
         (
             response.status(),
@@ -838,8 +849,8 @@ fn assert_hosted_http_failure(response: &Response, status: StatusCode, code: &st
         (status, Some(code))
     );
     assert_eq!(
-        torii_response_header(response, "retry-after").is_some(),
-        status == StatusCode::SERVICE_UNAVAILABLE,
+        torii_response_header(response, "retry-after"),
+        retry_after,
         "retry advice of `{code}`"
     );
 }
@@ -847,12 +858,12 @@ fn assert_hosted_http_failure(response: &Response, status: StatusCode, code: &st
 /// Check the raw refusal, then pass that same response through the layer that owns retry advice.
 #[cfg(all(feature = "app_api", feature = "connect"))]
 async fn hosted_http_public_refusal(response: Response) -> Response {
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        torii_response_header(&response, "x-iroha-reject-code"),
-        Some("hosted_http_not_dispatched")
+    assert_hosted_http_failure_headers(
+        &response,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hosted_http_not_dispatched",
+        None,
     );
-    assert_eq!(torii_response_header(&response, "retry-after"), None);
     let refusal = Arc::new(Mutex::new(Some(response)));
     axum::Router::new()
         .route(

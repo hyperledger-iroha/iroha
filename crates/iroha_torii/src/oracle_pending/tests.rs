@@ -13,8 +13,8 @@ use tower::ServiceExt as _;
 use crate::{
     RouterBuilder, attach_matched_route_metadata, catalog_get, enforce_catalog_private_no_store,
     tests_runtime_handlers::{
-        checked_torii_test_ed25519_keypair, mk_native_app_state_for_tests_with_world,
-        signed_network_app_headers, world_with_account,
+        app_auth_test_guard, checked_torii_test_ed25519_keypair,
+        mk_native_app_state_for_tests_with_world, signed_network_app_headers, world_with_account,
     },
 };
 
@@ -164,8 +164,9 @@ fn only_an_explicitly_selected_clock_extends_the_feed_json() {
 async fn unsigned_misdirected_and_unentitled_requests_receive_no_pending_data() {
     let signer = checked_torii_test_ed25519_keypair(187, "pending read fixture");
     let caller = OracleId::new(signer.public_key().clone());
+    // Listener access requires a root authenticated by genesis before checking providers.
     let app = mk_native_app_state_for_tests_with_world(world_with_account(&caller));
-    let network_id = *app.state.network_id_ref();
+    let network = *app.state.network_id_ref();
     let mut builder = RouterBuilder::new(
         app.clone(),
         RouteCatalog::new(&[ROUTE]),
@@ -190,13 +191,25 @@ async fn unsigned_misdirected_and_unentitled_requests_receive_no_pending_data() 
     let other: Uri = "/v1/soracles/feeds/price_xor_usd/pending?slot=15"
         .parse()
         .unwrap();
-    let sign = |uri: &Uri| {
-        signed_network_app_headers(&network_id, &caller, &signer, &Method::GET, uri, b"")
-    };
-    for (headers, expected) in [
-        (HeaderMap::new(), StatusCode::UNAUTHORIZED),
-        (sign(&other), StatusCode::FORBIDDEN),
-        (sign(&target), StatusCode::FORBIDDEN),
+    let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+    let sign =
+        |uri: &Uri| signed_network_app_headers(&network, &caller, &signer, &Method::GET, uri, b"");
+    for (headers, expected, code) in [
+        (
+            HeaderMap::new(),
+            StatusCode::UNAUTHORIZED,
+            "canonical_authentication_required",
+        ),
+        (
+            sign(&other),
+            StatusCode::FORBIDDEN,
+            "query_validation_failed",
+        ),
+        (
+            sign(&target),
+            StatusCode::FORBIDDEN,
+            "oracle_provider_required",
+        ),
     ] {
         let mut request = Request::builder()
             .uri(target.clone())
@@ -212,5 +225,11 @@ async fn unsigned_misdirected_and_unentitled_requests_receive_no_pending_data() 
             response.headers()[header::CACHE_CONTROL],
             "private, no-store"
         );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error = norito::decode_from_bytes::<iroha_torii_shared::ErrorEnvelope>(&body)
+            .expect("pending read refused with a typed error");
+        assert_eq!(error.code(), code);
     }
 }

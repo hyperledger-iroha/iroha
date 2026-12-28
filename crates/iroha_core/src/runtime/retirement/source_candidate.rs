@@ -179,19 +179,37 @@ fn descriptor_identity(value: &DefinitionDescriptorV1) -> Result<DefinitionId, A
     .map_err(|original| canonical_decode_attempt_error(original, invalid))
 }
 
-fn validate_definitions<'a>(
+fn validate_definition(
+    id: &DefinitionId,
+    value: &DefinitionDescriptorV1,
+) -> Result<(), Attempt<Error>> {
+    if descriptor_identity(value)? != *id {
+        return Err(
+            invalid("source candidate descriptor differs from its immutable identity").into(),
+        );
+    }
+    Ok(())
+}
+
+// The immutable local catalog spans all supported predecessor compositions.
+// Its map bounds this pass. A single root publishes only its own definitions.
+fn validate_compiled_definitions(
+    compiled: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+) -> Result<(), Attempt<Error>> {
+    for (id, value) in compiled {
+        validate_definition(id, value)?;
+    }
+    Ok(())
+}
+
+fn validate_root_definitions<'a>(
     definitions: impl Iterator<Item = (&'a DefinitionId, &'a DefinitionDescriptorV1)>,
-    capacity: usize,
 ) -> Result<(), Attempt<Error>> {
     for (index, (id, value)) in definitions.enumerate() {
-        if index >= capacity {
+        if index >= MAX_RETIREMENT_DEFINITIONS {
             return Err(invalid("source candidate definition census exceeds capacity").into());
         }
-        if descriptor_identity(value)? != *id {
-            return Err(
-                invalid("source candidate descriptor differs from its immutable identity").into(),
-            );
-        }
+        validate_definition(id, value)?;
     }
     Ok(())
 }
@@ -349,18 +367,10 @@ pub(crate) fn verify_source_candidate<'view, 'state, 'review>(
     let cuts = RootCuts::new(parent, children)?;
     let catalog =
         crate::runtime::release_catalog().map_err(|error| Attempt::Rejected(invalid(error)))?;
-    // The immutable release catalog spans all compiled service profiles. It can
-    // exceed the history of any one root. Check every compiled descriptor and
-    // keep the independent per-root history and per-owner alias limits.
-    parent.with_census_scope(|| {
-        validate_definitions(catalog.definitions.iter(), catalog.definitions.len())
-    })??;
+    parent.with_census_scope(|| validate_compiled_definitions(&catalog.definitions))??;
     for cut in std::iter::once(parent).chain(children.iter()) {
         cut.with_census_scope(|| {
-            validate_definitions(
-                cut.view().world().runtime_definitions().iter(),
-                MAX_RETIREMENT_DEFINITIONS,
-            )
+            validate_root_definitions(cut.view().world().runtime_definitions().iter())
         })??;
     }
     let mut aliases = 0usize;
