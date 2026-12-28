@@ -52399,7 +52399,7 @@ fn faucet_instruction_is_claim(
     let iroha_data_model::isi::TransferBox::Asset(inner) = transfer else {
         return false;
     };
-    inner.source == *source_asset_id && inner.object == amount.clone()
+    inner.source == *source_asset_id && inner.object == *amount
 }
 fn faucet_executable_is_claim(
     executable: &Executable,
@@ -52448,6 +52448,11 @@ routing_test! { sync faucet_claim_scanner_includes_instruction_items_from_mixed_
         &source_asset_id,
         &amount
     ));
+    assert!(!faucet_executable_is_claim(
+        &executable,
+        &source_asset_id,
+        &Quantity::from(6_u32)
+    ));
 }
 app_api_items! {
 fn resolve_faucet_asset_definition_id(
@@ -52482,7 +52487,6 @@ fn faucet_pow_recent_claims(
         resolve_faucet_asset_definition_id(app, faucet)?,
         faucet.authority.clone(),
     );
-    let faucet_amount = faucet.amount.clone();
     let start_height = anchor_height
         .saturating_sub(faucet.pow_adaptive_lookback_blocks.saturating_sub(1))
         .max(1);
@@ -52501,7 +52505,7 @@ fn faucet_pow_recent_claims(
                     && faucet_executable_is_claim(
                         tx.instructions(),
                         &source_asset_id,
-                        &faucet_amount,
+                        &faucet.amount,
                     )
             })
             .count();
@@ -52509,17 +52513,20 @@ fn faucet_pow_recent_claims(
     }
     let queued_claims = {
         let state_view = app.state.view();
-        // Count in place: copying every pending transaction just to filter it is O(queue).
-        app.queue.count_pending_transactions(&state_view, |tx| {
-            tx.authority_opt() == Some(&faucet.authority)
-                && tx.external().is_some_and(|signed| {
+        // Snapshot only the faucet's handles before checking pending status.
+        app.queue.count_pending_transactions_for_authority(
+            &state_view,
+            &faucet.authority,
+            |tx| {
+                tx.external().is_some_and(|signed| {
                     faucet_executable_is_claim(
                         signed.instructions(),
                         &source_asset_id,
-                        &faucet_amount,
+                        &faucet.amount,
                     )
                 })
-        })
+            },
+        )
     };
     Ok(total.saturating_add(u64::try_from(queued_claims).unwrap_or(u64::MAX)))
 }
