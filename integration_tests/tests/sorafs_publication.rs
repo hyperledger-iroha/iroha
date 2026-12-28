@@ -69,6 +69,7 @@ use std::{
     io::{Read as _, Write as _},
     os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::PathBuf,
+    sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::time::{Duration, Instant, timeout, timeout_at};
@@ -389,7 +390,7 @@ fn package(
 }
 
 /// Publish with `replicas` copies on three providers. The ledger selects the providers, whose
-/// admissions all end `admission_secs` after this call.
+/// admissions all end `admission_secs` after genesis assembly begins.
 async fn create_publication_network(
     transform: impl FnOnce(NetworkBuilder) -> NetworkBuilder,
     replicas: u16,
@@ -414,17 +415,6 @@ async fn create_publication_network(
     let providers = (0..3)
         .map(|index| ProviderFixture::new(runtime_directory.path(), index))
         .collect::<Result<Vec<_>>>()?;
-    let authority = PublicationAuthorityFixture::with_admission(
-        &providers
-            .iter()
-            .map(|provider| *provider.id.as_bytes())
-            .collect::<Vec<_>>(),
-        &providers
-            .iter()
-            .map(ProviderFixture::owner)
-            .collect::<Vec<_>>(),
-        admission_secs,
-    )?;
     let compliance = PublicationComplianceFixture::new(runtime_directory.path(), 3)?;
     let domain = DomainId::try_new("sorafspublication", "universal")?;
     let asset = publication_asset()?;
@@ -489,15 +479,40 @@ async fn create_publication_network(
             1000_u32,
             AssetId::of(asset.clone(), cli_publisher_id()),
         ));
-    for instruction in authority.genesis_instructions()?.into_iter().chain(
-        PublicationComplianceFixture::genesis_instructions(&ALICE_ID)?,
-    ) {
+    for instruction in PublicationComplianceFixture::genesis_instructions(&ALICE_ID)? {
         builder = builder.with_genesis_instruction(instruction);
     }
+    // Waiting for either network permit can outlast the short expiry test's entire lease.
+    // Issue admissions during genesis assembly, after both permits and owner registration.
+    let ids = providers
+        .iter()
+        .map(|provider| *provider.id.as_bytes())
+        .collect::<Vec<_>>();
+    let owners = providers
+        .iter()
+        .map(ProviderFixture::owner)
+        .collect::<Vec<_>>();
+    let admission = Arc::new(OnceLock::new());
+    let pending = Arc::clone(&admission);
+    let builder = transform(builder).with_genesis_post_topology_isi_from(move |_| {
+        match pending.get_or_init(|| -> Result<_> {
+            let authority =
+                PublicationAuthorityFixture::with_admission(&ids, &owners, admission_secs)?;
+            let instructions = authority.genesis_instructions()?;
+            Ok((authority, instructions))
+        }) {
+            Ok((_, instructions)) => instructions.clone(),
+            // The builder's hook is infallible. Propagate the original error before startup.
+            Err(_) => Vec::new(),
+        }
+    });
     let context = "four_peer_native_publication_and_storage_lifecycle";
-    let network = sandbox::build_network_or_skip(transform(builder), context);
+    let network = sandbox::build_network_or_skip(builder, context);
     let network = sandbox::enforce_network_start_requirement(network, context)?
         .ok_or_else(|| eyre!("publication qualification requires an actual four-validator network; startup was unavailable"))?;
+    let (authority, _) = Arc::into_inner(admission)
+        .and_then(OnceLock::into_inner)
+        .ok_or_else(|| eyre!("genesis did not finish preparing provider admissions"))??;
     ensure!(
         network.peers().len() == 4,
         "publication requires exactly four validators"
