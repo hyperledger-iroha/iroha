@@ -133,7 +133,7 @@ test("packed canonical-request subpath executes securely and has strict DOM type
     const timestampMs = 1_700_000_000_123;
     const method = "POST";
     const requestPath = "/v1/aliases/resolve";
-    const body = '{"alias":"tidal-river-4160@mibank.paynet"}';
+    const body = '{"alias":"tidal-river-4160@bankc.paynet"}';
     const networkId = canonicalRequest.NetworkId.fromBytes(
       Uint8Array.from({ length: 32 }, () => 0xa5),
     );

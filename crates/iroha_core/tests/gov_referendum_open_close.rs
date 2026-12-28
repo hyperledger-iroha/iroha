@@ -20,10 +20,24 @@ use iroha_data_model::{
     prelude::{Account, Domain},
 };
 use iroha_model_base::domain::DomainId;
+use iroha_primitives::nonzero;
 use mv::storage::StorageReadOnly;
+
 #[test]
 fn referendum_open_and_close_by_height() {
-    use iroha_primitives::nonzero;
+    // Give each height a separate frame so the unoptimized test never stacks
+    // several large block and transaction overlays on the ordinary test thread.
+    let state = referendum_state();
+    let rid = "standalone-window";
+    propose_referendum(&state, rid);
+    open_referendum(&state, rid);
+    check_inclusive_end(&state, rid);
+    close_referendum(&state, rid);
+    check_no_repeat_decision(&state, rid);
+}
+
+#[inline(never)]
+fn referendum_state() -> Box<State> {
     // Build minimal state.
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
@@ -53,9 +67,13 @@ fn referendum_open_and_close_by_height() {
     governance.bond_escrow_account = iroha_test_samples::CARPENTER_ID.clone();
     governance.slash_receiver_account = iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_ID.clone();
     state.set_gov(governance);
+    Box::new(state)
+}
+
+#[inline(never)]
+fn propose_referendum(state: &State, rid: &str) {
     // Block H=1: create a proposed referendum with explicit [2,3] window.
     let header1 = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
-    let rid = "standalone-window".to_owned();
     {
         let mut sblock1 = state.block(header1);
         let mut stx1 = sblock1.transaction();
@@ -67,7 +85,7 @@ fn referendum_open_and_close_by_height() {
         );
         let static_policy = stx1.static_execution_policy();
         stx1.world.governance_referenda_mut().insert(
-            rid.clone(),
+            rid.to_owned(),
             GovernanceReferendumRecord {
                 h_start: 2,
                 h_end: 3,
@@ -104,11 +122,15 @@ fn referendum_open_and_close_by_height() {
         let referendum = view
             .world()
             .governance_referenda()
-            .get(&rid)
+            .get(rid)
             .cloned()
             .expect("referendum should persist after H=1");
         assert_eq!(referendum.status, GovernanceReferendumStatus::Proposed);
     }
+}
+
+#[inline(never)]
+fn open_referendum(state: &State, rid: &str) {
     // Block H=2: opens.
     let header2 = BlockHeader::new(nonzero!(2_u64), None, None, 0, 0);
     let custody = GovernanceLockCustody {
@@ -148,7 +170,7 @@ fn referendum_open_and_close_by_height() {
         transaction
             .world
             .governance_locks_mut()
-            .insert(rid.clone(), locks);
+            .insert(rid.to_owned(), locks);
         transaction.apply();
         sblock2
             .commit_empty_block_for_testing()
@@ -157,11 +179,15 @@ fn referendum_open_and_close_by_height() {
             .view()
             .world()
             .governance_referenda()
-            .get(&rid)
+            .get(rid)
             .is_some_and(|record| record.status == GovernanceReferendumStatus::Open);
         assert!(status_open_at_h2);
         assert!(has_opened_event_at_h2 || status_open_at_h2);
     }
+}
+
+#[inline(never)]
+fn check_inclusive_end(state: &State, rid: &str) {
     // Block H=3: the inclusive end height remains open.
     let header3 = BlockHeader::new(nonzero!(3_u64), None, None, 0, 0);
     let mut sblock3 = state.block(header3);
@@ -184,10 +210,14 @@ fn referendum_open_and_close_by_height() {
         .view()
         .world()
         .governance_referenda()
-        .get(&rid)
+        .get(rid)
         .is_some_and(|record| record.status == GovernanceReferendumStatus::Open);
     assert!(status_open_at_h3);
     assert!(!has_closed_event_at_h3);
+}
+
+#[inline(never)]
+fn close_referendum(state: &State, rid: &str) {
     // Block H=4: closes at h_end + 1.
     let header4 = BlockHeader::new(nonzero!(4_u64), None, None, 0, 0);
     let mut sblock4 = state.block(header4);
@@ -239,7 +269,7 @@ fn referendum_open_and_close_by_height() {
     let closed = view
         .world()
         .governance_referenda()
-        .get(&rid)
+        .get(rid)
         .cloned()
         .expect("the outstanding lock must retain the closed referendum");
     assert_eq!(closed.status, GovernanceReferendumStatus::Closed);
@@ -248,6 +278,10 @@ fn referendum_open_and_close_by_height() {
         iroha_core::state::GovernanceReferendumMode::Plain
     );
     drop(view);
+}
+
+#[inline(never)]
+fn check_no_repeat_decision(state: &State, rid: &str) {
     // The canonical decision is emitted at closure. Its retained Closed state must prevent
     // subsequent heights from recalculating or emitting another decision for this referendum.
     let mut next = state.block(BlockHeader::new(nonzero!(5_u64), None, None, 0, 0));

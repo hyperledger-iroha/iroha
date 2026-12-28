@@ -1645,6 +1645,17 @@ fn signed_assessment_cannot_be_repurposed_for_another_amount_or_charge() {
 
 #[test]
 fn concurrent_reviewed_retail_payments_and_replay_do_not_double_spend_inclusion() {
+    // Keep the setup, payment and replay overlays on one bounded debug fixture stack.
+    std::thread::Builder::new()
+        .name("retail-payment-replay".to_owned())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(check_retail_payment_replay)
+        .expect("spawn retail payment replay fixture")
+        .join()
+        .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+}
+
+fn check_retail_payment_replay() {
     let (state, user, key, recipient, treasury, asset) = test_state();
     let policy = validation_fee_policy(&state, asset.clone(), treasury.clone());
     install_canonical_post_enactment_validation_fee_state(&state, &user, &key, &policy);

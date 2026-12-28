@@ -2813,8 +2813,14 @@ async fn prepare_dynamic_counter_call(
     ))
 }
 
-#[tokio::test]
-async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> Result<()> {
+#[test]
+fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> Result<()> {
+    integration_tests::sync::run_current_thread_network_test(
+        run_dynamic_and_helper_hidden_contract_writes,
+    )
+}
+
+async fn run_dynamic_and_helper_hidden_contract_writes() -> Result<()> {
     let register_permission: Permission = CanManageSmartContractCode.into();
     let alice_enact_permission: Permission = CanEnactGovernance.into();
     let bob_enact_permission: Permission = CanEnactGovernance.into();

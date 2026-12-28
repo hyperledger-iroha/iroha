@@ -311,17 +311,17 @@ public final class NoritoJavaConsumerTest {
         NoritoAdapters.transparent(
             NoritoAdapters.stringAdapter(), WrappedString::value, WrappedString::new);
     NoritoEncoder encoder = new NoritoEncoder(NoritoHeader.COMPACT_LEN);
-    adapter.encode(encoder, new WrappedString("mibank"));
+    adapter.encode(encoder, new WrappedString("bankc"));
 
     byte[] encoded = encoder.toByteArray();
     NoritoDecoder rawDecoder = new NoritoDecoder(encoded, NoritoHeader.COMPACT_LEN);
     String raw = NoritoAdapters.stringAdapter().decode(rawDecoder);
-    assert raw.equals("mibank") : "transparent adapter must encode exactly like the inner type";
+    assert raw.equals("bankc") : "transparent adapter must encode exactly like the inner type";
     assert rawDecoder.remaining() == 0 : "transparent adapter must not add a field frame";
 
     NoritoDecoder wrappedDecoder = new NoritoDecoder(encoded, NoritoHeader.COMPACT_LEN);
     WrappedString decoded = adapter.decode(wrappedDecoder);
-    assert decoded.value().equals("mibank") : "transparent adapter must wrap decoded inner value";
+    assert decoded.value().equals("bankc") : "transparent adapter must wrap decoded inner value";
     assert wrappedDecoder.remaining() == 0 : "transparent adapter must consume the inner payload";
   }
 
