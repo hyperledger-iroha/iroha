@@ -207,3 +207,42 @@ def test_mochi_gui_rejects_changed_arch_package_before_extraction(tmp_path: Path
     assert "FAILED" in result.stdout
     assert not (tmp_path / "extracted").exists()
     assert not output.exists()
+
+
+@pytest.mark.parametrize("intact", [True, False])
+def test_node_openssh_checks_the_qualified_archive_before_installing(tmp_path: Path, intact: bool) -> None:
+    """The real CLI probe needs OpenSSH in the container at the builder's package versions."""
+    import hashlib
+
+    job = jobs((WORKFLOWS / "pr.yml").read_text())["rust_affected_swap"]
+    assert "contains(format(',{0},', matrix.packages), ',iroha_cli_lib,')" in job
+    assert "docker exec -i --user 0 --workdir / iroha-core-tests bash -s < ci/install_arch_openssh.sh" in job
+    assert job.index("start-core-test-container") < job.index("install_arch_openssh.sh") < job.index("Run locked affected checks")
+    marker = tmp_path / "installed"
+    checksum = hashlib.sha256(b"archive").hexdigest()
+    commands = {
+        "pacman": (
+            'case "$1" in\n'
+            '  -Q) exit 1 ;;\n'
+            f"  -Sp) printf '%s\\n' 'openssh openssh.pkg.tar.zst {checksum}' ;;\n"
+            f'  -U) test -f "$4" && touch "{marker}" ;;\n'
+            '  *) exit 2 ;;\n'
+            'esac'
+        ),
+        "curl": (
+            'while [[ "$1" != --output ]]; do shift; done\n'
+            'test "$3" = https://archive.archlinux.org/packages/o/openssh/openssh.pkg.tar.zst\n'
+            f'printf "%s" {"archive" if intact else "changed"} > "$2"'
+        ),
+    }
+    for name, body in commands.items():
+        binary = tmp_path / name
+        binary.write_text(f"#!/usr/bin/env bash\nset -eu\n{body}\n")
+        binary.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "ci/install_arch_openssh.sh"], cwd=ROOT,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "TMPDIR": str(tmp_path)},
+        capture_output=True, text=True, check=False,
+    )
+    assert marker.exists() == intact, result.stderr
+    assert (result.returncode == 0) == intact, result.stderr

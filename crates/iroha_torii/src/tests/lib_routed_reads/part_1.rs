@@ -3570,13 +3570,13 @@ fn contract_target_read_route_refuses_present_but_inactive_lane() {
 }
 
 #[cfg(feature = "app_api")]
-const CANONICAL_ACCOUNTS_PORTAL_URI: &str = "/v1/accounts?filter=alias_scopes+%3D+%22mibank.universal%22&select=id%2Cuaid%2Caliases&limit=500";
+const CANONICAL_ACCOUNTS_PORTAL_URI: &str = "/v1/accounts?filter=alias_scopes+%3D+%22bankc.universal%22&select=id%2Cuaid%2Caliases&limit=500";
 
 #[cfg(feature = "app_api")]
 fn canonical_accounts_portal_app_for_test(authority: &AccountId) -> SharedAppState {
     use iroha_data_model::{Registrable, account::Account, domain::Domain};
     let domain = Domain::new(
-        iroha_model_base::domain::DomainId::try_new("mibank", "universal")
+        iroha_model_base::domain::DomainId::try_new("bankc", "universal")
             .expect("portal fixture domain"),
     )
     .build(authority);
@@ -3587,7 +3587,7 @@ fn canonical_accounts_portal_app_for_test(authority: &AccountId) -> SharedAppSta
             [],
         ),
     );
-    bind_account_alias_for_test(&app, authority, "customer@mibank.universal");
+    bind_account_alias_for_test(&app, authority, "customer@bankc.universal");
     app
 }
 
@@ -3837,7 +3837,7 @@ async fn signed_accounts_get_waits_for_publication_and_preserves_replay_boundary
                 |row| row["id"].as_str() == Some(authority.to_string().as_str())
                     && row["aliases"].as_array().is_some_and(|aliases| aliases
                         .iter()
-                        .any(|alias| alias["alias"].as_str() == Some("customer@mibank.universal")))
+                        .any(|alias| alias["alias"].as_str() == Some("customer@bankc.universal")))
             ),
         "the real handler must return the requested ledger contents: {body:?}"
     );
@@ -3975,7 +3975,7 @@ async fn signed_accounts_get_grows_owner_for_valid_large_multisig_witness() {
                 |row| row["id"].as_str() == Some(authority.to_string().as_str())
                     && row["aliases"].as_array().is_some_and(|aliases| aliases
                         .iter()
-                        .any(|alias| alias["alias"].as_str() == Some("customer@mibank.universal")))
+                        .any(|alias| alias["alias"].as_str() == Some("customer@bankc.universal")))
             )
     );
     let observed = owners.lock().unwrap().clone();
@@ -4014,7 +4014,7 @@ fn canonical_accounts_volume_app_for_test(
     accounts.sort();
     accounts.dedup();
     assert_eq!(accounts.len(), authored_count);
-    let domains = ["mibank", "otherbank"].map(|name| {
+    let domains = ["bankc", "otherbank"].map(|name| {
         Domain::new(iroha_model_base::domain::DomainId::try_new(name, "universal").unwrap())
             .build(authority)
     });
@@ -4035,7 +4035,7 @@ fn canonical_accounts_volume_app_for_test(
     // nonmembers with real SNS leases instead of skipping empty alias indexes cheaply.
     for (index, account) in accounts.iter().enumerate() {
         let matches = index >= authored_count - matching_accounts;
-        let bank = if matches { "mibank" } else { "otherbank" };
+        let bank = if matches { "bankc" } else { "otherbank" };
         let alias = format!("customer-{index}@{bank}.universal");
         bind_account_alias_for_test(&app, account, &alias);
         if matches {
@@ -4105,7 +4105,7 @@ async fn signed_accounts_get_returns_complete_portal_inventory_at_live_and_spars
         for (uri_text, projects_aliases) in [
             (CANONICAL_ACCOUNTS_PORTAL_URI, true),
             (
-                "/v1/accounts?filter=alias_scopes+%3D+%22mibank.universal%22&select=id&limit=500",
+                "/v1/accounts?filter=alias_scopes+%3D+%22bankc.universal%22&select=id&limit=500",
                 false,
             ),
         ] {

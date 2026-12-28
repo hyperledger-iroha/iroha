@@ -651,6 +651,12 @@ jobs:
           name: compile-units-${{ matrix.lane }}
           path: target/ci/iroha-data-model-compile-units.json
           if-no-files-found: error
+      - name: Install OpenSSH for the CLI configuration-only probe
+        if: matrix.lane == 'node' && contains(format(',{0},', matrix.packages), ',iroha_cli_lib,')
+        shell: bash
+        run: |
+          docker exec -i --user 0 --workdir / iroha-core-tests bash -s < ci/install_arch_openssh.sh
+          docker exec iroha-core-tests /usr/bin/ssh -V
       - name: Run locked affected checks
         env:
           IROHA_CLI_DIR: ${{ github.workspace }}/test

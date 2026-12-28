@@ -548,7 +548,7 @@ test("canonical request signing: JSON helper signs the exact request body with c
     networkId: TEST_NETWORK_ID,
     method: "post",
     path,
-    body: { alias: "tidal-river-4160@mibank.paynet" },
+    body: { alias: "tidal-river-4160@bankc.paynet" },
     headers: { "X-Request-Id": "req_1" },
     timestampMs,
     nonce,
@@ -560,7 +560,7 @@ test("canonical request signing: JSON helper signs the exact request body with c
   });
 
   assert.equal(request.method, "POST");
-  assert.equal(request.body, '{"alias":"tidal-river-4160@mibank.paynet"}');
+  assert.equal(request.body, '{"alias":"tidal-river-4160@bankc.paynet"}');
   assert.equal(request.headers["Content-Type"], "application/json");
   assert.equal(request.headers.Accept, "application/json");
   assert.equal(request.headers["X-Request-Id"], "req_1");
@@ -632,7 +632,7 @@ test("canonical request signing: JSON helper includes reverse-proxy base paths",
     method: "post",
     baseUrl: "https://explorer.example/torii/",
     path: "/v1/aliases/resolve?alias_scope=paynet",
-    body: { alias: "tidal-river-4160@mibank.paynet" },
+    body: { alias: "tidal-river-4160@bankc.paynet" },
     timestampMs,
     nonce,
     sign: async (input) => {

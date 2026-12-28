@@ -3176,6 +3176,13 @@ fn reconcile_error_quarantines_existing_inrou_worker_and_snapshot_plan() -> Resu
             .expect_err("terminal reporting requires proven cgroup teardown");
         assert!(format!("{error:#}").contains("lifetime cgroup"));
         assert!(sink.submitted_service_lease_usage().is_empty());
+        // Withdrawal persisted the snapshot before the unproven stop.
+        // Move it aside so the next pass encounters the intended obstruction.
+        assert!(manager.runtime_snapshot_path().is_file());
+        fs::rename(
+            state_dir,
+            state_dir.with_file_name("withdrawn-runtime-state"),
+        )?;
     }
     fs::write(state_dir, b"not a directory")?;
 
