@@ -728,6 +728,16 @@ mod addition_tests {
         assert!(
             !crate::runtime::attestation::release_host_profiles(catalog).contains(&carrier.host)
         );
+        // The Oracle host is published independently for review. Publication
+        // alone must leave the profile dormant and out of host attestations.
+        let oracle = catalog.oracle_candidate.expect("Oracle host candidate");
+        assert!(!catalog.baseline_definitions.contains(&oracle));
+        assert!(!catalog.executes_definition(&oracle));
+        assert!(!crate::runtime::attestation::release_host_profiles(catalog).contains(&oracle));
+        assert!(
+            expected.insert(oracle),
+            "the Oracle host candidate is the sole definition owner"
+        );
         // The authority service adds only its exact compiled profile and native owners
         // composed with that profile; its declared interfaces/storage are counted above.
         for (id, descriptor) in &catalog.definitions {
