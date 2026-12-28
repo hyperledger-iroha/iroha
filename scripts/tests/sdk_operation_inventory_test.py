@@ -269,3 +269,25 @@ def test_retired_wallet_service_and_enrollment_type_paths_are_absent(relative: s
     """Current issuance does not restore the retired service or enrollment wire types."""
     path = inventory.ROOT / relative
     assert not path.exists() and not path.is_symlink(), relative
+
+
+def test_pending_oracle_projection_preserves_private_sdk_read(generated: bytes) -> None:
+    """Both the descriptor and the delivered SDK row must require a signed private read."""
+    route_id = "application.soracles_feeds_by_feed_id_pending_get"
+    for source in (generated, (inventory.ROOT / inventory.INVENTORY).read_bytes()):
+        rows = csv.DictReader(source.decode().splitlines()[1:], delimiter="\t")
+        assert [row for row in rows if row["route_id"] == route_id] == [{
+            "route_id": route_id,
+            "method": "GET",
+            "path": "/v1/soracles/feeds/{feed_id}/pending",
+            "surface": "public",
+            "authentication": "canonical_account_signature",
+            "admission": "authenticated_account",
+            "effect": "read",
+            "transport": "http",
+            "feature_gate": "feature(app_api)",
+            "sdk": "true",
+            "openapi": "false",
+            "mcp": "false",
+            "private_no_store": "true",
+        }]

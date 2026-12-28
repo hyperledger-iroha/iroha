@@ -540,6 +540,7 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("kuraSyncMarkerAfter", "if !fresh.is_some_and(", "if fresh.is_some_and("),
     ("kuraWriteMarker", "fresh.as_ref())?;", "None)?;"),
     ("kuraCaptureCapacity", "if self.frozen_execution_output_capacity.is_some()", "if false"),
+    ("kuraCaptureCapacity", "&& self.genesis_runtime_foundation.is_none()", ""),
     ("kuraCaptureCapacity", "crate::runtime::lifecycle_support::c10_outputs_required(&self.world)", "false"),
     ("kuraC10OutputsRequired", "c10_for_selection(world, world.runtime_selection())", "false"),
     ("kuraC10ForSelection", "super::catalog::ivm_c10::selected(selection)", "false"),

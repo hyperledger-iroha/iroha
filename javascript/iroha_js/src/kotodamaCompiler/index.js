@@ -4,7 +4,6 @@ import {
   selectCompilerCallOptions,
   selectCompilerRequestOptions,
   validateCompilerOptions,
-  validateCompilerSource,
 } from "./client.js";
 import { compileKotodamaWithNativeBinding } from "./nativeBridge.js";
 
@@ -12,8 +11,7 @@ export { KotodamaCompilerClient } from "./client.js";
 
 /** Compile with the canonical Rust compiler, locally in Node or through its service. */
 export async function compileKotodamaProgram(source, options = {}) {
-  validateCompilerSource(source);
-  options = validateCompilerOptions(options);
+  options = validateCompilerOptions(source, options);
   if (options.compilerUrl) {
     return new KotodamaCompilerClient(options.compilerUrl, {
       ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),

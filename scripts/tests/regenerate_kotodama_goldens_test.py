@@ -652,12 +652,19 @@ class StagedPublicationTests(unittest.TestCase):
             publication.mkdir(mode=0o700)
             (publication / "artifacts").mkdir(mode=0o755)
             (publication / "artifacts/example.to").write_bytes(b"artifact")
+            # Match publish_create_only's explicit modes even under umask 077.
+            # The first control must fail solely because the seal is absent.
+            (publication / "artifacts").chmod(0o755)
+            (publication / "artifacts/example.to").chmod(0o644)
             with self.assertRaisesRegex(MODULE.GoldenError, "complete"):
                 MODULE.verify_rendered_tree(publication, rendered)
 
             manifest = publication / MODULE.PUBLICATION_MANIFEST_PATH
             manifest.write_bytes(MODULE.owner_manifest(rendered))
+            manifest.chmod(0o644)
+            MODULE.verify_rendered_tree(publication, rendered)
             (publication / "unexpected").mkdir(mode=0o755)
+            (publication / "unexpected").chmod(0o755)
             with self.assertRaisesRegex(MODULE.GoldenError, "unexpected"):
                 MODULE.verify_rendered_tree(publication, rendered)
 

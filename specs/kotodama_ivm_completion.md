@@ -886,7 +886,10 @@ supplies durable recovery or activates the publication runner.
 
 The [local acceptance runner](../scripts/qualify_kotodama.py) builds the three
 executables with the bundle's Cargo `deploy` profile. It checks private calls
-across declaration orders and source files using the Rust test harnesses.
+across declaration orders, branches, tuple permutations, mutable aliases and
+source files using the Rust test harnesses. It also requires the ABI and
+metering regressions, exact pricing and proof identities, and strict replay
+of applied and rejected escrow calls with reconciliation of signed fee limits.
 Native bundle checks separately exercise the packaged compiler with two
 distinct callers. A passing local report covers the selected scenarios on
 one host. Close the following work against one

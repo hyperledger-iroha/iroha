@@ -19,7 +19,7 @@ use ivm_abi::{
 /// Accept only straight-line ADDI materializations in the same basic block.
 /// An allocation quote is based on the requested extent, even on allocation
 /// failure. The heap size alone cannot safely bound an arbitrary request.
-fn allocation(mut pc: usize, words: &[[u8; 4]], joins: &[bool]) -> Bound {
+fn requested_bytes(mut pc: usize, words: &[[u8; 4]], joins: &[bool]) -> Bound {
     let mut register = 10;
     let mut bytes = 0_u64;
     // Bound compiler work independently of the size of a malformed artifact.
@@ -36,14 +36,62 @@ fn allocation(mut pc: usize, words: &[[u8; 4]], joins: &[bool]) -> Bound {
             bytes = bytes.wrapping_add_signed(i64::from(wide::imm14(word)));
             register = wide::rs1(word);
             if register == 0 {
-                return add(
-                    gas::ALLOCATION_GAS_BASE,
-                    bytes.div_ceil(gas::ALLOCATION_GAS_WORD_BYTES),
-                );
+                return Ok(bytes);
             }
         }
     }
     Err("allocation request is not a proved constant")
+}
+
+/// A successful allocation or growth fits the instance's configured
+/// ceiling. On traps, the quote can reflect a much larger request.
+fn heap_price(number: u32, request: Bound, scope: Scope) -> Bound {
+    let bytes = match scope {
+        Scope::Execution => request?,
+        Scope::Returned => request
+            .unwrap_or(ivm::Memory::HEAP_MAX_SIZE)
+            .min(ivm::Memory::HEAP_MAX_SIZE),
+    };
+    match number {
+        SYSCALL_ALLOC => add(
+            gas::ALLOCATION_GAS_BASE,
+            bytes.div_ceil(gas::ALLOCATION_GAS_WORD_BYTES),
+        ),
+        SYSCALL_GROW_HEAP => add(
+            gas::GROW_HEAP_GAS_BASE,
+            bytes
+                .div_ceil(gas::GROW_HEAP_PAGE_BYTES)
+                .checked_mul(gas::GROW_HEAP_GAS_PER_PAGE)
+                .ok_or(OVERFLOW)?,
+        ),
+        _ => Err("unrecognized heap request"),
+    }
+}
+
+/// Each public TLV is confined to one owned region. Count each argument
+/// even when two registers point to the same envelope.
+fn byte_price(base: u64, count: u64) -> Bound {
+    let bytes = maximum_envelope().checked_mul(count).ok_or(OVERFLOW)?;
+    add(
+        base,
+        bytes
+            .checked_mul(gas::SYSCALL_GAS_PER_BYTE)
+            .ok_or(OVERFLOW)?,
+    )
+}
+
+/// C10's conservative instruction quote counts each public input independently,
+/// even for aliases. The ABI V1 window is at most r10..r15. This is the peak
+/// reservation, not the smaller price of the instructions eventually queued.
+fn instruction_reservation() -> Bound {
+    let inputs = maximum_envelope()
+        .checked_mul(gas::prepared::NATIVE_INPUT_SLOTS)
+        .and_then(|n| n.checked_mul(gas::CONSERVATIVE_SYSCALL_INPUT_MULTIPLIER))
+        .ok_or(OVERFLOW)?;
+    let responses = add(ivm::Memory::INPUT_SIZE, ivm::Memory::OUTPUT_SIZE)?
+        .checked_mul(gas::CONSERVATIVE_SYSCALL_RESPONSE_MULTIPLIER)
+        .ok_or(OVERFLOW)?;
+    add(gas::CONSERVATIVE_SYSCALL_GAS_BASE, add(inputs, responses)?)
 }
 
 /// Bound encode_state_value and decode_state_value after a successful refund.
@@ -102,9 +150,34 @@ pub(super) fn state_codec_price(payload: &[u8]) -> Option<u64> {
     Some(price)
 }
 
-/// Require a dominating literal schema in r10. Arbitrary state schemas may
-/// encode aliases, so the heap size alone does not bound their codec work.
-fn state_codec(mut pc: usize, words: &[[u8; 4]], joins: &[bool], prices: &[Option<u64>]) -> Bound {
+/// A successful public value conversion reads the schema, visits the live
+/// table (including the canonical schema charge), then writes a bounded
+/// record or string. The schema is charged separately in both stages.
+pub(super) fn value_codec_price(payload: &[u8]) -> Option<u64> {
+    use ivm_abi::entrypoint::{
+        EntrypointValueTypeV1, MAX_ENTRYPOINT_ARGUMENT_SCHEMA_BYTES,
+        MAX_ENTRYPOINT_RETURN_RECORD_BYTES,
+    };
+
+    if payload.len() > MAX_ENTRYPOINT_ARGUMENT_SCHEMA_BYTES {
+        return None;
+    }
+    let schema: EntrypointValueTypeV1 = ivm_abi::codec::decode_canonical_norito(payload).ok()?;
+    let capture = ivm::value_record::max_value_record_gas(&schema)?;
+    ivm::value_utilities::BASE_GAS
+        .checked_add(u64::try_from(payload.len()).ok()?)?
+        .checked_add(capture)?
+        .checked_add(MAX_ENTRYPOINT_RETURN_RECORD_BYTES as u64)
+}
+
+/// Require a dominating literal schema in r10. A schema may encode aliases,
+/// so the heap size alone does not bound the codec work.
+fn literal_codec(
+    mut pc: usize,
+    words: &[[u8; 4]],
+    joins: &[bool],
+    prices: &[Option<u64>],
+) -> Bound {
     for _ in 0..32 {
         if pc == 0 || joins[pc] {
             break;
@@ -116,13 +189,13 @@ fn state_codec(mut pc: usize, words: &[[u8; 4]], joins: &[bool], prices: &[Optio
                 .get(wide::literal_index(word))
                 .copied()
                 .flatten()
-                .ok_or("unpriced state schema");
+                .ok_or("unpriced codec schema");
         }
         if wide::opcode(word) != arithmetic::ADDI || wide::rd(word) == 10 {
             break;
         }
     }
-    Err("state schema is not a proved literal")
+    Err("codec schema is not a proved literal")
 }
 
 /// Use the full host reservation for all outcomes. Only a normal return
@@ -135,38 +208,279 @@ pub(super) fn quote(
     pricing: Pricing<'_>,
 ) -> Bound {
     match number {
-        SYSCALL_ALLOC => allocation(pc, words, joins),
+        SYSCALL_ALLOC | SYSCALL_GROW_HEAP => {
+            heap_price(number, requested_bytes(pc, words, joins), pricing.scope)
+        }
+        SYSCALL_COMMIT_OUTPUT => Ok(gas::commit_output_gas(ivm::Memory::OUTPUT_SIZE)),
+        SYSCALL_DECODE_ARGUMENT_RECORD => Ok(ivm::max_argument_record_gas()),
+        // These calls reserve all available gas. A normal return proves the
+        // payloads fit and that the unused part of the reservation refunded.
+        SYSCALL_BLOB_CONCAT | SYSCALL_UTF8_VALIDATE if pricing.scope == Scope::Returned => {
+            let bytes = ivm_abi::entrypoint::MAX_ENTRYPOINT_RETURN_RECORD_BYTES as u64;
+            let count = if number == SYSCALL_BLOB_CONCAT { 2 } else { 1 };
+            add(
+                ivm::value_utilities::BASE_GAS,
+                bytes.checked_mul(count).ok_or(OVERFLOW)?,
+            )
+        }
+        SYSCALL_ZK_ROOTS_GET | SYSCALL_ZK_VOTE_GET_TALLY if pricing.scope == Scope::Returned => {
+            byte_price(gas::HOST_BYTE_GAS_BASE, 2)
+        }
         SYSCALL_DEBUG_PRINT | SYSCALL_ABORT | SYSCALL_EXIT => Ok(gas::HOST_DEBUG_GAS_BASE),
         SYSCALL_DEBUG_LOG => add(gas::HOST_DEBUG_GAS_BASE, maximum_envelope()),
         SYSCALL_CONTRACT_ABORT => add(
-            add(gas::HOST_DEBUG_GAS_BASE, 64 * 1024)?,
+            add(
+                gas::HOST_DEBUG_GAS_BASE,
+                gas::prepared::MAX_ABORT_PAYLOAD_BYTES,
+            )?,
             pricing.message_bytes,
         ),
         SYSCALL_CURRENT_TIME_MS | SYSCALL_SYSVAR_BLOCK_TIME_MS | SYSCALL_SYSVAR_BLOCK_HEIGHT => {
             Ok(gas::HOST_BYTE_GAS_BASE)
         }
-        SYSCALL_INPUT_PUBLISH_TLV
+        // Core can reserve all remaining gas when the exact authority
+        // encoding is unknown. Only a successful publication proves the
+        // payload fits a VM region and the remainder was refunded.
+        SYSCALL_GET_AUTHORITY
+        | SYSCALL_SYSVAR_AUTHORITY
+        | SYSCALL_SYSVAR_CONTRACT_SUBJECT
+        | SYSCALL_SYSVAR_CHAIN_ID
+        | SYSCALL_SYSVAR_CONTRACT_ADDRESS
+        | SYSCALL_SYSVAR_ENTRYPOINT
+            if pricing.scope == Scope::Returned =>
+        {
+            byte_price(gas::HOST_BYTE_GAS_BASE, 1)
+        }
+        SYSCALL_VRF_EPOCH_SEED => {
+            Ok(ivm::vrf::epoch_seed_gas(true).max(ivm::vrf::epoch_seed_gas(false)))
+        }
+        SYSCALL_VERIFY_SIGNATURE => byte_price(gas::HOST_VERIFY_GAS_BASE, 3),
+        SYSCALL_SM2_VERIFY => byte_price(gas::HOST_VERIFY_GAS_BASE, 4),
+        SYSCALL_SM4_GCM_SEAL | SYSCALL_SM4_GCM_OPEN | SYSCALL_SM4_CCM_SEAL
+        | SYSCALL_SM4_CCM_OPEN => {
+            // The fixed key and nonce are validated separately. Core prices AAD and data.
+            byte_price(gas::HOST_VERIFY_GAS_BASE, 2)
+        }
+        SYSCALL_VRF_VERIFY | SYSCALL_VRF_VERIFY_BATCH => {
+            let items = if number == SYSCALL_VRF_VERIFY {
+                1
+            } else {
+                ivm::vrf::MAX_VRF_VERIFY_BATCH_ITEMS_V1
+            };
+            Ok(gas::vrf_verify_gas(
+                u64::try_from(items).map_err(|_| OVERFLOW)?,
+                u64::try_from(ivm::vrf::MAX_VRF_VERIFY_PAYLOAD_BYTES_V1).map_err(|_| OVERFLOW)?,
+            ))
+        }
+        // Core forwards these to the bounded codec host. JSON_GET_JSON
+        // accepts a full pointer region in both directions. Other getters
+        // use the smaller codec cap. All getters allow 16 extra result bytes.
+        SYSCALL_JSON_OBJECT => Ok(gas::syscall_byte_gas(
+            gas::HOST_BYTE_GAS_BASE,
+            0,
+            gas::HOST_CODEC_MAX_OUTPUT_BYTES,
+        )),
+        SYSCALL_JSON_ENCODE | SYSCALL_JSON_DECODE | SYSCALL_NAME_DECODE => {
+            Ok(gas::syscall_byte_gas(
+                gas::HOST_BYTE_GAS_BASE,
+                gas::HOST_CODEC_MAX_INPUT_BYTES,
+                gas::HOST_CODEC_MAX_OUTPUT_BYTES,
+            ))
+        }
+        SYSCALL_JSON_SET_I64 | SYSCALL_JSON_SET_ACCOUNT_ID => Ok(gas::syscall_byte_gas(
+            gas::HOST_BYTE_GAS_BASE,
+            3 * gas::HOST_CODEC_MAX_INPUT_BYTES,
+            gas::HOST_CODEC_MAX_OUTPUT_BYTES,
+        )),
+        SYSCALL_JSON_GET_JSON => {
+            let region = usize::try_from(ivm::Memory::HEAP_SIZE.max(ivm::Memory::INPUT_SIZE))
+                .map_err(|_| OVERFLOW)?;
+            Ok(gas::syscall_byte_gas(
+                gas::HOST_BYTE_GAS_BASE,
+                region + gas::HOST_CODEC_MAX_INPUT_BYTES,
+                region + gas::prepared::JSON_RESULT_SLACK,
+            ))
+        }
+        SYSCALL_JSON_GET_NAME
+        | SYSCALL_JSON_GET_ACCOUNT_ID
+        | SYSCALL_JSON_GET_NFT_ID
+        | SYSCALL_JSON_GET_BLOB_HEX
+        | SYSCALL_JSON_GET_ASSET_DEFINITION_ID
+        | SYSCALL_JSON_GET_INT
+        | SYSCALL_JSON_GET_DECIMAL
+        | SYSCALL_JSON_GET_QUANTITY
+        | SYSCALL_JSON_GET_STRING
+        | SYSCALL_JSON_GET_BOOL => Ok(gas::syscall_byte_gas(
+            gas::HOST_BYTE_GAS_BASE,
+            2 * gas::HOST_CODEC_MAX_INPUT_BYTES,
+            gas::HOST_CODEC_MAX_OUTPUT_BYTES + gas::prepared::JSON_RESULT_SLACK,
+        )),
+        SYSCALL_SCHEMA_INFO | SYSCALL_SCHEMA_ENCODE | SYSCALL_SCHEMA_DECODE => {
+            let inputs = if number == SYSCALL_SCHEMA_INFO { 1 } else { 2 };
+            Ok(gas::syscall_byte_gas(
+                gas::HOST_SCHEMA_GAS_BASE,
+                inputs * gas::HOST_CODEC_MAX_INPUT_BYTES,
+                gas::HOST_CODEC_MAX_OUTPUT_BYTES,
+            ))
+        }
+        SYSCALL_PRIVATE_NUMERIC_VALCOM => Ok(gas::HOST_PRIVATE_NUMERIC_VALCOM_GAS),
+        // A complete binary tree with a u64 leaf count has depth at most 64.
+        // Compact proofs only shorten that path, including for registers.
+        SYSCALL_GET_MERKLE_PATH
+        | SYSCALL_GET_MERKLE_COMPACT
+        | SYSCALL_GET_REGISTER_MERKLE_COMPACT => {
+            Ok(gas::HOST_BYTE_GAS_BASE
+                + gas::prepared::MAX_MERKLE_LEVELS * gas::SYSCALL_GAS_PER_BYTE)
+        }
+        SYSCALL_SORACLOUD_READ_COMMITTED_STATE
+        | SYSCALL_SORACLOUD_EMIT_STATE_MUTATION
+        | SYSCALL_SORACLOUD_EMIT_MAILBOX_MESSAGE
+        | SYSCALL_SORACLOUD_APPEND_JOURNAL
+        | SYSCALL_SORACLOUD_PUBLISH_CHECKPOINT
+        | SYSCALL_SORACLOUD_READ_CONFIG
+        | SYSCALL_SORACLOUD_READ_SECRET_ENVELOPE => byte_price(gas::G_SORACLOUD, 1),
+        // Only these C10 calls reach Core's conservative reservation. The
+        // registry class alone is insufficient. For example, subscriptions
+        // and recovery instead reserve the full remaining gas in Core.
+        SYSCALL_REGISTER_DOMAIN
+        | SYSCALL_UNREGISTER_DOMAIN
+        | SYSCALL_TRANSFER_DOMAIN
+        | SYSCALL_REGISTER_ACCOUNT
+        | SYSCALL_UNREGISTER_ACCOUNT
+        | SYSCALL_REGISTER_PEER
+        | SYSCALL_UNREGISTER_PEER
+        | SYSCALL_ADD_SIGNATORY
+        | SYSCALL_REMOVE_SIGNATORY
+        | SYSCALL_SET_ACCOUNT_QUORUM
+        | SYSCALL_SET_ACCOUNT_DETAIL
+        | SYSCALL_REGISTER_ASSET
+        | SYSCALL_UNREGISTER_ASSET
+        | SYSCALL_MINT_ASSET
+        | SYSCALL_BURN_ASSET
+        | SYSCALL_TRANSFER_V1
+        | SYSCALL_NFT_MINT_ASSET
+        | SYSCALL_NFT_TRANSFER_ASSET
+        | SYSCALL_NFT_SET_METADATA
+        | SYSCALL_NFT_BURN_ASSET
+        | SYSCALL_TRANSFER_V1_BATCH_APPLY
+        | SYSCALL_CREATE_ROLE
+        | SYSCALL_DELETE_ROLE
+        | SYSCALL_GRANT_ROLE
+        | SYSCALL_REVOKE_ROLE
+        | SYSCALL_GRANT_PERMISSION
+        | SYSCALL_REVOKE_PERMISSION
+        | SYSCALL_GRANT_CONTRACT_PERMISSION
+        | SYSCALL_REVOKE_CONTRACT_PERMISSION
+        | SYSCALL_CREATE_TRIGGER
+        | SYSCALL_REMOVE_TRIGGER
+        | SYSCALL_SET_TRIGGER_ENABLED
+        | SYSCALL_DEACTIVATE_CONTRACT_INSTANCE
+        | SYSCALL_REMOVE_SMART_CONTRACT_BYTES
+        | SYSCALL_REGISTER_SMART_CONTRACT_CODE
+        | SYSCALL_REGISTER_SMART_CONTRACT_BYTES
+        | SYSCALL_ACTIVATE_CONTRACT_INSTANCE
+        | SYSCALL_ESCROW_OPEN_OFFER
+        | SYSCALL_ESCROW_ACCEPT
+        | SYSCALL_ESCROW_MARK_PAYMENT_SENT
+        | SYSCALL_ESCROW_RELEASE
+        | SYSCALL_ESCROW_CANCEL
+        | SYSCALL_ESCROW_OPEN_DISPUTE
+        | SYSCALL_ESCROW_RESOLVE_DISPUTE
+        | SYSCALL_ASSET_LOCK_OPEN
+        | SYSCALL_ASSET_LOCK_DRAWDOWN
+        | SYSCALL_ASSET_LOCK_CANCEL
+        | SYSCALL_ASSET_LOCK_EXPIRE
+        | SYSCALL_TRANSFER_TO_LINKED_FI
+        | SYSCALL_ASSET_LOCK_DRAWDOWN_WATERFALL
+        | SYSCALL_ASSET_LOCK_CANCEL_WATERFALL
+        | SYSCALL_ASSET_LOCK_EXPIRE_WATERFALL => instruction_reservation(),
+        // Core reserves the remaining gas for these calls. The successful
+        // refund is usable only on a path that returns through the root frame.
+        SYSCALL_SET_ASSET_TRANSFER_AVAILABILITY
+        | SYSCALL_SET_ASSET_TRANSFER_DAILY_LIMIT
+        | SYSCALL_SET_ASSET_HOLDING_LIMIT
+        | SYSCALL_ACCOUNT_RECOVERY_PROPOSE
+        | SYSCALL_ACCOUNT_RECOVERY_APPROVE
+        | SYSCALL_ACCOUNT_RECOVERY_CANCEL
+            if pricing.scope == Scope::Returned =>
+        {
+            Ok(gas::native::BASE_CUSTOM)
+        }
+        SYSCALL_ACCOUNT_RECOVERY_FINALIZE if pricing.scope == Scope::Returned => add(
+            gas::native::BASE_CUSTOM,
+            gas::native::KAIGI_RECORD_READ_ESCROW,
+        ),
+        SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH if pricing.scope == Scope::Returned => {
+            // Zero is a no-op. Otherwise Core queues one SetParameter.
+            Ok(gas::HOST_BYTE_GAS_BASE.max(gas::native::BASE_CUSTOM))
+        }
+        SYSCALL_CREATE_NFTS_FOR_ALL_USERS if pricing.scope == Scope::Returned => {
+            // At most one NFT registration and transfer per recipient.
+            let cap = u64::try_from(gas::native::CREATE_NFTS_FOR_ALL_MAX_RECIPIENTS)
+                .map_err(|_| OVERFLOW)?;
+            let pair = add(gas::native::BASE_REGISTER, gas::NATIVE_TRANSFER_GAS)?;
+            Ok(gas::HOST_BYTE_GAS_BASE.max(pair.checked_mul(cap).ok_or(OVERFLOW)?))
+        }
+        SYSCALL_AXT_TOUCH if pricing.scope == Scope::Returned => {
+            // Data space ID and optional manifest are priced independently.
+            byte_price(gas::HOST_BYTE_GAS_BASE, 2)
+        }
+        SYSCALL_VERIFY_DS_PROOF if pricing.scope == Scope::Returned => {
+            byte_price(gas::HOST_VERIFY_GAS_BASE, 1)
+        }
+        SYSCALL_AXT_STAGE_ANCHORED_SPEND if pricing.scope == Scope::Returned => {
+            byte_price(gas::HOST_BYTE_GAS_BASE, 1)
+        }
+        // Only these direct singular lookups bill exactly one item plus
+        // the payload they publish. Other queries also meter source traversal.
+        SYSCALL_RESOLVE_ACCOUNT_ALIAS
+        | SYSCALL_QUERY_GET_PARAMETER
+        | SYSCALL_QUERY_GET_CONTRACT_INSTANCE
+            if pricing.scope == Scope::Returned =>
+        {
+            Ok(gas::ledger_query_gas_v1(
+                gas::LEDGER_QUERY_GAS_BASE_SINGULAR,
+                gas::LEDGER_QUERY_GAS_PER_ITEM,
+                0,
+                1,
+                maximum_envelope(),
+            ))
+        }
+        SYSCALL_TLV_EQ => byte_price(gas::HOST_BYTE_GAS_BASE, 2),
+        SYSCALL_AXT_BEGIN
+        | SYSCALL_SHA256_HASH
+        | SYSCALL_SHA3_HASH
+        | SYSCALL_SM3_HASH
+        | SYSCALL_BLAKE2B256_HASH
+        | SYSCALL_KECCAK256_HASH
+        | SYSCALL_IROHA_HASH
+        | SYSCALL_NORMALIZE_NORITO_BYTES
+        | SYSCALL_INPUT_PUBLISH_TLV
         | SYSCALL_POINTER_TO_NORITO
         | SYSCALL_POINTER_FROM_NORITO
-        | SYSCALL_TLV_LEN
-        | SYSCALL_TLV_EQ => {
-            let count = if number == SYSCALL_TLV_EQ { 2 } else { 1 };
-            let bytes = maximum_envelope().checked_mul(count).ok_or(OVERFLOW)?;
-            add(
-                gas::HOST_BYTE_GAS_BASE,
-                bytes
-                    .checked_mul(gas::SYSCALL_GAS_PER_BYTE)
-                    .ok_or(OVERFLOW)?,
-            )
-        }
+        | SYSCALL_TLV_LEN => byte_price(gas::HOST_BYTE_GAS_BASE, 1),
         SYSCALL_STATE_GET if pricing.scope == Scope::Returned => Ok(host::state_value_gas(
             STATE_MAX_PATH_FRAME_BYTES,
             STATE_MAX_VALUE_BYTES,
         )),
+        SYSCALL_STATE_SCAN if pricing.scope == Scope::Returned => {
+            Ok(ivm::state_scan::MAX_RETURNED_GAS_V1)
+        }
+        SYSCALL_EMIT_CONTRACT_EVENT if pricing.scope == Scope::Returned => {
+            pricing.event_gas.ok_or("no bounded event declaration")
+        }
+        SYSCALL_STATE_MAP_KEY_AT => Ok(gas::syscall_byte_gas(
+            gas::HOST_BYTE_GAS_BASE,
+            STATE_MAP_MAX_PAGE_BYTES + STATE_MAP_MAX_BASE_FRAME_BYTES,
+            STATE_MAP_MAX_KEY_BYTES,
+        )),
         SYSCALL_STATE_VALUE_ENCODE | SYSCALL_STATE_VALUE_DECODE
             if pricing.scope == Scope::Returned =>
         {
-            state_codec(pc, words, joins, pricing.codec_prices)
+            literal_codec(pc, words, joins, pricing.codec_prices)
+        }
+        SYSCALL_VALUE_ENCODE | SYSCALL_VALUE_TO_STRING if pricing.scope == Scope::Returned => {
+            literal_codec(pc, words, joins, pricing.value_prices)
         }
         SYSCALL_STATE_SET => Ok(host::state_value_gas(
             STATE_MAX_PATH_FRAME_BYTES,
@@ -175,11 +489,13 @@ pub(super) fn quote(
         SYSCALL_STATE_DEL | SYSCALL_STATE_HAS | SYSCALL_STATE_LEN => {
             Ok(host::state_path_gas(STATE_MAX_PATH_FRAME_BYTES))
         }
-        SYSCALL_STATE_PATH_FROM_NAME => Ok(host::state_value_gas(
+        SYSCALL_STATE_PATH_FROM_NAME => Ok(gas::syscall_byte_gas(
+            gas::HOST_BYTE_GAS_BASE,
             STATE_MAP_MAX_BASE_FRAME_BYTES,
             STATE_MAP_MAX_BASE_FRAME_BYTES,
         )),
-        SYSCALL_BUILD_PATH_KEY_NORITO => Ok(host::state_value_gas(
+        SYSCALL_BUILD_PATH_KEY_NORITO => Ok(gas::syscall_byte_gas(
+            gas::HOST_BYTE_GAS_BASE,
             STATE_MAP_MAX_BASE_FRAME_BYTES + STATE_MAP_MAX_KEY_BYTES,
             STATE_MAX_PATH_FRAME_BYTES,
         )),

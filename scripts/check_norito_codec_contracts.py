@@ -334,6 +334,107 @@ def validate_immutable_payload(sources: dict[str, str]) -> None:
             "encoding.immutable_payload_consumes_every_length")
 
 
+def validate_prefix_budget(sources: dict[str, str], factory: str, buffer: str, byte_sink: Function) -> None:
+    """Only a framed sink with enough remaining capacity can speculate on compact width."""
+    code = compact(production(sources[ENCODER]))
+    for name, value in (
+        ("FIXED_PREFIX_LEN", "usize=8"), ("WIDE_PREFIX_LEN", "usize=3"),
+        ("WIDE_BODY_MIN", "usize=1<<14"), ("WIDE_PREFIX_BUDGET", "u8=16"),
+    ):
+        require(re.findall(rf"const{name}:([^;]+);", code) == [value], f"encoding.prefix_constant:{name}")
+    initial = operation(sources, ENCODER, factory)
+    require(initial.code.startswith("Self{sink,") and initial.code.endswith("}")
+            and initial.code.count("wide_prefixes_left:") == 1 and "wide_prefixes_left:0," in initial.code,
+            "encoding.prefix_budget_starts_empty")
+    require(byte_sink.code == (
+        "letpreallocated=sink.headroom>=super::Header::SIZE"
+        "&&sink.buf.capacity()-sink.buf.len()>=WIDE_BODY_MIN+WIDE_PREFIX_LEN;"
+        f"letmutencoder=Self::{buffer}(&mutsink.buf);"
+        "ifpreallocated{encoder.wide_prefixes_left=WIDE_PREFIX_BUDGET;}encoder"
+    ), "encoding.byte_sink_uses_buffer")
+
+
+def validate_prefix_reservation(sources: dict[str, str], child: Function, scratch: str) -> tuple[str, str]:
+    """Follow the buffer reservation and the scratch prefix writer to their actual owners."""
+    reservation = re.search(
+        r"let\(body_at,reserved\)=match&mutself\.sink\{EncoderSink::Buffer\(buffer\)=>\{"
+        r"letreserved=(\w+)\(buffer,compact,&mutself\.wide_prefixes_left\);"
+        r"\(buffer\.len\(\),reserved\)\}EncoderSink::Scratch\(field\)=>", child.code)
+    require(reservation is not None, "encoding.prefix_reservation_binding")
+    reserve = operation(sources, ENCODER, reservation.group(1))
+    # A previous field may have consumed the free space. Recheck before each wide reservation.
+    require(reserve.code == (
+        "if!compact{buffer.extend_from_slice(&[0;FIXED_PREFIX_LEN]);FIXED_PREFIX_LEN}"
+        "elseif*wide_left!=0&&buffer.capacity()-buffer.len()>=WIDE_BODY_MIN+WIDE_PREFIX_LEN{"
+        "*wide_left-=1;buffer.extend_from_slice(&[0;WIDE_PREFIX_LEN]);WIDE_PREFIX_LEN}"
+        "else{buffer.push(0);1}"
+    ), "encoding.prefix_reserves_actual_width")
+    begin = re.search(r"field\.(\w+)\(compact,measured\)\?;letstart=field\.used;", scratch)
+    require(begin is not None, "encoding.scratch_child_exact_fill")
+    # A measured child gets its final prefix. An unmeasured one starts with zero.
+    writer = operation(sources, ENCODER, begin.group(1))
+    append = re.fullmatch(
+        r"letlen=measured\.unwrap_or_default\(\);"
+        r"if!compact\{returnself\.(\w+)\(&\(lenasu64\)\.to_le_bytes\(\)\);\}"
+        r"iflen<128\{returnself\.\1\(&\[lenasu8\]\);\}"
+        r"letmutprefix=\[0;super::MAX_VARINT_BYTES\];"
+        r"letwidth=super::(\w+)\(lenasu64,&mutprefix\);self\.\1\(&prefix\[\.\.width\]\)", writer.code)
+    require(append is not None, "encoding.scratch_prefix_width")
+    bound = re.fullmatch(
+        r"letend=self\.(\w+)\(bytes\.len\(\)\)\.map_err\(\|_\|io::ErrorKind::InvalidData\)\?;"
+        r"self\.bytes\[self\.used\.\.end\]\.copy_from_slice\(bytes\);self\.used=end;Ok\(\(\)\)",
+        operation(sources, ENCODER, append.group(1)).code)
+    require(bound is not None, "encoding.scratch_prefix_capacity")
+    varint = operation(sources, CORE, append.group(2))
+    require(varint.code == (
+        "letmuti=0;loop{letbyte=(value&0x7f)asu8;value>>=7;"
+        "ifvalue==0{out[i]=byte;i+=1;break;}else{out[i]=byte|0x80;i+=1;}}i"
+    ), "encoding.prefix_canonical_varint")
+    return bound.group(1), varint.name
+
+
+def validate_prefix_patch(sources: dict[str, str], patch: Function, bound: str, varint: str) -> None:
+    """Require the observed extent, canonical width, overlap-safe moves and final truncation."""
+    extent = (
+        "letbytes=match&mutself.sink{EncoderSink::Buffer(buffer)=>buffer.as_mut_slice(),"
+        "EncoderSink::Scratch(field)=>&mutfield.bytes[..field.used],_=>returnErr(Error::LengthMismatch),};"
+        "letlength=bytes.len().checked_sub(body_at).ok_or(Error::LengthMismatch)?;"
+    )
+    require(patch.code.startswith(extent), "encoding.prefix_patch_uses_written_length")
+    dispatch = re.fullmatch(
+        r"ifreserved==FIXED_PREFIX_LEN\{bytes\[body_at-FIXED_PREFIX_LEN\.\.body_at\]"
+        r"\.copy_from_slice\(&\(lengthasu64\)\.to_le_bytes\(\)\);\}"
+        r"elseifreserved==1&&length<128\{bytes\[body_at-1\]=lengthasu8;\}"
+        r"else\{self\.(\w+)\(body_at,length,reserved\)\?;\}Ok\(\(\)\)", patch.code[len(extent):])
+    require(dispatch is not None, "encoding.prefix_patch_dispatch")
+    moves = operation(sources, ENCODER, dispatch.group(1))
+    geometry = (
+        f"letmutvarint=[0;super::MAX_VARINT_BYTES];letwidth=super::{varint}(lengthasu64,&mutvarint);"
+        "letstart=body_at-reserved;letbody_end=body_at+length;"
+        "letnew_start=start+width;letnew_end=new_start+length;letbytes=match&mutself.sink{"
+    )
+    require(moves.code.startswith(geometry), "encoding.prefix_move_extent")
+    # Grow first. On shrink the end of the old body must survive until after the move.
+    buffer = (
+        "EncoderSink::Buffer(buffer)=>{ifwidth>reserved{buffer.resize(new_end,0);}"
+        "ifwidth!=reserved{buffer.copy_within(body_at..body_end,new_start);buffer.truncate(new_end);}"
+        "buffer.as_mut_slice()}"
+    )
+    require(moves.code[len(geometry):].startswith(buffer), "encoding.prefix_move_buffer")
+    # Scratch always reserved one compact byte. Both scratch operations must use the
+    # same checked extent helper as the frame commit.
+    scratch = (
+        "EncoderSink::Scratch(field)=>{"
+        f"field.used=field.{bound}(width-1)?;"
+        "field.bytes.copy_within(body_at..body_end,new_start);&mutfield.bytes[..field.used]}"
+        "_=>returnErr(Error::LengthMismatch),};"
+    )
+    remaining = moves.code[len(geometry) + len(buffer):]
+    require(remaining.startswith(scratch), "encoding.prefix_move_scratch")
+    require(remaining[len(scratch):] == "bytes[start..new_start].copy_from_slice(&varint[..width]);Ok(())",
+            "encoding.prefix_move_commit")
+
+
 def validate_framed_child(sources: dict[str, str], child: Function) -> Function:
     """Follow each destination arm to the owner that accounts for the child it writes."""
     fallback = re.match(
@@ -366,19 +467,28 @@ def validate_framed_child(sources: dict[str, str], child: Function) -> Function:
             "encoding.scratch_child_exact_fill")
     after_child = child.code.rsplit("value.serialize(self)?;", 1)[1]
     require(after_child.startswith("ifself.rejected_write{returnErr(Error::LengthMismatch);}"), "encoding.framed_child_rejects_overrun")
-    # Both destinations must patch the observed extent with the same operation.
-    patch_call = re.search(r"self\.(\w+)\(body_at,compact\)\?;", after_child)
-    require(patch_call is not None
-            and "if!matches!(self.sink,EncoderSink::Buffer(_)){returnErr(Error::LengthMismatch);}" in after_child[:patch_call.start()]
-            and re.search(r"EncoderSink::Buffer\(buffer\)=>\{\w+\(buffer,compact\);buffer\.len\(\)\}", child.code) is not None
-            and f"ifmeasured.is_none(){{self.{patch_call.group(1)}(start,compact)?;}}" in scratch,
-            "encoding.framed_child_patches_written_length")
-    patch = operation(sources, ENCODER, patch_call.group(1)).code
-    require("EncoderSink::Buffer(buffer)=>buffer.as_mut_slice()" in patch
-            and "EncoderSink::Scratch(field)=>&mutfield.bytes[..field.used]" in patch
-            and "letlength=bytes.len().checked_sub(body_at).ok_or(Error::LengthMismatch)?;" in patch,
-            "encoding.prefix_patch_uses_written_length")
-    count = re.search(r"EncoderSink::Counting\(counter\)=>\{letstart=counter\.len;self\.(\w+)\(value,start,compact\)\?;ifcompact\{tls\.\w+\(\);\}returnOk\(\(\)\);\}", child.code)
+    bound, varint = validate_prefix_reservation(sources, child, scratch)
+    marker = re.fullmatch(r"DECODE\.with\(DecodeTls::(\w+)\);", operation(sources, CORE, "note_compact_len_emitted").code)
+    require(marker is not None and operation(sources, CORE, marker.group(1)).code.startswith(
+        "letmutstate=self.encode.get();ifstate.active&&!state.compact_len_used{"
+        "state.compact_len_used=true;self.encode.set(state);}"
+    ), "encoding.prefix_layout_marker")
+    note = "ifcompact{tls." + marker.group(1) + "();}"
+    # Only unmeasured scratch children need patching. A buffer may have reserved
+    # one, three or eight bytes, so it must forward the actual reservation.
+    patch_call = re.fullmatch(
+        r"ifself\.rejected_write\{returnErr\(Error::LengthMismatch\);\}"
+        r"if!matches!\(self\.sink,EncoderSink::Buffer\(_\)\)\{returnErr\(Error::LengthMismatch\);\}"
+        r"self\.(\w+)\(body_at,reserved\)\?;" + re.escape(note) + r"Ok\(\(\)\)", after_child)
+    require(patch_call is not None and scratch.endswith(
+        "ifmeasured.is_none(){self." + patch_call.group(1) + "(start,ifcompact{1}else{FIXED_PREFIX_LEN})?;}"
+        + note + "returnOk(());}"
+    ), "encoding.framed_child_patches_written_length")
+    validate_prefix_patch(sources, operation(sources, ENCODER, patch_call.group(1)), bound, varint)
+    commit = encoding_roles(sources)["frame_commit"]
+    require(f"letend=field.{bound}(super::Header::SIZE.saturating_add(padding))?;" in commit.code,
+            "encoding.scratch_prefix_capacity")
+    count = re.search(r"EncoderSink::Counting\(counter\)=>\{letstart=counter\.len;self\.(\w+)\(value,start,compact\)\?;" + re.escape(note + "returnOk(());}"), child.code)
     require(count is not None, "encoding.framed_child_counts_counted_length")
     counted = operation(sources, ENCODER, count.group(1)).code
     require(counted.count("value.serialize(self)?;") == 1 and "ifself.rejected_write{returnErr(Error::LengthMismatch);}letlength=counter.len.checked_sub(start)" in counted
@@ -397,7 +507,7 @@ def validate_encoding(sources: dict[str, str]) -> None:
     # Bare and framed payloads must reach the same buffer arm that patches the prefix.
     buffer = owners["buffer_constructor"]
     require(buffer.code == f"Self::{factory_call.group(1)}(EncoderSink::Buffer(buffer))", "encoding.buffer_constructor_destination")
-    require(owners["byte_sink_constructor"].code == f"Self::{buffer.name}(&mutsink.buf)", "encoding.byte_sink_uses_buffer")
+    validate_prefix_budget(sources, factory_call.group(1), buffer.name, owners["byte_sink_constructor"])
     child = owners["framed_child"]
     measured = validate_framed_child(sources, child)
     in_place = owners["in_place_destination"]
@@ -565,6 +675,10 @@ RUNTIME_CONTRACTS = {
         "actual_nested_frame_still_rejects_same_length_checksum_drift",
         "immutable_field_scratch_backpatches_after_the_preorder_table_is_full",
         "nested_prefixes_use_the_written_length_in_buffers_and_scratch",
+        "preallocated_prefixes_preserve_bytes_and_capacity_across_width_changes",
+        "shrinking_nested_prefixes_use_the_final_child_size",
+        "compact_preallocation_is_bounded_and_visits_each_child_once",
+        "preallocated_nested_frames_roundtrip_with_outer_prefix_and_reused_storage",
         "immutable_stream_stages_unrecorded_siblings_and_retries_large_values",
         "repeated_immutable_stream_checks_nested_and_spilled_lengths",
         "repeated_immutable_stream_declines_a_warm_plan_under_bounded_work",

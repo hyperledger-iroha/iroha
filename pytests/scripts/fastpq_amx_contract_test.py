@@ -22,6 +22,18 @@ def test_every_model_matches_reviewed_rust(contract):
     assert contract.reviewed_sources() == json.loads(contract.MANIFEST.read_text(encoding="utf-8"))
 
 
+def test_relay_checks_pin_recovery_and_debit_policy(contract):
+    """Removing both a Rust reference and its pin must not silently shrink coverage."""
+    pins = json.loads(contract.MANIFEST.read_text(encoding="utf-8"))
+    engine = "crates/iroha_payment/src/workflow/engine.rs::"
+    for item in ("fn recovery_writes(", "fn next_sequence(", "fn commit(", "fn cancel_stored(",
+                 "async fn advance_transaction(", "async fn dispatch_persisted("):
+        assert engine + item in pins["Amx.RelayDelivery"]
+    asset = "crates/iroha_core/src/smartcontracts/isi/asset.rs::"
+    for item in ("fn ensure_user_numeric_asset_source_authority(", "fn ensure_not_private_fee_custody("):
+        assert asset + item in pins["Fastpq.Security.TransferPolicy"]
+
+
 def test_mutation_and_reachability_checks(contract, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(contract, "LEAN", tmp_path)
     manifest = tmp_path / "pins.json"

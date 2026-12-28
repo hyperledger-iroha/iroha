@@ -137,6 +137,7 @@ fn fund(
     asset: &AssetDefinitionId,
     gas_limit: u64,
     sponsor_revision: Option<u64>,
+    instruction_only: bool,
 ) -> (Quantity, FeePaymentIntent) {
     let (mut setup, _recording) = output_fixture_setup(state);
     let mut tx = setup.transaction_for_callback_testing();
@@ -151,7 +152,18 @@ fn fund(
             maximum.clone(),
         )]
     };
-    let pair = if let Some(revision) = sponsor_revision {
+    let pair = if instruction_only {
+        assert!(sponsor_revision.is_none());
+        let mut fees = tx.world.parameters().root_fees().unwrap().clone();
+        fees.base_fee = Quantity::zero();
+        fees.per_byte_fee = Quantity::zero();
+        fees.per_instruction_fee = Quantity::one();
+        fees.per_gas_unit_fee = Quantity::zero();
+        tx.world
+            .set_parameter_for_testing(Parameter::Custom(fees.into_custom_parameter().unwrap()))
+            .unwrap();
+        (Quantity::zero(), FeePaymentIntent::authority(vec![], gas))
+    } else if let Some(revision) = sponsor_revision {
         // Price the controller-only rejection identically for both payer modes.
         // Other sponsor cases exercise the flat fee and a four-unit reservation.
         let limit = if gas_limit == 1 {
@@ -212,13 +224,32 @@ fn metered_charge(
 
 #[inline(never)]
 fn settle(selector: &str, sponsor_revision: Option<u64>, gas_limit: u64, expected: Outcome) {
+    settle_with_schedule(selector, sponsor_revision, gas_limit, expected, false);
+}
+
+#[inline(never)]
+fn settle_with_schedule(
+    selector: &str,
+    sponsor_revision: Option<u64>,
+    gas_limit: u64,
+    expected: Outcome,
+    instruction_only: bool,
+) {
     let asset = AssetDefinitionId::parse_address_literal(
         &iroha_config::parameters::defaults::nexus::fees::fee_asset_id(),
     )
     .unwrap();
     let state = Box::new(fixture_with_fee_asset(65_536, None, Some(asset.clone())));
     let (address, hash) = install(&state, &PAYMENT.replace("@XOR@", &asset.to_string()));
-    let (maximum, payment) = fund(&state, &address, hash, &asset, gas_limit, sponsor_revision);
+    let (maximum, payment) = fund(
+        &state,
+        &address,
+        hash,
+        &asset,
+        gas_limit,
+        sponsor_revision,
+        instruction_only,
+    );
     let mut builder = TransactionBuilder::new(state.network_id, ALICE_ID.clone(), payment);
     builder.set_creation_time(output_fixture_input_time(&state));
     let input = TransactionEntrypoint::External(
@@ -258,7 +289,16 @@ fn settle(selector: &str, sponsor_revision: Option<u64>, gas_limit: u64, expecte
         source.network_execution_output_at(0)
     );
     assert!(verify_payment(&before, &block.world, &source, 1, &claim).is_err());
-    if expected == Outcome::UnchargedRejection {
+    if instruction_only {
+        let (_, output) = source.network_execution_output_at(0).unwrap();
+        assert!(output.result().is_ok());
+        assert!(output.result().nexus_fee_receipt().is_none());
+        assert!(block.gas_used_in_block > alice_controller_record_gas(&before));
+        assert_eq!(actual.payer, None);
+        assert_eq!(actual.charge, Quantity::zero());
+        assert_eq!(actual.unused_limit, Quantity::zero());
+        assert!(verify_payment(&before, &before, &source, 0, &claim).is_err());
+    } else if expected == Outcome::UnchargedRejection {
         assert_eq!(actual.payer, None);
         assert_eq!(actual.charge, Quantity::zero());
         assert_eq!(actual.unused_limit, maximum);
@@ -312,6 +352,12 @@ fn settle(selector: &str, sponsor_revision: Option<u64>, gas_limit: u64, expecte
 fn paid_contract_credits_the_receiver_then_burns_only_the_actual_fee() {
     let _guard = crate::status::operator_status_test_guard();
     settle("pay", None, 1_000_000, Outcome::Applied);
+}
+
+#[test]
+fn direct_contract_payment_owes_no_instruction_only_fee() {
+    let _guard = crate::status::operator_status_test_guard();
+    settle_with_schedule("pay", None, 1_000_000, Outcome::Applied, true);
 }
 
 #[test]

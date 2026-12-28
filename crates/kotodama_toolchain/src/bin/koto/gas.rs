@@ -1,6 +1,6 @@
 //! Static gas bounds for prepared non-ZK contracts on the production IVM host.
 //!
-//! Each word is priced to its next protected return. A direct call adds the
+//! Each word is priced to a protected return or terminal syscall. A direct call adds the
 //! child's full cost to the caller's continuation. Strict return integrity
 //! prevents a guest from changing the continuation by modifying r1.
 
@@ -18,6 +18,8 @@ use std::fmt;
 mod charges;
 #[path = "gas/counted.rs"]
 mod counted;
+#[path = "gas/page.rs"]
+mod page;
 
 type Bound = Result<u64, &'static str>;
 const OVERFLOW: &str = "gas bound exceeds u64";
@@ -33,7 +35,9 @@ enum Scope {
 struct Pricing<'a> {
     scope: Scope,
     message_bytes: u64,
+    event_gas: Option<u64>,
     codec_prices: &'a [Option<u64>],
+    value_prices: &'a [Option<u64>],
 }
 
 /// Owned public envelopes must fit entirely in code, allocated heap or input.
@@ -113,12 +117,13 @@ fn boundary(call: &EmbeddedCallableV1, root: bool) -> Bound {
 
 struct Entry {
     name: String,
+    argument_record_upper_bound: u64,
     bound: Bound,
 }
 
 #[derive(Clone, Copy)]
 enum Flow {
-    Return,
+    End,
     Continue(usize),
     Branch(usize, usize),
     Call { child: usize, resume: usize },
@@ -152,11 +157,17 @@ fn step(
     let jump = || in_image(destination(pc, word));
     let flow = match wide::validate_word(word).map_err(|_| "invalid instruction")? {
         Format::Syscall => {
-            own = add(
-                own,
-                charges::quote(wide::syscall_number(word), pc, words, joins, pricing)?,
-            )?;
-            Flow::Continue(next()?)
+            use ivm::syscalls::{SYSCALL_ABORT, SYSCALL_CONTRACT_ABORT, SYSCALL_EXIT};
+
+            let number = wide::syscall_number(word);
+            own = add(own, charges::quote(number, pc, words, joins, pricing)?)?;
+            // The production host halts on success for these syscalls. A failed
+            // preflight or dispatch also stops before the following word. The
+            // direct caller still conservatively funds its own continuation.
+            match number {
+                SYSCALL_EXIT | SYSCALL_ABORT | SYSCALL_CONTRACT_ABORT => Flow::End,
+                _ => Flow::Continue(next()?),
+            }
         }
         Format::Branch => Flow::Branch(next()?, jump()?),
         Format::Jal if wide::rd(word) == 0 => Flow::Continue(jump()?),
@@ -183,7 +194,7 @@ fn step(
             if (wide::rd(word), wide::rs1(word), wide::imm14(word)) != (0, 1, 0) {
                 return Err("unrecognized indirect transfer");
             }
-            Flow::Return
+            Flow::End
         }
         Format::NoOperands => return Err("expected a contract return"),
         Format::Immediate
@@ -206,13 +217,13 @@ fn costs(
     ints: &[Option<u64>],
 ) -> Vec<Bound> {
     let mut joins: Vec<_> = frames.iter().map(Option::is_some).collect();
-    let mut backedge = vec![None; words.len()];
+    let mut unique_jump = vec![None; words.len()];
     for (pc, &bytes) in words.iter().enumerate() {
         if let Some(target) =
             destination(pc, u32::from_le_bytes(bytes)).filter(|&t| t < words.len())
         {
             // Only a unique direct edge to a non-callable header may be summarized.
-            backedge[target] = (!joins[target] && target < pc).then_some(pc);
+            unique_jump[target] = (!joins[target]).then_some(pc);
             joins[target] = true;
         }
     }
@@ -227,7 +238,7 @@ fn costs(
         while let Some((pc, pending)) = stack.pop() {
             if let Some(Step { flow, own }) = pending {
                 let rest = match flow {
-                    Flow::Return => Ok(0),
+                    Flow::End => Ok(0),
                     Flow::Continue(n) => prices[n],
                     Flow::Branch(a, b) => prices[a].and_then(|a| prices[b].map(|b| a.max(b))),
                     Flow::Call { child, resume } => {
@@ -237,14 +248,16 @@ fn costs(
                 prices[pc] = rest.and_then(|n| add(own, n));
             } else if !seen[pc] {
                 seen[pc] = true;
-                let summary =
-                    backedge[pc].and_then(|tail| counted::summarize(pc, tail, words, &joins, ints));
+                let summary = unique_jump[pc].filter(|&tail| tail > pc).and_then(|tail| {
+                    counted::summarize(pc, tail, words, &joins, ints)
+                        .or_else(|| page::summarize(pc, tail, words, &joins, &unique_jump, pricing))
+                });
                 match summary.map_or_else(|| step(pc, words, &joins, frames, pricing), Ok) {
                     Ok(current) => {
                         let flow = current.flow;
                         stack.push((pc, Some(current)));
                         match flow {
-                            Flow::Return => {}
+                            Flow::End => {}
                             Flow::Continue(n) => stack.push((n, None)),
                             Flow::Branch(a, b)
                             | Flow::Call {
@@ -303,7 +316,9 @@ fn bounds(image: &[u8], scope: Scope) -> Result<Vec<Entry>, String> {
             _ => None,
         })
         .collect();
-    let codec_prices: Vec<_> = if scope == Scope::Returned {
+    // State and public value schemas have distinct types and work formulas.
+    // A valid literal for one codec cannot witness the other.
+    let (codec_prices, value_prices): (Vec<_>, Vec<_>) = if scope == Scope::Returned {
         literals
             .iter()
             .map(|literal| match literal {
@@ -311,12 +326,15 @@ fn bounds(image: &[u8], scope: Scope) -> Result<Vec<Entry>, String> {
                     type_id: ivm::PointerType::NoritoBytes,
                     payload,
                     ..
-                } => charges::state_codec_price(payload),
-                _ => None,
+                } => (
+                    charges::state_codec_price(payload),
+                    charges::value_codec_price(payload),
+                ),
+                _ => (None, None),
             })
-            .collect()
+            .unzip()
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let interface = admitted.contract_interface;
     let mut frames = vec![None; words.len()];
@@ -333,7 +351,18 @@ fn bounds(image: &[u8], scope: Scope) -> Result<Vec<Entry>, String> {
     let pricing = Pricing {
         scope,
         message_bytes,
+        // An event ordinal may be dynamic. Every admitted declaration must
+        // have a bound before any emission can use the largest one.
+        event_gas: interface
+            .events
+            .iter()
+            .try_fold(0_u64, |previous, event| {
+                let price = ivm::value_record::max_value_record_gas(&event.payload_type)?;
+                Some(price.max(previous))
+            })
+            .filter(|&price| price != 0),
         codec_prices: &codec_prices,
+        value_prices: &value_prices,
     };
     let costs = costs(words, &frames, pricing, &ints);
     if interface.entrypoints.is_empty() {
@@ -358,6 +387,11 @@ fn bounds(image: &[u8], scope: Scope) -> Result<Vec<Entry>, String> {
             });
             Ok(Entry {
                 name: entry.name.clone(),
+                argument_record_upper_bound: if entry.argument_schema.is_some() {
+                    ivm::max_argument_record_gas()
+                } else {
+                    0
+                },
                 bound,
             })
         })
@@ -422,7 +456,9 @@ impl GasReport {
                         } else {
                             "over_budget"
                         };
-                        norito::json!({"name": name, "status": status, "upper_bound": bound})
+                        let preparation = entry.argument_record_upper_bound;
+                        norito::json!({"name": name, "status": status, "upper_bound": bound,
+                            "argument_record_upper_bound": preparation})
                     }
                     Err(detail) => {
                         norito::json!({"name": name, "status": "unsupported", "detail": detail})
@@ -431,10 +467,12 @@ impl GasReport {
             }
         }
         let status = if self.passed() { "checked" } else { "failed" };
-        let schedule = gas::schedule_hash().to_string();
+        // Both admitted profiles share the same frozen schedule. Commit the
+        // additional prices and limits without changing that live identity.
+        let schedule_hash = gas::schedule_hash();
+        let schedule = schedule_hash.to_string();
         let limit = self.limit;
-        let native_transfer_gas = gas::NATIVE_TRANSFER_GAS;
-        let state_value_codec_base = gas::STATE_VALUE_CODEC_BASE;
+        let pricing_hash = gas::prepared::hash().to_string();
         let (name, scope, outcomes) = match self.scope {
             Scope::Execution => ("ivm-gas", "prepared_root_execution", "all"),
             Scope::Returned => (
@@ -444,13 +482,24 @@ impl GasReport {
             ),
         };
         let detail = self.entries.as_ref().err();
-        checkers.push(norito::json!({
+        let mut checker = norito::json!({
             "name": name, "version": "1", "status": status,
             "scope": scope, "outcomes": outcomes, "limit": limit, "schedule_hash": schedule,
             "entries": rows, "detail": detail,
-            "native_transfer_gas": native_transfer_gas,
-            "state_value_codec_base": state_value_codec_base,
-        }));
+            "pricing_hash": pricing_hash,
+        });
+        let fields = checker
+            .as_object_mut()
+            .ok_or_else(|| KotoError::Internal("expected a prepared gas checker object".into()))?;
+        for (key, value) in gas::prepared::inputs() {
+            if fields
+                .insert(key.to_owned(), norito::json!(value))
+                .is_some()
+            {
+                return Err(KotoError::Internal(format!("duplicate gas input {key}")));
+            }
+        }
+        checkers.push(checker);
         if !self.passed() {
             let verdict = document
                 .get_mut("proved")
@@ -480,6 +529,13 @@ impl fmt::Display for GasReport {
                         Ok(n) if n <= self.limit => write!(f, "at most {n}")?,
                         Ok(n) => write!(f, "upper bound {n} exceeds the limit")?,
                         Err(reason) => write!(f, "unsupported ({reason})")?,
+                    }
+                    if entry.argument_record_upper_bound > 0 {
+                        write!(
+                            f,
+                            ", plus at most {} for argument decoding",
+                            entry.argument_record_upper_bound
+                        )?;
                     }
                 }
             }
@@ -537,6 +593,134 @@ mod tests {
         ] {
             assert!(program_cost(&[word, ret], root).is_err(), "{word:#x}");
         }
+    }
+
+    #[test]
+    fn terminal_syscalls_pay_their_quote_and_have_no_fallthrough() {
+        use ivm::syscalls::{
+            SYSCALL_ABORT, SYSCALL_CONTRACT_ABORT, SYSCALL_DEBUG_PRINT, SYSCALL_EXIT,
+        };
+        let ret = encode_ri(control::JALR, 0, 1, 0);
+        let read = encode_scall(ivm::syscalls::SYSCALL_STATE_GET);
+        let branch = encode_branch(control::BNE, 2, 0, 2);
+        for number in [SYSCALL_EXIT, SYSCALL_ABORT, SYSCALL_CONTRACT_ABORT] {
+            let terminal = encode_scall(number);
+            let expected = gas::cost_of(terminal).unwrap()
+                + gas::HOST_DEBUG_GAS_BASE
+                + if number == SYSCALL_CONTRACT_ABORT {
+                    gas::prepared::MAX_ABORT_PAYLOAD_BYTES
+                } else {
+                    0
+                };
+            assert_eq!(program_cost(&[terminal], &[(0, 0)]), Ok(expected));
+            assert_eq!(program_cost(&[terminal, read], &[(0, 0)]), Ok(expected));
+            assert_eq!(
+                program_cost(&[branch, ret, terminal], &[(0, 0)]),
+                Ok(gas::cost_of(branch).unwrap() + expected)
+            );
+            // A second incoming edge keeps an unpriced alternative reachable.
+            assert!(program_cost(&[branch, terminal, read], &[(0, 0)]).is_err());
+        }
+        let debug = encode_scall(SYSCALL_DEBUG_PRINT);
+        assert_eq!(
+            program_cost(&[debug], &[(0, 0)]),
+            Err("edge leaves the image")
+        );
+        assert!(program_cost(&[debug, read], &[(0, 0)]).is_err());
+    }
+
+    #[test]
+    fn terminal_abort_tail_shared_by_two_guards_has_a_checked_gas_limit() {
+        let image = Compiler::new()
+            .compile_source(
+                r#"seiyaku Twice {
+                error enum E { Range = 1 }
+                fn double(int x) -> int { x + x }
+                #[verified]
+                view fn run(int left, int right) authorize(anyone) -> int
+                    requires(left >= 0 && left <= 100, E::Range)
+                    requires(right >= 0 && right <= 100, E::Range)
+                    ensures(result == (left + left) + (right + right))
+                {
+                    double(left) + double(right)
+                }
+            }"#,
+            )
+            .unwrap();
+        // The Lean witness counts words from the admitted code offset. Match every
+        // suffix, including the dead HALT before the first private callable.
+        let artifact = verify_build_contract_artifact(&image).unwrap();
+        let (words, tail) = image[artifact.code_offset..].as_chunks::<4>();
+        assert!(tail.is_empty());
+        let interface = &artifact.contract_interface;
+        assert_eq!(interface.entrypoints[0].entry_pc, 17 * 4);
+        assert!(interface.error_messages.is_empty());
+        let mut frames = vec![None; words.len()];
+        for call in &interface.callables {
+            frames[(call.entry_pc / 4) as usize] = Some(boundary(call, false));
+        }
+        assert_eq!(frames[1], Some(Ok(2_097_283)));
+        assert_eq!(frames[17], Some(Ok(3_145_931)));
+        let suffix = costs(words, &frames, Pricing::default(), &[]);
+        assert_eq!(suffix[17].unwrap() + 3_145_939, 7_355_221);
+        let mut witness = String::from(
+            "/-! Reviewed IVM words and gas suffixes for the two-guard private-call test. -/\n\
+             namespace Kotodama.GuardedWords\n\ndef rows : Array (Nat × Nat) := #[\n",
+        );
+        for (pc, (&bytes, cost)) in words.iter().zip(suffix).enumerate() {
+            use std::fmt::Write as _;
+
+            let word = u32::from_le_bytes(bytes);
+            let price = if pc == 0 {
+                assert_eq!(word, 0x4900_0000);
+                assert!(cost.is_err());
+                0
+            } else {
+                cost.unwrap()
+            };
+            writeln!(witness, "  (0x{word:08x}, {price}),").unwrap();
+        }
+        witness.push_str("]\n\nend Kotodama.GuardedWords\n");
+        let reviewed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../formal/lean/Kotodama/GuardedWords.lean");
+        assert_eq!(witness, std::fs::read_to_string(reviewed).unwrap());
+        for scope in [Scope::Execution, Scope::Returned] {
+            let entries = bounds(&image, scope).unwrap();
+            assert_eq!(entries.len(), 1);
+            let limit = entries[0].bound.unwrap();
+            assert_eq!(limit, 7_355_221);
+            assert!(GasReport::for_scope(Some(&image), limit, scope).passed());
+            assert!(!GasReport::for_scope(Some(&image), limit - 1, scope).passed());
+        }
+    }
+
+    #[test]
+    fn terminal_declared_abort_stops_execution_and_stays_within_the_bound() {
+        let image = Compiler::new()
+            .compile_source(
+                r#"seiyaku Restricted {
+                error enum Failure { Missing = 1 }
+                view fn run() authorize(anyone) -> bool {
+                    let Option<bool> absent = Option::none;
+                    absent.expect(Failure::Missing)
+                }
+            }"#,
+            )
+            .unwrap();
+        let gas = bounds(&image, Scope::Execution).unwrap()[0].bound.unwrap();
+        let mut vm = ivm::IVM::new(gas);
+        vm.set_host(ivm::CoreHost::new());
+        vm.load_program(&image).unwrap();
+        vm.select_entrypoint("run").unwrap();
+        assert!(matches!(
+            vm.run(),
+            Err(ivm::VMError::Trap(ivm::VmTrap::ContractAbort {
+                code: 1,
+                ..
+            }))
+        ));
+        assert!(vm.remaining_gas() < gas);
+        assert!(vm.call_result_word_count().is_err());
     }
 
     #[test]
@@ -634,6 +818,161 @@ mod tests {
         assert!(quote(SYSCALL_STATE_GET).is_err());
         assert!(quote(SYSCALL_CALL_CONTRACT).is_err());
         assert!(quote(SYSCALL_CONTRACT_ABORT).unwrap() > 65536);
+    }
+
+    #[test]
+    fn installed_reservations_bound_aliases_and_exclude_state_dependent_work() {
+        use ivm::syscalls::*;
+        for scope in [Scope::Execution, Scope::Returned] {
+            let quote = |n| {
+                charges::quote(
+                    n,
+                    0,
+                    &[],
+                    &[],
+                    Pricing {
+                        scope,
+                        ..Pricing::default()
+                    },
+                )
+            };
+            let reservation = gas::CONSERVATIVE_SYSCALL_GAS_BASE
+                + 6 * maximum_envelope() * gas::CONSERVATIVE_SYSCALL_INPUT_MULTIPLIER
+                + (Memory::INPUT_SIZE + Memory::OUTPUT_SIZE)
+                    * gas::CONSERVATIVE_SYSCALL_RESPONSE_MULTIPLIER;
+            let mut counted = 0;
+            for &n in abi_syscall_list() {
+                if quote(n) == Ok(reservation) {
+                    assert_eq!(
+                        ivm::host::registered_host_syscall_gas_formula(n),
+                        Some(ivm::host::HostSyscallGasFormula::ConservativeEnvelope)
+                    );
+                    counted += 1;
+                }
+            }
+            assert_eq!(counted, 52);
+            for n in [
+                SYSCALL_REGISTER_PEER,
+                SYSCALL_REGISTER_DOMAIN,
+                SYSCALL_TRANSFER_V1,
+                SYSCALL_ASSET_LOCK_OPEN,
+                SYSCALL_TRANSFER_V1_BATCH_APPLY,
+            ] {
+                assert_eq!(quote(n), Ok(reservation));
+            }
+            assert_eq!(
+                quote(SYSCALL_TRANSFER_ASSET_SCOPED),
+                Ok(gas::NATIVE_TRANSFER_GAS)
+            );
+            for n in [
+                SYSCALL_CALL_CONTRACT,
+                SYSCALL_AXT_COMMIT,
+                SYSCALL_GET_ACCOUNT_BALANCE,
+                SYSCALL_QUERY_GET_CONTRACT_MANIFEST,
+                SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION,
+                SYSCALL_GET_PUBLIC_INPUT,
+                SYSCALL_GET_PRIVATE_INPUT,
+                SYSCALL_SUBSCRIPTION_RECORD_USAGE,
+                SYSCALL_SUBSCRIPTION_BILL,
+                SYSCALL_CORE_QUERY_PAGE,
+                SYSCALL_JSON_BUILD,
+                SYSCALL_STATE_COUNT,
+                u32::MAX,
+            ] {
+                assert!(quote(n).is_err(), "unexpected cap for {n:x}");
+            }
+        }
+    }
+
+    #[test]
+    fn returned_core_quotes_keep_peak_unknown_and_charge_each_scall() {
+        use ivm::syscalls::*;
+        let pricing = Pricing {
+            scope: Scope::Returned,
+            ..Pricing::default()
+        };
+        let ret = encode_ri(control::JALR, 0, 1, 0);
+        let frames = [Some(Ok(0)), None, None];
+        for (number, expected) in [
+            (SYSCALL_SET_ASSET_TRANSFER_AVAILABILITY, 128),
+            (SYSCALL_SET_ASSET_TRANSFER_DAILY_LIMIT, 128),
+            (SYSCALL_SET_ASSET_HOLDING_LIMIT, 128),
+            (SYSCALL_ACCOUNT_RECOVERY_PROPOSE, 128),
+            (SYSCALL_ACCOUNT_RECOVERY_APPROVE, 128),
+            (SYSCALL_ACCOUNT_RECOVERY_CANCEL, 128),
+            (SYSCALL_ACCOUNT_RECOVERY_FINALIZE, 32_896),
+            (SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH, 128),
+            (SYSCALL_CREATE_NFTS_FOR_ALL_USERS, 97_280),
+            (SYSCALL_AXT_TOUCH, 2_097_168),
+            (SYSCALL_VERIFY_DS_PROOF, 1_048_640),
+            (SYSCALL_AXT_STAGE_ANCHORED_SPEND, 1_048_592),
+            (SYSCALL_RESOLVE_ACCOUNT_ALIAS, 2_098_402),
+            (SYSCALL_QUERY_GET_PARAMETER, 2_098_402),
+            (SYSCALL_QUERY_GET_CONTRACT_INSTANCE, 2_098_402),
+        ] {
+            let quote = |p| charges::quote(number, 0, &[], &[], p);
+            assert!(quote(Pricing::default()).is_err(), "{number:#x}");
+            assert_eq!(quote(pricing), Ok(expected), "{number:#x}");
+            let call = encode_scall(number);
+            let words = [call, call, ret].map(u32::to_le_bytes);
+            assert!(costs(&words, &frames, Pricing::default(), &[])[0].is_err());
+            assert_eq!(
+                costs(&words, &frames, pricing, &[])[0],
+                Ok(2 * (gas::cost_of(call).unwrap() + expected) + gas::cost_of(ret).unwrap()),
+                "{number:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn codec_and_fixed_quotes_cover_complete_input_and_response_work() {
+        use ivm::syscalls::*;
+        let quote = |n| charges::quote(n, 0, &[], &[], Pricing::default()).unwrap();
+        let input = gas::HOST_CODEC_MAX_INPUT_BYTES;
+        let output = gas::HOST_CODEC_MAX_OUTPUT_BYTES;
+        let pointer = usize::try_from(Memory::HEAP_SIZE.max(Memory::INPUT_SIZE)).unwrap();
+        for (n, bytes, response) in [
+            (SYSCALL_JSON_OBJECT, 0, output),
+            (SYSCALL_NAME_DECODE, input, output),
+            (SYSCALL_JSON_SET_ACCOUNT_ID, 3 * input, output),
+            (SYSCALL_JSON_GET_INT, 2 * input, output + 16),
+            (SYSCALL_JSON_GET_JSON, pointer + input, pointer + 16),
+        ] {
+            assert_eq!(
+                quote(n),
+                gas::syscall_byte_gas(gas::HOST_BYTE_GAS_BASE, bytes, response)
+            );
+        }
+        assert_eq!(
+            quote(SYSCALL_SCHEMA_INFO),
+            gas::syscall_byte_gas(gas::HOST_SCHEMA_GAS_BASE, input, output)
+        );
+        assert_eq!(
+            quote(SYSCALL_SCHEMA_DECODE),
+            gas::syscall_byte_gas(gas::HOST_SCHEMA_GAS_BASE, 2 * input, output)
+        );
+        assert_eq!(
+            quote(SYSCALL_PRIVATE_NUMERIC_VALCOM),
+            gas::HOST_PRIVATE_NUMERIC_VALCOM_GAS
+        );
+        for n in [
+            SYSCALL_GET_REGISTER_MERKLE_COMPACT,
+            SYSCALL_GET_MERKLE_PATH,
+            SYSCALL_GET_MERKLE_COMPACT,
+        ] {
+            assert_eq!(
+                quote(n),
+                gas::HOST_BYTE_GAS_BASE + 64 * gas::SYSCALL_GAS_PER_BYTE
+            );
+        }
+        assert_eq!(
+            quote(SYSCALL_AXT_BEGIN),
+            gas::HOST_BYTE_GAS_BASE + maximum_envelope() * gas::SYSCALL_GAS_PER_BYTE
+        );
+        assert_eq!(
+            quote(SYSCALL_SORACLOUD_READ_CONFIG),
+            gas::G_SORACLOUD + maximum_envelope() * gas::SYSCALL_GAS_PER_BYTE
+        );
     }
 
     #[test]

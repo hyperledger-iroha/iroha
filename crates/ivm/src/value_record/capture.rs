@@ -3,10 +3,51 @@
 use super::*;
 use crate::VMError;
 use crate::error::{VmDeferral, VmTrap};
+use crate::gas::{HOST_SCHEMA_GAS_BASE, SYSCALL_GAS_PER_BYTE};
 use iroha_data_model::smart_contract::entrypoint::{
     EntrypointArgumentRecordV1, EntrypointArgumentSchemaV1, MAX_ENTRYPOINT_ARGUMENT_TYPE_NODES,
     entrypoint_argument_schema_hash_v1,
 };
+
+/// Upper bound for a successful value capture, including the canonical schema.
+///
+/// Fold the preorder schema in reverse. Only the active sum arm is visited,
+/// but every element of a full list can be visited, even when handles alias.
+/// The runtime checks the sum of all pointer envelopes against the record
+/// bound before returning a quote. Failure can retain more of the reservation.
+/// Returns `None` for invalid schemas or unrepresentable bounds.
+#[must_use]
+pub fn max_value_record_gas(schema: &EntrypointValueTypeV1) -> Option<u64> {
+    use EntrypointValueTypeNodeV1 as Node;
+
+    if !schema.validate() {
+        return None;
+    }
+    let mut costs = [0_u64; MAX_ENTRYPOINT_ARGUMENT_TYPE_NODES];
+    let mut count = 0_usize;
+    let mut pointers = false;
+    for node in schema.nodes.iter().rev() {
+        let start = count.checked_sub(return_node_child_count(node))?;
+        let children = &costs[start..count];
+        let visits = match node {
+            Node::List(list) => children[0].checked_mul(u64::from(list.capacity))?,
+            Node::Result => children[0].max(children[1]),
+            _ => children.iter().copied().try_fold(0_u64, u64::checked_add)?,
+        };
+        pointers |= matches!(node, Node::StateCursor(_))
+            || matches!(node, Node::Leaf(kind) if kind.is_pointer());
+        *costs.get_mut(start)? = visits.checked_add(1)?;
+        count = start + 1;
+    }
+    let mut bytes = u64::try_from(norito::canonical_frame_len(schema).ok()?).ok()?;
+    if pointers {
+        bytes = bytes.checked_add(MAX_ENTRYPOINT_RETURN_RECORD_BYTES as u64)?;
+    }
+    costs[0]
+        .checked_add(1)?
+        .checked_mul(HOST_SCHEMA_GAS_BASE)?
+        .checked_add(bytes.checked_mul(SYSCALL_GAS_PER_BYTE)?)
+}
 
 /// Pre-copy work and retained-allocation quote for one public value table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +158,7 @@ pub fn quote_value_record(
     words: usize,
     gas_limit: u64,
 ) -> Result<ValueRecordCaptureQuote, VMError> {
-    let mut gas = 32_u64;
+    let mut gas = HOST_SCHEMA_GAS_BASE;
     if gas > gas_limit {
         return Err(VMError::metered(gas_limit, VMError::Trap(VmTrap::OutOfGas)));
     }
@@ -162,12 +203,12 @@ pub fn quote_value_record(
         let mut aggregate_bytes = 0_usize;
         let schema_bytes =
             norito::canonical_frame_len(schema).map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
-        gas = gas.saturating_add(schema_bytes as u64);
+        gas = gas.saturating_add((schema_bytes as u64).saturating_mul(SYSCALL_GAS_PER_BYTE));
         let mut record_lower_bound = norito::core::Header::SIZE + 32;
         while pending_len != 0 {
             pending_len -= 1;
             let visit = pending[pending_len];
-            gas = gas.saturating_add(32);
+            gas = gas.saturating_add(HOST_SCHEMA_GAS_BASE);
             if gas > gas_limit {
                 return Err(VMError::Trap(VmTrap::OutOfGas));
             }
@@ -317,7 +358,7 @@ pub fn quote_value_record(
                     pointer_bytes = pointer_bytes
                         .checked_add(bytes)
                         .ok_or(VMError::Trap(VmTrap::DecodeError))?;
-                    gas = gas.saturating_add(bytes as u64);
+                    gas = gas.saturating_add((bytes as u64).saturating_mul(SYSCALL_GAS_PER_BYTE));
                 }
                 EntrypointValueTypeNodeV1::StateCursor(_) => {
                     atoms += 1;
@@ -334,7 +375,7 @@ pub fn quote_value_record(
                     pointer_bytes = pointer_bytes
                         .checked_add(bytes)
                         .ok_or(VMError::Trap(VmTrap::DecodeError))?;
-                    gas = gas.saturating_add(bytes as u64);
+                    gas = gas.saturating_add((bytes as u64).saturating_mul(SYSCALL_GAS_PER_BYTE));
                 }
                 _ => {
                     atoms += 1;
@@ -895,6 +936,26 @@ mod tests {
     use iroha_data_model::smart_contract::entrypoint::EntrypointStructTypeNodeV1;
 
     #[test]
+    fn capture_bound_counts_list_capacity_and_only_the_larger_result_arm() {
+        use EntrypointValueTypeNodeV1 as Node;
+        use iroha_data_model::smart_contract::entrypoint::EntrypointListTypeNodeV1;
+        let mut schema = EntrypointValueTypeV1 {
+            nodes: vec![
+                Node::Result,
+                Node::List(EntrypointListTypeNodeV1 { capacity: 3 }),
+                Node::Option,
+                Node::Leaf(EntrypointValueKindV1::Bool),
+                Node::Unit,
+            ],
+        };
+        let schema_bytes = norito::canonical_frame_len(&schema).unwrap() as u64;
+        // Initial cost, Result, List, then three active Option and Bool pairs.
+        assert_eq!(max_value_record_gas(&schema), Some(9 * 32 + schema_bytes));
+        schema.nodes.pop();
+        assert_eq!(max_value_record_gas(&schema), None);
+    }
+
+    #[test]
     fn live_capture_accepts_empty_struct_and_rejects_nonzero_unit() {
         let schema = EntrypointValueTypeV1 {
             nodes: vec![EntrypointValueTypeNodeV1::Struct(
@@ -909,6 +970,7 @@ mod tests {
         vm.store_u64(base, 0).unwrap();
         let quote = quote_value_record(&vm, &schema, base, 1, u64::MAX).unwrap();
         assert_eq!(quote.atoms, 0);
+        assert_eq!(max_value_record_gas(&schema), Some(quote.gas));
         let record = capture_value_record(&vm, &schema, base, 1).unwrap();
         assert!(record.atoms.is_empty());
         assert_eq!(
@@ -938,6 +1000,7 @@ mod tests {
         vm.store_u64(base, pointer).unwrap();
         let quote = quote_value_record(&vm, &schema, base, 1, u64::MAX).unwrap();
         assert_eq!(quote.atoms, 1);
+        assert!(max_value_record_gas(&schema).unwrap() >= quote.gas);
         assert!(quote.retained_bytes >= envelope.len());
         let record = capture_value_record(&vm, &schema, base, 1).unwrap();
         assert_eq!(record.atoms, vec![EntrypointValueAtomV1::Pointer(envelope)]);
