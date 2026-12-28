@@ -16,8 +16,19 @@ on:
       - "scripts/formal/isi_catalog.py"
       - "scripts/formal/kotodama_flow_mutations.py"
       - "scripts/formal/kotodama_loop_mutations.py"
+      - "scripts/formal/kotodama_observer_mutations.py"
+      - "scripts/formal/kotodama_query_mutations.py"
+      - "scripts/formal/kotodama_argument_mutations.py"
+      - "scripts/formal/kotodama_subscription_mutations.py"
+      - "scripts/formal/kotodama_subscription_entry_mutations.py"
+      - "scripts/formal/kotodama_state_mutations.py"
+      - "scripts/formal/kotodama_dispatch_mutations.py"
       - "scripts/tests/kotodama_flow_mutations_test.py"
       - "scripts/tests/kotodama_loop_mutations_test.py"
+      - "scripts/tests/kotodama_observer_mutations_test.py"
+      - "scripts/tests/kotodama_query_mutations_test.py"
+      - "scripts/tests/kotodama_state_mutations_test.py"
+      - "scripts/tests/kotodama_dispatch_mutations_test.py"
       - "crates/kotodama_toolchain/src/bin/koto/gas.rs"
       - "crates/kotodama_toolchain/src/bin/koto/gas/**"
       - "scripts/formal/isi_conformance.py"
@@ -135,6 +146,7 @@ on:
       - "crates/norito_derive_syntax/src/**"
       - "crates/iroha_primitives/Cargo.toml"
       - "crates/iroha_primitives/src/lib.rs"
+      - "crates/iroha_primitives/src/json.rs"
       - "crates/iroha_primitives/src/erasure/mod.rs"
       - "crates/iroha_primitives/src/erasure/rs16.rs"
       - "crates/iroha_primitives/src/erasure/rs16/**"
@@ -144,6 +156,17 @@ on:
       - "crates/iroha_core_privacy/src/privacy_engines/**"
       - "crates/iroha_data_model/src/**"
       - "crates/iroha_executor_data_model/src/**"
+      - "crates/ivm/src/argument_record.rs"
+      - "crates/ivm/src/call_gas.rs"
+      - "crates/ivm/src/ivm.rs"
+      - "crates/ivm/src/ivm/register_logging.rs"
+      - "crates/ivm/src/memory.rs"
+      - "crates/ivm/src/host.rs"
+      - "crates/ivm/src/host/**"
+      - "crates/ivm/src/gas.rs"
+      - "crates/ivm/src/gas/**"
+      - "crates/ivm_abi/src/call.rs"
+      - "crates/ivm_abi/src/syscalls.rs"
       - "crates/ivm_abi/src/metadata/program_header.rs"
       - ".github/workflows/formal_lean.yml"
   workflow_dispatch:
@@ -290,15 +313,34 @@ jobs:
           lake env leanchecker Kotodama.GuardedWords
           lake env leanchecker Kotodama.GuardedFlow
           lake env leanchecker Kotodama.LoopBudget
+          lake env leanchecker Kotodama.ObserverBudget
+          lake env leanchecker Kotodama.QueryBudget
+          lake env leanchecker Kotodama.ArgumentInstall
+          lake env leanchecker Kotodama.SubscriptionBudget
+          lake env leanchecker Kotodama.SubscriptionEntry
+          lake env leanchecker Kotodama.Dispatch
+          lake env leanchecker Kotodama.StateRead.Budget
+          lake env leanchecker Kotodama.StateRead.AccessLog
+          lake env leanchecker Kotodama.StateRead
           lake env leanchecker Kotodama
           lake env python3 -B ../../scripts/formal/kotodama_flow_mutations.py
           lake env python3 -B ../../scripts/formal/kotodama_loop_mutations.py
+          lake env python3 -B ../../scripts/formal/kotodama_observer_mutations.py
+          lake env python3 -B ../../scripts/formal/kotodama_query_mutations.py
+          lake env python3 -B ../../scripts/formal/kotodama_argument_mutations.py
+          lake env python3 -B ../../scripts/formal/kotodama_subscription_mutations.py
+          lake env python3 -B ../../scripts/formal/kotodama_subscription_entry_mutations.py
+          lake env python3 -B ../../scripts/formal/kotodama_state_mutations.py
+          lake env python3 -B ../../scripts/formal/kotodama_dispatch_mutations.py
       - name: Exercise the checkers' rejection controls
         run: |
           python3 -m pip install --disable-pip-version-check pytest
           python3 -B -m pytest -q scripts/tests/hosted_build_swap_test.py scripts/tests/sumeragi_last_row_ci_test.py
           python3 -B -m pytest -q scripts/tests/kotodama_flow_mutations_test.py
           python3 -B -m pytest -q scripts/tests/kotodama_loop_mutations_test.py
+          python3 -B -m pytest -q scripts/tests/kotodama_observer_mutations_test.py
+          python3 -B -m pytest -q scripts/tests/kotodama_query_mutations_test.py scripts/tests/kotodama_state_mutations_test.py
+          python3 -B -m pytest -q scripts/tests/kotodama_dispatch_mutations_test.py
           python3 -B -m pytest -q pytests/scripts/parliament_*_test.py
           python3 -B -m pytest -q pytests/scripts/isi_catalog_test.py pytests/scripts/isi_conformance_test.py
           python3 -B -m pytest -q scripts/fastpq/tests/test_deep_hiding_candidate.py -k current_q77_full_closure
@@ -351,6 +393,27 @@ jobs:
       - name: Replay jury decisions, validator support and upgrade notice against Rust
         run: |
           cargo test --locked -p iroha_data_model --test iroha_data_model_group_01 parliament_upgrade_formal::
+      - name: Replay Oracle gas and queue fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cases=(
+            oracle_balance_query_matches_the_measured_budget_and_refund
+            oracle_native_reservations_cover_metered_queues_and_refund_the_difference
+            subscription_bill_fixed_plan_transfers_and_reschedules
+            subscription_usage_recording_and_billing_use_nominal_quantities
+            subscription_bill_failed_reschedules_and_records_invoice
+            subscription_bill_suspends_after_max_failures
+            subscription_json_failure_discards_only_the_staged_queue
+            subscription_json_distinguishes_document_limit_from_local_refusal
+            local_refusal_subscription_usage_arguments_defer
+            local_refusal_subscription_metadata_readings_defer
+          )
+          log="$RUNNER_TEMP/oracle-gas.log"
+          cargo test --locked -p iroha_core --lib -- --test-threads=1 "${cases[@]}" | tee "$log"
+          for case_name in "${cases[@]}"; do
+            grep -F "::$case_name ... ok" "$log"
+          done
       - name: Exercise Core receipt publication, rollback and certificate restore
         run: >-
           cargo test --locked -p iroha_core --lib --

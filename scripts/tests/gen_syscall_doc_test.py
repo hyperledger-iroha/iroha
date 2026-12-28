@@ -56,6 +56,21 @@ class SyscallSpecParserTests(unittest.TestCase):
             ):
                 MODULE.parse_syscall_spec(bad)
 
+    def test_effect_helpers_separate_caller_results_from_descriptor_text(self) -> None:
+        rows = MODULE.parse_syscall_spec(MODULE.SPEC.read_text(encoding="utf-8"))
+        frozen = {0xA2: "u64=count", 0xA3: "u64=prev"}
+        for path in ("crates/ivm/docs/syscalls.md", "specs/ivm_syscalls.md"):
+            lines = (MODULE.ROOT / path).read_text(encoding="utf-8").splitlines()
+            for number, descriptor in frozen.items():
+                with self.subTest(path=path, number=number):
+                    (entry,) = (row for row in rows if row["number"] == number)
+                    self.assertEqual(entry["ret"], descriptor)
+                    prefix = f"| 0x{number:02X} |"
+                    (line,) = (line for line in lines if line.startswith(prefix))
+                    cells = [s.strip().strip("`") for s in line.split("|")]
+                    self.assertEqual(cells[4], "unit (no guest result)")
+                    self.assertIn(entry["gas"], cells[5])
+
     def test_accepts_complete_canonical_rows(self) -> None:
         self.assertEqual(
             MODULE.parse_syscall_spec(row()),

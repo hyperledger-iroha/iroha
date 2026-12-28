@@ -76,6 +76,15 @@ reserve all available gas. The following groups refer to the
 | 32 | Contract event emission |
 | 4096 | Subscription billing and usage |
 
+In the installed C10 and lifecycle definitions, Core accepts any positive
+remaining gas for the first 17 operations in the one-gas row, through
+setting execution depth. The registry lists 16 for public input, ZK roots,
+tally, instruction execution, bulk NFT creation and setting depth. It lists
+4,096 for the other eleven. For a registry minimum `m`, preparation in that
+arm admits a smaller reserve exactly when `0 < remaining < m`. A successful
+reservation says nothing about the later measured charge or final outcome.
+The Oracle definition records one for all 17.
+
 The Oracle definition checks the nested-call minimum after validating the
 public descriptors. A depth or authorization refusal already costs 16.
 The installed call rule accepts a nonempty reserve, so a refusal with

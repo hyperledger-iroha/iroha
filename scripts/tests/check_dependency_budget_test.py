@@ -538,6 +538,37 @@ def test_cli_visual_codecs_use_the_optional_gif_codec_without_the_image_stack() 
     assert "png" in required.external_packages
 
 
+def test_vendored_apple_block_replaces_both_registry_edges_in_declared_scopes() -> None:
+    """Metal and FastPQ must share one local package without adding a required edge."""
+    root = Path(__file__).resolve().parents[2]
+    graph = MODULE.load_manifest_graph(root / "Cargo.toml")
+    block = root / "vendor/block-0.1.6/Cargo.toml"
+    owners = sorted(
+        (pkg.name, edge.local_manifest)
+        for pkg in graph.packages.values()
+        for edge in pkg.dependencies
+        if edge.package_name == "block"
+    )
+    assert owners == [("fastpq_prover", block), ("metal", block)]
+    config = MODULE.load_budget_config(root / "ci/dependency_budget.json")
+    for name, scope in config["scopes"].items():
+        metrics, required, declared = MODULE.measure_scope(
+            graph,
+            roots=scope["roots"],
+            include_root_dev_dependencies=scope["include_root_dev_dependencies"],
+        )
+        assert "block" not in required.package_names
+        assert "block" not in declared.external_packages
+        expected = name in {"iroha-cli-shipping", "iroha3d-shipping", "workspace-all-targets"}
+        assert (block in declared.local_packages) == expected, name
+        for key in (
+            "declared_path_packages",
+            "declared_external_packages",
+            "declared_external_dependency_edges",
+        ):
+            assert metrics[key] == scope["limits"][key], (name, key)
+
+
 def test_repository_dependency_baseline_is_reviewed_and_has_no_headroom() -> None:
     repository = Path(__file__).resolve().parents[2]
     config = MODULE.load_budget_config(repository / "ci/dependency_budget.json")
