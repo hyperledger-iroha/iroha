@@ -59,7 +59,9 @@ use iroha_data_model::{
 };
 use iroha_executor_data_model::permission::asset::CanTransferAssetWithDefinition;
 use iroha_test_network::{NetworkBuilder, genesis_factory_with_post_topology};
-use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
+use iroha_test_samples::{
+    ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, CARPENTER_ID, CARPENTER_KEYPAIR,
+};
 use norito::json::Value as JsonValue;
 use tokio::{
     task::spawn_blocking,
@@ -416,6 +418,11 @@ fn npos_multilane_genesis_post_topology_transactions(
             AssetId::new(fee_asset_id.clone(), BOB_ID.clone()),
         )
         .into(),
+        Mint::asset_numeric(
+            NEXUS_FEE_SEED_AMOUNT,
+            AssetId::new(fee_asset_id.clone(), CARPENTER_ID.clone()),
+        )
+        .into(),
         Mint::asset_numeric(200_u32, AssetId::new(ds2_asset_def, BOB_ID.clone())).into(),
     ];
 
@@ -666,6 +673,13 @@ fn bounded_observer_request_timeout(
         .min(OBSERVER_QUERY_TIMEOUT_CAP)
         .max(OBSERVER_QUERY_TIMEOUT_FLOOR)
         .min(remaining)
+}
+
+// Log ticks and FindTransactions follow the account policy even at a Nexus URL.
+// The ordinary Carpenter fixture belongs to the universal data space and has
+// neither Alice's DS1 nor Bob's DS2 rule. Only the observers use this account.
+fn nexus_observer(peer: &iroha_test_network::NetworkPeer) -> Client {
+    peer.client_for(&CARPENTER_ID, CARPENTER_KEYPAIR.private_key().clone())
 }
 
 fn should_submit_tick(poll_count: u64, tick_every_polls: u64) -> bool {
@@ -1472,10 +1486,13 @@ fn query_committed_tx_outcome(
         .with_fetch_size(FetchSize::new(Some(one)))
         .execute_all()
         .map(|snapshot| {
-            snapshot.first().map(|tx| match &tx.result().0 {
-                Ok(_) => CommittedTxOutcome::Applied,
-                Err(reason) => CommittedTxOutcome::Rejected(render_rejection_reason(reason)),
-            })
+            snapshot
+                .iter()
+                .find(|tx| tx.entrypoint_hash() == entry_hash)
+                .map(|tx| match &tx.result().0 {
+                    Ok(_) => CommittedTxOutcome::Applied,
+                    Err(reason) => CommittedTxOutcome::Rejected(render_rejection_reason(reason)),
+                })
         })
 }
 
@@ -2081,6 +2098,12 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
         })?;
     }
 
+    let nexus_observers = || {
+        lane_bounded_peer_indices(&network, &alice, NEXUS_LANE_INDEX)
+            .into_iter()
+            .map(|index| nexus_observer(&network.peers()[index]))
+            .collect::<Vec<_>>()
+    };
     let (setup_grants_tx, setup_grants_authoritative_lane_index, setup_grants_pre_barrier_height) = {
         let submitter = alice_on_ds1.clone();
         let _phase = phase_timings.phase("setup grants: tx submit enqueue");
@@ -2153,15 +2176,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
         let _phase = phase_timings.phase("setup grants: tx committed outcome");
         let setup_grants_entry_hash = setup_grants_tx.hash_as_entrypoint();
         wait_for_committed_success_or_height_fallback_across_clients(
-            || {
-                lane_targeted_clients_for_lane(
-                    &network,
-                    &alice,
-                    &ALICE_ID,
-                    ALICE_KEYPAIR.private_key(),
-                    setup_grants_authoritative_lane_index,
-                )
-            },
+            nexus_observers,
             setup_grants_entry_hash,
             "setup grants committed outcome on authoritative observer",
             "setup grants commit barrier on authoritative observer",
@@ -2291,15 +2306,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
         {
             let _phase = phase_timings.phase("execute successful swap: barrier wait");
             match wait_for_committed_success_or_height_fallback_across_clients(
-                || {
-                    lane_targeted_clients_for_lane(
-                        &network,
-                        &alice,
-                        &ALICE_ID,
-                        ALICE_KEYPAIR.private_key(),
-                        NEXUS_LANE_INDEX,
-                    )
-                },
+                nexus_observers,
                 successful_swap_entry_hash,
                 "successful swap confirmation on Nexus authoritative observer",
                 "successful swap barrier on Nexus authoritative observer (height fallback)",
@@ -2317,12 +2324,14 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
             }
         }
         if let Some(status) = successful_swap_synced_status.as_ref() {
-            let (alice_on_nexus, _) = current_nexus_clients();
+            let observer = nexus_observer(
+                &network.peers()[lane_bounded_peer_index(&network, &alice, NEXUS_LANE_INDEX)],
+            );
             wait_for_lane_peers_commit_qc_at_least(
                 &network,
                 NEXUS_LANE_INDEX,
                 status,
-                &alice_on_nexus,
+                &observer,
                 "successful swap Nexus authoritative sync",
                 STATUS_WAIT_TIMEOUT,
                 SETUP_BARRIER_TICK_EVERY_POLLS,
@@ -2330,9 +2339,19 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
         }
         {
             let _phase = phase_timings.phase("execute successful swap: query/assert");
+            // Give each Nexus peer one bounded window. Re-ranking for every
+            // window can pick the same stale observer four times.
+            let indices = lane_bounded_peer_indices(&network, &alice, NEXUS_LANE_INDEX);
+            ensure!(
+                indices.len() == VALIDATORS_PER_LANE,
+                "missing Nexus observers"
+            );
             let mut balance_wait_result = Ok(());
-            for attempt in 0..4 {
-                let (alice_on_nexus, bob_on_nexus) = current_nexus_clients();
+            for (attempt, index) in indices.into_iter().enumerate() {
+                let peer = &network.peers()[index];
+                let alice_on_nexus =
+                    peer.client_for(&ALICE_ID, ALICE_KEYPAIR.private_key().clone());
+                let bob_on_nexus = peer.client_for(&BOB_ID, BOB_KEYPAIR.private_key().clone());
                 let successful_swap_expectations = [
                     BalanceExpectation {
                         client: &alice_on_nexus,
@@ -2356,7 +2375,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
                     },
                 ];
                 match wait_for_expected_balances_with_tick_timeout(
-                    &alice_on_nexus,
+                    &nexus_observer(peer),
                     &successful_swap_expectations,
                     "successful swap balances",
                     Duration::from_secs(12),
@@ -2367,7 +2386,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
                     }
                     Err(err) => {
                         eprintln!(
-                            "[swap] successful swap balances not visible after Nexus tick window {}: {err}",
+                            "[swap] successful swap balances not visible at peer {index} after Nexus tick window {}: {err}",
                             attempt + 1
                         );
                         balance_wait_result = Err(err);
@@ -2472,15 +2491,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
                     let submit_elapsed = submit_started.elapsed();
                     let barrier_started = Instant::now();
                     let _synced_after_paired_swaps = match wait_for_committed_success_across_clients(
-                        || {
-                            lane_targeted_clients_for_lane(
-                                &network,
-                                &alice,
-                                &ALICE_ID,
-                                ALICE_KEYPAIR.private_key(),
-                                NEXUS_LANE_INDEX,
-                            )
-                        },
+                        nexus_observers,
                         soak_swap_entry_hash.clone(),
                         "soak paired swaps confirmation on Nexus authoritative observer",
                         SOAK_COMMITTED_OUTCOME_TIMEOUT,
@@ -2500,15 +2511,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
                                 );
                             }
                             match wait_for_height_with_tick_timeout_across_clients(
-                                || {
-                                    lane_targeted_clients_for_lane(
-                                        &network,
-                                        &alice,
-                                        &ALICE_ID,
-                                        ALICE_KEYPAIR.private_key(),
-                                        NEXUS_LANE_INDEX,
-                                    )
-                                },
+                                nexus_observers,
                                 pre_barrier_height.saturating_add(1),
                                 "soak paired swaps barrier on Nexus authoritative observer (height fallback)",
                                 SOAK_PHASE_WAIT_TIMEOUT,
@@ -2516,15 +2519,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
                             ) {
                                 Ok(status) => status,
                                 Err(height_err) => match wait_for_committed_success_across_clients(
-                                    || {
-                                        lane_targeted_clients_for_lane(
-                                            &network,
-                                            &alice,
-                                            &ALICE_ID,
-                                            ALICE_KEYPAIR.private_key(),
-                                            NEXUS_LANE_INDEX,
-                                        )
-                                    },
+                                    nexus_observers,
                                     soak_swap_entry_hash.clone(),
                                     "soak paired swaps confirmation on Nexus authoritative observer (post-barrier-timeout)",
                                     SOAK_PHASE_WAIT_TIMEOUT,
@@ -2743,15 +2738,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
             }
 
             match wait_for_committed_rejection_reason_across_clients(
-                || {
-                    lane_targeted_clients_for_lane(
-                        &network,
-                        &alice,
-                        &ALICE_ID,
-                        ALICE_KEYPAIR.private_key(),
-                        NEXUS_LANE_INDEX,
-                    )
-                },
+                nexus_observers,
                 entry_hash.clone(),
                 "rollback rejection reason from Nexus authoritative history",
                 ROLLBACK_HISTORY_RETRY_TIMEOUT,
@@ -2791,15 +2778,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
                 .ok_or_else(|| eyre!("missing transaction entry hash for rollback fallback"))?;
             eprintln!("[rollback] falling back to committed history lookup for rejection reason");
             match wait_for_committed_rejection_reason_across_clients(
-                || {
-                    lane_targeted_clients_for_lane(
-                        &network,
-                        &alice,
-                        &ALICE_ID,
-                        ALICE_KEYPAIR.private_key(),
-                        NEXUS_LANE_INDEX,
-                    )
-                },
+                nexus_observers,
                 entry_hash,
                 "rollback rejection reason from Nexus authoritative history fallback",
                 ROLLBACK_HISTORY_FALLBACK_TIMEOUT,
@@ -2902,7 +2881,27 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
 fn cross_dataspace_localnet_genesis_preexecution_smoke() {
     // Build-only smoke test keeps genesis pre-execution coverage cheap and deterministic.
     let _guard = sandbox::serial_guard();
-    let _network = localnet_builder().build();
+    let network = localnet_builder().build();
+    let observer = nexus_observer(&network.peers()[0]);
+    let layers = network.config_layers().collect::<Vec<_>>();
+    let policy = layers
+        .iter()
+        .rev()
+        .find_map(|layer| layer.get("nexus")?.get("routing_policy"))
+        .expect("localnet routing policy");
+    assert_eq!(
+        policy["default_lane"].as_integer(),
+        Some(i64::from(NEXUS_LANE_INDEX))
+    );
+    assert_eq!(policy["default_dataspace"].as_str(), Some(NEXUS_ALIAS));
+    let observer_id = observer.account.to_string();
+    for rule in policy["rules"].as_array().expect("account routes") {
+        assert_ne!(
+            rule["matcher"]["account"].as_str(),
+            Some(observer_id.as_str()),
+            "Nexus ticks and history must follow the default route"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3011,7 +3010,20 @@ mod tests {
         let transactions = npos_multilane_genesis_post_topology_transactions(&topology);
 
         assert_eq!(transactions.len(), 1);
-        assert_eq!(transactions[0].len(), 12 + TOTAL_PEERS * 5);
+        assert_eq!(transactions[0].len(), 13 + TOTAL_PEERS * 5);
+        assert!(
+            transactions[0].iter().any(|instruction| {
+                use iroha_data_model::isi::MintBox;
+                matches!(
+                    instruction.as_any().downcast_ref::<MintBox>(),
+                    Some(MintBox::Asset(mint))
+                        if mint.destination.account() == &*super::CARPENTER_ID
+                        && mint.destination.definition() == &nexus_fee_asset_definition_id()
+                        && mint.object == super::Numeric::from(super::NEXUS_FEE_SEED_AMOUNT)
+                )
+            }),
+            "the Nexus observer needs fees for progress ticks"
+        );
         assert_eq!(
             expected_lane_binding_for_peer(0, &topology[0]).peer_id,
             topology[0].to_string()
