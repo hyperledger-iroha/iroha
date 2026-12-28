@@ -822,6 +822,7 @@ Generate a Sora network bundle without starting validators
 * `-p`, `--peers <COUNT>` — Number of validators to generate (an exact `3f + 1` committee, minimum four)
 
   Default value: `4`
+* `--taira-max-validators <COUNT>` — Sign a future global election ceiling for fresh Taira genesis (4, 7, …, 31). Taira still starts with four validators. Defaults to four
 * `-s`, `--seed <SEED>` — Optional UTF-8 seed for deterministic keys.
 
    Omit this option to generate independent keys from operating-system entropy.

@@ -615,7 +615,7 @@ fn scoped_alias_permission_grants_preserve_payloads_through_genesis_json() {
     }
 }
 #[test]
-fn deserialize_structured_register_account_with_label() {
+fn structured_register_account_roundtrips_scoped_label() {
     let account_id = ALICE_ID.clone();
     let account_literal = account_literal(&account_id).expect("account literal");
     let expected_label = iroha_data_model::account::rekey::AccountAlias::new(
@@ -654,6 +654,18 @@ fn deserialize_structured_register_account_with_label() {
     assert_eq!(account.object().id(), &account_id);
     assert_eq!(account.object().label(), Some(&expected_label));
     assert_eq!(account.object().controller(), None);
+    let encoded = instruction_value(&instruction);
+    assert_eq!(
+        encoded
+            .get("Register")
+            .and_then(|register| register.get("Account"))
+            .and_then(|account| account.get("label"))
+            .and_then(|label| label.get("domain"))
+            .and_then(Value::as_str),
+        Some("hbl")
+    );
+    let decoded = value_to_instruction(encoded).expect("scoped label decodes");
+    assert_eq!(decoded, instruction);
 }
 #[test]
 fn deserialize_register_account_reads_the_revealed_controller() {

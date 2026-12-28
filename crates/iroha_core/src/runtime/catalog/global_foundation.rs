@@ -277,27 +277,27 @@ mod tests {
             (
                 private_swap_genesis_parameter_v1,
                 "runtime_private_swap_foundation_v1",
-                "a5e8715224806375f9b81caacb045e71016066cff1ed80b9479589da8d408f4b",
+                "39f226352d2ee44de2214508a277e2268a60479153abb0d778edce29c060f0c5",
             ),
             (
                 sccp_genesis_parameter_v1,
                 "runtime_sccp_foundation_v1",
-                "44d110fde893cbf0d057d42603f0cdfa4d51b90d9dc85a0932d3a365ee20a3e9",
+                "1378fc6cab17d65f34cc431e6bf585820c0058881fcebc69e48002a923666539",
             ),
             (
                 sorafs_reliability_genesis_parameter_v1,
                 "runtime_sorafs_reliability_foundation_v1",
-                "7e29fbe33ef9cbbe4d23302806669869d2f400872f8a69230a9becce4372c3dd",
+                "26072aedd87c0faf08dedaad228f1d5195069767a3ed85c922a04de8eac943cd",
             ),
             (
                 citizen_referenda_genesis_parameter_v1,
                 "runtime_citizen_referenda_foundation_v1",
-                "12afe7d42f660d382a9aa62cf9dff9d356ae1afc18fb45daa8b4b3bba2590723",
+                "44a815137b1dad8f0f16d4b6464761abd4c9ad17ca50a89c45e7dd4919d659b7",
             ),
             (
                 sccp_citizen_referenda_genesis_parameter_v1,
                 "runtime_sccp_citizen_referenda_foundation_v1",
-                "PIN-THE-FIRST-COMPILED-VALUE",
+                "a4039daa02247fa81f99f2ea83c0433a88667ef07626aebee4433ad7cee8e1f7",
             ),
         ];
         assert_eq!(recipes.len(), RECIPES.len());

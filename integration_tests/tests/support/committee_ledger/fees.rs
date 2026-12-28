@@ -47,12 +47,56 @@ const UNRELATED_PAYMENT: u64 = 7;
 /// Whole XOR deposited straight into the reward pool.
 pub const UNRELATED_XOR: u64 = 5;
 
-const STALE: &str = "fee assessment is stale or differs from executed payments";
+const STALE: &str =
+    "fee assessment is stale or differs from executed payments; review a fresh quote";
 const UNASSESSED: &str = "requires a signed current validation_fee_assessment";
 const UNFUNDED_FEE: &str = "insufficient available funds for principal and assessed fee";
 const OVERDRAWN: &str = "NotEnoughQuantity";
 const NOT_ISSUER: &str = "retail enrollment requires an authorized account issuer";
 const NO_PRICE: &str = "retail enrollment requires active Parliament fee policy";
+
+/// AccountClient exposes a failed retail read as the HTTP status and JSON body.
+/// Only the inactive-policy conflict qualifies. A failed request proves nothing.
+fn require_inactive_policy<T>(read: Result<T>, message: &str) -> Result<()> {
+    let Err(error) = read else {
+        return Err(eyre!(
+            "a scheduled policy answered an active retail fee read"
+        ));
+    };
+    let text = error.to_string();
+    let Some(body) = text.strip_prefix("Native retail fee read failed: 409 Conflict ") else {
+        return Err(error).wrap_err("expected an inactive retail fee policy");
+    };
+    let refusal: iroha_torii_shared::ErrorEnvelope = norito::json::from_str(body)?;
+    ensure!(
+        refusal.code == "retail_fee_quote_unavailable"
+            && refusal.message == message
+            && refusal.details.is_none(),
+        "unexpected retail fee refusal: {error}"
+    );
+    Ok(())
+}
+
+/// Torii only projects a wallet's allowance once pricing is active.
+enum PricingPhase {
+    Scheduled,
+    Active,
+}
+
+impl PricingPhase {
+    fn check_after_refusal(
+        self,
+        status: Result<Option<iroha::data_model::validation_fee::RetailFeeAccountStateV1>>,
+    ) -> Result<()> {
+        match self {
+            Self::Scheduled => require_inactive_policy(status, "fee policy is not active"),
+            Self::Active => {
+                ensure!(status?.is_none(), "a refused enrollment left an allowance");
+                Ok(())
+            }
+        }
+    }
+}
 
 /// Account of one named participant of this private ledger.
 pub fn account(role: &str) -> Result<AccountId> {
@@ -593,10 +637,7 @@ impl<'a> Desk<'a> {
             .account_client()?
             .retail_fee_quote(&self.quote_request(&pair)?)
             .await;
-        ensure!(
-            unpriced.is_err(),
-            "a scheduled price must not quote a payment before its month"
-        );
+        require_inactive_policy(unpriced, "no active Parliament fee policy")?;
         self.refuse_signed_limits(&pair, None).await?;
         self.pay(&pair, Price::Unassessed, Outcome::Charged(0))
             .await?;
@@ -636,7 +677,12 @@ impl<'a> Desk<'a> {
     }
 
     /// Require the certified refusal of one enrollment, signed by the wallet or its issuer.
-    async fn refuse_enrollment_by(&self, signer: &Client, reason: &str) -> Result<()> {
+    async fn refuse_enrollment_by(
+        &self,
+        signer: &Client,
+        reason: &str,
+        phase: PricingPhase,
+    ) -> Result<()> {
         let transaction = self
             .ledger
             .sign(signer, vec![enrollment()?], Metadata::default())
@@ -645,18 +691,20 @@ impl<'a> Desk<'a> {
             .decide(signer, transaction, Some(reason))
             .await
             .wrap_err_with(|| format!("an enrollment must be refused with `{reason}`"))?;
-        ensure!(
-            self.wallet_state().await?.is_none(),
-            "a refused enrollment left an allowance"
-        );
-        Ok(())
+        phase.check_after_refusal(self.wallet_state().await)
     }
 
     /// A wallet cannot grant itself the allowance, and its issuer needs an active price.
     async fn refuse_enrollment(&self, issuer_reason: &str) -> Result<()> {
-        self.refuse_enrollment_by(&client(self.ledger.network, WALLET)?, NOT_ISSUER)
-            .await?;
-        self.refuse_enrollment_by(&self.ledger.admin, issuer_reason)
+        self.refuse_enrollment_by(
+            &client(self.ledger.network, WALLET)?,
+            NOT_ISSUER,
+            PricingPhase::Scheduled,
+        )
+        .await?;
+        // Core accepts an already enrolled wallet before checking the price.
+        // The certified issuer refusal therefore also rules out a prior enrollment.
+        self.refuse_enrollment_by(&self.ledger.admin, issuer_reason, PricingPhase::Scheduled)
             .await
     }
 
@@ -665,8 +713,12 @@ impl<'a> Desk<'a> {
         if self.wallet_state().await?.is_some() {
             return Ok(());
         }
-        self.refuse_enrollment_by(&client(self.ledger.network, WALLET)?, NOT_ISSUER)
-            .await?;
+        self.refuse_enrollment_by(
+            &client(self.ledger.network, WALLET)?,
+            NOT_ISSUER,
+            PricingPhase::Active,
+        )
+        .await?;
         self.ledger
             .submit(&self.ledger.admin, [enrollment()?])
             .await?;
@@ -1005,6 +1057,66 @@ pub fn nominee(network: &Network) -> Result<&NetworkPeer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_policy_requires_the_exact_quote_refusal() -> Result<()> {
+        let message = "no active Parliament fee policy";
+        let envelope =
+            iroha_torii_shared::ErrorEnvelope::new("retail_fee_quote_unavailable", message);
+        let body = norito::json::to_string(&envelope)?;
+        let conflict = format!("Native retail fee read failed: 409 Conflict {body}");
+        require_inactive_policy::<()>(Err(eyre!(conflict.clone())), message)?;
+        ensure!(require_inactive_policy(Ok(()), message).is_err());
+        for wrong in [
+            "transport timeout".to_owned(),
+            "Native retail fee read failed: 409 Conflict malformed".to_owned(),
+            conflict.replace("409 Conflict", "503 Service Unavailable"),
+            conflict.replace("retail_fee_quote_unavailable", "another_error"),
+            conflict.replace(message, "fee policy is not active"),
+        ] {
+            ensure!(require_inactive_policy::<()>(Err(eyre!(wrong)), message).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refused_enrollment_checks_the_status_for_its_pricing_phase() -> Result<()> {
+        let envelope = iroha_torii_shared::ErrorEnvelope::new(
+            "retail_fee_quote_unavailable",
+            "fee policy is not active",
+        );
+        let body = norito::json::to_string(&envelope)?;
+        let inactive = || Err(eyre!("Native retail fee read failed: 409 Conflict {body}"));
+        PricingPhase::Scheduled.check_after_refusal(inactive())?;
+        ensure!(
+            PricingPhase::Scheduled
+                .check_after_refusal(Ok(None))
+                .is_err()
+        );
+        ensure!(
+            PricingPhase::Scheduled
+                .check_after_refusal(Err(eyre!("timeout")))
+                .is_err()
+        );
+        ensure!(
+            PricingPhase::Active
+                .check_after_refusal(inactive())
+                .is_err()
+        );
+        PricingPhase::Active.check_after_refusal(Ok(None))?;
+        let state = iroha::data_model::validation_fee::RetailFeeAccountStateV1::enroll(
+            account(WALLET)?,
+            1_802_000_000_000,
+            0,
+        )
+        .map_err(|error| eyre!(error))?;
+        ensure!(
+            PricingPhase::Active
+                .check_after_refusal(Ok(Some(state)))
+                .is_err()
+        );
+        Ok(())
+    }
 
     fn quantity(text: &str) -> Quantity {
         text.parse().expect("test quantity")

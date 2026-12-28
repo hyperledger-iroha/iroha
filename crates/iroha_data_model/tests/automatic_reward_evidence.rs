@@ -149,7 +149,7 @@ fn consecutive_windows_refuse_a_gap_an_overlap_and_a_changed_order() {
 #[test]
 fn consecutive_windows_refuse_a_foreign_network() {
     let prefix = prefix();
-    let foreign = network_prefix("foreign-reward-evidence", 15);
+    let foreign = foreign_prefix(15);
     assert_ne!(prefix.network_id(), foreign.network_id());
     let records = |network: &iroha_data_model::NetworkId| vectors(&binding(network));
     let (proof, anchor) = prove(prefix.clone(), records(&prefix.network_id()));
@@ -173,9 +173,10 @@ fn consecutive_windows_refuse_a_substituted_anchor() {
     let (proof, anchor) = prove(prefix, vectors(&binding));
     let windows = split(&proof, &[1]);
     let (_, later) = advance_opening(&proof, &anchor);
-    let foreign = network_prefix("foreign-reward-evidence", 15);
+    let foreign = foreign_prefix(15);
     let foreign_records = vectors(&fixture::binding(&foreign.network_id()));
     let (_, foreign) = prove(foreign, foreign_records);
+    assert_ne!(anchor.network_id, foreign.network_id);
     // Another network's checkpoint cannot be relabelled with the expected network.
     let mut relabelled = foreign.clone();
     relabelled.network_id = anchor.network_id;

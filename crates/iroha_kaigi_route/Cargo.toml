@@ -57,3 +57,5 @@ iroha_allocation = { workspace = true }
 iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
 iroha_model_base = { workspace = true }
 soranet-relay = { path = "../../tools/soranet-relay", features = ["loopback-testing"] }
+# Capture relay and hub logs for disclosure checks even without the operator CLI.
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
