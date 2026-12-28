@@ -48,6 +48,21 @@ def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore():
     assert job.index(reserve) < job.index("Swatinem/rust-cache@") < job.index("start-core-test-container")
 
 
+def test_cli_release_limits_only_the_large_linux_arm64_builds():
+    """Bound concurrent CLI and signer builds without changing release inputs."""
+    workflow = (ROOT / ".github/workflows/sorafs-cli-release.yml").read_text(encoding="utf-8")
+    step = workflow.split("      - name: Build CLI release binaries\n", 1)[1].split("\n      - ", 1)[0]
+    selector = 'if [[ "$target" == aarch64-unknown-linux-gnu ]]; then'
+    before, tail = step.split(selector, 1)
+    arm, after = tail.split("          fi\n", 1)
+    assert 'if [[ "$host_target" != "$target" ]]' in before
+    assert 'cargo build --locked --release -p sorafs_car' in before
+    assert step.count("CARGO_BUILD_JOBS") == 1
+    assert "export CARGO_BUILD_JOBS=1" in {line.strip() for line in arm.splitlines()}
+    assert 'cargo build --locked --release -p iroha_cli --bin iroha --target "$target"' in after
+    assert 'cargo build --locked --release -p irohad' in after
+
+
 def test_formal_lean_provisions_both_core_builds_before_cache_restore():
     """The MIR and conformance jobs each need capacity on their own hosted VM."""
     workflow = (ROOT / ".github/workflows/formal_lean.yml").read_text(encoding="utf-8")
