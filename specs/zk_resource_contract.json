@@ -32796,8 +32796,7 @@
               "path": "crates/iroha_torii/src/routing.rs",
               "sites": {
                 ".max(60_000)": 1,
-                "CONTRACT_CALL_SIMULATION_JSON_MAX_BYTES.min(16 * 1024)": 1,
-                "max_bytes.min(16 * 1024)": 3,
+                "out.capacity().saturating_mul(2).max(512)": 1,
                 "poll_ms.max(100)": 1,
                 "type_names.truncate(64)": 1,
                 "uranai_market_outcome_count(payload).max(2)": 1
