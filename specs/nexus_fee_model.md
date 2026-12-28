@@ -379,17 +379,26 @@ Reservations are released on every queue exit: routing or push failure,
 rejection, expiry/culling, proposal removal, queue clearing, and commit.
 Rechecks subtract existing reservations before admitting another transaction.
 
-When a direct authority call lacks the quoted XOR maximum, the active
-`dlmm_router::dlmm.universal` instance can supply XOR within the same
-transaction. Admission checks the reviewed router code hash, lifecycle,
-unpaused state, network XOR definition, input balance and permissions.
-Only `route_swap` with `input_is_base = 0` and `route_exact_in_quote` qualify.
-All fee components must resolve to one global network XOR balance. The
-signed limits and actual opening balance remain unchanged. A new router
-image requires review and a matching runtime pin.
+A wallet can directly sign a swap on the active reviewed
+`dlmm_router::dlmm.universal` or `dlmm_pool::dlmm.universal` instance
+without a trading role or transfer grant. The immutable root call authorizes
+one input debit from the signer's global balance to the invoked subject.
+The asset and quantity must match the signed direction and arguments.
+Only the generic pool call `swap_exact_in` can use a partial amount.
+Batches, triggers, attachments and nested invocations cannot use this
+consent. Each new image requires review and a matching runtime pin.
+
+A direct authority-paid sale of the quote asset into global network XOR
+can cover the quoted fee shortfall from its output. The router accepts
+`route_swap` with `input_is_base = 0` and `route_exact_in_quote`. The pool
+accepts `swap_exact_in_quote` and `swap_exact_in` with the quote asset.
+Admission checks the code hash, lifecycle, custody account, router pause
+state where applicable, network XOR definition and spendable input.
+All fee components must resolve to one global network XOR balance.
+The signed limits and actual opening balance remain unchanged.
 
 For such a call the queue holds the signed input once and permits one
-pending sale relying on proceeds per authority. After the router credits
+pending sale relying on proceeds per authority. After the contract credits
 the trader, normal fee settlement must succeed and leave at least the
 opening XOR balance. A shortfall rejects the business overlay. The usual
 rejection fee attempt can use only pre-swap funds and may itself fail

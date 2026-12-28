@@ -90,6 +90,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Name,
         reason: "Exact successor instruction wire IDs for the governed layout transitions. Each selects one canonical payload decoder.",
         literals: &[
+            r"iroha.nexus.stage_fee_sponsor_program_revision.v1",
             r"iroha.private_settlement.certified.finalize_atomic_private_settlement.v1",
             r"iroha.private_settlement.certified.register_atomic_private_settlement_prepare.v1",
             r"iroha.register.scoped_filters.v1",

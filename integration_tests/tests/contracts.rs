@@ -1830,8 +1830,18 @@ fn dynamic_counter_intent_binds_address_without_alias_metadata() {
         DataSpaceId::UNIVERSAL,
     )
     .expect("derive counter address");
-    for (entrypoint, delta) in [("bump_direct", 3), ("bump_via_helper", 5)] {
-        let payload = dynamic_counter_args(7, delta);
+    for (entrypoint, key, delta) in [
+        ("bump_direct", 7, 3),
+        ("bump_via_helper", 7, 5),
+        ("bump_direct", 8, 11),
+        ("bump_via_helper", 9, 13),
+    ] {
+        let payload = dynamic_counter_args(key, delta);
+        assert_eq!(payload["key"], norito::json::Value::from(key.to_string()));
+        assert_eq!(
+            payload["delta"],
+            norito::json::Value::from(delta.to_string())
+        );
         let intent = dynamic_counter_call_intent(&artifact, &address, entrypoint, &payload);
         assert_eq!(intent.invocation.contract_address, address);
         assert_eq!(intent.invocation.expected_code_hash, verified.code_hash);
@@ -2863,13 +2873,14 @@ async fn prepare_dynamic_counter_call(
     artifact: &[u8],
     address: &ContractAddress,
     entrypoint: &str,
+    key: i64,
     delta: i64,
     creation_time_ms: u64,
 ) -> Result<iroha::client::PreparedTransactionPayload> {
     use base64::Engine as _;
 
     let account = client.account_client();
-    let payload = dynamic_counter_args(7, delta);
+    let payload = dynamic_counter_args(key, delta);
     let intent = dynamic_counter_call_intent(artifact, address, entrypoint, &payload);
     let draft = account
         .post_contract_call_json(
@@ -3001,93 +3012,125 @@ async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> 
             .map(|voter| voter.client().refresh_capabilities()),
     )
     .await?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let due = u64::try_from(now.as_millis())?
-        .checked_add(DRIFT_MS * 3 / 4)
-        .ok_or_else(|| eyre!("dynamic counter creation time overflow"))?;
-    let (alice, bob) = tokio::try_join!(
-        prepare_dynamic_counter_call(
-            &alice_client,
-            &artifact,
-            &contract_address,
-            "bump_direct",
-            3,
-            due
-        ),
-        prepare_dynamic_counter_call(
-            &bob_client,
-            &artifact,
-            &contract_address,
-            "bump_via_helper",
-            5,
-            due
-        ),
-    )?;
-    let hashes = [alice.hash(), bob.hash()];
-    let pair = [alice, bob];
-    let replies = join_all(voters.iter().map(|voter| {
-        voter
-            .account_client()
-            .submit_prepared_transaction_payload_batch(&pair)
-    }))
-    .await;
-    for (index, reply) in replies.into_iter().enumerate() {
-        assert_eq!(
-            reply?, hashes,
-            "validator {index} changed transaction identities"
-        );
-    }
-    eyre::ensure!(
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() < u128::from(due),
-        "joint admission did not finish before the signed creation floor"
-    );
-    let (alice_block_height, bob_block_height) = tokio::try_join!(
-        wait_for_tx_applied(
-            alice_client.client(),
-            hashes[0],
-            Duration::from_secs(60),
-            "direct dynamic bump",
-        ),
-        wait_for_tx_applied(
-            bob_client.client(),
-            hashes[1],
-            Duration::from_secs(60),
-            "helper-hidden dynamic bump",
-        ),
-    )?;
-    assert_eq!(
-        alice_block_height, bob_block_height,
-        "concurrent conflicting calls must be observed in the same committed block"
-    );
-    network.ensure_blocks(alice_block_height).await?;
-    for hash in hashes {
-        verify_contract_finality_everywhere(&network, alice_block_height, Some(hash.into()))
-            .await?;
-    }
-    let mut peer_values = Vec::with_capacity(network.peers().len());
-    for peer in network.peers() {
-        // Read each counter once after that peer has applied the shared block.
-        wait_for_contract_applied_height(peer, alice_block_height, network.sync_timeout()).await?;
-        let peer_client = peer.client();
-        peer_values.push(
-            contract_state_json_value(
-                &http,
-                peer_client.client().endpoint(),
+    let mut previous_height = deploy_height;
+    let mut expected = std::collections::BTreeMap::<i64, i64>::new();
+    // First force a write conflict. Then exercise two independent storage keys
+    // on the same contract through the same direct and helper entrypoints.
+    for [(alice_key, alice_delta), (bob_key, bob_delta)] in [[(7, 3), (7, 5)], [(8, 11), (9, 13)]] {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let due = u64::try_from(now.as_millis())?
+            .checked_add(DRIFT_MS * 3 / 4)
+            .ok_or_else(|| eyre!("dynamic counter creation time overflow"))?;
+        let (alice, bob) = tokio::try_join!(
+            prepare_dynamic_counter_call(
+                &alice_client,
+                &artifact,
                 &contract_address,
-                "Counters/7",
-            )
-            .await?,
+                "bump_direct",
+                alice_key,
+                alice_delta,
+                due
+            ),
+            prepare_dynamic_counter_call(
+                &bob_client,
+                &artifact,
+                &contract_address,
+                "bump_via_helper",
+                bob_key,
+                bob_delta,
+                due
+            ),
+        )?;
+        let hashes = [alice.hash(), bob.hash()];
+        assert_ne!(
+            hashes[0], hashes[1],
+            "the two signed calls must be distinct"
+        );
+        let pair = [alice, bob];
+        let replies = join_all(voters.iter().map(|voter| {
+            voter
+                .account_client()
+                .submit_prepared_transaction_payload_batch(&pair)
+        }))
+        .await;
+        for (index, reply) in replies.into_iter().enumerate() {
+            assert_eq!(
+                reply?, hashes,
+                "validator {index} changed transaction identities"
+            );
+        }
+        eyre::ensure!(
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() < u128::from(due),
+            "joint admission did not finish before the signed creation floor"
+        );
+        let (alice_block_height, bob_block_height) = tokio::try_join!(
+            wait_for_tx_applied(
+                alice_client.client(),
+                hashes[0],
+                Duration::from_secs(60),
+                "direct dynamic bump",
+            ),
+            wait_for_tx_applied(
+                bob_client.client(),
+                hashes[1],
+                Duration::from_secs(60),
+                "helper-hidden dynamic bump",
+            ),
+        )?;
+        assert_eq!(
+            alice_block_height, bob_block_height,
+            "concurrent counter calls must be observed in the same committed block"
+        );
+        assert!(
+            alice_block_height > previous_height,
+            "the next round must commit in a fresh block"
+        );
+        previous_height = alice_block_height;
+        network.ensure_blocks(alice_block_height).await?;
+        for hash in hashes {
+            verify_contract_finality_everywhere(&network, alice_block_height, Some(hash.into()))
+                .await?;
+        }
+
+        // Recheck previous keys too. A disjoint write must not overwrite an old key.
+        *expected.entry(alice_key).or_default() += alice_delta;
+        *expected.entry(bob_key).or_default() += bob_delta;
+        let mut peer_values = Vec::with_capacity(network.peers().len());
+        for peer in network.peers() {
+            wait_for_contract_applied_height(peer, alice_block_height, network.sync_timeout())
+                .await?;
+            let peer_client = peer.client();
+            let mut values = Vec::with_capacity(expected.len());
+            for (&key, &amount) in &expected {
+                let value = contract_state_json_value(
+                    &http,
+                    peer_client.client().endpoint(),
+                    &contract_address,
+                    &format!("Counters/{key}"),
+                )
+                .await?;
+                assert_eq!(
+                    value,
+                    norito::json::Value::from(amount.to_string()),
+                    "counter {key} lost an update or a different key was overwritten at height {alice_block_height}"
+                );
+                values.push(value);
+            }
+            peer_values.push(values);
+        }
+        assert!(
+            peer_values.windows(2).all(|pair| pair[0] == pair[1]),
+            "contract state differs across voting peers: {peer_values:?}"
+        );
+        eprintln!(
+            "\nKOTODAMA_COUNTER height={alice_block_height} alice={} bob={} keys={alice_key},{bob_key} values={},{} validators={}",
+            hex::encode(hashes[0].as_ref()),
+            hex::encode(hashes[1].as_ref()),
+            expected[&alice_key],
+            expected[&bob_key],
+            peer_values.len(),
         );
     }
-    let expected = norito::json::Value::from("8");
-    assert!(
-        peer_values.iter().all(|value| value == &expected),
-        "conflicting dynamic calls lost an update or peers diverged: {peer_values:?}"
-    );
-    assert!(
-        peer_values.windows(2).all(|pair| pair[0] == pair[1]),
-        "contract state differs across voting peers: {peer_values:?}"
-    );
     Ok(())
 }
 

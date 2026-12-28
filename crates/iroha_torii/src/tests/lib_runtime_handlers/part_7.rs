@@ -854,6 +854,38 @@ fn assert_hosted_http_failure_headers(
         "retry advice of `{code}`"
     );
 }
+/// Direct dispatch and peer responses precede the public error middleware.
+/// Check the raw refusal, then pass that same response through the layer that owns retry advice.
+#[cfg(all(feature = "app_api", feature = "connect"))]
+async fn hosted_http_public_refusal(response: Response) -> Response {
+    assert_hosted_http_failure_headers(
+        &response,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hosted_http_not_dispatched",
+        None,
+    );
+    let refusal = Arc::new(Mutex::new(Some(response)));
+    axum::Router::new()
+        .route(
+            "/",
+            any(move || async move {
+                refusal
+                    .lock()
+                    .expect("hosted refusal")
+                    .take()
+                    .expect("one response")
+            }),
+        )
+        .layer(axum::middleware::from_fn(enforce_typed_error_contract))
+        .oneshot(
+            axum::http::Request::post("/")
+                .header(axum::http::header::ACCEPT, "application/json")
+                .body(Body::empty())
+                .expect("public hosted request"),
+        )
+        .await
+        .expect("public hosted refusal")
+}
 /// List `peer` as a current validator, whose hosted requests the other nodes accept.
 #[cfg(feature = "app_api")]
 fn trust_hosted_http_ingress(app: &SharedAppState, peer: &PeerId) {
@@ -1801,11 +1833,11 @@ async fn hosted_http_incoming_proxy_rejects_stale_generation_missing_and_duplica
                 request,
                 Some(ingress.clone()),
             ) => {
-                assert_hosted_http_failure_headers(
+                let response = hosted_http_public_refusal(response).await;
+                assert_hosted_http_failure(
                     &response,
                     StatusCode::SERVICE_UNAVAILABLE,
                     "hosted_http_not_dispatched",
-                    None,
                 );
                 let body = torii_body_bytes(response, "target refusal").await;
                 assert!(String::from_utf8_lossy(&body).contains("target commitment"));
@@ -2884,11 +2916,11 @@ async fn hosted_http_write_is_not_dispatched_when_its_hosting_peer_is_disconnect
         hosted_tenant_request(HttpMethod::POST, HeaderMap::new(), b""),
     )
     .await;
-    assert_hosted_http_failure_headers(
+    let response = hosted_http_public_refusal(response).await;
+    assert_hosted_http_failure(
         &response,
         StatusCode::SERVICE_UNAVAILABLE,
         "hosted_http_not_dispatched",
-        None,
     );
     assert_eq!(
         actor.drain_posts(|_| ()),

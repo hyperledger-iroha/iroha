@@ -85,24 +85,44 @@ fn ensure_controller_allowed_for_implicit_admission(
         AccountClass::SingleKey => ensure_clear_curve_admitted(destination, policy),
     }
 }
-/// Charge a multisig registration the limits and fees of implicit creation
-/// (`specs/account_id_commitment.md` section 7.3), in its order: the implicit-creation
+/// Apply admission rules to a new, validated multisig controller. Private data
+/// spaces with implicit receipt require at least two distinct members. The
+/// controller is already canonical, so weights cannot increase the member count.
+/// Then charge the limits and fees of implicit creation
+/// (`specs/account_id_commitment.md` section 7.3), in order: the implicit-creation
 /// fee, paid by the registering `authority`, then the per-transaction creation count
 /// (`max_implicit_creations_per_tx`). Registration is permissionless, so these bound it.
 /// The initial genesis is fee-free and uncounted.
 ///
 /// # Errors
 ///
-/// [`AccountAdmissionError::QuotaExceeded`] and the fee refusals of implicit creation.
+/// [`AccountAdmissionError::InvalidAccountController`] for a single member on a
+/// private root with implicit receipt, an invariant refusal for missing root
+/// authority, [`AccountAdmissionError::QuotaExceeded`] or a creation fee refusal.
 pub(crate) fn apply_multisig_registration_limits(
     authority: &AccountId,
     account: &AccountId,
+    multisig: &iroha_data_model::account::MultisigPolicy,
     state_transaction: &mut StateTransaction<'_, '_>,
 ) -> Result<(), InstructionExecutionError> {
     if crate::executor::is_initial_genesis_context(state_transaction) {
         return Ok(());
     }
     let policy = load_account_admission_policy(state_transaction)?;
+    if policy.mode == AccountAdmissionMode::ImplicitReceive && multisig.members().len() < 2 {
+        // A registry entry or a route hint alone cannot establish a private root.
+        let scope = crate::executor::root_scope::execution_root_scope(state_transaction)
+            .map_err(super::multisig::map_validation_fail)?;
+        if matches!(
+            scope,
+            iroha_data_model::block::consensus::SumeragiRootScope::Dataspace { .. }
+        ) {
+            return Err(AccountAdmissionError::InvalidAccountController(
+                "private roots with implicit receipt require at least two multisig members".into(),
+            )
+            .into());
+        }
+    }
     if let Some(fee) = policy.implicit_creation_fee() {
         apply_implicit_creation_fee(authority, account, fee, state_transaction)?;
     }

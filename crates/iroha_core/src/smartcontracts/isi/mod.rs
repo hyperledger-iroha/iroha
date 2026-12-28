@@ -1017,9 +1017,9 @@ fn dispatch_restricted_dataspace_read_successor(
         .and_then(|native| (native.handler)(instruction, authority, state_transaction))
 }
 
-/// These successors share their predecessor's typed decoder. The typed handlers
-/// check the governed binding group before applying the selected rules.
-fn dispatch_selected_native(
+/// SoraFS reliability, private sponsorship and custody reuse their predecessors'
+/// typed handlers. Each owner checks the governed binding group before acting.
+fn dispatch_shared_native_handler(
     instruction: &InstructionBox,
     authority: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1115,16 +1115,14 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     // handlers, which refuse them: a transfer then requires its certified reservation.
     let native_game_export: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
-    // Both private fee owners bind the entire sponsor family. Their shared
-    // handlers consult the selected root to distinguish custody from sponsorship.
-    let shared_native_family = |addition: crate::runtime::catalog::additions::Addition| {
-        let handler: InstructionHandler = dispatch_selected_native;
+    let shared_native = |addition: crate::runtime::catalog::additions::Addition| {
+        let handler: InstructionHandler = dispatch_shared_native_handler;
         (
             addition.module,
             addition
                 .rebinds
                 .iter()
-                .map(|&wire| (wire, handler))
+                .map(|wire| (*wire, handler))
                 .collect(),
         )
     };
@@ -1177,9 +1175,9 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
                 .map(|wire| (*wire, citizen_referenda))
                 .collect(),
         ),
-        shared_native_family(crate::runtime::catalog::additions::SORAFS_RELIABILITY),
-        shared_native_family(crate::runtime::catalog::additions::PRIVATE_SPONSORSHIP),
-        shared_native_family(crate::runtime::catalog::additions::PRIVATE_FEE_CUSTODY),
+        shared_native(crate::runtime::catalog::additions::SORAFS_RELIABILITY),
+        shared_native(crate::runtime::catalog::additions::PRIVATE_SPONSORSHIP),
+        shared_native(crate::runtime::catalog::additions::PRIVATE_FEE_CUSTODY),
         (
             crate::runtime::catalog::additions::NPOS_ELECTION.module,
             std::collections::BTreeMap::from([(
@@ -1367,6 +1365,30 @@ mod registry_dispatch_tests {
                 handlers.keys().eq(addition.rebinds.keys()),
                 "handlers for {module} must cover exactly its governed rebindings"
             );
+        }
+    }
+    #[test]
+    fn private_fee_selections_dispatch_the_rebound_program_instruction() {
+        use crate::runtime::catalog::additions::{PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP};
+        use iroha_data_model::{isi::nexus::PauseFeeSponsorProgram, nexus::FeeSponsorProgramId};
+
+        let instruction = InstructionBox::from(PauseFeeSponsorProgram {
+            program_id: FeeSponsorProgramId::new(
+                iroha_test_samples::ALICE_ID.clone(),
+                "local".parse().unwrap(),
+            ),
+        });
+        let catalog = crate::runtime::release_catalog().expect("release catalog");
+        let expected: InstructionHandler = dispatch_shared_native_handler;
+        for addition in [PRIVATE_SPONSORSHIP, PRIVATE_FEE_CUSTODY] {
+            let selected = catalog
+                .additions
+                .iter()
+                .find(|entry| entry.module == addition.module)
+                .expect("private fee implementation");
+            let handler = native_handler(Some(selected.implementation), &instruction)
+                .expect("registered program handler");
+            assert!(std::ptr::fn_addr_eq(handler, expected));
         }
     }
     #[test]

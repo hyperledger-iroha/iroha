@@ -2513,6 +2513,7 @@ pub mod identifier;
 pub mod installed_sccp;
 pub mod installed_settlement;
 pub mod installed_soracloud;
+pub mod installed_sponsor;
 /// KAGEMUSHA wallet ledger boundary.
 pub mod kagemusha_wallet;
 /// Kaigi collaboration instructions.

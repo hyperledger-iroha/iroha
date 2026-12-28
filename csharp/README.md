@@ -472,9 +472,15 @@ Run commands from `csharp/`:
 ```bash
 dotnet restore Hyperledger.Iroha.Sdk.sln
 dotnet build Hyperledger.Iroha.Sdk.sln -c Release --no-restore -warnaserror
+dotnet run --file tests/ReleaseReproducibility.cs --disable-build-servers
 dotnet test --project tests/Hyperledger.Iroha.Sdk.Tests/Hyperledger.Iroha.Sdk.Tests.csproj -c Release --no-build
 dotnet test --project tests/Hyperledger.Iroha.Sdk.IntegrationTests/Hyperledger.Iroha.Sdk.IntegrationTests.csproj -c Release --no-build
 ```
+
+The reproducibility check builds only the managed SDK in two isolated roots
+using the restored dependencies. It compares the DLL, portable PDB, XML and
+dependency file byte for byte. Release builds map SDK paths to
+`/_/csharp/src/Hyperledger.Iroha.Sdk/` unless a caller supplies `PathMap`.
 
 The integration suite is environment-gated; its test project documents the required
 variables. The executable sample lives in `samples/Hyperledger.Iroha.Sdk.Sample`.

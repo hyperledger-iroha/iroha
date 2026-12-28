@@ -448,26 +448,30 @@ async fn hosted_preflights_and_trailing_slashes_belong_to_the_application() {
         "{}",
         requests[0]
     );
-    // Only Torii routes that declare CORS preflights use the operator's policy.
+    // The operator's policy answers only for routes that opt into preflight.
+    let response = gateway
+        .send(preflight("/health", "https://operator.example", "GET"))
+        .await;
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        torii_response_header(&response, "access-control-allow-origin"),
+        None
+    );
     let response = gateway
         .send(preflight(
-            "/v1/api/version",
+            route_catalog::core::API_VERSION.path(),
             "https://operator.example",
             "GET",
         ))
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
+        torii_response_header(&response, "access-control-allow-methods"),
+        Some("GET")
+    );
+    assert_eq!(
         torii_response_header(&response, "access-control-allow-origin"),
         Some("https://operator.example")
-    );
-    let health = gateway
-        .send(preflight("/health", "https://operator.example", "GET"))
-        .await;
-    assert_eq!(health.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(
-        torii_response_header(&health, "access-control-allow-origin"),
-        None
     );
     assert_eq!(hosted.guest.requests().len(), 1);
 }
@@ -582,6 +586,7 @@ async fn an_inactive_service_keeps_its_route_and_answers_503() {
         deployment.service_lease.as_mut().expect("lease").status =
             iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Exhausted;
     });
+    // One gateway owns the sidecar store for this Kura directory.
     let gateway = hosted.router_with(|config| {
         config.torii.cors.enabled = true;
         config.torii.cors.allowed_origins = vec!["https://operator.example".to_owned()];
@@ -1176,11 +1181,12 @@ async fn a_client_that_leaves_keeps_its_place_at_the_hosting_node() {
     assert!(client.await.expect_err("the client left").is_cancelled());
     // The application still runs the first write, so the same client cannot start another.
     assert_eq!(app.soracloud_forward_lane.available_permits(), 1);
-    assert_hosted_http_failure_headers(
-        &write_to_remote_replica(&app).await.expect("second write"),
+    let response = write_to_remote_replica(&app).await.expect("second write");
+    let response = hosted_http_public_refusal(response).await;
+    assert_hosted_http_failure(
+        &response,
         StatusCode::SERVICE_UNAVAILABLE,
         "hosted_http_not_dispatched",
-        None,
     );
     assert!(take_requests().is_empty());
 
@@ -1263,11 +1269,12 @@ async fn a_node_that_the_ledger_does_not_list_uses_only_its_own_replica() {
     };
     assert_eq!(target(&HttpMethod::GET).replica_slot, 1);
     assert_eq!(target(&HttpMethod::POST).assigned_peer_id, remote);
-    assert_hosted_http_failure_headers(
-        &write_to_remote_replica(&app).await.expect("client task"),
+    let response = write_to_remote_replica(&app).await.expect("client task");
+    let response = hosted_http_public_refusal(response).await;
+    assert_hosted_http_failure(
+        &response,
         StatusCode::SERVICE_UNAVAILABLE,
         "hosted_http_not_dispatched",
-        None,
     );
     assert!(take_requests().is_empty());
 }

@@ -7,7 +7,8 @@
 //!   genesis citizen count ([`SeatingProfile`], [`refuse_unseated`]);
 //! - `iroha taira seat-parliament`, which turns a freshly generated Kagami Taira network into a
 //!   seated one: it copies the canonical seating keys of `configs/soranexus/taira/config.toml`
-//!   into every validator config, points `gov.citizenship_escrow_account` at a fresh escrow
+//!   into every validator config, commits Taira's voting and runtime notice windows in the
+//!   genesis parameters, points `gov.citizenship_escrow_account` at a fresh escrow
 //!   account whose key it discards (core moves citizenship bonds itself), generates the citizen
 //!   keys as owner-only runtime secrets, and appends the escrow and each citizen's account, bond
 //!   plus fee float, and `RegisterCitizen` to the unsigned genesis manifest in batches that
@@ -39,7 +40,10 @@ use iroha::{
             Grant, GrantBox, InstructionBox, Mint, Register, governance::RegisterCitizen,
             register::RegisterBox, sccp::InitializeSccpV1,
         },
-        parameter::{CustomParameter, Parameter, Parameters, sccp_operator},
+        parameter::{
+            CustomParameter, Parameter, Parameters, ParliamentBallotParametersV1,
+            ParliamentLifecycleParametersV1, RuntimeUpgradePolicyV1, sccp_operator,
+        },
         sccp::params::SccpParametersV1,
     },
     executor_data_model::permission::{
@@ -1274,14 +1278,57 @@ fn other_founding_recipe(
     .find(|recipe| recipe.id() != selected.id() && parameters.custom().contains_key(recipe.id())))
 }
 
-/// Seat the operator in the single structured genesis parameter block, together with the
-/// founding runtime selection that its routes and, with `referenda`, the citizens' referenda
-/// need. The manifest normalizer emits their signed `SetParameter` instructions alongside the
-/// other chain parameters.
+/// Kagami generates a generic Nexus network. Apply the Taira voting and ordinary runtime
+/// notices here, where the actual genesis cadence is known, before the manifest is re-signed.
+fn parliament_parameters(cadence_ms: u64) -> Result<[CustomParameter; 3]> {
+    use iroha_data_model::parameter::parliament_ballot::ParliamentBallotParameterErrorV1::InsufficientCapacity;
+
+    let mut ballot: ParliamentBallotParametersV1 = json::from_str(include_str!(
+        "../../../configs/soranexus/taira/parliament_ballot_v1.json"
+    ))?;
+    if let Err(InsufficientCapacity { .. }) = ballot.validate(cadence_ms) {
+        // The public one-second budget cannot fit four concurrent attempts at the
+        // template's four-second cadence. Use its larger per-block reservations.
+        let template: Value = json::from_str(include_str!(
+            "../../../configs/soranexus/taira/genesis.template.json"
+        ))?;
+        let payload = template
+            .pointer("/transactions/0/parameters/custom/parliament_ballot_v1/payload")
+            .ok_or_else(|| eyre!("Taira genesis template lacks its ballot budget"))?;
+        ballot = json::value::from_value(payload.clone())?;
+        // Slower devnets (five seconds by default) can run fewer attempts at once.
+        // Keep the full voting window and refuse a cadence that cannot fit one attempt.
+        while ballot.max_nonterminal_attempts
+            > ParliamentBallotParametersV1::MIN_NONTERMINAL_ATTEMPTS
+            && matches!(
+                ballot.validate(cadence_ms),
+                Err(InsufficientCapacity { .. })
+            )
+        {
+            ballot.max_nonterminal_attempts -= 1;
+        }
+    }
+    ballot.validate(cadence_ms)?;
+    let lifecycle: ParliamentLifecycleParametersV1 = json::from_str(include_str!(
+        "../../../configs/soranexus/taira/parliament_lifecycle_v1.json"
+    ))?;
+    let runtime: RuntimeUpgradePolicyV1 = json::from_str(include_str!(
+        "../../../configs/soranexus/taira/runtime_upgrade_policy_v1.json"
+    ))?;
+    Ok([
+        ballot.to_custom_parameter()?,
+        lifecycle.to_custom_parameter()?,
+        runtime.to_custom_parameter()?,
+    ])
+}
+
+/// Install Parliament timing even when neither an operator nor citizen referenda are
+/// requested. The manifest normalizer emits their signed `SetParameter` instructions
+/// alongside any requested founding runtime selection.
 ///
 /// The operator cannot select a runtime itself. Without the founding selection, a network
 /// whose citizens cannot yet vote could never activate a route it registered.
-fn seat_sccp_operator(
+fn seat_genesis_parameters(
     manifest: &iroha_genesis::RawGenesisTransaction,
     document: &mut Value,
     requested: Option<AccountId>,
@@ -1299,14 +1346,14 @@ fn seat_sccp_operator(
         return Err(eyre!("genesis already selects a different SCCP operator"));
     }
     let operator = current.or(requested);
-    let Some(selection) = founding_selection(operator.is_some(), referenda)? else {
-        return Ok(None);
-    };
-    if let Some(other) = other_founding_recipe(&parameters, &selection)? {
+    let selection = founding_selection(operator.is_some(), referenda)?;
+    if let Some(selected) = &selection
+        && let Some(other) = other_founding_recipe(&parameters, selected)?
+    {
         return Err(eyre!(
             "genesis already selects {}, but this seating needs {} and a genesis can sign only one founding recipe; generate the network again without it",
             other.id(),
-            selection.id()
+            selected.id()
         ));
     }
     let mut changed = false;
@@ -1315,7 +1362,10 @@ fn seat_sccp_operator(
         .map(sccp_operator::custom_parameter)
         .transpose()?
         .into_iter()
-        .chain([selection])
+        .chain(selection)
+        .chain(parliament_parameters(
+            parameters.sumeragi().block_cadence_ms().get(),
+        )?)
     {
         match parameters.custom().get(parameter.id()) {
             Some(current) if current == &parameter => {}
@@ -1715,7 +1765,7 @@ impl SeatParliament {
             ));
         }
         let mut document: Value = json::from_slice(&genesis_bytes)?;
-        let sccp_operator = seat_sccp_operator(
+        let sccp_operator = seat_genesis_parameters(
             &manifest,
             &mut document,
             self.sccp_operator_public_key

@@ -8,10 +8,12 @@ use std::{
     time::Duration,
 };
 use tokio::{runtime::Runtime, time::Instant};
-const TELEMETRY_REQUIRED_KEYS: &[&str] = &[
+const GENESIS_ACCOUNT_KEYS: &[&str] = &[
     "accounts{domain=\"garden_of_live_flowers\"}",
     "accounts{domain=\"genesis\"}",
     "accounts{domain=\"wonderland\"}",
+];
+const TELEMETRY_REQUIRED_KEYS: &[&str] = &[
     "block_height",
     "block_height_non_empty",
     "sumeragi_commit_latency_ms_bucket{lane=\"global\",le=\"+Inf\"}",
@@ -96,10 +98,35 @@ async fn metrics_text(http: &reqwest::Client, url: &reqwest::Url) -> eyre::Resul
     Ok(response.text().await?)
 }
 
+// A scrape schedules a lazy export refresh. Status readiness alone does not sample the
+// domain gauges, and a scrape can overlap the first registration of the account labels.
+fn genesis_gauges_ready(snapshot: &MetricsReader) -> eyre::Result<bool> {
+    let domains = snapshot.get("domains");
+    ensure!(
+        domains.is_finite() && domains >= 0.0 && domains.fract() == 0.0,
+        "invalid domain count {domains}"
+    );
+    Ok(domains > 0.0
+        && GENESIS_ACCOUNT_KEYS
+            .iter()
+            .all(|key| snapshot.map.contains_key(*key)))
+}
+
 // Kura can have the block before the driver acknowledges BlockApplied and publishes
-// its gauges. Wait only on a valid genesis observation, retaining the whole scrape.
-async fn wait_for_global_apply<F, Fut>(
+// its gauges. Wait only on a valid genesis observation.
+fn global_apply_ready(snapshot: &MetricsReader) -> eyre::Result<bool> {
+    let height = snapshot.get("sumeragi_applied_height{lane=\"global\"}");
+    ensure!(
+        height.is_finite() && height >= 1.0 && height.fract() == 0.0,
+        "invalid global applied height {height}"
+    );
+    Ok(height >= 2.0)
+}
+
+// Bound each HTTP read by the shared deadline and return one complete scrape.
+async fn wait_for_metrics<F, Fut>(
     deadline: Instant,
+    ready: fn(&MetricsReader) -> eyre::Result<bool>,
     mut read: F,
 ) -> eyre::Result<MetricsReader>
 where
@@ -107,22 +134,11 @@ where
     Fut: Future<Output = eyre::Result<String>>,
 {
     loop {
-        ensure!(
-            Instant::now() < deadline,
-            "global application metrics deadline elapsed"
-        );
+        ensure!(Instant::now() < deadline, "metrics deadline elapsed");
         let text = tokio::time::timeout_at(deadline, read()).await??;
         let snapshot = MetricsReader::new(&text);
-        let height = snapshot.get("sumeragi_applied_height{lane=\"global\"}");
-        ensure!(
-            Instant::now() < deadline,
-            "global application metrics deadline elapsed"
-        );
-        ensure!(
-            height.is_finite() && height >= 1.0 && height.fract() == 0.0,
-            "invalid global applied height {height}"
-        );
-        if height >= 2.0 {
+        ensure!(Instant::now() < deadline, "metrics deadline elapsed");
+        if ready(&snapshot)? {
             return Ok(snapshot);
         }
         tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(100))).await;
@@ -130,10 +146,34 @@ where
 }
 
 #[tokio::test(start_paused = true)]
+async fn genesis_gauges_require_one_complete_scrape() -> eyre::Result<()> {
+    let start = Instant::now();
+    let labels = GENESIS_ACCOUNT_KEYS
+        .iter()
+        .map(|key| format!("{key} 0"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut samples = [
+        "domains 0".to_owned(),
+        format!("domains 8\n{} 0", GENESIS_ACCOUNT_KEYS[0]),
+        format!("domains 8\n{labels}\nmarker 3"),
+    ]
+    .into_iter();
+    let metrics = wait_for_metrics(start + Duration::from_secs(1), genesis_gauges_ready, || {
+        std::future::ready(Ok(samples.next().expect("unexpected metrics read")))
+    })
+    .await?;
+    assert_eq!(Instant::now() - start, Duration::from_millis(200));
+    assert!(metrics.get("marker") >= 3.0);
+    assert!(genesis_gauges_ready(&MetricsReader::new("domains NaN")).is_err());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn global_apply_waits_for_acknowledgement_and_keeps_the_same_scrape() -> eyre::Result<()> {
     let start = Instant::now();
     let mut observations = [1, 2].into_iter();
-    let snapshot = wait_for_global_apply(start + Duration::from_secs(1), || {
+    let snapshot = wait_for_metrics(start + Duration::from_secs(1), global_apply_ready, || {
         let applied = observations.next().expect("unexpected metrics read");
         std::future::ready(Ok(format!(
             "sumeragi_committed_height{{lane=\"global\"}} 2\nsumeragi_applied_height{{lane=\"global\"}} {applied}\nmarker {applied}"
@@ -154,7 +194,7 @@ async fn global_apply_rejects_invalid_reads_and_stops_at_the_shared_deadline() {
         Ok("sumeragi_applied_height{lane=\"global\"} NaN".to_owned()),
     ] {
         let mut failure = Some(failure);
-        let result = wait_for_global_apply(deadline, || {
+        let result = wait_for_metrics(deadline, global_apply_ready, || {
             std::future::ready(failure.take().expect("terminal error cannot retry"))
         })
         .await;
@@ -162,7 +202,7 @@ async fn global_apply_rejects_invalid_reads_and_stops_at_the_shared_deadline() {
         assert_eq!(Instant::now(), start);
     }
     let mut reads = 0;
-    let result = wait_for_global_apply(deadline, || {
+    let result = wait_for_metrics(deadline, global_apply_ready, || {
         reads += 1;
         std::future::ready(Ok("sumeragi_applied_height{lane=\"global\"} 1".to_owned()))
     })
@@ -170,7 +210,7 @@ async fn global_apply_rejects_invalid_reads_and_stops_at_the_shared_deadline() {
     assert!(result.is_err());
     assert_eq!(reads, 1);
     assert_eq!(Instant::now(), deadline);
-    let expired = wait_for_global_apply(deadline, || {
+    let expired = wait_for_metrics(deadline, global_apply_ready, || {
         reads += 1;
         std::future::ready(Ok("sumeragi_applied_height{lane=\"global\"} 2".to_owned()))
     })
@@ -198,18 +238,18 @@ async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
     else {
         return Ok(());
     };
-    // misc_measurements (genesis metrics) before submitting extra transactions
+    // Check the signed genesis allocations before submitting any transactions.
     let http_client = reqwest::Client::builder()
         .timeout(integration_tests::http::request_timeout())
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let metrics = metrics_text(
-        &http_client,
-        &network.client().client().endpoint().join("/metrics")?,
+    let url = network.client().client().endpoint().join("/metrics")?;
+    let metrics = wait_for_metrics(
+        Instant::now() + network.sync_timeout(),
+        genesis_gauges_ready,
+        || metrics_text(&http_client, &url),
     )
     .await?;
-    println!("{metrics}");
-    let metrics = MetricsReader::new(&metrics);
     let keys = metrics
         .keys()
         .map(String::as_str)
@@ -220,19 +260,16 @@ async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
             "missing metric key {key}; available keys: {keys:?}"
         );
     }
-    // The current signed bootstrap includes all four validators' funded stakes
-    // and the reserved system domains, in addition to the sample account assets.
+    // Permissioned genesis funds all four validators' fee balances and registers
+    // the reserved system domains alongside the sample account assets.
     assert_eq!(metrics.get("tx_amount_sum"), 15_000_057.0);
     assert_eq!(metrics.get("tx_amount_count"), 24.0);
     assert_eq!(metrics.get("tx_amount_bucket{le=\"0\"}"), 0.0);
     assert_eq!(metrics.get("tx_amount_bucket{le=\"1000\"}"), 2.0);
     assert_eq!(metrics.get("domains"), 8.0);
-    assert_eq!(metrics.get("accounts{domain=\"genesis\"}"), 0.0);
-    assert_eq!(metrics.get("accounts{domain=\"wonderland\"}"), 0.0);
-    assert_eq!(
-        metrics.get("accounts{domain=\"garden_of_live_flowers\"}"),
-        0.0
-    );
+    for key in GENESIS_ACCOUNT_KEYS {
+        assert_eq!(metrics.get(key), 0.0, "genesis account gauge {key}");
+    }
     // Genesis readiness does not imply that every P2P handshake has completed.
     // Share the existing network sync budget across all four signed observations.
     let peer_deadline = tokio::time::Instant::now() + network.sync_timeout();
@@ -306,8 +343,10 @@ async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
     let apply_deadline = Instant::now() + network.sync_timeout();
     for peer in network.peers() {
         let url = peer.client().client().endpoint().join("/metrics")?;
-        let snapshot =
-            wait_for_global_apply(apply_deadline, || metrics_text(&http_client, &url)).await?;
+        let snapshot = wait_for_metrics(apply_deadline, global_apply_ready, || {
+            metrics_text(&http_client, &url)
+        })
+        .await?;
         let status = crate::status_poll::read_until(apply_deadline, || peer.status()).await?;
         assert!(
             status.commit_time_ms > 0,

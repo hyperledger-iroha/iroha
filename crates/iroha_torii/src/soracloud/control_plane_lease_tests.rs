@@ -205,6 +205,7 @@ fn control_plane_snapshot_lists_every_admitted_version_of_a_service() -> Result<
     ));
     // The minimum audit window must not truncate the service's revision list.
     let snapshot = control_plane_snapshot(&app, None, 1)?;
+    assert_eq!(snapshot.recent_audit_events.len(), 1);
     let [service] = snapshot.services.as_slice() else {
         panic!("one service expected: {:?}", snapshot.service_errors);
     };

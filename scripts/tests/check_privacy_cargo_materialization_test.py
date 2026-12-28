@@ -233,6 +233,7 @@ IROHA_PRIVACY_CARGO_LOCKFILE_PATH="$3" privacy_sdk_resolve_cargo_lockfile "$2" "
         # Preceding reviewed digests are rejected fixtures, never alternate
         # selectors. Even a correct current physical seal cannot authorize them.
         stale_digests = (
+            "34d4c4dfa0d8b6de3ed239ed47e9f4d6b186284e1815da44f04dcb5bd38c15e8",
             "9f0d55f39cf72d0cfacbff05b814871ebbcb6dd8841d2caaefa75e27af3d4453",
             "466e9ce02aae1688d27faf164f01f4cd6ccbfcfd866b3504cd05e9527d894b58",
             "f63ef61b2abd60f5dc71ec5cfffa5652c49b01ce1789be3ab9240ebe06d04698",

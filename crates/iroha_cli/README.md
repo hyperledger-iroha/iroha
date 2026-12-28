@@ -368,6 +368,14 @@ operation and one prepare, retained-envelope submit, or read-only recovery
 action; it is not a one-shot operator command. Keep onboarding tokens and all
 signing inputs in owner-only runtime files outside the repository.
 
+On a freshly generated Taira network, `iroha taira seat-parliament` adds the
+[Taira voting and runtime notice parameters](../../configs/soranexus/taira/README.md#thirty-minute-parliament-voting-on-public-taira)
+to the unsigned genesis manifest before re-signing. Each jury and each
+public-finding body gets a 30-minute window. The one-second cadence supports
+four concurrent attempts, the four-second template supports three, and the
+five-second devnet supports two. Seating rejects conflicting parameters and a
+cadence too slow for one full attempt. Existing networks retain committed policy.
+
 To check a public RAM-LFE affine evaluation, use a registered account and
 a client configuration pinned to the deployed Taira genesis. For example,
 

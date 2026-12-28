@@ -773,6 +773,56 @@ panic on either failure. Changing those definitions requires a governed
 replacement. No subscription return price or release qualification follows
 from the Oracle handling.
 
+The separate [subscription model](../formal/lean/Kotodama/SubscriptionBudget.lean)
+checks the attempted instruction charges for that Oracle candidate.
+A write costs 64 plus the final canonical JSON length in bytes. A bill
+writes state and invoice and unregisters the trigger. It adds 180 for a
+funded nonzero payment and 250 for renewal. Given both document limits,
+the attempted charge is at most 2,097,860. With healthy output retention
+and successful host checks, execution after the opcode needs the larger
+of 4,096 and the attempted charge. A successful call refunds all excess.
+An underfunded preflight consumes the reserve and discards the staged
+instructions. A sticky output failure can leave an internal prefix, but
+prevents export. The proof assumes faithful host decisions and prices.
+It excludes panic unwind, authorization, calendar arithmetic and settlement.
+
+The [subscription entry guard](../formal/lean/Kotodama/SubscriptionEntry.lean) covers
+the case where output measurement or queue reservation has already failed.
+It assumes admitted Oracle reserved dispatch, successful privacy and
+register-log setup and restoration, no initial reserve and no other gas
+movements. Below the 4,096 minimum, Core preparation traps before dispatch
+and leaves the post-opcode balance unchanged. Once funded, the guard checks measurement
+before item and byte limits. Invalid measurements and exceeded limits trap
+without a refund. An incomplete measurement or local decode refusal defers
+execution. The internal balance and reserve both reach zero on this path,
+but there is no completed gas or fee verdict. Once funded, the guard
+preserves the specific failure, including which resource exceeded its limit.
+The prior queue cannot appear in certified execution artifacts. Core can
+still drain it for diagnostics after deterministic budget violations. The
+model assumes the supplied prior failure and excludes unwind recovery.
+
+<a id="reserved-dispatch"></a>
+**Reserved dispatch.** The [IVM model](../formal/lean/Kotodama/Dispatch.lean)
+starts with the post-SCALL balance v and an empty reserve after admission.
+The quote q is immutable. Preparation can fail before any debit. An
+unmetered preparation error leaves v unchanged. A metered preparation
+trap charges its stated cost only if the balance and debit recorder allow
+the debit. Insufficient gas takes precedence over a recorder failure.
+
+Once q has been debited, a successful or explicitly metered result with
+cost a at most q leaves v − a. A final output privacy failure preserves
+that refund. An unmetered host error or a failure isolating or restoring
+the execution log leaves v − q. If restoration fails, a prior host
+deferral retains its original cause. An overrun clears the internal balance
+and defers execution. A local refusal has no completed gas or fee verdict.
+
+The model takes privacy decisions, recorder and log outcomes and callback
+replies as inputs. It assumes side-effect-free preparation, no independent
+gas movement and successful cleanup. With panic unwinding enabled, a
+callback unwind restores the saved output registers, clears the reserve
+and resumes the panic. The model excludes process abort, rollback of
+unrelated effects, publication and ledger settlement.
+
 JSON and schema operations with bounded responses use their codec input and
 output caps. A JSON-valued lookup allows a complete pointer region for both
 the input object and its returned value. All JSON getters include the extra
@@ -808,6 +858,29 @@ the reserve on failure. Unbounded state counts, calls to other contracts and
 other unpriced syscalls remain unsupported. The Oracle candidate's native
 reservation checks are separate from this C10 proof.
 
+The [state read model](../formal/lean/Kotodama/StateRead/Budget.lean)
+assumes an admitted Core call, a stable snapshot and a faithful path frame.
+Let p be the encoded path payload length and v the validated value length.
+With the modeled eight-byte alignment, p is at most 16,439. A successful
+`STATE_GET` costs 16 + p + v for a present value, or 16 + p for absence.
+The 524,288-byte value limit gives a host bound of 540,743. SCALL costs
+another 5. An unmetered error after reservation can spend the entire
+remaining balance.
+
+For `STATE_COUNT`, a bound of n merged physical visits and at most 16,384
+bytes per physical key gives a host bound of 16,455 + 16,385 × n. The
+result can be zero even after many visits. The scan page limit does not
+bound this traversal. The model assumes correct merge order, visibility,
+physical lengths and termination.
+
+The [access log](../formal/lean/Kotodama/StateRead/AccessLog.lean) can
+reject a read after a tentative register write. The
+[error routes](../formal/lean/Kotodama/StateRead.lean) condition on the
+supplied prepass, executor and child outcomes. A failed dynamic access
+prepass falls back to global conflicts. A trap prevents a child return or
+successful artifact publication. The model does not make a failure in
+the prepass an execution-time rejection.
+
 A raw `DECODE_ARGUMENT_RECORD` uses the decoder's full reservation on either
 scope. On normal return, `BLOB_CONCAT` charges the utility base plus twice
 the combined byte length, and `UTF8_VALIDATE` charges the base plus the input
@@ -829,6 +902,20 @@ up to 1 MiB of raw heap. Preflight rejects plans exceeding their schema bound.
 Use checked addition to include this separate ceiling once per invocation.
 It does not cover translating JSON or acquiring the record from storage.
 
+The [installation model](../formal/lean/Kotodama/ArgumentInstall.lean)
+extends the [direct-call model](../formal/lean/Kotodama/DirectBudget.lean)
+to the preflight before materialization. A valid result table has 1–8,192
+words. Installation consumes the matching decode prepayment before attempting
+the separate eight-gas-per-word debit. A shortfall leaves the remaining balance
+intact and the prepayment consumed. An ensuing capacity trap retains both
+debits in the VM. Each envelope goes to aligned INPUT if it fits. Otherwise
+it consumes its aligned length in HEAP and leaves the INPUT cursor unchanged.
+The capacity test includes the existing heap, aggregates, both tables and
+all spills. The proof assumes a validated plan, the same envelope order,
+successful local allocation and recording, and no independent debits.
+Matching prepaid gas alone does not authenticate the plan. These VM balances
+do not determine the eventual ledger fee.
+
 Both command-line limits start after argument acquisition, decoding and preparation.
 Admission, result serialization, transaction fees and settlement of queued effects
 are outside the bound. Neither checker establishes successful completion, sufficient
@@ -848,6 +935,27 @@ candidate requires 16 gas before dispatch. Installed C10 and lifecycle profiles
 can reserve 1–15 and encounter a local quote overrun on a 16-gas depth refusal.
 These conditional results leave Rust refinement, ledger publication, fees
 and general cross-contract bounds outside the proof.
+
+The [observer model](../formal/lean/Kotodama/ObserverBudget.lean)
+starts after the opcode and dispatch checks. A completed public read reserves
+all positive remaining gas. Success refunds the difference from the saturated
+registry charge. The trigger defaults cost 55 plus the payload length, assuming
+the four-byte length, seven-byte header including that length, 32-byte digest
+and successful encoding. An arbitrary registry price needs its own bound.
+An execution summary with a 467-byte encoding costs 595 plus twice the sum of
+six event counts, capped at the unsigned 64-bit maximum. Even one extra event
+can exceed an unsaturated quote. Quote equality requires stable counts and
+encoded lengths. The proof also characterizes the [reserve minimum discrepancy](runtime/ivm_host_profiles.md)
+in the installed definitions.
+
+The [query model](../formal/lean/Kotodama/QueryBudget.lean) separates
+the item budget, offset, measured source and response bytes, and any
+additional publication charge. It assumes complete measurements, the
+specified encodings and the host outcome. Under the model’s global asset,
+quantity and response constraints the balance charge is at most 2,722 gas,
+or 2,588 for synthetic zero, excluding the opcode. These conditional results
+do not establish arbitrary query bounds, permission checks, iterator
+completeness or sufficient memory.
 
 The [path model](../formal/lean/Kotodama/FlowBudget.lean) uses the
 postorder equations in `koto/gas.rs`. A branch takes the larger price.
@@ -1542,6 +1650,15 @@ be exactly 501, independent of the check that the burn plus the unused amount
 equals that cap. The checker requires eight ordered calls with distinct marked
 transaction hashes and canonical amounts, followed by three replay records at
 the same final height. The retained replay fixture accepts up to height 32.
+The counter test requires two signed calls in each of two distinct certified
+blocks. The first pair shares key 7 and the second writes keys 8 and 9.
+Each voter must apply both calls and report the exact counter values,
+including the preserved sum at key 7. The runner checks both ordered
+`KOTODAMA_COUNTER` records against the test name, heights, transaction
+identities, keys, values and validator count. These observations test
+the committed results under concurrency. They do not measure simultaneous
+execution on different workers.
+
 Other scenarios exercise restarts and leader replacement. On Unix the gate also
 requires the signed RS16
 transport test. Four validators finalize paid work while inbound traffic

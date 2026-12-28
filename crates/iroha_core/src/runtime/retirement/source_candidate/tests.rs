@@ -117,6 +117,8 @@ fn descriptor_census_streams_the_frozen_identity_and_rejects_substitution() {
     let mut wrong = id;
     wrong.0[0] ^= 1;
     assert!(validate_root_definitions(std::iter::once((&wrong, &descriptor))).is_err());
+    let substituted = [(&id, &descriptor), (&wrong, &descriptor)];
+    assert!(validate_root_definitions(substituted.into_iter()).is_err());
 }
 
 #[test]

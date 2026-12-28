@@ -153,11 +153,26 @@ impl Observer {
                     .get("kind")
                     .and_then(Value::as_array)
                     .ok_or_else(|| invalid("Cargo artifact omitted target kinds"))?;
-                if self.expected.artifact == Artifact::Publisher
-                    && kinds.len() == 1
-                    && kinds[0].as_str() == Some("lib")
-                {
-                    return Ok(());
+                if self.expected.artifact == Artifact::Publisher && kinds.len() == 1 {
+                    // Cargo builds the package's host build script and library before
+                    // the native binary. Neither can satisfy the executable event.
+                    let auxiliary = match kinds[0].as_str() {
+                        Some("lib") => true,
+                        Some("custom-build") => {
+                            text(target, "name")? == "build-script-build"
+                                && path_matches(
+                                    text(target, "src_path")?,
+                                    &self.expected.manifest.with_file_name("build.rs"),
+                                )
+                        }
+                        _ => false,
+                    };
+                    if auxiliary
+                        && event.get("executable").is_some_and(Value::is_null)
+                        && path_matches(text(&event, "manifest_path")?, &self.expected.manifest)
+                    {
+                        return Ok(());
+                    }
                 }
                 let profile = event
                     .get("profile")
@@ -267,6 +282,46 @@ mod tests {
         observer.line(&event).unwrap();
         observer.line(SUCCESS).unwrap();
         observer.finish().unwrap();
+    }
+
+    #[test]
+    fn publisher_build_script_precedes_but_never_replaces_the_native_binary() {
+        let expected = expected();
+        let build = expected.manifest.with_file_name("build.rs");
+        let mut script = artifact(&expected);
+        *script.get_mut("target").unwrap() = norito::json!({
+            "kind":["custom-build"],"crate_types":["bin"],"name":"build-script-build",
+            "src_path":(build.to_str().unwrap())
+        });
+        *script.get_mut("executable").unwrap() = Value::Null;
+        *script.get_mut("filenames").unwrap() = norito::json!(["build-script-build"]);
+        *script
+            .get_mut("profile")
+            .unwrap()
+            .get_mut("opt_level")
+            .unwrap() = "0".into();
+        let mut observer = Observer::new(self::expected());
+        observer.line(&bytes(&script)).unwrap();
+        observer.line(&bytes(&artifact(&expected))).unwrap();
+        observer.line(SUCCESS).unwrap();
+        observer.finish().unwrap();
+
+        let mut missing = Observer::new(self::expected());
+        missing.line(&bytes(&script)).unwrap();
+        assert!(missing.line(SUCCESS).is_err());
+        let mut foreign = script.clone();
+        *foreign
+            .get_mut("target")
+            .unwrap()
+            .get_mut("src_path")
+            .unwrap() = "foreign".into();
+        assert!(
+            Observer::new(self::expected())
+                .line(&bytes(&foreign))
+                .is_err()
+        );
+        *script.get_mut("executable").unwrap() = expected.executable.to_str().unwrap().into();
+        assert!(Observer::new(expected).line(&bytes(&script)).is_err());
     }
 
     #[test]

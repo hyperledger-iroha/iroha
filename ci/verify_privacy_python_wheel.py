@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Verify that the privacy SDK imports two authenticated private wheels.
+"""Verify that the privacy SDK imports authenticated private wheels.
 
 The wheel is read, sealed, and structurally validated before any
-``iroha_native`` or ``iroha_native`` module is imported.  Installed destinations are derived from
+``iroha_python`` or ``iroha_native`` module is imported.  Installed destinations are derived from
 the validated wheel members and the private environment's site-packages
 directories; module-controlled ``__file__`` attributes are never used to
 discover trusted files.
@@ -26,6 +26,7 @@ import struct
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import unicodedata
 import zipfile
 import zipimport
@@ -50,6 +51,11 @@ class WheelOwner:
 
 NATIVE_OWNER = WheelOwner("iroha_native", "iroha-native", True)
 SDK_OWNER = WheelOwner("iroha_python", "iroha-python", False)
+NORITO_OWNER = WheelOwner("norito", "iroha-norito", False)
+TORII_OWNER = WheelOwner("iroha_torii_client", "iroha-torii-client", False)
+DEPENDENCY_OWNERS = (NORITO_OWNER, TORII_OWNER)
+WHEEL_OWNERS = (NATIVE_OWNER, SDK_OWNER, *DEPENDENCY_OWNERS)
+NORITO_ENTRY = "norito-dump = norito.cli:main"
 PACKAGE_NAME = NATIVE_OWNER.package
 NATIVE_MODULE_NAME = "iroha_native._crypto"
 NATIVE_STEM = "_crypto"
@@ -797,8 +803,8 @@ def preflight_wheel(
 ) -> WheelPreflight:
     """Authenticate and structurally validate a wheel without importing it."""
 
-    if owner not in (NATIVE_OWNER, SDK_OWNER):
-        _fail("wheel owner must be the fixed native or SDK distribution")
+    if owner not in WHEEL_OWNERS:
+        _fail("wheel owner must be a fixed native or SDK distribution or local dependency")
     expected = (
         FileSeal.parse(expected_wheel_seal)
         if isinstance(expected_wheel_seal, str)
@@ -838,8 +844,8 @@ def parse_wheel_bytes(
     rejected so every check examines the same captured byte sequence.
     """
 
-    if owner not in (NATIVE_OWNER, SDK_OWNER):
-        _fail("wheel owner must be the fixed native or SDK distribution")
+    if owner not in WHEEL_OWNERS:
+        _fail("wheel owner must be a fixed native or SDK distribution or local dependency")
     if type(payload) is not bytes:
         _fail("captured wheel must be exact immutable bytes")
     if not payload or len(payload) > MAX_WHEEL_BYTES:
@@ -980,7 +986,7 @@ def parse_wheel_bytes(
             dist_info_roots = {
                 root
                 for root in top_level_roots
-                if root.startswith(f"{owner.package}-")
+                if root.startswith(owner.distribution.replace("-", "_") + "-")
                 and root.endswith(DIST_INFO_SUFFIX)
             }
             if len(dist_info_roots) != 1:
@@ -1072,10 +1078,21 @@ def parse_wheel_bytes(
                         r"iroha[-_.]native(?:\s|[=;(]|$)", requirement, re.IGNORECASE
                     )
                 ]
-                if native_requirements != [f"iroha-native=={metadata_version}"]:
+                if owner == SDK_OWNER and native_requirements != [f"iroha-native=={metadata_version}"]:
                     _fail(
                         "pure SDK wheel must require exactly its matching native owner version"
                     )
+                if owner in DEPENDENCY_OWNERS:
+                    expected = ['iroha-native==0.0.1;extra=="native"'] if owner == TORII_OWNER else []
+                    if native_requirements != expected:
+                        _fail("dependency wheel declares unexpected native requirements")
+                    entry = f"{dist_info_root}/entry_points.txt"
+                    expected_entry = None
+                    if owner == NORITO_OWNER:
+                        script = f"[console_scripts]\n{NORITO_ENTRY}\n".encode()
+                        expected_entry = hashlib.sha256(script).hexdigest()
+                    if member_digests.get(entry) != expected_entry:
+                        _fail("dependency wheel declares unexpected console scripts")
             wheel_record_payload = _read_member_bytes(
                 wheel,
                 infos_by_name[record_name],
@@ -1274,6 +1291,7 @@ def _is_matching_distribution_entry(
         owner.package,
         owner.distribution,
         owner.distribution.replace("-", "."),
+        owner.distribution.replace("-", "_"),
     )
     return any(
         folded == f"{alias}{suffix}"
@@ -1403,7 +1421,7 @@ def _assert_direct_url(payload: bytes, *, source_uri: str, wheel_sha256: str) ->
 
 def verify_installed_wheel_bytes(
     wheel: WheelArchive, *, source_uri: str, wheel_sha256: str,
-    installed_files: dict[str, bytes],
+    installed_files: dict[str, bytes], norito_command: WheelMember | None = None,
 ) -> InstalledWheelContent:
     """Check captured installed bytes against the sole parsed original wheel.
 
@@ -1413,7 +1431,7 @@ def verify_installed_wheel_bytes(
     """
     from urllib.parse import unquote, urlsplit
 
-    if type(wheel) not in (WheelArchive, WheelPreflight) or wheel.owner not in (NATIVE_OWNER, SDK_OWNER):
+    if type(wheel) not in (WheelArchive, WheelPreflight) or wheel.owner not in WHEEL_OWNERS:
         _fail("installed byte verification requires the sole parsed wheel owner")
     if type(source_uri) is not str or type(wheel_sha256) is not str or not _SHA256_RE.fullmatch(wheel_sha256):
         _fail("installed byte source identity is malformed")
@@ -1459,9 +1477,19 @@ def verify_installed_wheel_bytes(
             _fail(f"installed {name} does not match the modeled pip output")
         members[name] = member
     _assert_direct_url(installed_files[direct_name], source_uri=source_uri, wheel_sha256=wheel_sha256)
-    _assert_record_payload(installed_files[record_name],
-                           expected_files={name: (member.sha256, member.size)
-                                           for name, member in members.items() if name != record_name},
+    record_files = {name: (member.sha256, member.size)
+                    for name, member in members.items() if name != record_name}
+    if wheel.owner == NORITO_OWNER:
+        # Only the isolated live verifier may bind the separately derived pip
+        # launcher. Never resolve a script path supplied by RECORD.
+        if norito_command is None or not re.fullmatch(
+            r"(?:\.\./)+(?:bin/norito-dump|Scripts/norito-dump\.exe)", norito_command.name
+        ):
+            _fail("Norito installation requires the authenticated norito-dump command")
+        record_files[norito_command.name] = (norito_command.sha256, norito_command.size)
+    elif norito_command is not None:
+        _fail("only Norito owns an installed console command")
+    _assert_record_payload(installed_files[record_name], expected_files=record_files,
                            record_name=record_name, label="installed RECORD")
     return InstalledWheelContent(wheel.owner, source_uri, wheel_sha256,
                                  tuple(members[name] for name in sorted(members)),
@@ -1490,8 +1518,15 @@ def verify_installed_files(
         total += len(raw)
         captured[name] = raw
         stable[name] = StableFile(path=path, seal=seal)
-    content = verify_installed_wheel_bytes(wheel, source_uri=wheel.path.as_uri(),
-                                           wheel_sha256=wheel.seal.sha256, installed_files=captured)
+    command = None
+    if wheel.owner == NORITO_OWNER:
+        name, launcher = _norito_command(layout)
+        stable[name] = launcher
+        command = WheelMember(name, launcher.seal.sha256, launcher.seal.size)
+    content = verify_installed_wheel_bytes(
+        wheel, source_uri=wheel.path.as_uri(), wheel_sha256=wheel.seal.sha256,
+        installed_files=captured, norito_command=command,
+    )
     return InstalledFileSet(files=tuple(stable[name] for name in sorted(stable)),
                             package=stable[wheel.package_member],
                             native=stable[wheel.native_member] if wheel.native_member else None,
@@ -2298,7 +2333,156 @@ def verify_current_environment(
     return layout.native_path
 
 
+def dependency_sources(
+    root: Path, owner: WheelOwner, destination: Path | None = None,
+) -> dict[str, WheelMember]:
+    """Project only the maintained build inputs and package modules into a fresh tree."""
+    if owner not in DEPENDENCY_OWNERS:
+        _fail("unexpected local dependency owner")
+    norito = owner == NORITO_OWNER
+    project = _canonical_directory(
+        root / "python" / ("norito_py" if norito else owner.package), "dependency project"
+    )
+    package = _canonical_directory(project / "src/norito" if norito else project, "dependency package")
+    # Both packages are flat. In particular, the Torii package root also
+    # contains tests, caches and local build outputs that are not modules.
+    files = [project / "README.md", project / "pyproject.toml"]
+    if norito:
+        files.append(project / "LICENSE")
+    files.extend(sorted(package.glob("*.py")))
+    if len(files) > MAX_ARCHIVE_MEMBERS or package / "__init__.py" not in files:
+        _fail("dependency source inventory is incomplete or exceeds its file bound")
+    if destination is not None:
+        destination.mkdir(mode=0o700)
+    members = {}
+    total = 0
+    for path in files:
+        raw, seal = _read_stable_regular_file(
+            path, label="dependency build input",
+            max_bytes=min(MAX_MEMBER_BYTES, MAX_TOTAL_UNCOMPRESSED_BYTES - total),
+            allow_empty=True,
+        )
+        total += len(raw)
+        if path.suffix == ".py":
+            name = f"{owner.package}/{path.name}"
+            members[name] = WheelMember(name, seal.sha256, seal.size)
+        if destination is not None:
+            target = destination / path.relative_to(project)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as stream:
+                stream.write(raw)
+    return members
+
+
+def check_dependency_members(
+    owner: WheelOwner, members: tuple[WheelMember, ...], expected: dict[str, WheelMember],
+) -> None:
+    """Require an exact one-to-one byte match for the checkout's package modules."""
+    if (owner not in DEPENDENCY_OWNERS or owner.initializer not in expected
+            or len(members) != len(expected) or {m.name: m for m in members} != expected):
+        _fail(f"{owner.package} wheel differs from its source modules")
+
+
+def _norito_command(layout: InstalledLayout) -> tuple[str, StableFile]:
+    """Reproduce only pip's declared launcher and derive its RECORD path from the venv."""
+    from pip._internal.operations.install.wheel import PipScriptMaker
+
+    scripts = _canonical_directory(Path(sysconfig.get_path("scripts")), "venv scripts")
+    if scripts.parent != Path(sys.prefix) or not layout.site_root.is_relative_to(scripts.parent):
+        _fail("Norito command escaped the private environment")
+    name = "norito-dump.exe" if os.name == "nt" else "norito-dump"
+    path = scripts / name
+    raw, seal = _read_stable_regular_file(path, label="Norito command", max_bytes=MAX_MEMBER_BYTES)
+    if os.name != "nt" and not seal.mode & stat.S_IXUSR:
+        _fail("Norito command is not executable")
+    with tempfile.TemporaryDirectory() as tmp:
+        maker = PipScriptMaker(None, tmp)
+        maker.clobber = maker.set_mode = True
+        maker.variants = {""}
+        command = Path(tmp) / name
+        if maker.make(NORITO_ENTRY) != [str(command)] or command.read_bytes() != raw:
+            _fail("Norito command differs from pip's declared launcher")
+    return Path(os.path.relpath(path, layout.site_root)).as_posix(), StableFile(path, seal)
+
+
+def dependency_wheels(
+    root: Path, private: Path, *, install: bool,
+) -> tuple[str, tuple[WheelPreflight, ...]]:
+    """Verify the installation, returning the original file pin and both sealed archives."""
+    if not sys.flags.isolated or not sys.dont_write_bytecode or sys.prefix == sys.base_prefix:
+        _fail("local dependency verification requires isolated -I -B private Python")
+    os.environ["SOURCE_DATE_EPOCH"] = "315532800"  # reproducible pip launchers on Windows
+    environment = _canonical_directory(Path(sys.prefix), "private venv")
+    _canonical_directory(root, "dependency source root")
+    _canonical_directory(private.parent, "private dependency parent")
+    if install:
+        private.mkdir(mode=0o700)
+    _canonical_directory(private, "private dependency directory")
+    output = private / "wheels"
+    if install:
+        output.mkdir(mode=0o700)
+    _canonical_directory(output, "dependency wheels")
+    pip = [sys.executable, "-I", "-B", "-m", "pip", "--isolated",
+           "--disable-pip-version-check", "--no-input", "--no-cache-dir"]
+    offline = ["--no-index", "--no-deps"]
+    options = dict(cwd=private, env=dict(os.environ, PIP_CONFIG_FILE=os.devnull),
+                   stdout=sys.stderr, check=True)
+    expected = {
+        owner: dependency_sources(root, owner, private / owner.package if install else None)
+        for owner in DEPENDENCY_OWNERS
+    }
+    if install:
+        subprocess.run([*pip, "wheel", *offline, "--no-build-isolation", "--wheel-dir", output,
+                        *(private / owner.package for owner in DEPENDENCY_OWNERS)], **options)
+
+    names = {NORITO_OWNER: "iroha_norito-0.1.0-py3-none-any.whl",
+             TORII_OWNER: "iroha_torii_client-0.0.1-py3-none-any.whl"}
+    if {p.name for p in output.iterdir()} != set(names.values()):
+        _fail("expected exactly the Norito and Torii dependency wheels")
+    wheels = []
+    for owner, name in names.items():
+        path = output / name
+        wheel = preflight_wheel(path, seal_wheel(path), owner=owner)
+        if wheel.dist_info_root != name.removesuffix("-py3-none-any.whl") + ".dist-info":
+            _fail("dependency wheel identity disagrees with its filename")
+        check_dependency_members(owner, wheel.package_members, expected[owner])
+        wheels.append(wheel)
+    if install:
+        subprocess.run([*pip, "install", *offline, "--no-compile", "--force-reinstall",
+                        *(wheel.path for wheel in wheels)], **options)
+
+    roots = {Path(p) for p in (*site.getsitepackages(), sysconfig.get_path("purelib"),
+                               sysconfig.get_path("platlib"))}
+    pin = hashlib.sha256()
+    for wheel in wheels:
+        layout = derive_installed_layout(environment_root=environment, site_roots=roots, wheel=wheel)
+        installed = verify_installed_files(wheel, layout)
+        _assert_unique_distribution_origin(wheel, layout)
+        trusted_package_spec(layout)
+        actual = importlib.machinery.PathFinder.find_spec(wheel.owner.package)
+        if actual is None or _spec_origin(actual, wheel.owner.package) != layout.package_path:
+            _fail("dependency import is shadowed outside the installed wheel")
+        assert_expected_file_seal(wheel.path, wheel.seal, label="dependency wheel", max_bytes=MAX_WHEEL_BYTES)
+        for stable in (StableFile(wheel.path, wheel.seal), *installed.files):
+            pin.update(os.fsencode(stable.path) + b"\0" + stable.seal.render().encode() + b"\0")
+    return pin.hexdigest(), tuple(wheels)
+
+
 def main() -> int:
+    if sys.argv[1:2] in (["--install-dependencies"], ["--check-dependencies"]):
+        install = sys.argv[1] == "--install-dependencies"
+        if len(sys.argv) != (4 if install else 5):
+            raise SystemExit("expected dependency source root, private directory and (for check) pin")
+        try:
+            pin, _ = dependency_wheels(Path(sys.argv[2]), Path(sys.argv[3]), install=install)
+            if install:
+                print(pin)
+            elif pin != sys.argv[4]:
+                _fail("installed dependency pin changed during SDK tests")
+        except (OSError, VerificationError, subprocess.CalledProcessError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        return 0
     if len(sys.argv) == 3 and sys.argv[1] == "--seal":
         try:
             seal = seal_wheel(Path(sys.argv[2]))

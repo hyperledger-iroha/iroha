@@ -51,7 +51,7 @@ struct ChangedSincePin {
 /// and all reachable changed Rust types in the fresh-genesis evidence.
 const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
     ChangedSincePin {
-        // A sponsor revision may select a private payment or restrict its beneficiary.
+        // A fresh revision can include a precise payment or beneficiary fee limit.
         name: "iroha_data_model::nexus::fee_sponsor_program::FeeSponsorRuleSelector",
         reached_by: iroha_schema::MetaMap::contains_key::<
             iroha_data_model::nexus::FeeSponsorRuleSelector,
@@ -354,8 +354,8 @@ fn governed_table_programs_cover_the_exact_source_and_target_positions() {
             writeln!(evidence, "{destination}\t{position}\t{successor}").unwrap();
         }
     }
-    assert_eq!(seen.len(), 54);
-    assert_eq!(evidence.lines().count(), 29);
+    assert_eq!(seen.len(), 56);
+    assert_eq!(evidence.lines().count(), 30);
     assert_eq!(
         evidence,
         include_str!(concat!(
