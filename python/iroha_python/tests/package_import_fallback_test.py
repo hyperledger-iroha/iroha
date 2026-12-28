@@ -99,23 +99,23 @@ else:
     raise AssertionError("package import unexpectedly accepted missing native crypto")
 """
     env = os.environ.copy()
-    python_paths = [
-        str(root / "python" / "norito_py" / "src"),
-        str(root / "python"),
-        env.get("PYTHONPATH", ""),
-    ]
+    flags = ["-B"]
     if env.get("IROHA_PYTHON_TEST_INSTALLED_PACKAGE") != "1":
-        python_paths[:0] = [
+        env["PYTHONPATH"] = os.pathsep.join([
             str(root / "python" / "iroha_python" / "src"),
             str(root / "python" / "iroha_native" / "src"),
-        ]
-    pythonpath = os.pathsep.join(python_paths)
-    env["PYTHONPATH"] = pythonpath
+            str(root / "python" / "norito_py" / "src"),
+            str(root / "python"),
+            env.get("PYTHONPATH", ""),
+        ])
+    else:
+        env.pop("PYTHONPATH", None)
+        flags.append("-I")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("PYTHONOPTIMIZE", None)
 
     subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, *flags, "-c", script],
         check=True,
         cwd=root,
         env=env,

@@ -1352,3 +1352,80 @@ fn account_asset_page_request_uses_native_scoped_query_and_rejects_other_entitie
         ));
     }
 }
+
+#[test]
+fn oracle_balance_query_matches_the_measured_budget_and_refund() {
+    // Compare the two cases in Kotodama.QueryBudget.balance_bound with a
+    // real authorized query and a VM-dispatched read of the same State.
+    let number = ivm_sys::SYSCALL_GET_ACCOUNT_BALANCE;
+    let opcode = ivm::gas::cost_of(encoding::wide::encode_scall(number)).unwrap();
+    assert_eq!(opcode, 5);
+    let mut baseline = oracle_gas_tests::probe(None);
+    let initial = baseline.remaining_gas();
+    baseline.run().unwrap();
+    let frame_and_return = initial - baseline.remaining_gas();
+
+    for amount in [None, Some(42), Some(u32::MAX)] {
+        let (state, holder, reader, definition) =
+            account_balance_syscall_fixture(amount, AssetBalancePolicy::Global);
+        let expected = Quantity::from(amount.unwrap_or_default());
+        let id = AssetId::of(definition.clone(), holder.clone());
+        let request = QueryRequest::Singular(SingularQueryBox::FindAssetById(FindAssetById::new(
+            id.clone(),
+        )));
+        let view = state.view();
+        let synthetic = amount.is_none();
+        let ceiling = if synthetic { 2_588 } else { 2_722 };
+        // Without a budget the query skips byte accounting. Measure under the
+        // proved ceiling, then replay at the exact charge and one gas below.
+        let context = QueryGasContext::from_request(&request);
+        let budget = CoreHost::query_execution_budget(&context, ceiling).unwrap();
+        let measured =
+            execute_account_balance_query_on_state(&view, &reader, request, Some(budget)).unwrap();
+        assert!(measured.processed_bytes > 0);
+        assert_eq!(measured.processed_items, u64::from(synthetic));
+        let payload = quantity_frame(&expected);
+        let published = u64::try_from(payload.len()).unwrap();
+        let charge =
+            1_000 + 250 * measured.processed_items + 2 * (measured.processed_bytes + published);
+        assert!(charge <= ceiling);
+
+        let exact =
+            read_account_balance_syscall(&state, &reader, &holder, &definition, charge).unwrap();
+        assert_eq!(exact, (expected, charge));
+        let short = read_account_balance_syscall(&state, &reader, &holder, &definition, charge - 1)
+            .unwrap_err();
+        assert!(matches!(
+            short.as_unmetered(),
+            VmErrorRef::Trap(VmTrap::OutOfGas)
+        ));
+
+        let mut host = CoreHostImpl::new(reader);
+        host.set_query_state(&view);
+        let mut vm = oracle_gas_tests::probe(Some(number));
+        let account = store_tlv(&mut vm, PointerType::AccountId, &norito_blob(&holder));
+        let asset = store_tlv(
+            &mut vm,
+            PointerType::AssetDefinitionId,
+            &norito_blob(&definition),
+        );
+        // The authenticated probe moves the incoming argument words to r10 and r11.
+        vm.set_register(14, account);
+        vm.set_register(15, asset);
+        let before = vm.remaining_gas();
+        vm.run_with_host(&mut host).unwrap();
+        assert_eq!(
+            before - vm.remaining_gas(),
+            frame_and_return + opcode + charge
+        );
+        assert_eq!(vm.syscall_reserved_gas(), 0);
+        let result = vm
+            .memory
+            .validate_tlv(authenticated_test_probe_result(&vm))
+            .unwrap();
+        assert_eq!(result.type_id, PointerType::Quantity);
+        assert_eq!(result.payload, payload.as_slice());
+        assert!(host.queued.is_empty());
+        assert_eq!(view.world().assets().get(&id).is_some(), !synthetic);
+    }
+}

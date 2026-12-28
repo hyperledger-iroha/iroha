@@ -180,3 +180,104 @@ def test_windows_pytest_console_dependency_is_pinned_and_hashed():
         "--hash=sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44",
         "--hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6",
     }
+
+
+@pytest.mark.parametrize("fixture", ["success", "bad-pin", "failed-install", "changed-after"])
+def test_dependency_verifier_dispatch_and_pin(tmp_path: Path, fixture: str):
+    """Exercise both CLI calls with a deterministic dispatch-only observer."""
+    command = capture_function() + section('WHEEL_VERIFIER=', '# Build the canonical filesystem owner')
+    observer = tmp_path / "python with spaces"
+    root = tmp_path / "source tree"
+    session = tmp_path / "private session"
+    pin = "a" * 64
+    observer.write_text(
+        '#!/bin/sh\nset -eu\n'
+        '[ "$1" = -I ] && [ "$2" = -B ] && [ "$3" = "$ROOT_DIR/ci/verify_privacy_python_wheel.py" ] || exit 61\n'
+        '[ "$5" = "$ROOT_DIR" ] && [ "$6" = "$SDK_SESSION/dependencies" ] || exit 62\n'
+        'echo "$4" >> "$DISPATCH"\n'
+        'if [ "$4" = --install-dependencies ]; then\n'
+        '  [ "$#" = 6 ] || exit 63\n'
+        '  [ "$FIXTURE" != failed-install ] || exit 64\n'
+        '  if [ "$FIXTURE" = bad-pin ]; then printf "bogus\\r\\n"; else printf "%s\\r\\n" "$PIN"; fi\n'
+        'else\n'
+        '  [ "$4" = --check-dependencies ] && [ "$#" = 7 ] && [ "$7" = "$PIN" ] || exit 65\n'
+        '  [ "$FIXTURE" != changed-after ] || exit 66\n'
+        'fi\n', encoding="utf-8", newline="\n",
+    )
+    observer.chmod(0o700)
+    log = tmp_path / "calls"
+    command = 'assert_build_source_unchanged() { echo source >> "$DISPATCH"; }\n' + command
+    command += '\nverify_installed_dependencies\necho complete >> "$DISPATCH"\n'
+    result = subprocess.run(
+        [BASH, "-euo", "pipefail", "-c", command],
+        env=dict(os.environ, ROOT_DIR=root.as_posix(), SDK_SESSION=session.as_posix(),
+                 VENV_PYTHON=observer.as_posix(), DISPATCH=log.as_posix(), PIN=pin, FIXTURE=fixture),
+        text=True, capture_output=True, check=False, timeout=20,
+    )
+    assert result.returncode == {"success": 0, "failed-install": 64, "changed-after": 66, "bad-pin": 1}[fixture], result.stderr
+    expected = ["source", "--install-dependencies"]
+    if fixture in {"success", "changed-after"}:
+        expected += ["source", "--check-dependencies"]
+    if fixture == "success":
+        expected.append("complete")
+    assert log.read_text().splitlines() == expected
+
+
+def test_dependencies_checked_across_both_test_modes_and_before_retention():
+    source = RUNNER.read_text(encoding="utf-8")
+    assert '-m pip install --no-deps' not in source
+    assert source.count("--install-dependencies") == 1
+    installed = source.index('JUNIT_REPORT="')
+    natural = source.index('SOURCE_JUNIT_REPORT="')
+    evidence = source.index("VERIFY_EVIDENCE_ARGS=()")
+    assert 'verify_installed_dependencies\n' in source[source.index('NATIVE_EXTENSION='):installed]
+    assert 'verify_installed_dependencies\n' in source[installed:natural]
+    assert 'verify_installed_dependencies\n' in source[natural:evidence]
+    assert 'verify_installed_wheels >/dev/null' in source[natural:evidence]
+    assert 'verify_installed_dependencies\n' in source[evidence:]
+    assert 'env -u PYTHONPATH' in source[installed:natural]
+
+
+@pytest.mark.parametrize("mode", ["source", "installed", "shadow", "invalid"])
+def test_torii_helpers_keep_source_packages_out_of_installed_mode(tmp_path: Path, mode: str):
+    """A real private interpreter can distinguish the fixture wheel tree from the checkout."""
+    conftest = ROOT / "python/iroha_torii_client/tests/conftest.py"
+    private = tmp_path / "private"
+    subprocess.run([sys.executable, "-I", "-B", "-m", "venv", "--without-pip", private], check=True)
+    python = private / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    code = """
+import runpy, sys, sysconfig
+from pathlib import Path
+conftest = Path(sys.argv[1])
+mode = sys.argv[2]
+owner = Path(sysconfig.get_path('purelib')) / 'iroha_torii_client'
+owner.mkdir()
+(owner / '__init__.py').write_text('origin = "private"')
+source = conftest.parents[2]
+if mode == "shadow":
+    sys.path.insert(0, str(source))
+try:
+    runpy.run_path(str(conftest))
+except RuntimeError as e:
+    if mode == "shadow":
+        assert "installed" in str(e)
+    elif mode == "invalid":
+        assert "IROHA_PYTHON_TEST_INSTALLED_PACKAGE" in str(e)
+    else:
+        raise
+else:
+    assert mode in ("source", "installed"), mode
+    assert str(conftest.parent) in sys.path
+    assert (str(source) in sys.path) == (mode == "source")
+    if mode == "installed":
+        import iroha_torii_client
+        assert iroha_torii_client.origin == "private"
+"""
+    env = dict(os.environ)
+    if mode == "source":
+        env.pop("IROHA_PYTHON_TEST_INSTALLED_PACKAGE", None)
+    else:
+        env["IROHA_PYTHON_TEST_INSTALLED_PACKAGE"] = "invalid" if mode == "invalid" else "1"
+    result = subprocess.run([python, "-I", "-B", "-c", code, conftest, mode],
+                            env=env, text=True, capture_output=True, check=False, timeout=20)
+    assert result.returncode == 0, result.stderr

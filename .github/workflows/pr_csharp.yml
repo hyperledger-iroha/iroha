@@ -563,6 +563,9 @@ jobs:
       - name: Build
         run: dotnet build Hyperledger.Iroha.Sdk.sln -c Release --no-restore -warnaserror
 
+      - name: Check managed Release output reproducibility
+        run: dotnet run --file tests/ReleaseReproducibility.cs --disable-build-servers
+
       - name: Test
         run: dotnet test --solution Hyperledger.Iroha.Sdk.sln -c Release --no-build
 
@@ -678,6 +681,8 @@ jobs:
           dotnet restore Hyperledger.Iroha.Sdk.sln
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet build Hyperledger.Iroha.Sdk.sln -c Release --no-restore -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --file tests/ReleaseReproducibility.cs --disable-build-servers
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I ../scripts/package_csharp_native_artifacts.py verify-stage --stage-root "$env:IrohaNativePackageRoot" --source-root "$env:GITHUB_WORKSPACE"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
