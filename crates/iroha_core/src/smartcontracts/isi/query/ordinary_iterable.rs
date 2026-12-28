@@ -469,9 +469,16 @@ pub(super) struct ExactOwnedRows<T> {
 pub(super) fn exact_one_column_batch(
     batch: QueryOutputBatchBox,
 ) -> Result<QueryOutputBatchBoxTuple, Error> {
+    build_exact_one_column_batch(|| Ok(batch))
+}
+
+/// Reserve the column before the builder takes any rows from a stored cursor.
+pub(super) fn build_exact_one_column_batch(
+    build: impl FnOnce() -> Result<QueryOutputBatchBox, Error>,
+) -> Result<QueryOutputBatchBoxTuple, Error> {
     let slot_bytes = exact_slot_bytes::<QueryOutputBatchBox>(1)?;
     let mut columns = ExactOwnedRows::new(1, slot_bytes)?;
-    columns.push(batch)?;
+    columns.push(build()?)?;
     QueryOutputBatchBoxTuple::new(columns.finish()?.into_vec()?)
         .map_err(|error| Error::Conversion(error.to_string()))
 }
@@ -3473,6 +3480,10 @@ mod tests {
         let batch = QueryOutputBatchBox::String(Vec::new());
         let tuple = exact_one_column_batch(batch).expect("one exact column");
         assert_eq!(tuple.column_count(), 1);
+        let refused = crate::execution_attempt::with_refused_execution_reservations(|| {
+            build_exact_one_column_batch(|| panic!("read rows before reserving the column"))
+        });
+        assert!(matches!(refused, Err(Error::CapacityLimit)));
     }
     #[test]
     fn ordinary_postprocessing_does_not_recharge_precounted_source_rows() {

@@ -6,7 +6,7 @@
 use super::{
     OrdinaryQueryExecutionLimits, QueryCountMode, QueryExecutionStats, QueryLimits,
     bounded_bare_encoded_len,
-    ordinary_iterable::{ExactOwnedRows, exact_one_column_batch},
+    ordinary_iterable::{ExactOwnedRows, build_exact_one_column_batch, exact_one_column_batch},
 };
 use crate::query::store::{LiveQueryStoreHandle, PagedQueryContinuation, PreparedPagedQueryStart};
 use iroha_data_model::{
@@ -21,24 +21,49 @@ use iroha_data_model::{
 use norito::core::NoritoSerialize;
 use std::{num::NonZeroU64, sync::Mutex};
 
+/// Every retained row has the same work charge. Include the response envelope
+/// once and check the total before advancing the snapshot.
+fn check_page_budget(items: u64, ordinary: OrdinaryQueryExecutionLimits) -> Result<(), Error> {
+    let row_work = ordinary
+        .max_source_item_bytes()
+        .checked_mul(3)
+        .ok_or(Error::CapacityLimit)?;
+    let work = row_work
+        .checked_mul(items)
+        .and_then(|bytes| bytes.checked_add(ordinary.max_response_bytes()))
+        .ok_or(Error::GasBudgetExceeded)?;
+    ordinary.execution_budget().ensure(items, work)
+}
+
 fn take_page<T>(
     rows: &mut ExactOwnedRows<T>,
     fetch: usize,
     ordinary: OrdinaryQueryExecutionLimits,
-) -> Result<QueryOutputBatchBoxTuple, Error>
+    cursor: u64,
+) -> Result<(QueryOutputBatchBoxTuple, Option<NonZeroU64>), Error>
 where
     QueryOutputBatchBox: From<Vec<T>>,
 {
     let count = rows.len().min(fetch);
+    let items = u64::try_from(count).map_err(|_| Error::CapacityLimit)?;
+    check_page_budget(items, ordinary)?;
+    let next = if rows.len() == count {
+        None
+    } else {
+        NonZeroU64::new(cursor.checked_add(items).ok_or(Error::CapacityLimit)?)
+    };
     let bytes = ordinary
         .max_page_items()
         .checked_mul(ordinary.max_source_item_bytes())
         .ok_or(Error::CapacityLimit)?;
     let mut values = ExactOwnedRows::new(count, bytes)?;
-    for _ in 0..count {
-        values.push(rows.next().ok_or(Error::CapacityLimit)?)?;
-    }
-    exact_one_column_batch(QueryOutputBatchBox::from(values.finish()?.into_vec()?))
+    let batch = build_exact_one_column_batch(|| {
+        for _ in 0..count {
+            values.push(rows.next().ok_or(Error::CapacityLimit)?)?;
+        }
+        Ok(QueryOutputBatchBox::from(values.finish()?.into_vec()?))
+    })?;
+    Ok((batch, next))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -143,27 +168,7 @@ where
             cursor,
             move |cursor, _gas_budget| {
                 let mut rows = retained.lock().map_err(|_| Error::CapacityLimit)?;
-                let count = rows.len().min(fetch);
-                let mut page_stats = QueryExecutionStats::default();
-                let row_work = ordinary
-                    .max_source_item_bytes()
-                    .checked_mul(3)
-                    .ok_or(Error::CapacityLimit)?;
-                for _ in 0..count {
-                    page_stats.record_preflighted_item(row_work, budget)?;
-                }
-                page_stats.record_precomputed_bytes(ordinary.max_response_bytes(), budget)?;
-                let batch = take_page(&mut rows, fetch, ordinary)?;
-                let next = if rows.len() == 0 {
-                    None
-                } else {
-                    NonZeroU64::new(
-                        cursor
-                            .checked_add(u64::try_from(count).map_err(|_| Error::CapacityLimit)?)
-                            .ok_or(Error::CapacityLimit)?,
-                    )
-                };
-                Ok((batch, next))
+                take_page(&mut rows, fetch, ordinary, cursor)
             },
         ))
     };
@@ -294,6 +299,52 @@ mod tests {
             QueryOutputBatchBox::AccountId(ids) => ids,
             _ => panic!("account identity batch"),
         }
+    }
+    #[test]
+    fn stored_page_budget_matches_per_row_charges_at_the_work_limit() {
+        // A one-row start reserves two passes over the row and its probe.
+        // That budget covers exactly four retained-row charges and one response.
+        let limits = ordinary(4 + 12 * 1024 + 4096, 5, 4096);
+        let budget = Some(limits.execution_budget());
+        for items in 0..=5 {
+            let mut stats = QueryExecutionStats::default();
+            let per_row = (0..items)
+                .try_for_each(|_| stats.record_preflighted_item(3 * 1024, budget))
+                .and_then(|()| stats.record_precomputed_bytes(4096, budget));
+            assert_eq!(check_page_budget(items, limits), per_row);
+            assert_eq!(per_row.is_ok(), items <= 4);
+        }
+        assert_eq!(
+            check_page_budget(u64::MAX, limits),
+            Err(Error::GasBudgetExceeded)
+        );
+    }
+    #[test]
+    fn stored_page_refusals_leave_the_snapshot_intact_for_retry() {
+        let expected = accounts(2);
+        let mut rows = ExactOwnedRows::new(2, 2048).unwrap();
+        for id in &expected {
+            rows.push(id.clone()).unwrap();
+        }
+        let mut rows = rows.finish().unwrap();
+        let limits = ordinary(65536, 2, 4096);
+        assert!(matches!(
+            take_page(&mut rows, 1, limits, u64::MAX),
+            Err(Error::CapacityLimit)
+        ));
+        let refused = crate::execution_attempt::with_refused_execution_reservations(|| {
+            take_page(&mut rows, 1, limits, 1)
+        });
+        assert!(matches!(refused, Err(Error::CapacityLimit)));
+        assert_eq!(rows.len(), 2);
+        for (cursor, id) in (1..=2).zip(expected) {
+            let (page, next) = take_page(&mut rows, 1, limits, cursor).unwrap();
+            assert!(
+                matches!(page.columns(), [QueryOutputBatchBox::AccountId(ids)] if ids == &[id])
+            );
+            assert_eq!(next, (cursor == 1).then_some(NonZeroU64::new(2).unwrap()));
+        }
+        assert_eq!(rows.len(), 0);
     }
     #[test]
     fn account_stored_pages_preserve_order_and_survive_initial_state_drop() {
