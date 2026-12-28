@@ -41,6 +41,21 @@ def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore():
     assert job.index(reserve) < job.index("Swatinem/rust-cache@") < job.index("start-core-test-container")
 
 
+def test_node_fixture_root_is_private_and_belongs_to_the_container_user():
+    """Keep the entire fixture path private without changing the runner's shared /tmp."""
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    job = workflow.split("\n  rust_affected_swap:\n", 1)[1].split("\n  rust_privacy:\n", 1)[0]
+    steps = re.split(r"(?m)^      - ", job)[1:]
+    (setup,) = (step for step in steps if "install -d" in step)
+    assert "if: matrix.lane == 'node'" in setup
+    assert "docker exec --user 0 --workdir / iroha-core-tests" in setup
+    assert 'install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp' in setup
+    assert "docker exec iroha-core-tests test -w /iroha-tmp" in setup
+    tmpdir = job.index('--env TMPDIR="${{ matrix.lane == \'node\' && \'/iroha-tmp\' || \'/tmp\' }}"')
+    run = job.index("iroha-core-tests\n          python3 scripts/rust_ci.py run", tmpdir)
+    assert job.index("start-core-test-container") < job.index(setup) < tmpdir < run
+
+
 def test_formal_lean_provisions_both_core_builds_before_cache_restore():
     """The MIR and conformance jobs each need capacity on their own hosted VM."""
     workflow = (ROOT / ".github/workflows/formal_lean.yml").read_text(encoding="utf-8")
@@ -336,3 +351,13 @@ def test_core_test_step_forwards_script_and_exit_status(tmp_path, monkeypatch):
     )
     assert result.returncode == 1
     assert result.stdout == "first\n"
+
+
+def test_debug_network_and_node_harnesses_receive_the_larger_thread_stack():
+    """Keep the stack allowance on the test processes, including inside Docker."""
+    workflows = ROOT / ".github/workflows"
+    pr = (workflows / "pr.yml").read_text(encoding="utf-8")
+    network = pr.split("\n  rust_network:\n", 1)[1].split("\n    steps:", 1)[0]
+    assert 'RUST_MIN_STACK: "33554432"' in network
+    swap_job = pr.split("\n  rust_affected_swap:\n", 1)[1].split("\n  rust_network:", 1)[0]
+    assert "--env RUST_MIN_STACK=33554432" in swap_job

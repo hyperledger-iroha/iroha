@@ -160,6 +160,7 @@ QUEUE_GAS_PATHS = (
     "crates/iroha_core/src/queue.rs",
 )
 GAS_CLASSIFIER = "pub fn requires_transaction_gas_limit("
+GAS_INSTRUCTIONS = "pub fn explicit_instructions("
 GAS_PARSE = "pub const fn parse_transaction_gas_limit("
 GAS_REQUIRE = "pub const fn require_transaction_gas_limit("
 GAS_SIGNED_QUOTE = "fn signed_executable_proposal_gas_cost("
@@ -188,6 +189,7 @@ def test_queue_signed_proposal_gas_baseline_and_entrypoint() -> None:
     (0, GAS_CLASSIFIER, "match self {", "return false; match self {"),
     (0, GAS_CLASSIFIER, "&self) -> bool", "&mut self) -> bool"),
     (0, GAS_CLASSIFIER, ".any(|item| matches!(item, ExecutableBatchItem::ContractCall(_)))", ".any(|_| false)"),
+    (0, GAS_INSTRUCTIONS, "batch.into_iter().flatten()", "batch.into_iter().flatten().skip(1)"),
     (0, GAS_PARSE, "Some(limit.get())", "Some(0)"),
     (0, GAS_PARSE, "None => None", "None => Some(0)"),
     (0, GAS_REQUIRE, "None => Err(TransactionGasLimitError::Missing)", "None => Ok(0)"),
@@ -203,6 +205,7 @@ def test_queue_signed_proposal_gas_baseline_and_entrypoint() -> None:
      " return gas::meter_instructions(proved.overlay.as_ref(), zk_gas).map_err(|original|"
      " crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())); }"),
     (1, GAS_SIGNED_QUOTE, "gas::meter_instructions(batch.as_ref(), zk_gas)", "Ok(0)"),
+    (1, GAS_SIGNED_QUOTE, "executable.explicit_instructions()", "executable.explicit_instructions().take(1)"),
     (1, GAS_SIGNED_QUOTE, "Executable::Instructions(batch) => gas::meter_instructions(batch.as_ref(), zk_gas)\n"
      "                .map_err(|original| {\n"
      "                    crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())",
@@ -247,7 +250,7 @@ def test_queue_signed_proposal_gas_rejects_bypasses(
 
 
 @pytest.mark.parametrize("owner,declaration", (
-    (0, GAS_CLASSIFIER), (0, GAS_PARSE), (0, GAS_REQUIRE),
+    (0, GAS_CLASSIFIER), (0, GAS_INSTRUCTIONS), (0, GAS_PARSE), (0, GAS_REQUIRE),
     (1, GAS_SIGNED_QUOTE), (1, GAS_ENTRYPOINT), (1, GAS_REFUSED), (1, GAS_ADMISSION),
 ))
 def test_queue_signed_proposal_gas_rejects_disconnected_owners(owner: int, declaration: str) -> None:

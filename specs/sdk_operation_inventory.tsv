@@ -144,6 +144,7 @@ application.sns_names_by_namespace_by_literal_get	GET	/v1/sns/names/{namespace}/
 application.sns_policies_by_suffix_id_get	GET	/v1/sns/policies/{suffix_id}	public	torii_default	public	read	http	feature(app_api)	true	true	false	false
 application.soracles_defi_attestations_latest_get	GET	/v1/soracles/defi/attestations/latest	public	torii_default	public	read	http	feature(app_api)	true	false	false	false
 application.soracles_feeds_by_feed_id_history_get	GET	/v1/soracles/feeds/{feed_id}/history	public	torii_default	public	read	http	feature(app_api)	true	false	false	false
+application.soracles_feeds_by_feed_id_pending_get	GET	/v1/soracles/feeds/{feed_id}/pending	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	false	false	true
 application.soracles_feeds_get	GET	/v1/soracles/feeds	public	torii_default	public	read	http	feature(app_api)	true	false	false	false
 application.soracloud_agent_autonomy_allow_post	POST	/v1/soracloud/agent/autonomy/allow	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
 application.soracloud_agent_autonomy_status_get	GET	/v1/soracloud/agent/autonomy/status	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true

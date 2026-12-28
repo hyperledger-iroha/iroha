@@ -4724,7 +4724,8 @@ async fn public_dataspace_upstream_preserves_valid_reject_classification() {
         Vec::new(),
     );
     let response = execute_torii_read_via_public_dataspace_upstream(
-        format!("http://{addr}"),
+        &tokio::sync::OnceCell::new(),
+        &format!("http://{addr}"),
         route,
         request,
         1_024,
@@ -4779,7 +4780,8 @@ async fn public_dataspace_upstream_drops_ambiguous_reject_classification() {
         Vec::new(),
     );
     let response = execute_torii_read_via_public_dataspace_upstream(
-        format!("http://{addr}"),
+        &tokio::sync::OnceCell::new(),
+        &format!("http://{addr}"),
         route,
         request,
         1_024,
@@ -4827,7 +4829,8 @@ async fn public_dataspace_upstream_drops_reject_classification_on_success() {
         Vec::new(),
     );
     let response = execute_torii_read_via_public_dataspace_upstream(
-        format!("http://{addr}"),
+        &tokio::sync::OnceCell::new(),
+        &format!("http://{addr}"),
         route,
         request,
         1_024,

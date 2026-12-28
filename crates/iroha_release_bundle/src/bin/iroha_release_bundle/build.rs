@@ -628,6 +628,11 @@ fn main() {
                 assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
                 std::fs::read(executable).unwrap()
             });
+            // Darwin's temporary directory can start at the /var symlink.
+            // Use the exact directory so the fixture reaches tool admission.
+            #[cfg(unix)]
+            let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+            #[cfg(windows)]
             let root = tempfile::tempdir().unwrap();
             for name in ["source", "cargo", "artifact", "home", "cancel", "tools"] {
                 PrivateDirectory::open_or_create(root.path().join(name)).unwrap();
@@ -696,11 +701,25 @@ fn main() {
             arguments
         }
 
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
         fn calls(&self) -> String {
             std::fs::read_to_string(self.root.path().join("home").join("calls")).unwrap()
         }
     }
 
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[test]
+    fn unsupported_tool_launch_refuses_before_any_build_or_acknowledgement() {
+        let fixture = BuildFixture::new();
+        let mut output = Vec::new();
+        let refusal = run_fixture(fixture.arguments().into_iter(), &mut output)
+            .expect_err("a pathname cannot replace original-descriptor execution");
+        assert_eq!(refusal.error.kind(), io::ErrorKind::Unsupported);
+        assert!(output.is_empty());
+        assert!(!fixture.root.path().join("home").join("calls").exists());
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     #[test]
     fn native_process_fixture_builds_exact_inventory_and_reuses_only_valid_anchor() {
         let fixture = BuildFixture::new();
@@ -738,6 +757,7 @@ fn main() {
         assert_eq!(fixture.calls(), calls);
     }
 
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     #[test]
     fn failed_second_build_or_plausible_failed_version_never_acknowledges() {
         for (marker, expected_calls, expected_status) in
@@ -765,6 +785,7 @@ fn main() {
         }
     }
 
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     #[test]
     fn unsuccessful_nested_preflight_refuses_before_any_release_build() {
         let fixture = BuildFixture::new();
@@ -950,6 +971,7 @@ fn main() {
         session.boundary().unwrap_or_else(|error| panic!("{error}"));
     }
 
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     #[test]
     fn transient_wait_error_preserves_session_until_real_terminal_observation() {
         let fixture = BuildFixture::new();

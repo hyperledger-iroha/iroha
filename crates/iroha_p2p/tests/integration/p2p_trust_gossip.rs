@@ -7,7 +7,9 @@ use iroha_logger::test_logger;
 use iroha_model_base::peer::Peer;
 use iroha_p2p::{
     NetworkHandle,
-    network::message::{ClassifyTopic, Post, Priority, Topic, UpdatePeers, UpdateTopology},
+    network::message::{
+        ClassifyAdmission, ClassifyTopic, Post, Priority, Topic, UpdatePeers, UpdateTopology,
+    },
     peer::message::PeerMessage,
 };
 use iroha_primitives::addr::{SocketAddr, socket_addr};

@@ -657,6 +657,16 @@ jobs:
           name: compile-units-${{ matrix.lane }}
           path: target/ci/iroha-data-model-compile-units.json
           if-no-files-found: error
+      - name: Prepare a private node fixture directory
+        if: matrix.lane == 'node'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The site binding loader verifies every ancestor, including the
+          # temp root. Use a short path for the broker's Unix sockets.
+          docker exec --user 0 --workdir / iroha-core-tests \
+            install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp
+          docker exec iroha-core-tests test -w /iroha-tmp
       - name: Install OpenSSH for the CLI configuration-only probe
         if: matrix.lane == 'node' && contains(format(',{0},', matrix.packages), ',iroha_cli_lib,')
         shell: bash
@@ -670,6 +680,8 @@ jobs:
           docker exec --env CARGO_BUILD_WARNINGS=deny
           --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE
           --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
+          --env RUST_MIN_STACK=33554432
+          --env TMPDIR="${{ matrix.lane == 'node' && '/iroha-tmp' || '/tmp' }}"
           iroha-core-tests
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
@@ -711,6 +723,8 @@ jobs:
       # These packages own real networks; parallel harness tests exhaust the
       # bounded network-permit queue before queued scenarios can start.
       RUST_TEST_THREADS: "1"
+      # Debug builds of the four-peer fixtures exceed libtest's default thread stack.
+      RUST_MIN_STACK: "33554432"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

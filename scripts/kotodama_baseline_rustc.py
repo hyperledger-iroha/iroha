@@ -99,7 +99,7 @@ def query_core_source(root: Path, fixture: Path, *, create: bool) -> Path:
 
 
 def query_library_identity(records: list[dict], root: Path, fixture: Path,
-                           deps: Path, fresh: bool) -> dict[str, str]:
+                           deps: Path) -> dict[str, str]:
     """Require the measured library's dep-info to include the adjusted decoder."""
     from check_kotodama_perf import _sha256_regular_file
 
@@ -112,7 +112,7 @@ def query_library_identity(records: list[dict], root: Path, fixture: Path,
         and record.get("manifest_path") == str(root / CORE_SOURCE.parent / "Cargo.toml")
         and {"bench", "iroha-core-tests"}.issubset(record["features"])
     ]
-    if len(libraries) != 1 or libraries[0]["fresh"] is not fresh:
+    if len(libraries) != 1 or libraries[0]["fresh"] is not False:
         raise SystemExit("stale or mismatched frozen query library")
     files = [Path(name) for name in libraries[0]["filenames"] if name.endswith(".rlib")]
     if (len(files) != 1 or files[0].parent != deps
@@ -168,13 +168,12 @@ def prepare_query_fixture(root: Path, destination: Path) -> None:
 
 
 def query_benchmark_artifact(
-    root: Path, target_dir: Path, fixture: Path, messages: Path, *, fresh: bool
+    root: Path, target_dir: Path, fixture: Path, messages: Path
 ) -> dict[str, str]:
     """Identify the newly built Cargo bench and verify its compiler input."""
     from check_kotodama_perf import _sha256_regular_file
 
     root = root.resolve(strict=True)
-    # Cargo's JSON stream ends before the Criterion process writes its own text.
     records = []
     with messages.open(encoding="utf-8") as stream:
         for line in stream:
@@ -197,7 +196,7 @@ def query_benchmark_artifact(
     artifact = matches[0]
     package = root / "crates/iroha_core"
     if (
-        artifact.get("fresh") is not fresh
+        artifact.get("fresh") is not False
         or artifact.get("manifest_path") != str(package / "Cargo.toml")
         or artifact["target"].get("src_path") != str(root / QUERY_SOURCE)
         or artifact["target"].get("crate_types") != ["bin"]
@@ -230,7 +229,7 @@ def query_benchmark_artifact(
     if source_hash != EFFECTIVE_QUERY_SHA256:
         raise SystemExit("effective frozen query input digest mismatch")
     return {
-        **query_library_identity(records, root, fixture, binary.parent, fresh),
+        **query_library_identity(records, root, fixture, binary.parent),
         "executable": str(binary),
         "executable_sha256": _sha256_regular_file(binary, "frozen query executable"),
         "dep_info_sha256": dep_hash,
@@ -240,19 +239,24 @@ def query_benchmark_artifact(
     }
 
 
-def verify_query_benchmark(messages: Path, receipt: Path, *, measured: bool) -> None:
-    """Bind Cargo's measured artifact to its authenticated pre-run identity."""
-    record = query_benchmark_artifact(
-        Path(os.environ["KOTODAMA_BASELINE_ROOT"]), Path(os.environ["CARGO_TARGET_DIR"]),
-        Path(os.environ["KOTODAMA_BASELINE_QUERY_FIXTURE"]), messages, fresh=measured,
+def measure_query_benchmark(messages: Path, receipt: Path) -> None:
+    """Run exactly the verified --no-run artifact and record its unchanged identity."""
+    root = Path(os.environ["KOTODAMA_BASELINE_ROOT"])
+    target = Path(os.environ["CARGO_TARGET_DIR"])
+    fixture = Path(os.environ["KOTODAMA_BASELINE_QUERY_FIXTURE"])
+    record = query_benchmark_artifact(root, target, fixture, messages)
+    # A second Cargo invocation can rebuild the adjusted core and bench. Use
+    # Cargo's package working directory and the --bench flag it would append.
+    subprocess.run(
+        [record["executable"], "typed_core_query_", "--save-baseline", "base", "--bench"],
+        cwd=root / "crates/iroha_core",
+        check=True,
     )
-    if measured:
-        if record != json.loads(receipt.read_text(encoding="utf-8")):
-            raise SystemExit("frozen query artifact changed during measurement")
-    else:
-        with receipt.open("x", encoding="utf-8") as output:
-            json.dump(record, output, sort_keys=True, indent=2)
-            output.write("\n")
+    if query_benchmark_artifact(root, target, fixture, messages) != record:
+        raise SystemExit("frozen query artifact changed during measurement")
+    with receipt.open("x", encoding="utf-8") as output:
+        json.dump(record, output, sort_keys=True, indent=2)
+        output.write("\n")
 
 
 def compiler_args(rustc: str, args: list[str]) -> list[str]:
@@ -308,10 +312,8 @@ if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--prepare-query-fixture":
         prepare_query_fixture(Path(sys.argv[2]), Path(sys.argv[3]))
         sys.exit(0)
-    if len(sys.argv) == 4 and sys.argv[1] in {"--record-query-artifact", "--verify-measured-query"}:
-        verify_query_benchmark(
-            Path(sys.argv[2]), Path(sys.argv[3]), measured=sys.argv[1] == "--verify-measured-query"
-        )
+    if len(sys.argv) == 4 and sys.argv[1] == "--measure-query-artifact":
+        measure_query_benchmark(Path(sys.argv[2]), Path(sys.argv[3]))
         sys.exit(0)
     compiler, *arguments = sys.argv[1:]
     os.execvp(compiler, [compiler, *compiler_args(compiler, arguments)])

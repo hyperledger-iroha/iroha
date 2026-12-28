@@ -47,7 +47,7 @@ const PROVIDER_XOR: u64 = 100;
 /// Return the distinct currency retail fees are charged in.
 pub fn payment_asset() -> Result<AssetDefinitionId> {
     Ok(AssetDefinitionId::derive_from_components(
-        iroha::data_model::domain::DomainId::parse_fully_qualified("example.universal")?,
+        iroha_model_base::domain::DomainId::parse_fully_qualified("example.universal")?,
         "credit".parse()?,
     ))
 }

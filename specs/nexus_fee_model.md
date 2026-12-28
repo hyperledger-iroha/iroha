@@ -278,24 +278,42 @@ A child without this selection continues to require direct fees.
 #### Four-validator qualification
 
 The [paid private sponsorship test](../integration_tests/tests/support/private_fee_sponsor.rs)
-passed on a local signed child root with four validators, mandatory network
-execution and the `local-release` binaries. The [run instructions](../integration_tests/README.md#running-tests)
-name the exact test. The following heights and amounts identify that run.
+starts four validators from the signed genesis of an independent private data
+space. The [run instructions](../integration_tests/README.md#running-tests)
+cover both the standalone child and the same journey with a live Global parent.
+The following heights describe these runs.
 
 | Height | Verified outcome |
 | --- | --- |
 | 3–14 | The administrators scheduled the change at 3. All four validators attested and the root selected sponsorship at 14. An ordinary custody credit had already failed under the guard. |
 | 15–16 | The sponsor funded 100,000 local units and scheduled revision 1. A pre-enrolled signer registered itself at 16 using that pinned revision. |
 | 18–19 | The permitted transfer moved two units. A second transfer with insufficient principal was included and charged, leaving one unit with the payer. Wrong-recipient and over-limit requests failed admission. |
-| 20–25 | The 15-unit beneficiary limit survived revocation and re-enrollment. Two beneficiaries submitted concurrently at rollover. All four validators restarted and recovered the same final tip without a successor block. The spent limit still applied. |
+| 20 through the final tip | The 15-unit beneficiary limit survived revocation and re-enrollment. Two beneficiaries submitted concurrently at rollover. All four validators restarted and recovered the same final tip without a successor block. The spent limit still applied. |
 
 Each validator supplied a genesis-verified history with five successful
 sponsored inputs and one paid rejection. The authenticated fee receipts
-totaled 33,522 units burned and the custody query returned 66,478. The
-height-25 certified context was
-`373fa82d00b5e3ebe4b7cdd7c1cdab56c38eb6333b5ebed4dfe34f6eccad89af`.
-The child used a pinned parent identity. Parent anchoring and production
-release qualification remain separate.
+totaled 33,522 units burned and the custody query returned 66,478.
+
+#### Eight-validator parent anchoring
+
+The [parent test](../integration_tests/tests/support/private_fee_sponsor/anchor.rs)
+verified two disjoint four-validator committees. After child restart the owner
+paid for the Global lease, registration of the signed child genesis and every
+successive compact anchor. The child stayed idle. Each Global validator verified
+the record writes against the certified child decisions and recovered the same
+history and owner-paid receipts after parent restart.
+
+Both runs used `d2d8339f75` on `aarch64-apple-darwin` with mandatory network
+execution. The two rollover inputs occupied two child blocks on `release` and
+one on `deploy`. Each additional child block required one more paid anchor.
+
+| Validator profile | Child tip | Global tip | Global owner burn | Validator SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| `release` | 26 | 28 | 53.589241724 | `89b5233780b05631540ff873dea19f7f64e67655e8afe50326b58dafee5684d5` |
+| `deploy` | 25 | 27 | 51.452934976 | `51ea8996ec7521e283d0d668893662718c05f22af0fc3805eb8344274fea1642` |
+
+The digests identify the locally exercised validators. [Release admission](../docs/source/sumeragi_prebuilt_bundle.md#consumer-contract-and-qualification)
+requires independently trusted manifests and a supported launch host.
 
 ### Pipeline gas
 

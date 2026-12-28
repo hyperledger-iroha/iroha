@@ -73,6 +73,18 @@ class SecurityCorporaReplayTests(unittest.TestCase):
         path.write_text(json.dumps(rows), encoding="utf-8")
         return path
 
+    def test_tracked_corpora_match_the_reviewed_fingerprints(self) -> None:
+        """Check the repository seeds without ever rewriting their expected values."""
+
+        root = ROOT / "fuzz"
+        rows = self.runner.load_metadata(root / "corpora.json")
+        self.assertTrue(rows)
+        for row in rows:
+            with self.subTest(path=row["path"]):
+                self.assertEqual(
+                    self.runner.compute_fingerprint(row, root), row["fingerprint"]
+                )
+
     def test_fingerprint_replay_explicitly_reports_integrity_only(self) -> None:
         """A declared expected outcome is metadata and is never reported as observed."""
 
@@ -147,6 +159,9 @@ class SecurityCorporaReplayTests(unittest.TestCase):
         )
         self.assertIn("scripts/fuzz_smoke.sh --strict", workflow)
         self.assertNotIn("--require-semantic", workflow)
+        self.assertNotIn("Failures stop the release job", readme)
+        self.assertIn("run_diagnostics", readme)
+        self.assertIn("artifact_admission_v1", readme)
         self.assertNotIn("automatically page", readme)
         self.assertIn("does not\n  create or label an issue", readme)
 

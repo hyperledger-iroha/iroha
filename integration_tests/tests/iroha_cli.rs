@@ -1443,9 +1443,17 @@ async fn soracloud_scr_host_admission_rejects_invalid_manifests_live_torii_contr
     );
     Ok(())
 }
-#[tokio::test]
-async fn soracloud_training_and_model_weight_lifecycle_use_live_torii_control_plane()
--> eyre::Result<()> {
+#[test]
+fn soracloud_training_and_model_weight_lifecycle_use_live_torii_control_plane() -> eyre::Result<()>
+{
+    iroha_test_network::run_on_network_test_stack(
+        stringify!(soracloud_training_and_model_weight_lifecycle_use_live_torii_control_plane),
+        &mut tokio::runtime::Builder::new_current_thread(),
+        run_soracloud_training_and_model_weight_lifecycle,
+    )
+}
+
+async fn run_soracloud_training_and_model_weight_lifecycle() -> eyre::Result<()> {
     prepare_iroha_cli_test_environment();
     let builder = super::iroha_cli_storage::builder()?
         .with_min_peers(4)

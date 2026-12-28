@@ -8,7 +8,7 @@ use iroha_futures::supervisor::ShutdownSignal;
 use iroha_model_base::peer::{Peer, PeerId};
 use iroha_p2p::{
     NetworkHandle,
-    network::message::{ClassifyTopic, Topic, UpdatePeers, UpdateTopology},
+    network::message::{ClassifyAdmission, ClassifyTopic, Topic, UpdatePeers, UpdateTopology},
     peer,
 };
 use iroha_primitives::addr::socket_addr;

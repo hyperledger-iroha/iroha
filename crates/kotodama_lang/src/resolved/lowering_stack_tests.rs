@@ -126,7 +126,7 @@ fn mixed_lowering_preserves_bindings_on_the_ordinary_caller_stack() {
     let mut bindings = Vec::new();
     let ty = mixed_source_type(&mut map, &mut bindings);
     let mut lowerer = HirLowerer::new(&source, &map, empty_targets(), BTreeMap::new(), &bindings);
-    session::reset_compiler_worker_spawn_count();
+    session::reset_compiler_worker_handoff_count();
     let resolved = lowerer.wrap_type(ty, ScopeId(0));
     let exact_binding_identity = mixed_binding_identity(&resolved, &lowerer.arena);
     let all_source_bound = lowerer
@@ -145,7 +145,7 @@ fn mixed_lowering_preserves_bindings_on_the_ordinary_caller_stack() {
     assert_eq!(lowerer.arena.scopes.len(), MIXED_DEPTH + 1);
     assert_eq!(lowerer.arena.bindings.len(), MIXED_DEPTH);
     assert_eq!(lowerer.consumed_binding_facts.len(), MIXED_DEPTH);
-    assert_eq!(session::compiler_worker_spawn_count(), 0);
+    assert_eq!(session::compiler_worker_handoff_count(), 0);
 }
 
 fn deep_untrusted_type() -> TypeExpr {
