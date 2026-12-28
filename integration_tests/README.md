@@ -265,6 +265,11 @@ so each validator is checked again. Misaligned heights reset the interval.
 Every validator reopens its own signed genesis under the
 original expected hash. Service restart requires current-run HTTP readiness
 and applied State on all four validators within the same 120-second deadline.
+The harness polls State immediately. The first Sumeragi diagnostic is due
+after ten seconds. If validator startup expires, the harness reports each
+process's running flag, observed HTTP readiness, last lifecycle event and
+any lost events from this restart. These observations never authorize
+settlement or replace the applied State check.
 Observers compare the complete signed wire digest as well as
 the transaction identifier and reject a second successful Prepare or Settle.
 The fee audit authenticates principal supply and checks the full inventory of

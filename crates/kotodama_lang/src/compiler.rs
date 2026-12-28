@@ -12,6 +12,7 @@
 //! `JAL` and 24-bit `JMP`/`JALS` word offsets, and one 24-bit `SCALL`. Values outside a field are
 //! materialized through the literal table or relaxed transfers, never truncated.
 mod access_hint_normalization;
+mod call_facts;
 #[cfg(test)]
 mod compact_call_schema;
 mod compact_emission;
@@ -3057,6 +3058,9 @@ impl Compiler {
         source_name: Option<&str>,
     ) -> Result<LoweredCompilation, DiagnosticBundle> {
         let incompatible = match (self.opts.host_policy, self.opts.mode) {
+            (crate::SyscallPolicy::AbiV1Oracle, _) => {
+                Some("the candidate oracle profile is unavailable for artifact publication")
+            }
             (crate::SyscallPolicy::AbiV1GenericCarrier, _) => Some(
                 "the generic carrier host accepts only raw IVM programs without a contract interface or test harness",
             ),
@@ -3630,135 +3634,20 @@ impl Compiler {
             &mut string_literal_temps,
             &multiply_defined_dests,
         );
-        // Propagate string literals across call boundaries so callee parameters inherit literal metadata
-        // only when every call site agrees on the same literal value.
-        let mut fn_index_by_name: HashMap<&str, usize> = HashMap::new();
-        for (idx, func) in ir_prog.functions.iter().enumerate() {
-            fn_index_by_name.insert(&func.name, idx);
-        }
-        // Interprocedural facts are valid only when every call site agrees.
-        // Remember negative observations as well as positive ones so source
-        // order cannot let a later literal or authority value hide an earlier
-        // dynamic argument.
-        let mut literal_param_conflicts: HashSet<(usize, ir::Temp)> = HashSet::new();
-        let mut authority_param_seen: HashSet<(usize, ir::Temp)> = HashSet::new();
-        let mut authority_param_conflicts: HashSet<(usize, ir::Temp)> = HashSet::new();
-        let mut instruction_param_unknowns: HashSet<(usize, ir::Temp)> = HashSet::new();
-        let mut state_path_param_unknowns: HashSet<(usize, ir::Temp)> = HashSet::new();
-        for (caller_idx, func) in ir_prog.functions.iter().enumerate() {
-            for bb in &func.blocks {
-                for instr in &bb.instrs {
-                    if let Some((name, args)) = match instr {
-                        ir::Instr::Call { callee, args, .. }
-                        | ir::Instr::CallMulti { callee, args, .. } => {
-                            Some((callee.as_str(), args.as_slice()))
-                        }
-                        _ => None,
-                    } && let Some(&callee_idx) = fn_index_by_name.get(name)
-                    {
-                        let callee = &ir_prog.functions[callee_idx];
-                        let count = usize::min(args.len(), callee.params.len());
-                        for (i, &arg_temp) in args.iter().take(count).enumerate() {
-                            let Some(&param_temp) = param_temp_map.get(&(callee_idx, i)) else {
-                                continue;
-                            };
-                            let param_key = (callee_idx, param_temp);
-                            if !state_path_param_unknowns.contains(&param_key) {
-                                if let Some(hint) =
-                                    state_path_hints.get(&(caller_idx, arg_temp)).cloned()
-                                {
-                                    match state_path_hints.get(&param_key) {
-                                        Some(existing) if existing != &hint => {
-                                            state_path_hints.remove(&param_key);
-                                            state_path_param_unknowns.insert(param_key);
-                                        }
-                                        Some(_) => {}
-                                        None => {
-                                            state_path_hints.insert(param_key, hint);
-                                        }
-                                    }
-                                } else {
-                                    state_path_hints.remove(&param_key);
-                                    state_path_param_unknowns.insert(param_key);
-                                }
-                            }
-                            if !instruction_param_unknowns.contains(&param_key) {
-                                if let Some(access) = instruction_literal_access_map
-                                    .get(&(caller_idx, arg_temp))
-                                    .cloned()
-                                {
-                                    instruction_literal_access_map
-                                        .entry(param_key)
-                                        .or_default()
-                                        .union_with(&access);
-                                } else {
-                                    instruction_literal_access_map.remove(&param_key);
-                                    instruction_param_unknowns.insert(param_key);
-                                }
-                            }
-                            let arg_has_authority =
-                                authority_account_temps.contains(&(caller_idx, arg_temp));
-                            let authority_seen_before = !authority_param_seen.insert(param_key);
-                            if !authority_param_conflicts.contains(&param_key) {
-                                if !authority_seen_before {
-                                    if arg_has_authority {
-                                        authority_account_temps.insert(param_key);
-                                        dataref_kind_map.insert(param_key, DRK::Account);
-                                    } else {
-                                        authority_account_temps.remove(&param_key);
-                                    }
-                                } else if authority_account_temps.contains(&param_key)
-                                    != arg_has_authority
-                                {
-                                    authority_account_temps.remove(&param_key);
-                                    authority_param_conflicts.insert(param_key);
-                                }
-                            }
-                            if literal_param_conflicts.contains(&param_key) {
-                                continue;
-                            }
-                            let arg_has_literal = string_literal_temps
-                                .contains(&(caller_idx, arg_temp))
-                                || dataref_kind_map.contains_key(&(caller_idx, arg_temp));
-                            let Some(value) = string_map.get(&(caller_idx, arg_temp)).cloned()
-                            else {
-                                string_map.remove(&param_key);
-                                string_literal_temps.remove(&param_key);
-                                dataref_kind_map.remove(&param_key);
-                                literal_param_conflicts.insert(param_key);
-                                continue;
-                            };
-                            if !arg_has_literal {
-                                string_map.remove(&param_key);
-                                string_literal_temps.remove(&param_key);
-                                dataref_kind_map.remove(&param_key);
-                                literal_param_conflicts.insert(param_key);
-                                continue;
-                            }
-                            if let Some(existing) = string_map.get(&param_key) {
-                                if existing != &value {
-                                    string_map.remove(&param_key);
-                                    string_literal_temps.remove(&param_key);
-                                    dataref_kind_map.remove(&param_key);
-                                    literal_param_conflicts.insert(param_key);
-                                    continue;
-                                }
-                            } else {
-                                string_map.insert(param_key, value);
-                            }
-                            if string_literal_temps.contains(&(caller_idx, arg_temp)) {
-                                string_literal_temps.insert(param_key);
-                            }
-                            if let Some(kind) =
-                                dataref_kind_map.get(&(caller_idx, arg_temp)).copied()
-                            {
-                                dataref_kind_map.insert(param_key, kind);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        call_facts::propagate(
+            &ir_prog,
+            &param_temp_map,
+            &executable_ir_roots(&typed, true),
+            &multiply_defined_dests,
+            &mut call_facts::Facts {
+                literals: &mut string_map,
+                literal_kinds: &mut dataref_kind_map,
+                string_literals: &mut string_literal_temps,
+                state_paths: &mut state_path_hints,
+                instruction_access: &mut instruction_literal_access_map,
+                authority: &mut authority_account_temps,
+            },
+        );
         propagate_function_return_literal_facts(
             &ir_prog,
             &mut string_map,
@@ -3769,6 +3658,15 @@ impl Compiler {
         for (func_idx, func) in ir_prog.functions.iter().enumerate() {
             for bb in &func.blocks {
                 for instr in &bb.instrs {
+                    // Such a temporary has no single value, and a fact on it could be copied to
+                    // another one before the final cleanup below.
+                    let mut redefined = false;
+                    regalloc::visit_instr_defs(instr, |dest| {
+                        redefined |= multiply_defined_dests.contains(&(func_idx, dest));
+                    });
+                    if redefined {
+                        continue;
+                    }
                     if let ir::Instr::StatePathFromName { dest, name } = instr {
                         dataref_kind_map.insert((func_idx, *dest), DRK::NoritoBytes);
                         if let Some(StatePathHint::NameBase(base)) =
@@ -6522,6 +6420,11 @@ impl Compiler {
                                 push_word(&mut code, isa::encode_addi(10, rs, 0)?);
                             }
                             code.extend_from_slice(&publish_tlv);
+                            if *kind == DRK::AxtAnchoredSpendV1 {
+                                // Public bytes arrive as Blob. Normalize only the outer
+                                // carrier and require the exact spend type on the inner TLV.
+                                push_syscall(&mut code, syscalls::SYSCALL_NORMALIZE_NORITO_BYTES);
+                            }
                             emit_addi(&mut code, 11, 0, type_id as i64);
                             code.extend_from_slice(&pointer_from_bytes);
                             spill_syscall_result(dest, &mut code)?;

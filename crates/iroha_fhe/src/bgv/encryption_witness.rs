@@ -1,14 +1,14 @@
 //! Clearing sampled encryption witnesses and a fixture-only equation oracle.
 //!
-//! Ordinary encryption uses this same owner and drops it immediately. Retained
-//! witnesses borrow the exact original key and plaintext, own only the three
-//! sampled arrays, and cannot be cloned or serialized. The oracle is not a
-//! proof, admission capability, randomness certification or circuit sanitizer.
+//! Ordinary encryption drops the owner immediately. A local prover can borrow
+//! its three sampled arrays while processing the fresh ciphertext. The witness
+//! borrows the original key and plaintext and cannot be cloned or serialized.
+//! The fixture oracle establishes no admission, randomness or privacy guarantee.
 // TODO(R.11): authenticated client/key relations with a hiding proof backend,
 // honest-generation provenance and a reviewed circuit-private construction.
 use super::{
     BgvError, BgvProfile, Ciphertext, Plaintext, PublicKey,
-    coins::{CoinPurpose, Coins, EntropySource},
+    coins::{CoinPurpose, Coins, EntropySource, OsEntropy},
 };
 use zeroize::Zeroizing;
 
@@ -19,6 +19,8 @@ pub(super) struct EncryptionWitness<'a> {
     mask: Zeroizing<Vec<i64>>,
     error0: Zeroizing<Vec<i64>>,
     error1: Zeroizing<Vec<i64>>,
+    #[cfg(test)]
+    _disposed: tests::Disposal,
 }
 
 impl<'a> EncryptionWitness<'a> {
@@ -54,6 +56,8 @@ impl<'a> EncryptionWitness<'a> {
             mask,
             error0,
             error1,
+            #[cfg(test)]
+            _disposed: tests::Disposal,
         })
     }
 
@@ -65,6 +69,35 @@ impl<'a> EncryptionWitness<'a> {
             &self.error0,
             &self.error1,
         )
+    }
+}
+
+impl PublicKey {
+    /// Encrypt once with OS entropy and lend the actual ternary mask and
+    /// both signed error polynomials to a trusted local prover, in coefficient
+    /// order. The three clearing owners drop on return or unwind.
+    ///
+    /// These coins reveal the plaintext together with the ciphertext.
+    /// The callback must keep them private and clear its own copies.
+    /// Borrowed slices cannot escape in the return value.
+    ///
+    /// # Errors
+    /// Rejects a foreign profile, invalid fresh shape, unavailable entropy or
+    /// arithmetic failure before invoking the callback.
+    pub fn encrypt_for_proof<T>(
+        &self,
+        profile: &BgvProfile,
+        plaintext: &Plaintext,
+        prove: impl FnOnce(Ciphertext, &[i64], &[i64], &[i64]) -> T,
+    ) -> Result<T, BgvError> {
+        let witness = EncryptionWitness::sample(profile, self, plaintext, &mut OsEntropy)?;
+        let ciphertext = witness.encrypt()?;
+        Ok(prove(
+            ciphertext,
+            &witness.mask,
+            &witness.error0,
+            &witness.error1,
+        ))
     }
 }
 
@@ -216,6 +249,20 @@ mod tests {
 
     type Refusal = EncryptionWitnessError;
 
+    // Struct fields drop in declaration order. This marker follows all
+    // three ZeroizeOnDrop owners, so it also observes early exits.
+    pub(super) struct Disposal;
+
+    std::thread_local! {
+        static DISPOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    impl Drop for Disposal {
+        fn drop(&mut self) {
+            DISPOSED.with(|count| count.set(count.get() + 1));
+        }
+    }
+
     fn profile() -> BgvProfile {
         BgvProfile::new(BgvParameters::derive(4, 257, 1, (30, 3), (31, 2), 2).expect("parameters"))
             .expect("profile")
@@ -230,6 +277,58 @@ mod tests {
     fn key(profile: &BgvProfile) -> PublicKey {
         let secret = fixtures::secret_key(profile, &mut entropy(1)).expect("secret");
         fixtures::public_key(profile, &secret, &mut entropy(2)).expect("key")
+    }
+
+    #[test]
+    fn prover_borrows_the_fresh_encryption_coins_only_until_return_or_unwind() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        fn clearing(_: &impl zeroize::ZeroizeOnDrop) {}
+        let p = profile();
+        let k = key(&p);
+        let message = Plaintext::constant(&p, p.master_plaintext(), 255).unwrap();
+        let sample = EncryptionWitness::sample(&p, &k, &message, &mut entropy(3)).unwrap();
+        clearing(&sample.mask);
+        clearing(&sample.error0);
+        clearing(&sample.error1);
+        drop(sample);
+        for (reject, unwind) in [(false, false), (true, false), (false, true)] {
+            let before = DISPOSED.get();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                k.encrypt_for_proof(&p, &message, |ciphertext, mask, error0, error1| {
+                    assert_eq!(DISPOSED.get(), before);
+                    assert_eq!(mask.len(), p.degree());
+                    assert!(mask.iter().all(|v| v.unsigned_abs() <= 1));
+                    for error in [error0, error1] {
+                        assert_eq!(error.len(), p.degree());
+                        assert!(error.iter().all(|v| v.unsigned_abs() <= p.error_bound()));
+                    }
+                    let replay = k
+                        .encrypt_from_coins(&p, &message, mask, error0, error1)
+                        .unwrap();
+                    assert_eq!(replay, ciphertext);
+                    assert!(!unwind, "interrupted during proof construction");
+                    if reject { Err(()) } else { Ok(()) }
+                })
+                .unwrap()
+            }));
+            assert_eq!(DISPOSED.get(), before + 1);
+            assert_eq!(result.is_err(), unwind);
+            if let Ok(outcome) = result {
+                assert_eq!(outcome.is_err(), reject);
+            }
+        }
+        let foreign =
+            BgvProfile::new(BgvParameters::derive(4, 257, 1, (30, 2), (31, 2), 2).unwrap())
+                .unwrap();
+        let before = DISPOSED.get();
+        assert_eq!(
+            k.encrypt_for_proof(&foreign, &message, |_, _, _, _| -> () {
+                panic!("foreign profile reached proof construction")
+            }),
+            Err(BgvError::ProfileMismatch)
+        );
+        assert_eq!(DISPOSED.get(), before);
     }
 
     // Independent signed integer schoolbook multiplication in Z[X]/(X^N+1).

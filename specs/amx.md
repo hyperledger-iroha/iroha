@@ -291,6 +291,24 @@ leaf-to-root order against the same certified ordinary-write root. The
 proof-bound occurrence identifies that receipt and one ordered transfer delta.
 Changing the position, claim, transfer facts or receipt breaks the binding.
 Only `AxtAnchoredSpendV1` values with the required evidence can be redeemed.
+
+An issuer with local State access can call `State::axt_transfer_evidence_v1`
+with the finalized height, Network input position, exact execution-call hash
+and read limits. The reader checks the certified prefix and the retained
+ordinary writes and quantity tapes. It returns the anchor, successful receipt
+and evidence for that input. The evidence discloses **all** quantity effects
+of the selected call, including fees and other transfer legs. Keep it within
+that call's disclosure policy. Missing archive data or a payment before service
+activation cannot yield a receipt.
+
+An issuer signs the deployed code hash. A Kotodama entrypoint can accept a
+fresh spend as `bytes` and call `AxtAnchoredSpendV1::parse(raw)` inside
+`axt::begin` and `axt::commit`. The bytes contain a complete V1 pointer TLV
+of type `0x0013` wrapping the canonical Norito spend. The compiler normalizes
+the outer bytes and checks the inner type through the existing ABI. The
+entrypoint stages the result with `axt::stage_anchored_spend`. The normal
+argument size, authorization, proof, replay and gas checks apply.
+
 Core maps local FASTPQ allocation failure to operational deferral in the block,
 Core host, lane relay and fee sponsor vault consumers. The current-source
 tests and a fresh compiler-captured schema baseline remain required for the

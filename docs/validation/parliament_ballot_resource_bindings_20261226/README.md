@@ -1,6 +1,6 @@
 # Parliament ballot resource source review
 
-[The delta](source-delta.json) binds 43 changed files and three additions
+[The delta](source-delta.json) binds 44 changed files and three additions
 to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
 It supplies no new executable, measurement, external review or release approval.
 The historical inventories and their timings keep their original identities.
@@ -22,6 +22,15 @@ restores the prior flags and payload on success, refusal and unwind.
 These paths add no heap owner. See the
 [slice scope tests](../../../crates/norito/src/core/slice_field_scope_tests.rs).
 
+The signed transaction and its payload each borrow one record decoder.
+The decoder retains the layout and reads the current budget layers for
+every prefix, including after an instruction decoder returns. A valid
+prefix charges the field before a truncated body is rejected. Each child
+must consume its entire field. The payload still binds the attachment
+descriptor after the final extent check. These changes preserve the four
+envelope fields, nine payload fields and their order. A shared thread-local
+lookup supplies no evidence about the size of native thread storage.
+
 For a preallocated framed byte sink, the compact encoder can reserve
 three bytes for up to 16 prefixes. Each reservation requires at least
 16,387 spare bytes. A body shorter than 16,384 bytes fits with that
@@ -31,6 +40,14 @@ checksumming. Fixed lengths still occupy eight bytes. The reservation
 uses the existing buffer and adds no separate heap owner. The
 [encoder tests](../../../crates/norito/src/core/encoder_tests.rs)
 cover prefix widths, nesting and reuse of preallocated storage.
+
+Norito now borrows the compressed input when expanding a complete
+Zstandard frame. The general stream reader still owns its output buffer.
+Neither path supplies ballot verification. The ballot header check and
+canonical admission decoder reject compression before expansion. The
+tolerant instruction decoder makes the same check before decoding a
+signed registration. The reader change adds no ballot allocation or
+copy. A new worker build must still bind the changed Norito sources.
 
 The framing review covers canonical compact lengths, nested ballot and stamp
 records, fixed proof sizes, bounded decoding, diagnostic owners and refusal
@@ -113,6 +130,8 @@ admission still checks the target's data space at the current height
 before resolving authority over that lane. This path borrows the alias
 and avoids a temporary lane set. These node admission costs are outside
 the verifier's workspace. The registration wire and debit are unchanged.
+The new queued-instruction gas reserve covers contract syscalls. None
+of its entries queues a Parliament credential registration.
 
 The [worker ledger](../../../scripts/parliament_ballot_worker_obligations.py)
 reconstructs commands and raw observations. The canonical shape sweep ends

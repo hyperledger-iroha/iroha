@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """Check the export trie and executable bytes in the arm64 iterator provider.
 
-The provider is a separate development bundle. This command only reads the
-file. It neither installs the library nor consults the host dynamic loader.
+Read the separate development bundle or rebuild it in a temporary
+directory. Neither path installs or executes the provider.
 """
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
 import struct
+import tempfile
 
 import fastpq_iterator_code as provider
 from fastpq_iterator_link import uleb
-from fastpq_link import region
+from fastpq_link import linked, region
 
 TARGET = provider.TARGET.with_name("FastpqIteratorExports.lean")
 SEGMENT = 0x19
@@ -108,8 +109,8 @@ def capture(data: bytes) -> str:
     expected = {k: p for k, (_, _, p, _) in zip(provider.NAMES, provider.WINDOWS, strict=True)}
     if exports(raw) != expected:
         raise ValueError("unexpected symbol-to-address table")
-    linked = provider.link.linked(data)
-    if text != (linked.base, len(linked.text)) or any(linked.target(k) != p for k, p in expected.items()):
+    image = linked(data)
+    if text != (image.base, len(image.text)) or any(image.target(k) != p for k, p in expected.items()):
         raise ValueError("provider symbol table disagrees with exports")
     rows.extend([(text[0], region(data, *text)), (trie[0], raw)])
 
@@ -129,12 +130,23 @@ def check(data: bytes, source: str) -> None:
         raise ValueError("stale Lean export capture")
 
 
+def rebuild(aho: Path, bigint: Path) -> bytes:
+    """Check relocations, the instruction image and export trie on the same build."""
+    objects = provider.members(aho, provider.NAMES[:2]) + provider.members(bigint, provider.NAMES[2:])
+    with tempfile.TemporaryDirectory() as tmp:
+        data = provider.build(objects, Path(tmp))
+    provider.check(objects, data, provider.TARGET.read_text())
+    return data
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", required=True)
-    parser.add_argument("provider", type=Path)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--check", type=Path, metavar="PROVIDER")
+    inputs.add_argument("--rlibs", nargs=2, type=Path, metavar=("AHO", "BIGINT"))
     args = parser.parse_args()
-    check(args.provider.read_bytes(), TARGET.read_text())
+    data = args.check.read_bytes() if args.check else rebuild(*args.rlibs)
+    check(data, TARGET.read_text())
     print("Matched 12 load commands, 72 code words and all three exports in the 512-byte trie.")
 
 

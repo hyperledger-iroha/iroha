@@ -984,10 +984,13 @@ use signed BFV evaluation with public synthetic data. The
 defines the three classes, query limits, commitments and cleartext reference.
 RNS-BGV evaluators consume the normal forms. The experimental
 [affine proof stream](ram_lfe_execution_proof.md#private-affine-projections)
-links a committed tape to the broadcast schedule, single-key decryption and
-identifier. The 370 proofs total 4.60 GB before framing and commitments. Authenticated
-inputs and keys, circuit privacy, bounded and refresh proofs, usable proof
-sizes and independent qualification remain open under the
+checks the private length-prefixed byte encoding and BGV encryption under
+the registered public key for the same request as the committed tape,
+broadcast schedule, single-key decryption and identifier derivation.
+The full-degree test verified 498 proofs totaling 4,736,460,000 bytes before framing
+and commitments. It does not prove key generation, honest sampling or
+circuit privacy. Bounded and refresh proofs, usable
+proof sizes and independent qualification remain open under the
 [replacement contract](ram_lfe_encryption_replacement.md).
 
 The [provider-backed phone-control contract](ram_lfe_execution_proof.md#provider-backed-phone-control)

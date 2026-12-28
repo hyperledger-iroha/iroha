@@ -1,6 +1,7 @@
 //! One-record sender/reader service over the authenticated ordered connection.
 //! Control records use the tenure's precharged cells, never data grants.
 use super::*;
+use crate::network::message::Topic;
 use bytes::BufMut;
 use record::{BULK_LOW_MIN, Binding, MEDIUM_LOW_MIN};
 use tokio::time::Instant;
@@ -632,6 +633,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         &self,
         header: Header,
         payload: &T,
+        topic: Topic,
         flushed: Option<FlushedData>,
     ) -> Result<Body<T>, Error> {
         let length = usize::try_from(header.plaintext).map_err(|_| Error::Format)?;
@@ -667,7 +669,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             header,
             &self.reading.layout,
             payload,
-            payload.topic(),
+            topic,
             self.path_delay.path().level(length, queued),
             recycled,
             keep_raw,
@@ -686,7 +688,8 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         post: RetainedPost<T>,
     ) -> Result<(), (Error, RetainedPost<T>)> {
         let payload = post.message.as_ref().expect("unconsumed post");
-        let class = payload.admission_class();
+        let topic = payload.topic();
+        let class = Class::ordinary_for_topic(topic);
         let i = class.index();
         if !self.can_enqueue(class) {
             return Err((Error::Format, post));
@@ -697,7 +700,6 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         if let Err(e) = run::check_receive_credit_len::<E>(length, self.maximum[i]) {
             return Err((e, post));
         }
-        let topic = payload.topic();
         if length > self.caps.for_topic(topic) {
             return Err((Error::InboundTopicCapExceeded, post));
         }
@@ -713,7 +715,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         let run_eligible = immediate
             && class == Class::Low
             && length <= record::GOSSIP_ADVANCE_MAX as usize
-            && topic == crate::network::message::Topic::TxGossip;
+            && topic == Topic::TxGossip;
         let (body, ownership) = if immediate {
             // A mismatched Low post must release the idle writer charge
             // before reserving a new one. Other classes have separate budgets.
@@ -724,7 +726,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             } else {
                 None
             };
-            let prepared = match self.prepare(header, payload, storage) {
+            let prepared = match self.prepare(header, payload, topic, storage) {
                 Ok(body) => body,
                 Err(e) => return Err((e, post)),
             };
@@ -1254,7 +1256,8 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                     let Body::Retained(payload) = &head.body else {
                         return Err(Error::Format);
                     };
-                    let prepared = self.prepare(head.header, payload, Some(storage))?;
+                    let prepared =
+                        self.prepare(head.header, payload, payload.topic(), Some(storage))?;
                     self.queued[class.index()][0].body = prepared;
                 } else if class == Class::Low
                     && let Some((next, _)) = self.advance

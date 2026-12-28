@@ -34,7 +34,7 @@ pub mod confidential;
 pub mod confidential_v2;
 mod ivm_proof_identity;
 mod native_key_carrier;
-/// Experimental affine execution, decryption and identifier proofs outside ledger admission.
+/// Experimental proofs of client encryption, affine execution, decryption and identifier derivation outside ledger admission.
 pub mod ram_lfe_proof;
 mod verification;
 /// Canonical move-only verification attempt owners and codec classifiers.

@@ -27,7 +27,15 @@ TEST_ARGS = ("test --locked --no-fail-fast -p iroha_core -p integration_tests "
              "--features iroha_core/iroha-core-tests,iroha_core/dev-tools --lib --bin koto "
              "--test iroha_core_group_03 --test core_api --test sumeragi --no-run")
 SCENARIOS = {
-    "kotodama_lang": ("verify::tests::progress::", "verify::tests::ledger::"),
+    "kotodama_lang": (
+        "verify::tests::progress::", "verify::tests::ledger::",
+        "compiler::call_facts::tests::",
+        "compiler::tests::declaration_order_does_not_change_the_code_of_a_shared_chain",
+        "compiler::tests::an_authority_hint_does_not_outlive_the_caller_that_justified_it",
+    ),
+    "kotodama_toolchain": (
+        "koto_test_driver::tests::a_literal_argument_in_one_file_does_not_replace_a_value_passed_in_another",
+    ),
     "koto": ("gas::", "gas_bound_gates_verification_and_publication_on_the_same_image",
              "gas_limits_distinguish_normal_return_from_traps_in_verify_and_build"),
     "iroha_core": (
@@ -240,7 +248,8 @@ def validate(name: str, planned: set[str], log: str, driver: str | None = None) 
 def suite(name: str, binary: Path, env: dict[str, str], output: Path,
           driver: str | None = None) -> int:
     cwd = ROOT / ({"iroha_core": "crates/iroha_core", "iroha_core_group_03": "crates/iroha_core",
-                   "kotodama_lang": "crates/kotodama_lang", "koto": "crates/kotodama_toolchain"}
+                   "kotodama_lang": "crates/kotodama_lang", "koto": "crates/kotodama_toolchain",
+                   "kotodama_toolchain": "crates/kotodama_toolchain"}
                   .get(name, "integration_tests"))
     selectors = SCENARIOS[name]
     # The IvmProved refusal test requires a mandatory real network, so it is

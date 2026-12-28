@@ -172,7 +172,8 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
     /// A wide owner can release each child in place without partially moving
     /// hundreds of fields. If a later child panics, unvisited journals still
     /// roll back in the owner's original field order. The only operation on
-    /// an applied slot is to drop it.
+    /// an applied slot is to discard it. On success neither field holds
+    /// resources, so wide aggregates may elide its destructor.
     ///
     /// # Panics
     /// Panics on a second apply or on the same parent failures as [`Self::apply`].
@@ -189,7 +190,12 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
         } else {
             Self::apply_initialized(self.journal.take().expect("original deferred map parent"));
         }
+        // The World aggregate relies on every successful slot being inert.
+        let Self { parent, journal } = self;
+        debug_assert!(parent.is_none() && journal.is_none());
     }
+
+    #[cold]
     #[inline(never)]
     #[expect(
         clippy::boxed_local,

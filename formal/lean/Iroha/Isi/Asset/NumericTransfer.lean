@@ -16,24 +16,37 @@ def transferClass : Effects := {fam := true, moves := true, burns := true, authz
 theorem prepareUser_within (a s t q) : (prepareUser a s t q).Within transferClass :=
   prepare_within transferClass rfl rfl _ _ _ _ _ _ _ _ (admit_within transferClass rfl rfl rfl rfl rfl a t.account (some (t.definition,q)))
 
-/-- The executor's `can_transfer_asset` before the handler: the holder may move its balance;
-anyone else needs a grant, whose lookup reads the authority's account
-(`authority_has_direct_permission`), so an unregistered authority is refused as not found. -/
+/-- An ordinary signed, non-genesis transfer under the Initial executor, outside a
+contract. `can_transfer_asset` checks the source exactly as submitted. A non-owner
+needs a registered account for the grant lookup. The numeric handler then checks
+the current-scope key before applying its routing hint. -/
 def transferOwner (w : W) (a : AccountId) (src : AssetKey) : Except Err AssetKey := do
   check (a == src.account || w.ledger.account a) .notFound
+  check (sourceAuthority w a src) .unauthorized
   resolvedOwner w a src
+
+theorem transferOwner_ok (w a src key) :
+    transferOwner w a src = .ok key ↔
+      (a = src.account ∨ w.ledger.account a = true) ∧ sourceAuthority w a src = true ∧
+      Routing.resolve w.fam.routing w.ledger src = .ok key ∧ sourceAuthority w a key = true := by
+  have step {α β : Type} {r : Except Err α} {f : α → Except Err β} {x : β} :
+      (r >>= f) = .ok x ↔ ∃ y, r = .ok y ∧ f y = .ok x := by
+    cases r <;> simp [Bind.bind,Except.bind]
+  have gate {b : Bool} {e : Err} {u : Unit} : check b e = .ok u ↔ b = true := by
+    cases b <;> simp [check]
+  simp [transferOwner,resolvedOwner,step,gate,Pure.pure,Except.pure]
 
 def Transfer.exec (a : AccountId) (src : AssetKey) (to : AccountId) (q : Nat) : Prog State Unit := do
   let dst := AssetKey.mk to src.definition .global
   let _ ← read (fun w => transferOwner w a src)
-  let p ← prepare a src dst q false (ordinaryReceive a dst q) .payment none
+  let p ← prepare a src dst q true (ordinaryReceive a dst q) .payment none
   let hash ← read (fun w => lookup w.fam.callHash .policy)
   wrap a hash p
 
 def Transfer.Transition (a : AccountId) (src : AssetKey) (to : AccountId) (q : Nat) (w v : W) : Prop :=
   let dst := AssetKey.mk to src.definition .global
   ∃ key p m hash, transferOwner w a src = .ok key ∧
-    Prepared a src dst q false (ordinaryReceive a dst q) .payment none w p m ∧
+    Prepared a src dst q true (ordinaryReceive a dst q) .payment none w p m ∧
     lookup m.fam.callHash .policy = .ok hash ∧
     Transcript.Wrapped transcriptLens maintenanceLens a hash [p.toTranscript] (applyPlan p false) m () v
 
@@ -41,9 +54,18 @@ theorem Transfer.ok (a s t q w v) :
     (Transfer.exec a s t q).run w = .ok ((),v) ↔ Transfer.Transition a s t q w v := by
   isi_ok [Transfer.exec,Transfer.Transition,read_ok,prepare_ok,wrap,Transcript.wrap_ok]
 
+/-- Every user plan settles the holding authorized in the receiver hook's successor. -/
+theorem prepared_user_authority {a s t q receive act purpose w p v}
+    (ok : Prepared a s t q true receive act purpose w p v) :
+    ∃ m, receive.run w = .ok ((),m) ∧ sourceAuthority m a p.source = true := by
+  obtain ⟨_,m,⟨src,dst⟩,_,_,admitOk,keys,_,_,plan⟩ := ok
+  refine ⟨m,admitOk,?_⟩
+  rw [(prepared_endpoints plan).1]
+  exact ((routedMovement_ok ..).mp keys).2 rfl
+
 theorem Transfer.within (a s t q) : (Transfer.exec a s t q).Within transferClass := by
   let dst := AssetKey.mk t s.definition .global
-  have hp := prepare_within transferClass rfl rfl a s dst q false (ordinaryReceive a dst q) .payment none
+  have hp := prepare_within transferClass rfl rfl a s dst q true (ordinaryReceive a dst q) .payment none
     (admit_within transferClass rfl rfl rfl rfl rfl a t (some (s.definition,q)))
   unfold Transfer.exec
   effects [read_within,hp,wrap_within transferClass rfl rfl]
@@ -51,14 +73,7 @@ theorem Transfer.within (a s t q) : (Transfer.exec a s t q).Within transferClass
 theorem Transfer.authority (a s t q w v) (h : (Transfer.exec a s t q).run w = .ok ((),v)) :
     ∃ k, Routing.resolve w.fam.routing w.ledger s = .ok k ∧ sourceAuthority w a k := by
   obtain ⟨k,_,_,_,hk,_⟩ := (Transfer.ok ..).mp h
-  cases hr : Routing.resolve w.fam.routing w.ledger s with
-  | error e =>
-    simp only [transferOwner,resolvedOwner,hr,check,Bind.bind,Except.bind] at hk
-    split at hk <;> simp_all
-  | ok v =>
-    refine ⟨v,rfl,?_⟩
-    cases hs : sourceAuthority w a v <;>
-      simp_all [transferOwner,resolvedOwner,check,Bind.bind,Except.bind] <;> split at hk <;> simp_all
+  exact ⟨k,((transferOwner_ok ..).mp hk).2.2⟩
 
 /-- Admission can burn a configured creation fee. Supply conservation therefore includes all
 actually executed burns in the shared event trace. The principal itself has zero supply delta. -/
@@ -99,7 +114,7 @@ theorem Transfer.no_stale_fee_delta {a s t q w v} (ok : (Transfer.exec a s t q).
     (keyed : ∀ m, (ordinaryReceive a ⟨t,s.definition,.global⟩ q).run w = .ok ((),m) →
       Maintenance.Keyed m.fam.maintenance) :
     ∃ p prepared call entered r n applied m,
-      Prepared a s ⟨t,s.definition,.global⟩ q false (ordinaryReceive a ⟨t,s.definition,.global⟩ q)
+      Prepared a s ⟨t,s.definition,.global⟩ q true (ordinaryReceive a ⟨t,s.definition,.global⟩ q)
         .payment none w p prepared ∧
       lookup prepared.fam.callHash .policy = .ok call ∧ ReservedFor a call p prepared entered ∧
       Recorded p entered r ∧

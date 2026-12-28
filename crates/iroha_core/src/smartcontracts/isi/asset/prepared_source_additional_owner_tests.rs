@@ -1376,3 +1376,156 @@ fn funded_turnstile_rejects_zero_self_cross_asset_and_cross_scope_effects() {
     );
     assert_eq!(asset_balance_or_zero(&tx, &reserve), Quantity::from(10_u32));
 }
+
+fn routed_debit_state() -> (State, AssetId, AssetId, AssetId, AssetId) {
+    use iroha_data_model::nexus::UniversalAccountId;
+    let definition = wonderland_asset_definition_id("rose");
+    let bare_source = AssetId::new(definition.clone(), ALICE_ID.clone());
+    let bare_destination = AssetId::new(definition.clone(), BOB_ID.clone());
+    let space = DataSpaceId::new(7);
+    let scope = AssetBalanceScope::Dataspace(space);
+    let source = AssetId::with_scope(definition.clone(), ALICE_ID.clone(), scope);
+    let destination = AssetId::with_scope(definition.clone(), BOB_ID.clone(), scope);
+    let uaid = UniversalAccountId::from_hash(Hash::new(b"typed transfer scope"));
+    let mut world = World::with_assets(
+        [Domain::new(wonderland_domain_id()).build(&ALICE_ID)],
+        [
+            Account::new(ALICE_ID.clone())
+                .with_uaid(Some(uaid))
+                .build(&ALICE_ID),
+            Account::new(BOB_ID.clone()).build(&BOB_ID),
+        ],
+        [AssetDefinition::numeric(
+            definition,
+            "rose",
+            AssetBalancePolicy::DataspaceRestricted,
+            Some(wonderland_domain_id()),
+        )
+        .build(&ALICE_ID)],
+        [Asset::new(source.clone(), Quantity::from(3_u32))],
+        [],
+    );
+    // State derives the binding from active manifests at startup.
+    let mut record = crate::nexus::space_directory::SpaceDirectoryManifestRecord::new(
+        iroha_data_model::nexus::AssetPermissionManifest {
+            version: iroha_data_model::nexus::ManifestVersion::default(),
+            uaid,
+            dataspace: space,
+            issued_ms: 1,
+            activation_epoch: 0,
+            expiry_epoch: None,
+            entries: Vec::new(),
+        },
+    );
+    record.lifecycle.mark_activated(0);
+    let mut manifests = crate::nexus::space_directory::SpaceDirectoryManifestSet::default();
+    manifests.upsert(record);
+    world.uaid_accounts.insert(uaid, ALICE_ID.clone());
+    world.space_directory_manifests.insert(uaid, manifests);
+    (
+        asset_route_test_state(world),
+        bare_source,
+        bare_destination,
+        source,
+        destination,
+    )
+}
+
+#[test]
+fn routed_debit_requires_permission_on_the_resolved_holding() {
+    use iroha_executor_data_model::permission::asset::CanTransferAsset;
+    let (state, bare_source, bare_destination, source, destination) = routed_debit_state();
+    let mut block = state.block(occurrence_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"scoped grant"));
+    tx.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+    tx.world.current_dataspace_id = tx.current_dataspace_id;
+    let original = tx
+        .world
+        .resolve_asset_id_for_current_scope(&bare_source)
+        .unwrap();
+    assert_ne!(original, source);
+    tx.world.add_account_permission(
+        &BOB_ID,
+        Permission::from(CanTransferAsset {
+            asset: original.clone(),
+        }),
+    );
+    ensure_user_numeric_asset_source_authority(&tx, &BOB_ID, &original).unwrap();
+    let events = tx.world.internal_event_buf.len();
+    let direct = PreparedNumericTransferPlan::prepare_user(
+        &mut tx,
+        &BOB_ID,
+        bare_source.clone(),
+        bare_destination.clone(),
+        Quantity::one(),
+    )
+    .err()
+    .expect("the original holding grant covers only the coordinator");
+    // The submitting authority owns the asset. The embedded debit principal does not.
+    let authorization = NumericAssetMovementAuthorization::embedded_user(
+        &ALICE_ID,
+        EmbeddedNumericAssetMovementPurpose::StakingBond {
+            source_authority: BOB_ID.clone(),
+            genesis: false,
+            binding: Vec::new(),
+        },
+    );
+    let embedded = PreparedNumericAssetMovement::prepare(
+        &mut tx,
+        bare_source.clone(),
+        bare_destination,
+        Quantity::one(),
+        authorization,
+    )
+    .err()
+    .expect("the debit principal needs permission on the routed holding");
+    let submitted = Transfer::asset_quantity(bare_source.clone(), 1_u32, BOB_ID.clone())
+        .execute(&BOB_ID, &mut tx)
+        .expect_err("the user instruction must check the routed holding");
+    for error in [direct, embedded, submitted] {
+        assert!(
+            error
+                .to_string()
+                .contains("lacks authority to transfer source asset"),
+            "{error}"
+        );
+    }
+    assert_eq!(asset_balance_or_zero(&tx, &source), Quantity::from(3_u32));
+    assert_eq!(asset_balance_or_zero(&tx, &destination), Quantity::zero());
+    assert_eq!(tx.pending_transfer_transcript_count_for_testing(), 0);
+    assert_eq!(tx.world.internal_event_buf.len(), events);
+    tx.world.add_account_permission(
+        &BOB_ID,
+        Permission::from(CanTransferAsset {
+            asset: source.clone(),
+        }),
+    );
+    Transfer::asset_quantity(bare_source, 1_u32, BOB_ID.clone())
+        .execute(&BOB_ID, &mut tx)
+        .unwrap();
+    assert_eq!(asset_balance_or_zero(&tx, &source), Quantity::from(2_u32));
+    assert_eq!(asset_balance_or_zero(&tx, &destination), Quantity::one());
+    assert_eq!(tx.pending_transfer_transcript_count_for_testing(), 1);
+}
+
+#[test]
+fn routed_debit_accepts_a_definition_grant_across_scopes() {
+    use iroha_executor_data_model::permission::asset::CanTransferAssetWithDefinition;
+    let (state, bare_source, _, source, destination) = routed_debit_state();
+    let mut block = state.block(occurrence_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"definition grant"));
+    tx.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+    tx.world.current_dataspace_id = tx.current_dataspace_id;
+    tx.world.add_account_permission(
+        &BOB_ID,
+        Permission::from(CanTransferAssetWithDefinition {
+            asset_definition: source.definition().clone(),
+        }),
+    );
+    Transfer::asset_quantity(bare_source, 1_u32, BOB_ID.clone())
+        .execute(&BOB_ID, &mut tx)
+        .unwrap();
+    assert_eq!(asset_balance_or_zero(&tx, &source), Quantity::from(2_u32));
+    assert_eq!(asset_balance_or_zero(&tx, &destination), Quantity::one());
+    assert_eq!(tx.pending_transfer_transcript_count_for_testing(), 1);
+}

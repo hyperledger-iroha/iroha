@@ -128,6 +128,101 @@ risks across a bundle. The proof assumes prepared typed relations, a
 consistent starting world, sealed carrier identities, a valid memory
 layout and, for linked iteration, the specified symbol resolutions.
 
+[ProviderPayment](ProviderPayment.lean) derives those two resolutions from
+the captured provider's export trie. It constructs the layout from
+successful reservations, reads pending commitments from the pre-block
+view and checks that the loop releases the frame storage. Its witness and
+probability results concern the same selected payment. The model takes
+the initial world, publication edits, outer identities, load addresses,
+allocator responses and other typed submissions as inputs. The proof
+does not derive them from a running node.
+
+[BudgetPayment](BudgetPayment.lean) adds the charged transaction reader
+and a valid provider location. It checks the account, key and signature
+on the original signed payload. The process proof uses one byte map
+through the final exhausted call when the provider and data are disjoint.
+`BudgetPayment.subset` projects a successful execution to ProviderPayment
+with the same evidence, state and submitted statement. This transfers the
+classical and quantum bounds for one selected payment. The signer check
+uses the modeled verification equation. The bounds exclude forgery.
+
+The kernel also checks [LocatedPayment](../lean/tools/FastpqLocatedPayment.lean)
+and [PaymentAccounting](../lean/tools/FastpqPaymentAccounting.lean).
+Given the captured file and external symbol values, the former constructs
+a disjoint placement and proves that the relocated execution returns the
+same result. The latter derives the final counters from a list of debit
+requests. [ComputedPayment](../lean/tools/FastpqComputedPayment.lean)
+instantiates the budget with readers for the transfer, fees and metadata.
+[PaymentSchedule](../lean/tools/FastpqPaymentSchedule.lean) proves that
+the requests reconstructed from the signed body have the same total as
+the authenticated payload's bill. The reduction applies to that budget
+through its general input parameter. Compiler and loader correctness,
+host allocation and concurrent changes to the counters remain open.
+
+[RoutedPayment](../lean/tools/FastpqRoutedPayment.lean) joins a successful
+ambient route to this transfer through the submitted debit path. The
+permission proof uses the signer and asset from the decoded payload.
+The standalone runner compares the ordered checks with saved Rust rows
+when `FASTPQ_ROUTED_ROWS` names `routed-input.txt` beside `routed-rust.txt`.
+In the current repository it also compiles the Rust source selectors
+against projected state reads and admission results.
+
+The eight roots in `results/FastpqBoundPayment.ndjson` include
+[BoundPayment.submitted](../lean/tools/FastpqBoundPayment.lean).
+The proof follows both lazy binding orders through the byte interpreter
+and the final exhausted call for the same signed payment. The selected
+provider file, import targets and disjoint caller slots are explicit inputs.
+
+[PlanBounds](PlanBounds.lean) imports the registered numeric transfer
+and [PlanPayment](../lean/tools/FastpqPlanPayment.lean). The general
+result takes a successful producer run for the signed bytes, initial
+world and entry census. Both routes must fit 64 bits.
+Acceptance binds the recorded plan, final world, two assigned paths and
+four leaf digests to the selected payment. `PlanBounds.Indexed` quantifies
+over successful reservations for those keys. The indexed AVL walk must
+reproduce the statement's entire path map and lookup count while retaining
+the original backing and a valid free list. For a loaded AIR the classical
+and quantum theorems bound acceptance without a corresponding witness
+in their respective experiments. The bounds exclude signature forgery.
+
+`PlanBounds.produced` derives the same producer result from a typed
+execution tape, with explicit checks for both route widths. The tape
+determines the incarnation, common scale, keys, chronological entries
+and selected ordinal. `authenticated` computes the authority digest
+from the signed account. `tape_witness` uses the original submitted AIR
+statement. `tape_event` identifies the strengthened event with the
+general event for every oracle table. `retained` preserves the mapped
+iterator image at each modeled instruction under the import, placement,
+caller and reservation conditions above.
+
+`PlanBounds.archived` starts with a successful parse of the submitted
+tape and a separate store of archive bytes keyed by entry hash.
+[ArchiveJournal](../lean/tools/FastpqArchiveJournal.lean) derives the
+digest of each admitted leaf from ordered, canonical effect frames.
+[ArchiveBinding](../lean/tools/FastpqArchiveBinding.lean) links the
+selected tape, count and ordinal to the caller segment.
+[SignedAmount](../lean/tools/FastpqSignedAmount.lean) proves equality
+of the two embedded amount byte strings. The purpose hash uses the
+[direct transfer policy](../lean/tools/FastpqUserPurpose.lean).
+`archive_witness` adds these conclusions to the witness theorem.
+`archive_event` proves equality with the general event on each oracle
+table under the same preparation and admission requirements.
+
+The standalone run uses the Lean 4.30 ledger sources. The joint run
+applies [ledger436.patch](ledger436.patch) to a temporary copy for
+Lean 4.36 and checks all four ledger tools. Set `FASTPQ_LEDGER_PROJECT`
+to the extracted ledger project when using the source package. Set
+`FASTPQ_FUNDED_FIXTURES` to its checks directory to replay paths, tree
+snapshots, slot bytes, the three effect tapes, journal hashes and leaf commitments.
+The [batch proof](../lean/tools/FastpqFundedBatch.lean)
+also identifies the committed prefix and counter after a lookup refusal.
+The separate [memory proof](../lean/tools/FastpqFundedBytes.lean)
+constructs aligned field writes given a suitable block. The actual allocator,
+native loads and stores and the caller’s other allocations remain outside
+that result. In a working checkout, `FASTPQ_PORT_DEPS` enables the
+compiled comparisons described in the
+[proof guide](../lean/README.md#fastpq-and-native-amx-safety-and-liveness).
+
 Run the additional checks from the repository root. In a full checkout
 the script compiles Rust's opening planner and compares all 19 vectors
 on 44 sets of 77 positions, compares the serial tape and buffer
@@ -141,13 +236,15 @@ populated by `check.sh`. It exports seven roots to
 `results/CheckedPayment.ndjson`, three to
 `results/RetainedPayment.ndjson`, four to
 `results/ConstructedPayment.ndjson`, ten to
-`results/ManifestPayment.ndjson`, six to `results/BundlePayment.ndjson`
-and nine to `results/IteratorPayment.ndjson`. Each file goes through the axiom
+`results/ManifestPayment.ndjson`, six to `results/BundlePayment.ndjson`,
+nine to `results/IteratorPayment.ndjson`, seven to
+`results/ProviderPayment.ndjson` and seven to `results/BudgetPayment.ndjson`.
+Each file goes through the axiom
 allowlist and a separate replay in an empty kernel.
 
 ```sh
 bash formal/fastpq_ark/check_payment.sh --standalone
-bash formal/fastpq_ark/check_payment.sh "$work"
+bash formal/fastpq_ark/check_payment.sh formal/fastpq_ark/.lake/check
 ```
 
 The cryptographic functions are executable specifications. Establishing
@@ -239,8 +336,12 @@ the same satisfiable AIR statement is compatible with opposite permission
 decisions. [TransferAdmission](../lean/Fastpq/Security/TransferAdmission.lean)
 checks permission, bytes, paths and ordered balances independently for an
 ordinary transfer. The caller supplies authenticated state, key allocation
-and a leaf function. The registered instruction model is checked separately
-in [Lean 4.30](../lean/tools/FastpqTransferBridge.lean).
+and a leaf function. The stronger `PlanBounds` result derives
+the selected paths and leaf function from the signed instruction,
+[registered transfer](../lean/tools/FastpqTransferBridge.lean), canonical
+tape and allocation limits. The remaining node proof must derive the
+initial world, first-touch balances, policy selection and archive contents
+from authenticated storage and the native producer.
 
 The [arm64 checks](../lean/README.md#fastpq-and-native-amx-safety-and-liveness)
 read the object and compare a Mach-O validation bundle with the linked

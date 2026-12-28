@@ -187,6 +187,51 @@ def test_file_backed_callers_and_manifest_payment_are_exported():
     assert {"BundleAdmission", "BundleCapture", "StrictSource", "PlanResidual", "ManifestIdentity"} <= set(modules)
     assert {"IteratorBatch", "IteratorSource", "IteratorOrigin", "IteratorLayout",
             "IteratorLoop", "LedgerReveal", "LedgerSource", "IteratorRoute"} <= set(modules)
+    assert {"IteratorExports", "IteratorOwner", "SealedRecord", "SealedView",
+            "IteratorExecution", "IteratorFlat", "IteratorRefinement", "IteratorSelected",
+            "FieldDebit", "TransactionFields", "TransactionSpans", "ResolvedAuthority"} <= set(modules)
+    assert {"IteratorMapping", "MappedSelection", "TransactionBodies", "PayloadValues",
+            "SignatureCursor", "SignedFields", "SignatureCharge", "ChargedPayment",
+            "ChargedSelection", "SignatureCursorReplay", "TransactionFieldsReplay"} <= set(modules)
+    assert {"AccountSlice", "PaymentScalars", "WitnessCharge", "PaymentChildren", "PaymentWalk",
+            "IteratorStop", "IteratorContinuity", "IteratorProcess", "ProcessContinuity",
+            "PaymentEvidence", "PaymentExecution", "AuthorityReplay", "CompoundDebit",
+            "RecordDebit", "PaymentBill", "IteratorFixups", "ProcessPlacement",
+            "LocatedPayment", "PaymentAccounting", "PaymentRefinement",
+            "InstructionShape", "InstructionDebit", "InstructionLimits", "FeeDebit",
+            "MetadataDebit", "ComputedPayment", "PaymentSchedule",
+            "PaymentAuthorization", "RouteHint", "GrantLookup", "GrantRendering",
+            "GrantCapacity", "RoutedDebit", "RoutedPayment", "IteratorPlacement",
+            "IteratorCached", "BoundPayment"} <= set(modules)
+    bound = runner.split('mv "$evidence" "$work/results/BudgetPayment.ndjson"', 1)[1]
+    assert "BoundPayment.submitted RoutedPayment.submitted RoutedPayment.gate" in bound
+    assert "RoutedDebit.user_iff RoutedDebit.refused IteratorPlacement.pair IteratorCached.cached" in bound
+    commands = [
+        'leanexport FastpqBoundPayment -- "${roots[@]}" > "$evidence"',
+        'python3 -B "$here/check_export.py" "$evidence" "${roots[@]}"',
+        'leanchecker --from-export "$evidence"',
+        'mv "$evidence" "$work/results/FastpqBoundPayment.ndjson"',
+    ]
+    positions = [bound.index(command) for command in commands]
+    assert positions == sorted(positions)
+    assert 'fastpq_routed_authority.py"' in runner
+    assert 'for name in TransferAuthority TransferBridge LedgerPayment PlanPayment; do' in runner
+    assert 'lake build Iroha.Isi.Asset.NumericTransfer' in runner
+    assert 'lean "$src/tools/FastpqRoutedReplay.lean" > "$build/routed.txt"' in runner
+    assert 'cmp "$build/routed.txt" "$(dirname "$FASTPQ_ROUTED_ROWS")/routed-rust.txt"' in runner
+    assert 'fastpq_child_costs.py" --deps "$FASTPQ_REVEAL_DEPS"' in runner
+    assert 'lean "$src/tools/FastpqChildCostsReplay.lean" > "$build/child.tsv"' in runner
+    assert 'cmp "$build/child-returns.tsv" "$FASTPQ_CHILD_COSTS/child-whole.txt"' in runner
+    assert 'fastpq_authority_replay.py" --deps "$FASTPQ_REVEAL_DEPS"' in runner
+    assert 'fastpq_payment_budget.py" --deps "$FASTPQ_REVEAL_DEPS"' in runner
+    assert 'lean "$src/tools/FastpqPaymentBudget.lean" > "$build/budget.tsv"' in runner
+    assert 'cmp "$build/budget.tsv" "$FASTPQ_PAYMENT_BUDGET/whole.txt"' in runner
+    assert 'fastpq_signature_cursor.py" --deps "$FASTPQ_REVEAL_DEPS"' in runner
+    assert 'fastpq_transaction_fields.py"' in runner
+    assert 'lean "$src/tools/FastpqIteratorFixupsReplay.lean"' in runner
+    assert 'lean "$src/tools/FastpqChargedExample.lean"' in runner
+    assert 'lean "$src/tools/FastpqIteratorOwnerReplay.lean"' in runner
+    assert 'fastpq_sealed_record.py" --deps "$FASTPQ_REVEAL_DEPS"' in runner
     assert 'lean "$src/tools/FastpqLedgerRevealReplay.lean"' in runner
     assert 'lean "$src/tools/FastpqIteratorWireReplay.lean"' in runner
     assert 'fastpq_iterator_preflight.py"' in runner
@@ -203,6 +248,12 @@ def test_file_backed_callers_and_manifest_payment_are_exported():
         ("IteratorPayment", [
             "projected", "authorized", "witness", "batch_admitted", "batch_witness",
             "subset", "play_le", "classical", "quantum",
+        ]),
+        ("ProviderPayment", [
+            "projected", "authorized", "witness", "subset", "play_le", "classical", "quantum",
+        ]),
+        ("BudgetPayment", [
+            "projected", "authorized", "witness", "subset", "play_le", "classical", "quantum",
         ]),
     ):
         source = CHECK.with_name(f"{module}.lean").read_text(encoding="utf-8")
@@ -226,3 +277,95 @@ def test_file_backed_callers_and_manifest_payment_are_exported():
         positions = [tail.index(command) for command in commands]
         assert positions == sorted(positions)
         previous = module
+
+
+@pytest.mark.parametrize("mode", ["--standalone", "ark"])
+def test_payment_runner_requires_ledger_before_build(tmp_path, monkeypatch, mode):
+    """Resolve a relative ledger location before switching projects and require every tool."""
+    for directory in ("source", "ark/combined", "ledger/tools", "ledger/Iroha/Isi/Asset"):
+        (tmp_path / directory).mkdir(parents=True)
+    monkeypatch.setenv("FASTPQ_LEDGER_PROJECT", "ledger")
+    files = ["Iroha/Isi/Asset/NumericTransfer.lean"]
+    files.extend(f"tools/Fastpq{name}.lean" for name in
+                 ("TransferAuthority", "TransferBridge", "LedgerPayment", "PlanPayment"))
+    for file in files:
+        proc = subprocess.run(
+            ["bash", str(CHECK.with_name("check_payment.sh")), mode, "source"],
+            cwd=tmp_path, capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 2 and f"/ledger/{file}" in proc.stderr
+        (tmp_path / "ledger" / file).touch()
+
+
+def test_plan_bounds_check_registered_handler_and_generated_paths():
+    """Replay the registered ISI and export the ledger-specific events."""
+    runner = CHECK.with_name("check_payment.sh").read_text(encoding="utf-8")
+    modules = runner.split("modules=(", 1)[1].split(")", 1)[0].split()
+    assert {"PortKey", "FundedLeaf", "FundedPair", "FundedUnits", "FundedIntervals",
+            "FundedDictionary", "FundedStart", "FundedOrder", "FundedSelection",
+            "FundedStatement", "FundedCharge"} <= set(modules)
+    assert 'fastpq_funded_paths.py"' in runner
+    assert 'fastpq_port_replay.py" --deps "$FASTPQ_PORT_DEPS"' in runner
+    assert 'cmp "$build/port.txt" "$FASTPQ_FUNDED_FIXTURES/port-rust.txt"' in runner
+    plan = CHECK.with_name("PlanBounds.lean").read_text(encoding="utf-8")
+    names = re.findall(r"^theorem (\w+) ", plan, re.M)
+    assert names == ["executed", "witness", "subset", "play_le", "classical", "quantum",
+                     "produced", "authenticated", "tape_witness", "tape_event", "retained",
+                     "archived", "archive_witness", "archive_event",
+                     "materialized", "materialized_witness", "materialized_event"]
+    assert "PlanPayment.principal" in plan and "FundedRuntime.prepared" in plan
+    assert "FundedRuntime.Allocated" in plan
+    assert {"FundedTree", "FundedWalk", "FundedRuntime", "FundedRebalance",
+            "FundedStorage", "FundedWindow", "FundedIndex", "FundedInsert", "FundedRemove",
+            "FundedIndexed", "FundedExecution", "FundedBatch", "FundedMemory",
+            "FundedCell", "FundedPointers", "FundedBytes", "FundedSort", "FundedRuns",
+            "FundedRanks", "FundedRows", "FundedKey", "FundedScales", "ScaleCursor",
+            "ScaleSearch", "FundedHistory", "FundedTape", "FundedSlice", "FundedPositions",
+            "ScaleAssets", "FundedDecimal", "FundedTrace", "FundedOrigin", "FundedBinding",
+            "FundedAuthority", "IteratorRetention", "TapeInput", "EffectQuantity",
+            "EffectContext", "EffectJournal", "EffectWire", "EffectTape", "UserPurpose",
+            "ArchiveJournal", "ArchiveBinding", "ExactWriter", "EffectPublic",
+            "TransitionWire", "TransitionRows", "TransitionStatement", "TransitionLimits",
+            "TransitionStorage", "TransitionTree", "TransitionSerial", "TransitionMaterial",
+            "TransitionReceipt"} <= set(modules)
+    assert "IteratorRetention.loaded" in plan and "PlanPayment.submitted" in plan
+    assert "FundedAuthority.selected signed" in plan
+    assert "FundedBinding.signed" in plan and "FundedBinding.checked" in plan
+    assert 'cmp "$build/tape-$case.tsv" "$FASTPQ_FUNDED_FIXTURES/tape-$case-rows.tsv"' in runner
+    assert 'scripts/formal/fastpq_tape_replay.py"' in runner
+    assert 'scripts/formal/fastpq_journal_replay.py"' in runner
+    assert 'cmp "$build/journal-$case.tsv" "$FASTPQ_FUNDED_FIXTURES/journal-$case-rows.tsv"' in runner
+    assert 'scripts/formal/fastpq_transition_replay.py"' in runner
+    assert 'cmp "$build/transition-$case.tsv" "$FASTPQ_FUNDED_FIXTURES/transition-$case-rows.tsv"' in runner
+    assert "TransitionReceipt.exact_segment" in plan and "TransitionReceipt.updates" in plan
+    assert "ArchiveBinding.accepted" in plan and "UserPurpose.selected" in plan
+    assert "SignedAmount.bound" in plan and runner.count("leanchecker FastpqSignedAmount") == 2
+    assert "FundedBatch.allocated made hold" in plan and "Indexed i.census" in plan
+    assert 'cmp "$build/indexed.txt" "$FASTPQ_FUNDED_FIXTURES/funded-tree-rust.txt"' in runner
+    for n, module in enumerate(modules):
+        if module.startswith(("Funded", "Scale", "Transition")):
+            src = CHECK.parent.parent / "lean" / "tools" / f"Fastpq{module}.lean"
+            imports = re.findall(r"^import Fastpq(\w+)$", src.read_text(encoding="utf-8"), re.M)
+            assert set(imports) <= set(modules[:n])
+    for key in ("tree", "slots"):
+        assert f'cmp "$build/{key}.txt" "$FASTPQ_FUNDED_FIXTURES/funded-{key}-rust.txt"' in runner
+    for check in ("#check", "#print axioms"):
+        assert re.findall(rf"^{check} ([\w.]+)$", plan, re.M) == [
+            "Fastpq.Security.PlanBounds." + name for name in names
+        ]
+    tail = runner.split('mv "$evidence" "$work/results/FastpqBoundPayment.ndjson"', 1)[1]
+    commands = [
+        'patch -s -F 0 -p1 < "$here/ledger436.patch"',
+        'lake build Iroha.Isi.Asset.NumericTransfer',
+        'lean --root="$stage/tools" -o "$build/$m.olean" "$stage/tools/$m.lean"',
+        'leanchecker "$m"',
+        'leanchecker -v PlanBounds',
+        f"for name in {' '.join(names)}; do",
+        'roots+=("Fastpq.Security.PlanBounds.$name")',
+        'leanexport PlanBounds -- "${roots[@]}" > "$evidence"',
+        'python3 -B "$here/check_export.py" "$evidence" "${roots[@]}"',
+        'leanchecker --from-export "$evidence"',
+        'mv "$evidence" "$work/results/PlanBounds.ndjson"',
+    ]
+    positions = [tail.index(command) for command in commands]
+    assert positions == sorted(positions)

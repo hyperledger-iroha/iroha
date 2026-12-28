@@ -22,6 +22,15 @@ thread_local! {
     static LARGE_ALLOCATION_THRESHOLD: Cell<usize> = const { Cell::new(usize::MAX) };
     static LARGE_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
+fn track_allocation(size: usize) {
+    if TRACKING.get() {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        REQUESTED_ALLOCATION_BYTES.set(REQUESTED_ALLOCATION_BYTES.get().saturating_add(size));
+        if size >= LARGE_ALLOCATION_THRESHOLD.get() {
+            LARGE_ALLOCATIONS.set(LARGE_ALLOCATIONS.get() + 1);
+        }
+    }
+}
 #[global_allocator]
 static ALLOCATOR: TrackingAllocator = TrackingAllocator;
 unsafe impl GlobalAlloc for TrackingAllocator {
@@ -39,30 +48,12 @@ unsafe impl GlobalAlloc for TrackingAllocator {
         {
             return core::ptr::null_mut();
         }
-        TRACKING.with(|tracking| {
-            if tracking.get() {
-                ALLOCATIONS.with(|allocations| allocations.set(allocations.get() + 1));
-                REQUESTED_ALLOCATION_BYTES
-                    .with(|bytes| bytes.set(bytes.get().saturating_add(layout.size())));
-                LARGE_ALLOCATION_THRESHOLD.with(|threshold| {
-                    if layout.size() >= threshold.get() {
-                        LARGE_ALLOCATIONS
-                            .with(|allocations| allocations.set(allocations.get() + 1));
-                    }
-                });
-            }
-        });
+        track_allocation(layout.size());
         // SAFETY: this allocator delegates the request unchanged to System.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        TRACKING.with(|tracking| {
-            if tracking.get() {
-                ALLOCATIONS.with(|allocations| allocations.set(allocations.get() + 1));
-                REQUESTED_ALLOCATION_BYTES
-                    .with(|bytes| bytes.set(bytes.get().saturating_add(layout.size())));
-            }
-        });
+        track_allocation(layout.size());
         // SAFETY: the original zeroed request is delegated unchanged.
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -71,19 +62,7 @@ unsafe impl GlobalAlloc for TrackingAllocator {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        TRACKING.with(|tracking| {
-            if tracking.get() {
-                ALLOCATIONS.with(|allocations| allocations.set(allocations.get() + 1));
-                REQUESTED_ALLOCATION_BYTES
-                    .with(|bytes| bytes.set(bytes.get().saturating_add(new_size)));
-                LARGE_ALLOCATION_THRESHOLD.with(|threshold| {
-                    if new_size >= threshold.get() {
-                        LARGE_ALLOCATIONS
-                            .with(|allocations| allocations.set(allocations.get() + 1));
-                    }
-                });
-            }
-        });
+        track_allocation(new_size);
         // SAFETY: `ptr` and `layout` came from System and `new_size` is forwarded.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -578,6 +557,40 @@ fn canonical_decode_does_not_allocate_a_second_frame_sized_buffer() {
         "canonical verification allocated another frame-sized buffer"
     );
 }
+
+#[cfg(feature = "compression")]
+#[test]
+fn compressed_slice_borrows_the_input_and_rejects_bad_extents_before_allocation() {
+    use norito::core::{Compression, Header};
+
+    let value = vec![0x5a_u8; 4096];
+    let frame = norito::to_storage_bytes(&value).unwrap();
+    let header = Header::read(frame.as_slice()).unwrap();
+    assert_eq!(header.compression, Compression::Zstd);
+    let decode = |bytes: &[u8]| norito::from_compressed_bytes::<Vec<u8>>(bytes);
+    assert_eq!(decode(&frame).unwrap().try_deserialize().unwrap(), value);
+
+    // Only the expanded payload needs a large Rust allocation. The compressed
+    // slice already provides all the input buffering the decoder needs.
+    let large = large_allocations_during(value.len(), || {
+        decode(&frame).unwrap();
+    });
+    assert_eq!(large, 1);
+
+    // The ordinary storage writer omits the zstd content size. Also exercise
+    // an independently sized frame whose declaration disagrees with Norito.
+    let mut wrong_size = frame[..Header::SIZE].to_vec();
+    wrong_size.extend(zstd::bulk::compress(&value, 1).unwrap());
+    let mut extra = frame.clone();
+    extra.extend_from_slice(&frame[Header::SIZE..]);
+    for invalid in [&frame[..frame.len() - 1], &extra, &wrong_size] {
+        let large = large_allocations_during(value.len(), || {
+            assert!(matches!(decode(invalid), Err(Error::LengthMismatch)));
+        });
+        assert_eq!(large, 0);
+    }
+}
+
 #[test]
 fn exact_frame_verification_does_not_allocate_an_output_sized_buffer() {
     const PAYLOAD_BYTES: usize = 1024 * 1024;

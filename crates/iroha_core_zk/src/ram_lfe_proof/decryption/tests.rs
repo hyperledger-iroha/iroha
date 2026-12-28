@@ -15,8 +15,8 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
         .with_prover(key, prover, material, result, |eq, inputs, header| {
             let binding = Binding::new(eq, &header, inputs.commitments())?;
             let first = inputs.trace(&binding, 0, &[0; CARRY_BYTES])?;
-            assert_eq!(first.images.previous, endpoint());
-            assert_eq!(first.images.packed, header.packed_plaintext);
+            assert_eq!(first.images.previous, transition::endpoint::<Weights>());
+            assert_eq!(first.images.message, header.packed_plaintext);
             assert_eq!(first.images.block, binding.commitments[0]);
             let second = inputs.trace(&binding, 1, &first.carry)?;
             assert_eq!(second.images.previous, first.images.next);
@@ -35,21 +35,43 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
         binding.weights.iter().all(|w| w.len() == EQUATIONS
             && w.iter().filter(|r| r.phase.is_some()).count() == 2 * ROUNDS)
     );
-    binding.verify(0, endpoint(), &part).unwrap();
-    assert!(binding.verify(1, endpoint(), &part).is_err());
-    assert!(binding.verify(BLOCKS - 1, endpoint(), &part).is_err());
+    binding
+        .verify(0, transition::endpoint::<Weights>(), &part)
+        .unwrap();
+    assert!(
+        binding
+            .verify(1, transition::endpoint::<Weights>(), &part)
+            .is_err()
+    );
+    assert!(
+        binding
+            .verify(BLOCKS - 1, transition::endpoint::<Weights>(), &part)
+            .is_err()
+    );
     assert!(binding.verify(0, [1; 48], &part).is_err());
     binding.packed[0] ^= 1;
-    assert!(binding.verify(0, endpoint(), &part).is_err());
+    assert!(
+        binding
+            .verify(0, transition::endpoint::<Weights>(), &part)
+            .is_err()
+    );
     binding.packed[0] ^= 1;
     part.next[0] ^= 1;
-    assert!(binding.verify(0, endpoint(), &part).is_err());
+    assert!(
+        binding
+            .verify(0, transition::endpoint::<Weights>(), &part)
+            .is_err()
+    );
     part.next[0] ^= 1;
     let mut changed = commitments.clone();
     changed.swap(BLOCKS - 1, BLOCKS - 2);
     let rebound = Binding::new(&eq, &header, changed).unwrap();
     assert_ne!(binding.digest, rebound.digest);
-    assert!(rebound.verify(0, endpoint(), &part).is_err());
+    assert!(
+        rebound
+            .verify(0, transition::endpoint::<Weights>(), &part)
+            .is_err()
+    );
 
     assert!(matches!(
         context.verify_opening(material, []),
@@ -72,7 +94,7 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
     }
     let malformed = || {
         OpeningPart::Block(DecryptionBlock {
-            next: endpoint(),
+            next: transition::endpoint::<Weights>(),
             proof: Vec::new(),
         })
     };
@@ -124,11 +146,10 @@ fn block_binds_signed_limits_strides_padding_and_carry() {
     let row = Block {
         index: 0,
         weights: &weights,
-        error_bound: 1,
-        phase_bound: 256,
+        bounds: (1, 256),
     };
-    assert_eq!(row.witness_bits(), 3_189_328);
-    assert_eq!(row.constraints(), 3_179_209);
+    assert_eq!(row.witness_bits(), 2_224_136);
+    assert_eq!(row.constraints(), 2_214_017);
     let mut block = Zeroizing::new([0; BLOCK_BYTES]);
     block[0] = 1;
     // -1 secret, -1 error and -256 phase reduce to plaintext one.
@@ -137,16 +158,19 @@ fn block_binds_signed_limits_strides_padding_and_carry() {
     let mut packed = [0; 256];
     packed[0] = 1;
     let private = Private {
-        block: &block,
+        block: &block[..],
         blinding: &[0x91; 32],
-        packed: &packed,
+        message: &packed,
         previous: &[0; CARRY_BYTES],
         next_salt: &[0; 32],
     };
     let trace = row.trace(&private).unwrap();
-    assert_eq!(trace.images.block, commitment(0, &block));
-    assert_eq!(trace.images.previous, endpoint());
-    assert_eq!(trace.images.next, endpoint());
+    assert_eq!(
+        trace.images.block,
+        transition::commitment::<Weights>(0, &block[..])
+    );
+    assert_eq!(trace.images.previous, transition::endpoint::<Weights>());
+    assert_eq!(trace.images.next, transition::endpoint::<Weights>());
     assert_eq!(*trace.carry, [0; CARRY_BYTES]);
     let mut check = circuit::Trace::empty(0);
     check.bytes = trace.bytes;
@@ -174,7 +198,7 @@ fn block_binds_signed_limits_strides_padding_and_carry() {
     }
     assert!(
         Block {
-            phase_bound: 255,
+            bounds: (1, 255),
             ..row
         }
         .trace(&private)
@@ -182,7 +206,7 @@ fn block_binds_signed_limits_strides_padding_and_carry() {
     );
     assert!(
         Block {
-            error_bound: 0,
+            bounds: (0, 256),
             ..row
         }
         .trace(&private)
@@ -194,7 +218,7 @@ fn block_binds_signed_limits_strides_padding_and_carry() {
         bad[position] ^= mask;
         assert!(
             row.trace(&Private {
-                block: &bad,
+                block: &bad[..],
                 ..private
             })
             .is_err()
@@ -217,7 +241,7 @@ fn block_binds_signed_limits_strides_padding_and_carry() {
             ..private
         })
         .unwrap();
-    assert_ne!(linked.images.next, endpoint());
+    assert_ne!(linked.images.next, transition::endpoint::<Weights>());
     assert_eq!(linked.carry[32], 1);
 }
 
@@ -227,7 +251,8 @@ fn record_encoding_rejects_truncation_before_commitment() {
     let bound = 4_666_572_550_426_329_344;
     assert_eq!(encode_record(&mut bytes, -1, -21, 1, bound, 0), 0);
     assert_eq!(bytes[0], 2 | (43 << 2));
-    assert_eq!(&bytes[1..], &(-(bound as i64)).to_le_bytes());
+    let negative_bound = -i64::try_from(bound).expect("test bound fits in i64");
+    assert_eq!(&bytes[1..], &negative_bound.to_le_bytes());
     assert_eq!(encode_record(&mut bytes, 1, 21, 0, bound, 0), 0);
     assert_eq!(bytes[0], 1 | (21 << 2));
     assert_eq!(&bytes[1..], &bound.to_le_bytes());

@@ -189,6 +189,8 @@ fn transfers_match(
 }
 
 #[cfg(test)]
+mod contract;
+#[cfg(test)]
 mod positive;
 
 #[cfg(test)]
@@ -233,6 +235,11 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn axt_governed_contract_rejects_unverified_claim() {
+        certified_transfer(DataSpaceId::new(119), false);
+    }
+
     fn certified_transfer(home: DataSpaceId, redeem: bool) {
         let _epoch = crossbeam_epoch::pin();
         let child = home != DataSpaceId::UNIVERSAL;
@@ -249,45 +256,79 @@ mod tests {
         let fixture = fixture_for(home);
         let issuer = &fixture.issuer;
         let template = fixture.spend.clone();
-        let (world, manifest_root) = issuer_world(issuer, Vec::new(), home);
-        assert_eq!(manifest_root, template.draft.handle.manifest_view_root);
-        let mut config = if child {
-            governed::config(world, home)
-        } else {
-            let mut config = TestChainConfig::new(world, 1_000);
-            config
-                .genesis_parameters
-                .push(iroha_data_model::parameter::Parameter::Custom(
-                    crate::runtime::catalog::axt_source_receipts_genesis_parameter_v1().unwrap(),
-                ));
-            config.genesis_key = ALICE_KEYPAIR.clone();
-            config
+        let expected_manifest = template.draft.handle.manifest_view_root;
+        let start = || {
+            let (world, manifest_root) = issuer_world(issuer, Vec::new(), home);
+            assert_eq!(manifest_root, expected_manifest);
+            let mut config = if child {
+                governed::config(world, home)
+            } else {
+                let mut config = TestChainConfig::new(world, 1_000);
+                config
+                    .genesis_parameters
+                    .push(iroha_data_model::parameter::Parameter::Custom(
+                        crate::runtime::catalog::axt_source_receipts_genesis_parameter_v1()
+                            .unwrap(),
+                    ));
+                config.genesis_key = ALICE_KEYPAIR.clone();
+                config
+            };
+            let payer = config.genesis_key.clone();
+            let (policy, scope) = if child {
+                (
+                    AssetBalancePolicy::DataspaceRestricted,
+                    AssetBalanceScope::Dataspace(home),
+                )
+            } else {
+                (AssetBalancePolicy::Global, AssetBalanceScope::Global)
+            };
+            config.genesis_instructions.extend([
+                Register::domain(Domain::new(domain.clone())).into(),
+                Register::account(Account::new(BOB_ID.clone())).into(),
+                Register::asset_definition(AssetDefinition::numeric(
+                    definition.clone(),
+                    "ordinary source",
+                    policy,
+                    Some(domain.clone()),
+                ))
+                .into(),
+            ]);
+            if child {
+                use iroha_executor_data_model::permission::account::{
+                    AccountAliasPermissionScope, CanManageAccountAlias,
+                };
+                let account = iroha_data_model::account::AccountId::new(payer.public_key().clone());
+                config.genesis_instructions.push(
+                    iroha_data_model::isi::Grant::account_permission(
+                        CanManageAccountAlias {
+                            scope: AccountAliasPermissionScope::Domain(domain.clone()),
+                        },
+                        account.clone(),
+                    )
+                    .into(),
+                );
+                // Pre-fund the signed gas limits on the same paid child policy.
+                config.genesis_instructions.push(
+                    Mint::asset_quantity(
+                        1_000_000_000u32,
+                        AssetId::with_scope(
+                            iroha_config::parameters::defaults::nexus::fees::genesis_policy()
+                                .fee_asset_id,
+                            account,
+                            scope,
+                        ),
+                    )
+                    .into(),
+                );
+            }
+            (CertifiedTestChain::start(config).unwrap(), payer, scope)
         };
-        let payer = config.genesis_key.clone();
-        let (policy, scope) = if child {
-            (
-                AssetBalancePolicy::DataspaceRestricted,
-                AssetBalanceScope::Dataspace(home),
-            )
-        } else {
-            (AssetBalancePolicy::Global, AssetBalanceScope::Global)
-        };
-        config.genesis_instructions.extend([
-            Register::domain(Domain::new(domain.clone())).into(),
-            Register::account(Account::new(BOB_ID.clone())).into(),
-            Register::asset_definition(AssetDefinition::numeric(
-                definition.clone(),
-                "ordinary source",
-                policy,
-                Some(domain),
-            ))
-            .into(),
-        ]);
-        let mut chain = CertifiedTestChain::start(config).unwrap();
-        if child {
+        let (mut chain, payer, scope) = start();
+        let deployed = child.then(|| {
             governed::activate(&mut chain);
-        }
-        let asset = AssetId::with_scope(definition, chain.genesis_account().clone(), scope);
+            contract::Deployment::install(&mut chain, &payer, home, alias)
+        });
+        let asset = AssetId::with_scope(definition.clone(), chain.genesis_account().clone(), scope);
         let issued = chain.committed(chain.height()).block_time_ms() + 1;
         // The paid child burns a fee even for a log. Its first input has
         // a quantity statement, unlike the fee-free global fixture.
@@ -324,19 +365,20 @@ mod tests {
             .position(|leaf| leaf.entry_index == 1 && leaf.entry_hash == payment_hash)
             .expect("the second Network input owns the payment statement");
         assert_eq!(statement, usize::from(child));
+        let limits = FastpqSourceOpeningBuildLimits {
+            max_ordinary_writes: 1_024,
+            max_ordinary_write_bytes: 1 << 20,
+            max_executed_entries: 16,
+            max_statements: 16,
+            manifest_decode: norito::DecodeLimits::new(1_024, 32_768, 65_536, 524_288, 32),
+        };
         let (opening, root) = fastpq_ordinary_source_statement_opening_v1(
             original.offered_wire_for_test(),
             original.manifest().source,
             original.entries(),
             original.leaves(),
             u32::try_from(statement).unwrap(),
-            FastpqSourceOpeningBuildLimits {
-                max_ordinary_writes: 1_024,
-                max_ordinary_write_bytes: 1 << 20,
-                max_executed_entries: 16,
-                max_statements: 16,
-                manifest_decode: norito::DecodeLimits::new(1_024, 32_768, 65_536, 524_288, 32),
-            },
+            limits,
         )
         .unwrap();
         assert_eq!(root, committed.commitment().execution.ordinary_writes_root);
@@ -378,6 +420,9 @@ mod tests {
         let previous_incarnation = context.asset_definition_incarnation;
         context.network_id = anchor.network_id;
         context.asset_definition_incarnation = leg.source.asset.incarnation;
+        if let Some(contract) = &deployed {
+            context.code_root = contract.code_hash().into();
+        }
         let mut handle = draft.handle.draft();
         handle.target_lane = route.lane_id;
         handle.axt_binding = iroha_data_model::nexus::AxtDescriptor {
@@ -429,12 +474,30 @@ mod tests {
         );
         let sign =
             |draft, anchor| sign_public_spend(draft, anchor, template.authorization.nonce, issuer);
-        let evidence = iroha_data_model::nexus::AxtSourceEvidenceV1 {
-            certificate: certificate.clone(),
-            opening: opening.clone(),
-            effects: effects.clone(),
-            receipt_siblings,
-        };
+        // Compare the bounded issuer read against the original worker handoff.
+        // Only the durable read supplies the evidence used to authorize redemption.
+        let (archived_anchor, archived_receipt, evidence) = chain
+            .state()
+            .axt_transfer_evidence_v1(
+                committed.height(),
+                1,
+                payment_hash,
+                limits,
+                32,
+                4 * 1024 * 1024,
+            )
+            .expect("recover both exact openings and the original effects from certified history");
+        assert_eq!(archived_anchor, anchor);
+        assert_eq!(archived_receipt, draft.source_receipt);
+        assert_eq!(
+            evidence,
+            iroha_data_model::nexus::AxtSourceEvidenceV1 {
+                certificate: certificate.clone(),
+                opening: opening.clone(),
+                effects: effects.clone(),
+                receipt_siblings,
+            }
+        );
         let spend = sign(draft.clone(), anchor)
             .with_source_evidence(&evidence)
             .unwrap();
@@ -496,7 +559,7 @@ mod tests {
                 tx.verify_axt_source_v1(&substituted),
                 Err(Error::SourceReceipt)
             ));
-            if redeem {
+            if redeem && !child {
                 let spends = positive::prove_spends(&spend, issuer, transcripts, &opening, alias);
                 assert_eq!(spends.len(), 2);
                 let (leaf, _) = deploy(&mut tx, &fixture);
@@ -606,6 +669,36 @@ mod tests {
                 _ => changed.effects.swap(1, 2),
             }
             assert!(!transfers_match(transcripts, &changed, &spend));
+        }
+
+        if let Some(contract) = deployed {
+            if !redeem {
+                let placeholder = [spend.clone(), spend];
+                contract.submit(&mut chain, &payer, &placeholder, false);
+                contract::check_journals(&chain, &placeholder, false);
+                return;
+            }
+            let spends = positive::prove_spends(&spend, issuer, transcripts, &opening, alias);
+            let mut corrupt = spends.clone();
+            let mut altered = evidence;
+            altered.receipt_siblings[0][0] ^= 1;
+            corrupt[1] = corrupt[1].clone().with_source_evidence(&altered).unwrap();
+            contract.submit(&mut chain, &payer, &corrupt, false);
+            contract::check_journals(&chain, &spends, false);
+            contract.submit(&mut chain, &payer, &spends, true);
+            contract::check_journals(&chain, &spends, true);
+
+            // Re-execute the exact signed blocks under the original genesis.
+            // A new outer transaction after restart must not consume either use again.
+            let (mut restarted, _, _) = start();
+            restarted.replay_from(&chain).unwrap();
+            assert_eq!(
+                restarted.committed(restarted.height()).result(),
+                chain.committed(chain.height()).result()
+            );
+            contract::check_journals(&restarted, &spends, true);
+            contract.submit(&mut restarted, &payer, &spends, false);
+            contract::check_journals(&restarted, &spends, true);
         }
     }
 }

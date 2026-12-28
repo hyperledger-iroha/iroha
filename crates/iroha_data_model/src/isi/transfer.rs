@@ -123,31 +123,25 @@ where
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
         let flags = super::instruction_tuple_flags();
-        let mut offset = 0usize;
-        let source = super::decode_aos_canonical_field::<S::Id>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let object = super::decode_aos_canonical_field::<O>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let destination = super::decode_aos_canonical_field::<D::Id>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                source,
-                object,
-                destination,
-            },
-            offset,
-        ))
+        norito::core::with_slice_record_decoder(|decoder| {
+            let mut offset = 0;
+            let mut next = || decoder.take_field(bytes, &mut offset);
+            let source = super::decode_aos_canonical_field::<S::Id>(next()?, flags)?;
+            let object = super::decode_aos_canonical_field::<O>(next()?, flags)?;
+            let destination = super::decode_aos_canonical_field::<D::Id>(next()?, flags)?;
+            if offset != bytes.len() {
+                return Err(norito::core::Error::LengthMismatch);
+            }
+            norito::core::note_payload_access(bytes, offset);
+            Ok((
+                Self {
+                    source,
+                    object,
+                    destination,
+                },
+                offset,
+            ))
+        })
     }
 }
 super::impl_box_decode_from_slice!(TransferBox {
@@ -372,6 +366,30 @@ mod tests {
             Transfer::<Asset, Quantity, Account>::decode_from_slice(&bytes).expect("decode");
         assert_eq!(used, bytes.len());
         assert_eq!(decoded, transfer);
+    }
+    #[test]
+    fn transfer_record_charges_truncated_field_before_rejecting_it() {
+        use norito::core::{DecodeLimits, Error, WireLayout, WireLayoutGuard, effective_layout};
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            let raw = 3_u64.to_le_bytes();
+            let bytes = if layout == WireLayout::Fixed {
+                &raw[..]
+            } else {
+                &raw[..1]
+            };
+            let read = || Transfer::<Asset, Quantity, Account>::decode_from_slice(bytes);
+            let limit = DecodeLimits::new(8, 8, 8, 2, 8);
+            assert!(matches!(
+                norito::with_decode_limits_scope(limit, read),
+                Err(Error::TotalAllocationExceeded {
+                    attempted: 3,
+                    limit: 2
+                })
+            ));
+            assert!(matches!(read(), Err(Error::LengthMismatch)));
+            assert_eq!(effective_layout(), layout);
+        }
     }
     #[test]
     fn negative_asset_quantity_cannot_decode_as_transfer() {

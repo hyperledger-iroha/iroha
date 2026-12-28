@@ -63,6 +63,19 @@ def transcript():
 
 
 class Qualification(unittest.TestCase):
+    def test_old_compiler_without_the_private_call_regressions_is_rejected(self):
+        for name, missing in (
+            ("kotodama_lang", "compiler::call_facts::tests::"),
+            ("kotodama_toolchain", "koto_test_driver::tests::a_literal_argument_in_one_file"),
+        ):
+            with self.subTest(name=name):
+                self.assertTrue(any(s.startswith(missing) for s in gate.SCENARIOS[name]))
+                listing = "".join(f"{s}case: test\n" for s in gate.SCENARIOS[name]
+                                  if not s.startswith(missing))
+                with patch.object(gate.subprocess, "check_output", return_value=listing):
+                    with self.assertRaisesRegex(ValueError, "no test found"):
+                        gate.suite(name, Path("binary"), {}, Path("."))
+
     def test_proof_must_identify_the_actual_compiler_and_driver_source(self):
         with TemporaryDirectory() as temp, patch.object(gate.subprocess, "run"):
             root = Path(temp)

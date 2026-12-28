@@ -193,6 +193,88 @@ mod tests {
     }
 
     #[test]
+    fn axt_runtime_spend_bytes_decode_the_exact_pointer_type_before_staging() {
+        use ivm_abi::{
+            encoding::wide::{encode_ri, encode_scall},
+            instruction::wide::arithmetic::ADDI,
+            metadata::ProgramMetadata,
+            pointer_abi::PointerType,
+            syscalls::{
+                SYSCALL_AXT_STAGE_ANCHORED_SPEND, SYSCALL_NORMALIZE_NORITO_BYTES,
+                SYSCALL_POINTER_FROM_NORITO,
+            },
+        };
+
+        let (descriptor, _) = fixtures();
+        let source = format!(
+            r#"seiyaku SignedAxt {{
+                permission UseAxt;
+                kotoage fn main(bytes first, bytes second) authorize(UseAxt) {{
+                    let descriptor = AxtDescriptor::parse("{}");
+                    axt::begin(descriptor: descriptor);
+                    axt::stage_anchored_spend(spend: AxtAnchoredSpendV1::parse(first));
+                    axt::stage_anchored_spend(spend: AxtAnchoredSpendV1::parse(second));
+                    axt::commit();
+                }}
+            }}"#,
+            encoded(&descriptor)
+        );
+        let session = CompilerSession::default();
+        let request = CompileRequest {
+            source: &source,
+            source_name: Some("runtime_spend.ko"),
+        };
+        session.check(request).expect("live spend arguments check");
+        let built = session.build(request).expect("live spend arguments build");
+        let metadata = ProgramMetadata::parse(&built.artifact).unwrap();
+        let code = &built.artifact[metadata.code_offset..];
+        let decode = [
+            encode_scall(SYSCALL_NORMALIZE_NORITO_BYTES),
+            encode_ri(ADDI, 11, 0, PointerType::AxtAnchoredSpendV1 as i16),
+            encode_scall(SYSCALL_POINTER_FROM_NORITO),
+        ]
+        .map(u32::to_le_bytes)
+        .concat();
+        let stage = encode_scall(SYSCALL_AXT_STAGE_ANCHORED_SPEND).to_le_bytes();
+        let mut remaining = code;
+        for _ in 0..2 {
+            let next = remaining
+                .windows(stage.len())
+                .position(|word| word == stage)
+                .unwrap();
+            assert!(
+                remaining[..next]
+                    .windows(decode.len())
+                    .any(|bytes| bytes == decode)
+            );
+            remaining = &remaining[next + stage.len()..];
+        }
+    }
+
+    #[test]
+    fn axt_runtime_spend_bytes_do_not_admit_other_types_or_constructors() {
+        let session = CompilerSession::default();
+        for (argument, constructor) in [
+            ("int", "AxtAnchoredSpendV1"),
+            ("bytes", "AxtDescriptor"),
+            ("bytes", "AccountId"),
+        ] {
+            let source = format!(
+                "seiyaku Invalid {{ kotoage fn main({argument} raw) authorize(anyone) {{ let value = {constructor}::parse(raw); }} }}"
+            );
+            let request = CompileRequest {
+                source: &source,
+                source_name: Some("wrong_spend_type.ko"),
+            };
+            let checked = session.check(request).expect_err("wrong argument type");
+            let built = session.build(request).expect_err("wrong argument type");
+            assert_eq!(checked, built);
+            assert_eq!(checked.diagnostics[0].phase, DiagnosticPhase::Semantic);
+            assert_eq!(checked.diagnostics[0].code, "K2003");
+        }
+    }
+
+    #[test]
     fn json_runtime_parameter_preserves_its_literal_diagnostic() {
         let session = CompilerSession::default();
         let request = CompileRequest {

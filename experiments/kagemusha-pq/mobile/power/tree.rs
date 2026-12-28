@@ -12,7 +12,7 @@ pub(super) const PERMUTATIONS: u64 = 15 * SIZE as u64 - 3;
 pub(super) const SBOXES: u64 = PERMUTATIONS * BOXES as u64;
 pub(super) const TRACE_BYTES: u64 = BYTES + SBOXES * 4 * 8;
 const _: () = assert!(TRACE_BYTES == 480_767_890_368);
-const CLASSES: [usize; 3] = [0, 5, 7];
+pub(super) const CLASSES: [usize; 3] = [0, 5, 7];
 const TAG: &[u8] = b"KP/POWER-TREE/1";
 type State = [F; 12];
 type Powers = [[F; 4]; BOXES];
@@ -23,7 +23,7 @@ fn params() -> &'static Poseidon2Params<F, 2> {
 }
 
 /// The only state transitions between calls to the sink are affine.
-fn walk(mut s: State, mut sink: impl FnMut(usize, F) -> F) -> State {
+pub(super) fn walk(mut s: State, mut sink: impl FnMut(usize, F) -> F) -> State {
     let p = params();
     let mut n = 0;
     mds_light_base(&mut s);
@@ -58,6 +58,7 @@ fn powers(x: F) -> [F; 4] {
 struct Pass<'a> {
     projection: Option<&'a Projection>,
     read: Option<&'a Readout<'a>>,
+    plan: Option<&'a matrix::Plan<'a>>,
     gram: usize,
     store: bool,
 }
@@ -107,12 +108,22 @@ fn serialize(p: &Powers, h: &mut Sha384) {
     h.update(bytes);
 }
 
-fn page(pass: &Pass<'_>, h: &mut Sha384, cells: &mut [Cell], j: usize, s: State) -> State {
+fn page(
+    pass: &Pass<'_>,
+    part: &mut Partial,
+    cells: &mut [Cell],
+    j: usize,
+    s: State,
+    id: matrix::Index<'_>,
+) -> State {
     let base = 2 * PAGE * j;
     if pass.commit() {
         let mut p = [[F::ZERO; 4]; BOXES];
         let result = write_page(s, &mut p);
-        serialize(&p, h);
+        serialize(&p, &mut part.h);
+        if let Some(plan) = pass.plan {
+            plan.page(&mut part.acc, &id, &p);
+        }
         if let Some(proj) = pass.projection {
             return read_page(s, &p, proj, cells, base);
         }
@@ -128,6 +139,7 @@ fn page(pass: &Pass<'_>, h: &mut Sha384, cells: &mut [Cell], j: usize, s: State)
 }
 
 struct Partial {
+    acc: matrix::Acc,
     gram: Gram,
     entries: Vec<(usize, Cell)>,
     h: Sha384,
@@ -138,6 +150,7 @@ struct Partial {
 impl Partial {
     fn new(n: usize) -> Self {
         Self {
+            acc: matrix::Acc::ZERO,
             gram: Gram::new(n),
             entries: Vec::new(),
             h: Sha384::new(),
@@ -189,6 +202,9 @@ impl Sweep<'_> {
                     dst[idx] = row;
                 }
             }
+            if self.pass.plan.is_some() {
+                self.total.acc.merge(part.acc);
+            }
             self.total.leaf += part.leaf;
             self.total.cell.add(part.cell);
             self.total.count += part.count;
@@ -238,7 +254,13 @@ impl Sweep<'_> {
                             let n = (len - 8 * k).min(8);
                             for i in 0..BATCH {
                                 state[i][..n].copy_from_slice(&raw[i][8 * k..8 * k + n]);
-                                state[i] = page(pass, &mut part.h, &mut cells, i, state[i]);
+                                let id = matrix::Index {
+                                    class: CLASSES[phase - 1] + k,
+                                    j: b * D + start + i,
+                                    raw: &raw[i][8 * k..8 * k + n],
+                                    kernel: kernel.as_ref().map_or(E::ZERO, |v| v[start + i]),
+                                };
+                                state[i] = page(pass, &mut part, &mut cells, i, state[i], id);
                             }
                             part.tile(pass, CLASSES[phase - 1] + k, b * D + start, &mut cells);
                         }
@@ -259,27 +281,37 @@ impl Sweep<'_> {
         while children.len() > BATCH {
             let n = children.len() / 2;
             let mut parents = vec![Digest::ZERO; n];
-            let pass = &self.pass;
-            let parts = parents
-                .par_chunks_mut(256)
-                .enumerate()
-                .map(|(section, output)| {
-                    let mut part = Partial::new(pass.gram);
-                    let mut rows = [Cell::ZERO; TILE];
-                    for (batch, dst) in output.as_chunks_mut::<BATCH>().0.iter_mut().enumerate() {
-                        let offset = 256 * section + BATCH * batch;
-                        for (i, d) in dst.iter_mut().enumerate() {
-                            let j = 2 * (offset + i);
-                            let s = join(children[j], children[j + 1]);
-                            let z = page(pass, &mut part.h, &mut rows, i, s);
-                            d.elements.copy_from_slice(&z[..4]);
+            for (window, group) in parents.chunks_mut(256 * 256).enumerate() {
+                let pass = &self.pass;
+                let parts = group
+                    .par_chunks_mut(256)
+                    .enumerate()
+                    .map(|(section, output)| {
+                        let mut part = Partial::new(pass.gram);
+                        let mut rows = [Cell::ZERO; TILE];
+                        for (batch, dst) in output.as_chunks_mut::<BATCH>().0.iter_mut().enumerate()
+                        {
+                            let offset = 256 * (256 * window + section) + BATCH * batch;
+                            for (i, d) in dst.iter_mut().enumerate() {
+                                let j = 2 * (offset + i);
+                                let s = join(children[j], children[j + 1]);
+                                let z = page(
+                                    pass,
+                                    &mut part,
+                                    &mut rows,
+                                    i,
+                                    s,
+                                    matrix::Index::heap(class, n + offset + i),
+                                );
+                                d.elements.copy_from_slice(&z[..4]);
+                            }
+                            part.tile(pass, class, n + offset, &mut rows);
                         }
-                        part.tile(pass, class, n + offset, &mut rows);
-                    }
-                    part
-                })
-                .collect();
-            self.group(parts);
+                        part
+                    })
+                    .collect();
+                self.group(parts);
+            }
             children = parents;
         }
         // Heap addresses 1..15 share the final tile. Zero is unused.
@@ -288,7 +320,14 @@ impl Sweep<'_> {
         let mut part = Partial::new(self.pass.gram);
         for j in (1..BATCH).rev() {
             let s = join(nodes[2 * j], nodes[2 * j + 1]);
-            let z = page(&self.pass, &mut part.h, &mut cells, j, s);
+            let z = page(
+                &self.pass,
+                &mut part,
+                &mut cells,
+                j,
+                s,
+                matrix::Index::heap(class, j),
+            );
             nodes[j].elements.copy_from_slice(&z[..4]);
         }
         part.tile(&self.pass, class, 0, &mut cells);
@@ -305,14 +344,15 @@ fn join(left: Digest, right: Digest) -> State {
 }
 
 pub(super) struct Report {
+    pub(super) acc: matrix::Acc,
     pub(super) hash: [u8; FINGERPRINT],
     pub(super) cell: Cell,
     pub(super) roots: [Digest; 3],
     pub(super) leaf: E,
 }
 
-/// Six passes in total. Each regenerates all three ordered roots and
-/// rejects a mismatch. Only the commit and final read passes SHA-hash the
+/// Seven passes in total. Each regenerates all three ordered roots and
+/// rejects a mismatch. The commit and both read passes SHA-hash the
 /// canonical base words. No hash path or subtree advice is taken as input.
 pub(super) fn sweep(
     panels: [&Panel; 3],
@@ -321,22 +361,26 @@ pub(super) fn sweep(
     gram: Option<&mut Gram>,
     table: Option<&mut [Cell]>,
     read: Option<&Readout<'_>>,
+    plan: Option<&matrix::Plan<'_>>,
 ) -> Result<Report> {
     let side = gram.as_ref().map_or(0, |g| g.side);
     let pass = Pass {
         projection,
         read,
+        plan,
         gram: side,
         store: table.is_some(),
     };
     ensure!(
-        match (projection, side, &table, read) {
-            (None, 0, None, None) => true,
-            (Some(p), 0, Some(t), None) => p.shift == EARLY && t.len() == 1 << LATE,
-            (Some(p), 0, None, Some(_)) => p.terminal.is_some(),
-            (Some(p), n, None, None) => matches!((p.shift, n), (0, 4) | (2, 8) | (5, 32)),
-            _ => false,
-        },
+        plan.is_some() == read.is_some()
+            && match (projection, side, &table, read) {
+                (None, 0, None, Some(_)) => true,
+                (None, 0, None, None) => true,
+                (Some(p), 0, Some(t), None) => p.shift == EARLY && t.len() == 1 << LATE,
+                (Some(p), 0, None, Some(_)) => p.terminal.is_some(),
+                (Some(p), n, None, None) => matches!((p.shift, n), (0, 4) | (2, 8) | (5, 32)),
+                _ => false,
+            },
         "trace pass"
     );
     let mut state = Sweep {
@@ -362,6 +406,7 @@ pub(super) fn sweep(
     }
     ensure!(state.total.count == PERMUTATIONS);
     Ok(Report {
+        acc: state.total.acc,
         hash: state.total.h.finalize().into(),
         cell: state.total.cell,
         roots: computed,
@@ -405,16 +450,24 @@ mod tests {
         assert_eq!(actual, read_page(original, &changed, &dense, &mut wrong, 0));
         assert_ne!(wrong[0].value(), E::ZERO);
 
-        let mut h = Sha384::new();
+        let mut part = Partial::new(4);
         let pass = Pass {
             projection: Some(&dense),
             read: None,
+            plan: None,
             gram: 4,
             store: false,
         };
         let mut state = actual;
         for j in 1..BATCH {
-            state = page(&pass, &mut h, &mut values, j, state);
+            state = page(
+                &pass,
+                &mut part,
+                &mut values,
+                j,
+                state,
+                matrix::Index::heap(13, j),
+            );
         }
         let loc = 5 * SIZE / BATCH + 173;
         dense.weigh(&mut values, loc);
@@ -497,6 +550,7 @@ mod tests {
             let pass = Pass {
                 projection: None,
                 read: None,
+                plan: None,
                 gram: 0,
                 store: false,
             };

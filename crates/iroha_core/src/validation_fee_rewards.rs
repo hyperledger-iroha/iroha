@@ -1271,14 +1271,11 @@ pub(crate) fn ensure_reward_custody_debit(
     asset: &AssetId,
     amount: &Quantity,
 ) -> Result<(), Error> {
-    let balance = stx
-        .world
-        .assets
-        .get(asset)
-        .map_or_else(Quantity::zero, |value| value.as_ref().clone());
-    let after = balance
-        .checked_sub(amount)
-        .map_err(|_| fail("insufficient fee custody balance"))?;
+    let after = match stx.world.assets.get(asset) {
+        Some(balance) => balance.as_ref().checked_sub(amount),
+        None => Quantity::zero().checked_sub(amount),
+    }
+    .map_err(|_| fail("insufficient fee custody balance"))?;
     crate::smartcontracts::isi::staking::ensure_public_lane_reserves_after_debit(
         &stx.world, asset, &after,
     )

@@ -66,6 +66,12 @@ The class is a function of the Topic. Existing Topic caps remain authoritative a
 are the class maxima: Safety and Control use the control cap, Lane the consensus cap,
 Payload and BlockSync the block-sync cap, Low the largest remaining low cap. Reader
 admission requires declared, bounded raw and fully decoded classes to agree.
+Payload owners implement `ClassifyTopic`. The blanket `ClassifyAdmission`
+implementation derives the grant class from that topic. The reader checks
+the inner frame layout and padding before calling the raw classifier once,
+then applies the exact topic cap before selecting decode limits. After the
+checksum and typed decode, the decoded topic must match the raw topic even
+when two topics share a class.
 The connected-peer authentication does not replace relay-origin or consensus
 signature/authority validation by the existing consumers.
 
@@ -336,6 +342,9 @@ class queue has space. On the first full queue it starts a FIFO worker for
 that class and directs its later messages through the same worker for the rest
 of the connection. Other classes can continue independently. Teardown joins
 the workers before closing the connection's delivery producer fence.
+The producer's closed bit and outstanding delivery count share one atomic
+state. Completion wakes waiters only when the producer has closed and
+all deliveries have been released, in either order.
 
 The actor can process up to eight consecutive ready Low messages between
 explicit yields, capped by the peer post queue capacity. It still checks
@@ -554,6 +563,7 @@ p2p_scion_outbound_total 0
   - High: `Consensus`, `Control` (biased priority)
   - Low: `BlockSync`, `TxGossip`, `PeerGossip`, `Health`, `Other` (fair scheduling)
 - Message payload types implement `iroha_p2p::network::message::ClassifyTopic` to supply their topic. `iroha_core::NetworkMessage` provides the mapping for core messages.
+- Import `iroha_p2p::ClassifyAdmission` to query the derived admission class or read the raw topic and class together with `inbound_classification`.
 - Inbound and forwarded egress scheduling derive their lanes exclusively from
   that semantic topic. Relay envelopes carry no independent priority field, so
   a remote peer cannot request promotion into a protected queue at either hop.

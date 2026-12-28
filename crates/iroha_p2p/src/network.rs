@@ -1091,15 +1091,6 @@ impl<T: message::ClassifyTopic> message::ClassifyTopic for RelayMessage<T> {
     fn topic(&self) -> message::Topic {
         self.payload.topic()
     }
-    fn admission_class(&self) -> message::TransportAdmissionClass {
-        self.payload.admission_class()
-    }
-    fn inbound_admission_class(
-        payload: &[u8],
-        flags: u8,
-    ) -> Result<message::TransportAdmissionClass, ncore::Error> {
-        T::inbound_admission_class(relay_message_payload_field(payload, flags)?, flags)
-    }
     fn priority(&self) -> message::Priority {
         self.payload.topic().scheduling_priority()
     }
@@ -3597,20 +3588,8 @@ impl ActorProgressClass {
         }
     }
     fn for_payload<T: message::ClassifyTopic>(payload: &T) -> Option<Self> {
-        use message::TransportAdmissionClass as Class;
-        if !is_reliable_progress_route(payload.topic(), payload.subscriber_route()) {
-            return None;
-        }
-        match payload.admission_class() {
-            Class::Safety => Some(Self::Safety),
-            Class::Lane => Some(Self::Lane),
-            Class::Payload => Some(Self::Payload),
-            Class::BlockSync => Some(Self::BlockSync),
-            Class::Control | Class::Low => None,
-        }
+        Self::for_route(payload.topic(), payload.subscriber_route())
     }
-    // Explicit ordinary-message fixture only: production classifies the payload.
-    #[cfg(test)]
     fn for_route(topic: message::Topic, route: message::SubscriberRoute) -> Option<Self> {
         reliable_progress_class(topic, route)?;
         match message::TransportAdmissionClass::ordinary_for_topic(topic) {
@@ -16750,7 +16729,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         use tokio::sync::mpsc::error::TrySendError;
         let topic = msg.payload.topic();
         let route = msg.payload.subscriber_route();
-        let admission_class = msg.payload.admission_class();
+        let admission_class = message::TransportAdmissionClass::ordinary_for_topic(topic);
         // Only reliable deliveries own a source-keyed backlog. A recovered
         // delivery keeps its original admission key even across relay mapping.
         let reliable_class = reliable_progress_class(topic, route);
@@ -17349,33 +17328,6 @@ pub mod message {
         fn topic(&self) -> Topic {
             Topic::Other
         }
-        /// Return the semantic application admission class.
-        fn admission_class(&self) -> TransportAdmissionClass {
-            TransportAdmissionClass::ordinary_for_topic(self.topic())
-        }
-        /// Classify a bare inbound application payload without materializing it.
-        ///
-        /// Envelopes must validate their own framing and delegate the exact
-        /// nested field. A receive-credit consumer must compare the declared,
-        /// raw and decoded classes; this hook does not validate signatures or
-        /// every payload field. Unknown raw classification is an error, with
-        /// no decoded-value or caller-priority fallback.
-        ///
-        /// # Errors
-        ///
-        /// Reject malformed or unknown discriminants and payload owners which
-        /// provide no bounded raw classifier.
-        fn inbound_admission_class(
-            payload: &[u8],
-            flags: u8,
-        ) -> Result<TransportAdmissionClass, norito::core::Error> {
-            let topic = Self::inbound_topic(payload, flags)?.ok_or_else(|| {
-                norito::core::Error::Message(
-                    "application payload has no raw admission classifier".to_owned(),
-                )
-            })?;
-            Ok(TransportAdmissionClass::ordinary_for_topic(topic))
-        }
         /// Return the locally trusted delivery priority for scheduling.
         ///
         /// Envelope implementations must derive this from their nested payload
@@ -17402,8 +17354,7 @@ pub mod message {
         /// Envelope implementations must validate their own length-delimited
         /// layout and delegate the exact nested field. Returning `Some` lets the
         /// transport enforce the selected topic's frame cap before typed decode;
-        /// returning `None` retains the decoded-value fallback for payload types
-        /// without a raw classifier.
+        /// returning `None` rejects the payload on a receive-credit stream.
         ///
         /// # Errors
         ///
@@ -17447,6 +17398,43 @@ pub mod message {
             true
         }
     }
+    /// Transport admission is fixed by the topic. Payloads implement
+    /// [`ClassifyTopic`] and cannot substitute a different class for a topic.
+    pub trait ClassifyAdmission: ClassifyTopic {
+        /// Return the semantic application admission class.
+        fn admission_class(&self) -> TransportAdmissionClass {
+            TransportAdmissionClass::ordinary_for_topic(self.topic())
+        }
+        /// Read the exact raw topic and its grant class in one pass.
+        ///
+        /// # Errors
+        ///
+        /// Reject malformed envelopes, unknown tags and missing classifiers.
+        fn inbound_classification(
+            payload: &[u8],
+            flags: u8,
+        ) -> Result<(Topic, TransportAdmissionClass), norito::core::Error> {
+            let topic = Self::inbound_topic(payload, flags)?.ok_or_else(|| {
+                norito::core::Error::Message(
+                    "application payload has no raw admission classifier".to_owned(),
+                )
+            })?;
+            Ok((topic, TransportAdmissionClass::ordinary_for_topic(topic)))
+        }
+        /// Return the grant class of a bare inbound application payload.
+        ///
+        /// # Errors
+        ///
+        /// Propagates [`Self::inbound_classification`] errors.
+        fn inbound_admission_class(
+            payload: &[u8],
+            flags: u8,
+        ) -> Result<TransportAdmissionClass, norito::core::Error> {
+            Self::inbound_classification(payload, flags).map(|(_, class)| class)
+        }
+    }
+    impl<T: ClassifyTopic + ?Sized> ClassifyAdmission for T {}
+
     /// Current online network peers
     pub type OnlinePeers = HashSet<Peer>;
     /// Transport capabilities observed/advertised for a peer.

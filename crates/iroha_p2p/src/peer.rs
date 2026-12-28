@@ -58,7 +58,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -3681,7 +3681,7 @@ pub mod handles {
             let priority = msg.priority();
             let progress =
                 crate::network::is_reliable_progress_route(topic, msg.subscriber_route());
-            let class = msg.admission_class();
+            let class = crate::TransportAdmissionClass::ordinary_for_topic(topic);
             let sender = &self.senders.classes[class.index()];
             let lengths = match measure(&msg) {
                 Ok(lengths) => lengths,
@@ -4260,19 +4260,6 @@ mod run {
             }
         }
     }
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum MalformedPayloadFrameReason {
-        HeaderTruncated,
-        MagicMismatch,
-        VersionMismatch,
-        SchemaMismatch,
-        CompressionUnsupported,
-        LengthMissing,
-        LengthTooLarge,
-        LengthOverflow,
-        FrameTruncated,
-    }
-
     const INBOUND_PING_BURST: u8 = 2;
     /// Remote Ping requests own this budget; correlated Pongs retire local probes.
     #[derive(Clone, Copy, Debug)]
@@ -4495,29 +4482,6 @@ mod run {
                 Self::Ping | Self::Pong => Topic::Health,
             }
         }
-        fn admission_class(&self) -> crate::network::message::TransportAdmissionClass {
-            use crate::network::message::TransportAdmissionClass;
-            match self {
-                Self::Data(payload) => payload.admission_class(),
-                Self::Ping | Self::Pong => TransportAdmissionClass::Low,
-            }
-        }
-        fn inbound_admission_class(
-            payload: &[u8],
-            flags: u8,
-        ) -> Result<crate::network::message::TransportAdmissionClass, ncore::Error> {
-            use crate::network::message::TransportAdmissionClass;
-            match inbound_message_discriminant(payload)? {
-                0 => T::inbound_admission_class(inbound_data_message_field(payload, flags)?, flags),
-                1 | 2 if payload.len() == core::mem::size_of::<u32>() => {
-                    Ok(TransportAdmissionClass::Low)
-                }
-                1 | 2 => Err(ncore::Error::LengthMismatch),
-                _ => Err(ncore::Error::Message(
-                    "unknown inbound P2P message discriminant".to_owned(),
-                )),
-            }
-        }
         fn subscriber_route(&self) -> crate::network::message::SubscriberRoute {
             match self {
                 Self::Data(payload) => payload.subscriber_route(),
@@ -4685,58 +4649,38 @@ mod run {
     ) -> Result<(), Error> {
         receive_credit_encode_with_prefix(message, output, &[])
     }
-    fn copy_to_aligned_scratch<'a>(scratch: &'a mut Vec<u8>, src: &[u8], align: usize) -> &'a [u8] {
-        debug_assert!(align.is_power_of_two());
-        let len = src.len();
-        if len == 0 || align <= 1 {
-            scratch.clear();
-            scratch.extend_from_slice(src);
-            return scratch.as_slice();
-        }
-        let extra = align.saturating_sub(1);
-        let needed = len.saturating_add(extra);
-        if scratch.len() < needed {
-            scratch.resize(needed, 0);
-        }
-        let base = scratch.as_ptr() as usize;
-        let misalignment = base % align;
-        let offset = if misalignment == 0 {
-            0
-        } else {
-            align - misalignment
-        };
-        let end = offset.saturating_add(len);
-        scratch[offset..end].copy_from_slice(src);
-        &scratch[offset..end]
-    }
     pub(super) fn receive_credit_decode<T: Pload + ClassifyTopic>(
         frame: &[u8],
         admitted: crate::TransportAdmissionClass,
         caps: crate::network::TopicFrameCaps,
         required_topic: Option<Topic>,
     ) -> Result<T, Error> {
+        use crate::ClassifyAdmission;
         let alignment = ncore::archived_payload_align::<T>();
         if !alignment.is_power_of_two() || alignment > super::receive_credit::ENVELOPE_BYTES {
             return Err(Error::Format);
         }
-        let padding = (alignment - ncore::Header::SIZE % alignment) % alignment;
-        let length =
-            framed_message_len(frame, norito::schema::identity::frame_hash::<T>(), padding)
-                .map_err(|_| Error::Format)?;
-        if length != frame.len() {
-            return Err(Error::Format);
-        } // exactly one inner frame
-        let flags = *frame.get(ncore::Header::SIZE - 1).ok_or(Error::Format)?;
-        let payload = frame
-            .get(ncore::Header::SIZE + padding..)
-            .ok_or(Error::Format)?;
-        if T::inbound_admission_class(payload, flags).map_err(Error::NoritoCodec)? != admitted {
+        // Parse exactly one uncompressed minor-0 frame. Reject invalid layout
+        // flags, lengths and padding before handing bytes to application hooks.
+        let mut body = frame;
+        let header = ncore::Header::read(&mut body).map_err(|_| Error::Format)?;
+        if header.minor != ncore::VERSION_MINOR
+            || header.compression != ncore::Compression::None
+            || header.schema != norito::schema::identity::frame_hash::<T>()
+            || header.length > ncore::max_archive_len()
+        {
             return Err(Error::Format);
         }
-        let raw_topic = T::inbound_topic(payload, flags)
-            .map_err(Error::NoritoCodec)?
-            .ok_or(Error::Format)?;
-        if required_topic.is_some_and(|expected| expected != raw_topic) {
+        let padding = ncore::payload_padding_for_layout::<T>(header.layout());
+        let (pad, payload) = body.split_at_checked(padding).ok_or(Error::Format)?;
+        if usize::try_from(header.length) != Ok(payload.len()) || pad.iter().any(|&byte| byte != 0)
+        {
+            return Err(Error::Format);
+        }
+        let flags = header.flags;
+        let (raw_topic, raw_class) =
+            T::inbound_classification(payload, flags).map_err(Error::NoritoCodec)?;
+        if raw_class != admitted || required_topic.is_some_and(|expected| expected != raw_topic) {
             return Err(Error::Format);
         }
         // The authenticated raw topic already selected the cap. Re-parsing
@@ -4754,18 +4698,14 @@ mod run {
         } else {
             None
         };
-        // The credit reader places every decrypted payload at an aligned
-        // address, so the archive is decoded in place. Only an unaligned
-        // caller pays for one aligned scratch copy.
-        let mut scratch = Vec::new();
-        let aligned = if (frame.as_ptr() as usize).is_multiple_of(alignment) {
-            frame
-        } else {
-            copy_to_aligned_scratch(&mut scratch, frame, alignment)
-        };
+        // The slice decoder validates the checksum and exact typed layout.
+        // It borrows the frame independently of the buffer's address.
         let decoded =
-            decode_inbound_frame_with_limits::<T>(aligned, limits).map_err(Error::NoritoCodec)?;
-        if decoded.admission_class() != admitted || decoded.topic() != raw_topic {
+            decode_inbound_frame_with_limits::<T>(frame, limits).map_err(Error::NoritoCodec)?;
+        let decoded_topic = decoded.topic();
+        if decoded_topic != raw_topic
+            || crate::TransportAdmissionClass::ordinary_for_topic(decoded_topic) != admitted
+        {
             return Err(Error::Format);
         }
         Ok(decoded)
@@ -4779,74 +4719,8 @@ mod run {
             |limits| ncore::decode_from_bytes_with_limits::<T>(frame, limits),
         )
     }
-    fn framed_message_len(
-        bytes: &[u8],
-        expected_schema: [u8; 16],
-        padding: usize,
-    ) -> Result<usize, MalformedPayloadFrameReason> {
-        const LEN_OFF: usize = 4 + 1 + 1 + 16 + 1;
-        if bytes.len() < ncore::Header::SIZE {
-            return Err(MalformedPayloadFrameReason::HeaderTruncated);
-        }
-        if bytes[..4] != ncore::MAGIC {
-            return Err(MalformedPayloadFrameReason::MagicMismatch);
-        }
-        if bytes.get(4) != Some(&ncore::VERSION_MAJOR)
-            || bytes.get(5) != Some(&ncore::VERSION_MINOR)
-        {
-            return Err(MalformedPayloadFrameReason::VersionMismatch);
-        }
-        // schema hash: bytes[6..22]
-        let schema = bytes
-            .get(6..22)
-            .ok_or(MalformedPayloadFrameReason::HeaderTruncated)?;
-        if schema != expected_schema.as_slice() {
-            return Err(MalformedPayloadFrameReason::SchemaMismatch);
-        }
-        // compression: bytes[22]
-        if bytes.get(22) != Some(&(ncore::Compression::None as u8)) {
-            return Err(MalformedPayloadFrameReason::CompressionUnsupported);
-        }
-        // payload length u64 LE: bytes[23..31]
-        let len_bytes = bytes
-            .get(LEN_OFF..LEN_OFF + 8)
-            .ok_or(MalformedPayloadFrameReason::LengthMissing)?;
-        let mut b = [0u8; 8];
-        b.copy_from_slice(len_bytes);
-        let payload_len_u64 = u64::from_le_bytes(b);
-        if payload_len_u64 > ncore::max_archive_len() {
-            return Err(MalformedPayloadFrameReason::LengthTooLarge);
-        }
-        let payload_len = usize::try_from(payload_len_u64)
-            .map_err(|_| MalformedPayloadFrameReason::LengthTooLarge)?;
-        let total = ncore::Header::SIZE
-            .checked_add(padding)
-            .and_then(|x| x.checked_add(payload_len))
-            .ok_or(MalformedPayloadFrameReason::LengthOverflow)?;
-        if total > bytes.len() {
-            return Err(MalformedPayloadFrameReason::FrameTruncated);
-        }
-        Ok(total)
-    }
     #[cfg(test)]
     mod tests {
-        #[test]
-        fn aligned_decode_scratch_preserves_bytes_and_reuses_storage() {
-            let mut scratch = Vec::new();
-            for alignment in [1, 2, 4, 8, 16, 32, 64, 128] {
-                for length in [0, 1, 7, 257, 1024, 3] {
-                    let payload = (0..length)
-                        .map(|index| u8::try_from(index % 251).unwrap())
-                        .collect::<Vec<_>>();
-                    let decoded = super::copy_to_aligned_scratch(&mut scratch, &payload, alignment);
-                    assert_eq!(decoded, payload);
-                    if !decoded.is_empty() {
-                        assert_eq!((decoded.as_ptr() as usize) % alignment, 0);
-                    }
-                }
-            }
-        }
-
         use super::*;
         use crate::Priority;
         use iroha_crypto::encryption::ChaCha20Poly1305;
@@ -5564,23 +5438,33 @@ mod run {
         }
         static PREDECODE_TOPIC_CALLS: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
+        static DECODED_TOPIC_CALLS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         static PREDECODE_POLICY_CALLS: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         #[derive(norito::NoritoSchema)]
         #[norito_schema(name = "iroha_p2p::peer::run::tests::PredecodeGuardedBlob")]
         #[derive(Encode, Decode, Clone, Debug, PartialEq, Eq)]
+        #[repr(align(16))]
         struct PredecodeGuardedBlob(Vec<u8>);
         impl ClassifyTopic for PredecodeGuardedBlob {
             const HAS_INBOUND_DECODE_LIMITS: bool = true;
             fn topic(&self) -> Topic {
-                Topic::ConsensusSafety
+                DECODED_TOPIC_CALLS.fetch_add(1, Ordering::SeqCst);
+                // Deliberately disagree with the raw classifier for the
+                // same-class substitution case.
+                if self.0.first() == Some(&0) {
+                    Topic::TxGossipRestricted
+                } else {
+                    Topic::TxGossip
+                }
             }
             fn inbound_topic(payload: &[u8], _flags: u8) -> Result<Option<Topic>, ncore::Error> {
                 if payload.is_empty() {
                     return Err(ncore::Error::LengthMismatch);
                 }
                 PREDECODE_TOPIC_CALLS.fetch_add(1, Ordering::SeqCst);
-                Ok(Some(Topic::ConsensusSafety))
+                Ok(Some(Topic::TxGossip))
             }
             fn inbound_decode_limits(
                 _payload: &[u8],
@@ -5850,23 +5734,95 @@ mod run {
             let message = PredecodeGuardedBlob(vec![7; 64]);
             let mut frame = Vec::new();
             receive_credit_encode(&message, &mut frame).unwrap();
-            let decode = |cap| {
+            let decode = |bytes: &[u8], cap, class, required| {
+                PREDECODE_TOPIC_CALLS.store(0, Ordering::SeqCst);
+                PREDECODE_POLICY_CALLS.store(0, Ordering::SeqCst);
+                DECODED_TOPIC_CALLS.store(0, Ordering::SeqCst);
                 receive_credit_decode::<PredecodeGuardedBlob>(
-                    &frame,
-                    crate::TransportAdmissionClass::Safety,
+                    bytes,
+                    class,
                     crate::network::TopicFrameCaps::uniform(cap),
-                    Some(Topic::ConsensusSafety),
+                    required,
                 )
             };
-            PREDECODE_TOPIC_CALLS.store(0, Ordering::SeqCst);
-            PREDECODE_POLICY_CALLS.store(0, Ordering::SeqCst);
-            assert!(matches!(decode(frame.len() - 1), Err(Error::Format)));
-            assert_eq!(PREDECODE_POLICY_CALLS.load(Ordering::SeqCst), 0);
-            assert_eq!(decode(frame.len()).unwrap(), message);
-            assert_eq!(PREDECODE_POLICY_CALLS.load(Ordering::SeqCst), 1);
-            // Each attempt reads the topic once for default admission and
-            // once for the independent raw/decoded topic comparison.
-            assert_eq!(PREDECODE_TOPIC_CALLS.load(Ordering::SeqCst), 4);
+            let calls = || {
+                (
+                    PREDECODE_TOPIC_CALLS.load(Ordering::SeqCst),
+                    PREDECODE_POLICY_CALLS.load(Ordering::SeqCst),
+                    DECODED_TOPIC_CALLS.load(Ordering::SeqCst),
+                )
+            };
+            let low = crate::TransportAdmissionClass::Low;
+            let required = Some(Topic::TxGossip);
+            let len = frame.len();
+            let dense =
+                norito::encode_canonical_with_layout(&message, ncore::WireLayout::Dense).unwrap();
+            assert!(matches!(
+                decode(&dense, usize::MAX, low, required),
+                Err(Error::Format)
+            ));
+            assert_eq!(calls(), (0, 0, 0));
+            for index in [ncore::Header::SIZE - 1, ncore::Header::SIZE] {
+                let mut invalid = frame.clone();
+                invalid[index] = 0xff; // reserved flags or non-zero padding
+                assert!(matches!(
+                    decode(&invalid, len, low, required),
+                    Err(Error::Format)
+                ));
+                assert_eq!(calls(), (0, 0, 0));
+            }
+            for (cap, class, topic) in [
+                (len - 1, low, required),
+                (len, crate::TransportAdmissionClass::Safety, None),
+                (len, low, Some(Topic::TxGossipRestricted)),
+            ] {
+                assert!(matches!(
+                    decode(&frame, cap, class, topic),
+                    Err(Error::Format)
+                ));
+                assert_eq!(calls(), (1, 0, 0));
+            }
+            assert_eq!(decode(&frame, len, low, required).unwrap(), message);
+            assert_eq!(calls(), (1, 1, 1));
+
+            receive_credit_encode(&PredecodeGuardedBlob(vec![0; 64]), &mut frame).unwrap();
+            assert!(matches!(
+                decode(&frame, len, low, required),
+                Err(Error::Format)
+            ));
+            assert_eq!(calls(), (1, 1, 1));
+        }
+        #[test]
+        fn grant_decodes_unaligned_frames_and_validates_exact_extent_and_checksum() {
+            let message = Blob(vec![9; 1024]);
+            let mut frame = Vec::new();
+            receive_credit_encode(&message, &mut frame).unwrap();
+            let decode = |bytes: &[u8]| {
+                receive_credit_decode::<Blob>(
+                    bytes,
+                    crate::TransportAdmissionClass::Low,
+                    crate::network::TopicFrameCaps::uniform(usize::MAX),
+                    None,
+                )
+            };
+            let mut storage = vec![0; frame.len() + ncore::archived_payload_align::<Blob>()];
+            for offset in 0..ncore::archived_payload_align::<Blob>() {
+                let span = &mut storage[offset..][..frame.len()];
+                span.copy_from_slice(&frame);
+                assert_eq!(decode(span).unwrap().0, message.0);
+            }
+            assert!(matches!(
+                decode(&frame[..frame.len() - 1]),
+                Err(Error::Format)
+            ));
+            frame.push(0);
+            assert!(matches!(decode(&frame), Err(Error::Format)));
+            frame.pop();
+            *frame.last_mut().unwrap() ^= 1;
+            assert!(matches!(
+                decode(&frame),
+                Err(Error::NoritoCodec(ncore::Error::ChecksumMismatch))
+            ));
         }
         #[test]
         fn data_envelope_applies_nested_decode_limits_before_sequence_allocation() {
@@ -7839,19 +7795,22 @@ pub mod message {
     /// consumer releases them, including deliveries queued in an overflow worker.
     ///
     /// The peer task closes the producer only after every dispatch worker has
-    /// drained.  A network actor may therefore retire the connection's reply
-    /// tenure only after both `producer_closed` and `in_flight == 0` hold.
+    /// drained. The actor may retire the connection's reply tenure only when
+    /// the producer has closed and the last delivery has been released.
     #[derive(Debug)]
     pub(crate) struct InboundDeliveryDrain {
-        in_flight: AtomicUsize,
-        producer_closed: AtomicBool,
+        state: AtomicUsize,
         changed: Notify,
     }
     impl InboundDeliveryDrain {
+        // The high bit and count share a single modification order. Whichever
+        // of close and last release happens second signals completion exactly
+        // once. An idle but open producer needs no notification.
+        const CLOSED: usize = 1 << (usize::BITS - 1);
+
         pub(crate) fn new() -> Self {
             Self {
-                in_flight: AtomicUsize::new(0),
-                producer_closed: AtomicBool::new(false),
+                state: AtomicUsize::new(0),
                 changed: Notify::new(),
             }
         }
@@ -7862,41 +7821,23 @@ pub mod message {
             drain
         }
         fn register(self: &Arc<Self>) -> Option<InboundDeliveryDrainGuard> {
-            if self.producer_closed.load(Ordering::Acquire) {
-                return None;
-            }
-            let mut current = self.in_flight.load(Ordering::Acquire);
-            loop {
-                let next = current.checked_add(1)?;
-                match self.in_flight.compare_exchange_weak(
-                    current,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(observed) => current = observed,
-                }
-            }
-            if self.producer_closed.load(Ordering::Acquire) {
-                let prior = self.in_flight.fetch_sub(1, Ordering::AcqRel);
-                debug_assert!(prior > 0);
-                if prior == 1 {
-                    self.changed.notify_waiters();
-                }
-                return None;
-            }
+            // Reject a closed producer or a count that would carry into CLOSED.
+            self.state
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    (state < Self::CLOSED - 1).then(|| state + 1)
+                })
+                .ok()?;
             Some(InboundDeliveryDrainGuard {
                 owner: Arc::clone(self),
             })
         }
         pub(crate) fn close_producer(&self) {
-            self.producer_closed.store(true, Ordering::Release);
-            self.changed.notify_waiters();
+            if self.state.fetch_or(Self::CLOSED, Ordering::AcqRel) == 0 {
+                self.changed.notify_waiters();
+            }
         }
         pub(crate) fn is_complete(&self) -> bool {
-            self.producer_closed.load(Ordering::Acquire)
-                && self.in_flight.load(Ordering::Acquire) == 0
+            self.state.load(Ordering::Acquire) == Self::CLOSED
         }
         pub(crate) async fn wait_complete(&self) {
             loop {
@@ -7913,9 +7854,9 @@ pub mod message {
     }
     impl Drop for InboundDeliveryDrainGuard {
         fn drop(&mut self) {
-            let prior = self.owner.in_flight.fetch_sub(1, Ordering::AcqRel);
-            debug_assert!(prior > 0, "delivery-drain ownership cannot underflow");
-            if prior == 1 {
+            let prior = self.owner.state.fetch_sub(1, Ordering::AcqRel);
+            debug_assert_ne!(prior & !InboundDeliveryDrain::CLOSED, 0);
+            if prior == InboundDeliveryDrain::CLOSED + 1 {
                 self.owner.changed.notify_waiters();
             }
         }
@@ -8575,6 +8516,74 @@ pub mod message {
         /// Release a pre-authentication slot whose accepted transport failed or
         /// whose handoff future was cancelled before a peer actor took ownership.
         InboundCancelled(ConnectionId),
+    }
+
+    #[cfg(test)]
+    mod delivery_drain_tests {
+        use futures::FutureExt as _;
+
+        use super::*;
+
+        #[tokio::test]
+        async fn open_drain_stays_quiet_until_empty_producer_closes() {
+            let drain = Arc::new(InboundDeliveryDrain::new());
+            let changed = drain.changed.notified();
+            let complete = drain.wait_complete();
+            tokio::pin!(changed, complete);
+            assert!(complete.as_mut().now_or_never().is_none());
+            for _ in 0..2 {
+                drop(drain.register().unwrap());
+                assert!(changed.as_mut().now_or_never().is_none());
+                assert!(!drain.is_complete());
+            }
+            drain.close_producer();
+            assert!(changed.now_or_never().is_some());
+            assert!(complete.now_or_never().is_some());
+            assert!(drain.register().is_none());
+            let repeated = drain.changed.notified();
+            drain.close_producer();
+            assert!(repeated.now_or_never().is_none());
+            assert!(drain.wait_complete().now_or_never().is_some());
+        }
+
+        #[tokio::test]
+        async fn closing_with_live_deliveries_wakes_only_on_last_release() {
+            let drain = Arc::new(InboundDeliveryDrain::new());
+            let first = drain.register().unwrap();
+            let second = drain.register().unwrap();
+            let changed = drain.changed.notified();
+            let complete = drain.wait_complete();
+            tokio::pin!(changed, complete);
+            assert!(complete.as_mut().now_or_never().is_none());
+            drain.close_producer();
+            assert!(drain.register().is_none());
+            drop(second);
+            assert!(!drain.is_complete());
+            assert!(changed.as_mut().now_or_never().is_none());
+            // The last release may race a waiter between checking the state
+            // and first polling its already-created notification.
+            let unpolled = drain.changed.notified();
+            drop(first);
+            assert!(unpolled.now_or_never().is_some());
+            assert!(changed.now_or_never().is_some());
+            assert!(complete.now_or_never().is_some());
+            assert!(drain.is_complete());
+        }
+
+        #[test]
+        fn delivery_count_cannot_overflow_into_the_close_bit() {
+            let drain = Arc::new(InboundDeliveryDrain::new());
+            let max = InboundDeliveryDrain::CLOSED - 1;
+            drain.state.store(max - 1, Ordering::Relaxed);
+            let last = drain.register().unwrap();
+            assert!(drain.register().is_none());
+            assert_eq!(drain.state.load(Ordering::Relaxed), max);
+            drain.close_producer();
+            assert!(drain.register().is_none());
+            assert_eq!(drain.state.load(Ordering::Relaxed), usize::MAX);
+            drop(last);
+            assert_eq!(drain.state.load(Ordering::Relaxed), usize::MAX - 1);
+        }
     }
 }
 mod cryptographer {

@@ -44,7 +44,16 @@ MODULES = {
         cell::{Block as CellBlock, Cell, Transaction as CellTransaction, View as CellView},
         storage::{Block as StorageBlock, DeferredTransaction as WorldMap, Storage,
             Transaction as StorageTransaction, View as StorageView,},
-    };"""),
+    };""", """macro_rules! apply_world_fields {
+    ($($owner:ident.$field:ident.$method:ident();)+) => {
+        $($owner.$field.$method();)+
+        $(apply_world_fields!(@finish $owner.$field, $method);)+
+    };
+    (@finish $owner:ident.$field:ident, apply) => {};
+    (@finish $owner:ident.$field:ident, apply_in_place) => {
+        ::std::mem::forget::<WorldMap<'_, '_, _, _>>($owner.$field);
+    };
+}"""),
     "crates/mv/src/lib.rs": ("pub mod storage;",),
     STORAGE: ("pub use block::{Block, Transaction};",
               '#[path = "storage/deferred_transaction.rs"] mod deferred_transaction;',
@@ -77,8 +86,10 @@ DEFERRED_METHODS = {
         } else {
             Self::apply_initialized(self.journal.take().expect("original deferred map parent"));
         }
+        let Self { parent, journal } = self;
+        debug_assert!(parent.is_none() && journal.is_none());
     }""",
-    "commit_journal": """#[inline(never)]
+    "commit_journal": """#[cold] #[inline(never)]
         #[expect(clippy::boxed_local,
             reason = "move the journal out of its box here to keep it off the inlined World caller's stack"
         )]
@@ -421,6 +432,7 @@ rule("pub_stmt", "transaction.publish_parliament_enactment(selected, receipt, re
 # the actual ordered list of independent field applications in WorldTransaction::apply.
 # All three projected tables drain their deferred journals in place. Keep
 # both the table and terminal method in the grammar for every field.
+# MODULES checks the macro itself, including the second pass over empty slots.
 # The final transfers recycle the emptied event vectors in block-local scratch.
 # Match their conditions and destinations exactly, after all table publications.
 for method, body in DEFERRED_METHODS.items():
@@ -431,7 +443,7 @@ rule("world", """#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Sel
     let Self {$($fields:tt)*} = self.as_ref();
     self.dataspace_catalog.apply();
     if !self.external_event_buf.is_empty() {self.external_event_sink.append(&mut self.external_event_buf);}
-    $(self.$field:ident.$method:ident();)*
+    apply_world_fields! { $(self.$field:ident.$method:ident();)+ }
     if self.external_event_buf.capacity() <= MAX_RETAINED_EVENT_CAPACITY {
         self.event_scratch.external = self.external_event_buf;
     }

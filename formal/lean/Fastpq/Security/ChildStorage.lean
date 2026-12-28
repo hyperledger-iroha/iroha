@@ -15,6 +15,7 @@ Allocation grants are per site. Zero backing bytes mean no allocator call. -/
 -- Rust: crates/norito/src/core.rs::fn plan(&self)
 -- Rust: crates/norito/src/core.rs::fn visit(
 -- Rust: crates/norito/src/core.rs::pub fn read_len_from_slice_with_flags(
+-- Rust: crates/norito/src/core.rs::fn read_charged_field_len(
 -- Rust: crates/norito/src/core.rs::pub(crate) fn enforce_decode_field_length(
 -- Rust: crates/norito/src/core.rs::fn visit_sequence_plan<
 -- Rust: crates/norito/src/core.rs::fn decode_sequence_values<

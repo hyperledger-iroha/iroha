@@ -1801,6 +1801,112 @@ seiyaku CompilerFixture { permission FixtureAccess;
     assert!(main.access_hints_skipped.is_empty());
 }
 #[test]
+fn an_authority_hint_does_not_outlive_the_caller_that_justified_it() {
+    // `other` passes a caller-chosen account down the same chain that `mine` enters with the
+    // transaction authority. Its hints must cover any account, in every declaration order.
+    let declarations = [
+        "kotoage fn mine() authorize(FixtureAccess) { outer(context::authority()); }",
+        "fn outer(AccountId _ account) { remove(account); remove(account); }",
+        "fn remove(AccountId _ account) { ledger::account::unregister(account: account); }",
+        "kotoage fn other(AccountId who) authorize(FixtureAccess) { outer(who); }",
+    ];
+    for order in [
+        [0, 1, 2, 3],
+        [0, 3, 1, 2],
+        [3, 0, 1, 2],
+        [2, 1, 0, 3],
+        [1, 0, 2, 3],
+    ] {
+        let body = order.map(|index| declarations[index]).join("\n");
+        let source = format!("seiyaku CompilerFixture {{ permission FixtureAccess;\n{body}\n}}");
+        let (_artifact, manifest) = Compiler::new()
+            .compile_source_with_manifest(&source)
+            .expect("compile a chain with two kinds of caller");
+        let entrypoints = manifest.entrypoints.expect("entrypoints present");
+        for name in ["mine", "other"] {
+            let entrypoint = entrypoints
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap_or_else(|| panic!("missing {name} in order {order:?}"));
+            for keys in [&entrypoint.read_keys, &entrypoint.write_keys] {
+                assert!(
+                    keys.contains(&ACCOUNT_WILDCARD_KEY.to_owned())
+                        && !keys.contains(&AUTHORITY_ACCOUNT_KEY.to_owned()),
+                    "{} in order {order:?}: {keys:?}",
+                    entrypoint.name
+                );
+            }
+        }
+    }
+}
+#[test]
+fn declaration_order_does_not_change_the_code_of_a_shared_chain() {
+    // `inner` may use the literal only while every path to it carries the literal.
+    use iroha_primitives::numeric_abi::QuantityValueV1;
+    use ivm_abi::metadata::{LiteralDirectory, ValidatedLiteral};
+
+    let zero = QuantityValueV1::prepare_frame(&0_u64.into())
+        .encode_frame()
+        .unwrap();
+    let compile = |second: &str, literal_first: bool| {
+        let literal = "view fn zero() authorize(anyone) -> quantity { return outer(0); }";
+        let chain = "fn outer(quantity _ x) -> quantity { return inner(x) + inner(x); }
+            fn inner(quantity _ x) -> quantity { return x + 1; }";
+        let body = if literal_first {
+            [literal, chain, second]
+        } else {
+            [chain, literal, second]
+        }
+        .join("\n");
+        let source = format!("seiyaku CompilerFixture {{\n{body}\n}}");
+        let output = Compiler::new()
+            .compile_source_output(&source, None)
+            .expect("compile a shared chain");
+        let artifact = &output.artifact;
+        let parsed = ProgramMetadata::parse(artifact).unwrap();
+        let directory = LiteralDirectory::validate(
+            artifact,
+            parsed.header_len,
+            parsed.literal_section,
+            SyscallPolicy::AbiV1,
+        )
+        .unwrap();
+        let inner = output
+            .report
+            .source_map
+            .iter()
+            .find(|entry| entry.function_name == "inner")
+            .expect("shared function must be present");
+        let code = &artifact[parsed.code_offset..];
+        let loads_zero = code[inner.pc_start as usize..inner.pc_end as usize]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|bytes| {
+                let word = u32::from_le_bytes(*bytes);
+                instruction::wide::opcode(word) == instruction::wide::memory::LDLIT
+                    && matches!(
+                        directory.get(instruction::wide::literal_index(word)),
+                        Some(ValidatedLiteral::Pointer { type_id: PointerType::Quantity, payload, .. })
+                            if payload == zero
+                    )
+            });
+        (artifact.len(), loads_zero)
+    };
+    let agreeing = "view fn again() authorize(anyone) -> quantity { return outer(0); }";
+    let refuting =
+        "view fn any(quantity amount) authorize(anyone) -> quantity { return outer(amount); }";
+    for (second, expect_zero) in [(agreeing, true), (refuting, false)] {
+        let first = compile(second, true);
+        let last = compile(second, false);
+        assert_eq!(first, last, "{second}");
+        assert_eq!(
+            first.1, expect_zero,
+            "unexpected zero load in inner: {second}"
+        );
+    }
+}
+#[test]
 fn encode_addi_rejects_out_of_range_immediate() {
     for imm in [IMM14_MIN, IMM14_MAX] {
         let word = super::encode_addi(1, 2, imm).expect("signed 14-bit immediate");
@@ -7476,7 +7582,7 @@ fn specialist_query_keys_normalize_only_byte_arguments() {
         let calls = emitted_syscalls_for(&artifact, host_policy);
         let queries = calls
             .windows(2)
-            .filter(|pair| matches!(pair[1], PARAMETER | INSTANCE | MANIFEST))
+            .filter(|pair| matches!(pair[1], PARAMETER | INSTANCE | MANIFEST | NORMALIZE))
             .map(|pair| (pair[0], pair[1]))
             .collect::<Vec<_>>();
         assert_eq!(
@@ -7484,7 +7590,9 @@ fn specialist_query_keys_normalize_only_byte_arguments() {
             [
                 (PUBLISH, PARAMETER),
                 (PUBLISH, INSTANCE),
+                (PUBLISH, NORMALIZE),
                 (NORMALIZE, INSTANCE),
+                (PUBLISH, NORMALIZE),
                 (NORMALIZE, MANIFEST)
             ]
         );

@@ -97,6 +97,21 @@ def _fake_profile_fixture(
     return fixture
 
 
+def _run_profile(
+    fixture: dict[str, Path], *cargo_args: str, reuse_target: bool = False
+) -> int:
+    args = [
+        "--root", str(fixture["root"]),
+        "--target-dir", str(fixture["target"]),
+        "--out", str(fixture["report"]),
+        "--cargo-home", str(fixture["cargo_home"]),
+        "--rustup-home", str(fixture["rustup_home"]),
+    ]
+    if reuse_target:
+        args.append("--reuse-target")
+    return MODULE.main([*args, "--", "build", *cargo_args])
+
+
 def test_normalized_cargo_args_adds_reproducible_defaults() -> None:
     """The profiler pins the lock, message stream, timings, and job count."""
     assert MODULE.normalized_cargo_args(["build", "--workspace"], 1) == [
@@ -1212,6 +1227,12 @@ def test_parse_cargo_messages_has_stable_unit_inventory() -> None:
         MODULE.canonical_json_bytes(artifact_b).decode() + "\n",
         MODULE.canonical_json_bytes(artifact_a).decode() + "\n",
     ]
+    streamed = MODULE.CargoMessages()
+    for line in lines:
+        streamed.consume(line)
+    assert [unit["name"] for unit in streamed.units] == ["b", "a"]
+    assert streamed.fresh == streamed.compiled == 1
+
     messages = MODULE.parse_cargo_messages(iter(lines))
     units = messages.units
     assert messages.artifacts == [artifact_b, artifact_a]
@@ -1279,22 +1300,7 @@ def test_main_isolates_source_cache_and_rustup_and_cleans_state(
     caller_cache = MODULE.bounded_tree_fingerprint(fixture["cargo_home"])
     caller_rustup = MODULE.bounded_tree_fingerprint(fixture["rustup_home"])
 
-    returncode = MODULE.main(
-        [
-            "--root",
-            str(fixture["root"]),
-            "--target-dir",
-            str(fixture["target"]),
-            "--out",
-            str(fixture["report"]),
-            "--cargo-home",
-            str(fixture["cargo_home"]),
-            "--rustup-home",
-            str(fixture["rustup_home"]),
-            "--",
-            "build",
-        ]
-    )
+    returncode = _run_profile(fixture)
 
     report = json.loads(fixture["report"].read_text(encoding="utf-8"))
     assert returncode == MODULE.INPUT_DRIFT_EXIT_CODE
@@ -1323,11 +1329,7 @@ def test_isolated_main_rejects_gitlinks_even_when_the_worktree_path_is_missing(
     ))
     monkeypatch.setattr(MODULE, "capture_source_snapshot", lambda *_args, **_kwargs:
                         pytest.fail("isolated capture must reject the gitlink before copying"))
-    returncode = MODULE.main([
-        "--root", str(fixture["root"]), "--target-dir", str(fixture["target"]),
-        "--out", str(fixture["report"]), "--cargo-home", str(fixture["cargo_home"]),
-        "--rustup-home", str(fixture["rustup_home"]), "--", "build",
-    ])
+    returncode = _run_profile(fixture)
     assert returncode != 0
     assert "do not support Git submodules" in capsys.readouterr().err
     assert not MODULE.private_state_path(fixture["report"]).exists()
@@ -1343,23 +1345,7 @@ def test_main_binds_warm_target_and_accepts_private_cache_writes(
     caller_cache = MODULE.bounded_tree_fingerprint(fixture["cargo_home"])
     caller_rustup = MODULE.bounded_tree_fingerprint(fixture["rustup_home"])
 
-    returncode = MODULE.main(
-        [
-            "--root",
-            str(fixture["root"]),
-            "--target-dir",
-            str(fixture["target"]),
-            "--reuse-target",
-            "--out",
-            str(fixture["report"]),
-            "--cargo-home",
-            str(fixture["cargo_home"]),
-            "--rustup-home",
-            str(fixture["rustup_home"]),
-            "--",
-            "build",
-        ]
-    )
+    returncode = _run_profile(fixture, reuse_target=True)
 
     report = json.loads(fixture["report"].read_text(encoding="utf-8"))
     assert returncode == 0
@@ -1369,6 +1355,36 @@ def test_main_binds_warm_target_and_accepts_private_cache_writes(
     assert MODULE.bounded_tree_fingerprint(fixture["cargo_home"]) == caller_cache
     assert MODULE.bounded_tree_fingerprint(fixture["rustup_home"]) == caller_rustup
     assert not MODULE.private_state_path(fixture["report"]).exists()
+
+
+def test_main_recaptures_tool_versions_and_caller_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _fake_profile_fixture(tmp_path, monkeypatch)
+    lock = fixture["root"] / "Cargo.lock"
+    original_lock = lock.read_bytes()
+    probe = MODULE.command_output
+    calls = []
+
+    def version_probe(command, cwd, environment):
+        output = probe(command, cwd, environment)
+        if command[-1] == "-Vv":
+            calls.append(Path(command[0]).name)
+            if len(calls) == 4:
+                # Change the caller's lock after the source tree has been rechecked.
+                lock.write_bytes(b"changed lock")
+                return "fake rustc 2.0"
+        return output
+
+    monkeypatch.setattr(MODULE, "command_output", version_probe)
+    assert _run_profile(fixture) == MODULE.INPUT_DRIFT_EXIT_CODE
+    report = json.loads(fixture["report"].read_text(encoding="utf-8"))
+    assert calls == ["cargo", "rustc", "cargo", "rustc"]
+    validation = report["input_validation"]
+    assert validation["changed_fields"] == ["cargo_lock_sha256", "toolchain"]
+    assert report["input"]["cargo_lock_sha256"] == MODULE.sha256_bytes(original_lock)
+    assert validation["post_input"]["cargo_lock_sha256"] == MODULE.sha256_bytes(lock.read_bytes())
+    assert validation["post_input"]["toolchain"]["rustc"]["version"] == "fake rustc 2.0"
 
 
 def test_main_cleans_every_owned_path_when_late_manifest_resolution_fails(
@@ -1384,24 +1400,7 @@ def test_main_cleans_every_owned_path_when_late_manifest_resolution_fails(
         return descriptors
 
     monkeypatch.setattr(MODULE, "reserve_report_paths", reserve_then_remove_manifest)
-    returncode = MODULE.main(
-        [
-            "--root",
-            str(fixture["root"]),
-            "--target-dir",
-            str(fixture["target"]),
-            "--out",
-            str(fixture["report"]),
-            "--cargo-home",
-            str(fixture["cargo_home"]),
-            "--rustup-home",
-            str(fixture["rustup_home"]),
-            "--",
-            "build",
-            "--manifest-path",
-            str(manifest),
-        ]
-    )
+    returncode = _run_profile(fixture, "--manifest-path", str(manifest))
 
     assert returncode == 2
     assert not MODULE.private_state_path(fixture["report"]).exists()
@@ -1475,11 +1474,7 @@ def test_main_requires_complete_matching_compiler_measurements(
 ) -> None:
     fixture = _fake_profile_fixture(tmp_path, monkeypatch)
     _enable_fake_compilation(fixture, mutation)
-    code = MODULE.main([
-        "--root", str(fixture["root"]), "--target-dir", str(fixture["target"]),
-        "--out", str(fixture["report"]), "--cargo-home", str(fixture["cargo_home"]),
-        "--rustup-home", str(fixture["rustup_home"]), "--", "build",
-    ])
+    code = _run_profile(fixture)
     report = json.loads(fixture["report"].read_text(encoding="utf-8"))
     assert code == (0 if mutation == "none" else MODULE.MEASUREMENT_EXIT_CODE)
     assert report["valid"] is (mutation == "none")
@@ -1554,6 +1549,14 @@ def test_measurement_binds_profiler_outside_frozen_source(
         assert environment["RUSTC"] == str(state.tools / "rustc")
         assert identity["profiler"] == MODULE.RUSTC_PROFILE.stable_file_identity(entrypoint)
         assert MODULE.verify_compiler_measurement(state, identity, "/private/rustc") == identity
+        wrapper = state.tools / "rustc"
+        original = wrapper.read_bytes()
+        wrapper.chmod(0o700)
+        wrapper.write_text("# changed launcher\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="launcher changed"):
+            MODULE.verify_compiler_measurement(state, identity, "/private/rustc")
+        wrapper.write_bytes(original)
+        wrapper.chmod(0o500)
         entrypoint.write_text("# changed profiler\n", encoding="utf-8")
         with pytest.raises(ValueError, match="profiler entry point changed"):
             MODULE.verify_compiler_measurement(state, identity, "/private/rustc")
@@ -1582,11 +1585,7 @@ def test_main_seals_dangling_source_links_and_detects_new_target_bytes(
                 "(root / 'missing-native').write_bytes(b'new native bytes')\n",
             ), encoding="utf-8",
         )
-    code = MODULE.main([
-        "--root", str(fixture["root"]), "--target-dir", str(fixture["target"]),
-        "--out", str(fixture["report"]), "--cargo-home", str(fixture["cargo_home"]),
-        "--rustup-home", str(fixture["rustup_home"]), "--", "build",
-    ])
+    code = _run_profile(fixture)
     report = json.loads(fixture["report"].read_text(encoding="utf-8"))
     assert code == (MODULE.INPUT_DRIFT_EXIT_CODE if fill_missing else 0)
     assert report["valid"] is (not fill_missing)

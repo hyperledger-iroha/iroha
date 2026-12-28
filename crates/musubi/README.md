@@ -4,6 +4,15 @@ Musubi owns Kotodama package resolution, compilation, publication and contract d
 adapters. The canonical compiler is `kotodama_lang`; signed deployment, fees and finality
 belong to `iroha_contract_deploy`.
 
+`musubi wallet fund` allows 90 seconds to prepare a new testnet claim, including
+the faucet's proof of work. Use `--timeout-secs` to set this budget to 1–300
+seconds. For longer puzzles, `musubi wallet fund --work-timeout-secs 7200`
+gives puzzle acquisition and local work a separate 1–7200 second budget.
+The preparation clock and signed lifetime then start after work completes.
+The binding lasts at least 120 seconds and reserves 30 seconds after the
+preparation budget. Both options apply only to fresh claims. If a journal
+exists, use its printed `--submit` or `--resume` command.
+
 `deployment_runtime::DeploymentRuntime::new(config, journal_root, cache_root)` requires an
 already resolved SDK configuration and explicit private journal/cache roots; deployment selects
 its alias scope separately. It compiles `.ko`, verifies `.to`, or builds an explicit Musubi package

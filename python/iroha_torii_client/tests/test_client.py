@@ -534,6 +534,22 @@ def test_sorafs_orderbook_read_helpers_build_paths_and_normalize_payloads() -> N
     assert session.calls[4]["headers"]["If-None-Match"] == '"old-events"'
 
 
+def test_sorafs_orderbook_checks_complete_groups_before_field_ranges() -> None:
+    session = RecordingSession()
+    client = ToriiClient("http://node.test", session=session)
+    events = client.list_sorafs_orderbook_events
+    with pytest.raises(ValueError, match="requires expected_finalized_height"):
+        events(expected_finalized_height=0, after_block_height=1)
+    anchor = {"expected_finalized_height": 0, "expected_finalized_block_hash_hex": "fa" * 32}
+    with pytest.raises(ValueError, match="all four finalized event cursor"):
+        events(**anchor, after_event_index=0)
+    with pytest.raises(ValueError, match="expected_finalized_height must be within"):
+        events(**anchor, limit=0)
+    with pytest.raises(TypeError, match="limit must be an integer"):
+        client.list_sorafs_orderbook_trades(limit=True)
+    assert not session.calls
+
+
 def test_sorafs_orderbook_read_helpers_validate_options_and_cache_status() -> None:
     client = ToriiClient("http://node.test", session=RecordingSession())
 

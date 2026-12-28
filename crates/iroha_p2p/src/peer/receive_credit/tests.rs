@@ -1,5 +1,6 @@
 //! Native ownership, canonical framing and partial-I/O regressions.
 use super::*;
+use crate::ClassifyAdmission;
 use crate::network::admission_class_tests::AdmissionFixture as Fixture;
 use iroha_crypto::{Algorithm, KeyPair, encryption::ChaCha20Poly1305};
 use iroha_model_base::peer::Peer;

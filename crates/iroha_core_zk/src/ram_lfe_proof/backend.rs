@@ -27,6 +27,7 @@ const DERIVATION_DOMAIN: &[u8] =
     b"iroha.ram_lfe.v1.identifier_derivation.vole.faest_256f.extended\0";
 const DECRYPTION_DOMAIN: &[u8] =
     b"iroha.ram_lfe.v1.affine_decryption_batch.vole.faest_256f.extended\0";
+const INPUT_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_input_batch.vole.faest_256f.extended\0";
 const PRODUCT_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_product_batch.vole.faest_256f.extended\0";
 const EXECUTION_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_execution.vole.faest_256f.extended\0";
 
@@ -53,6 +54,7 @@ pub(super) enum Error {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
+    Input,
     Derivation,
     Execution,
     Decryption,
@@ -77,8 +79,16 @@ pub struct ProofWorkload {
 
 impl Purpose {
     fn workload(self) -> Result<ProofWorkload, Error> {
-        use super::execution;
+        use super::{execution, input};
         let (relation, repetitions, fields, bits, emitted, expected) = match self {
+            Self::Input => (
+                "input",
+                input::BLOCKS as u64,
+                6,
+                input::WITNESS_BITS,
+                input::EMITTED,
+                input::PROOF_BYTES,
+            ),
             Self::Execution => (
                 "projection",
                 65,
@@ -91,8 +101,8 @@ impl Purpose {
                 "product",
                 2 * super::batch::ROUNDS as u64 * 4,
                 22,
-                1_814_736,
-                1_814_687,
+                1_809_784,
+                1_809_735,
                 execution::PRODUCT_PROOF_BYTES,
             ),
             Self::Decryption => (
@@ -129,6 +139,7 @@ impl Purpose {
 
     fn domain(self) -> &'static [u8] {
         match self {
+            Self::Input => INPUT_DOMAIN,
             Self::Execution => EXECUTION_DOMAIN,
             Self::Product => PRODUCT_DOMAIN,
             Self::Decryption => DECRYPTION_DOMAIN,
@@ -137,15 +148,16 @@ impl Purpose {
     }
 }
 
-/// Return the four workloads grouped by relation for a complete claim. Inspect each row's
+/// Return the five workloads grouped by relation for a complete claim. Inspect each row's
 /// `params.within_proven_hash_bounds()` separately from its encoding cost.
 /// Successful construction alone does not qualify a backend for admission.
 ///
 /// # Errors
 /// Rejects a parameter or encoding change inconsistent with the circuit.
-pub fn proof_workload() -> Result<[ProofWorkload; 4], super::Error> {
+pub fn proof_workload() -> Result<[ProofWorkload; 5], super::Error> {
     let row = |purpose: Purpose| purpose.workload().map_err(|_| super::Error::Layout);
     Ok([
+        row(Purpose::Input)?,
         row(Purpose::Execution)?,
         row(Purpose::Product)?,
         row(Purpose::Decryption)?,
@@ -316,6 +328,27 @@ fn verify_for<R: Relation<Gf256>>(
     }
     proof::verify::<Gf256, R>(&instance.context, relation, public, &instance.mu, proof)
         .map_err(|_| Error::Rejected)
+}
+
+/// Prove one block of the client's fresh encryption relation.
+pub(super) fn prove_input<R: Relation<Gf256>>(
+    relation: &R,
+    statement: &[u8],
+    public: &R::PublicInput,
+    witness: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let instance = prepare(Purpose::Input, relation, statement)?;
+    prove_with(&instance, relation, public, witness, fill_random)
+}
+
+/// Verify a single client block against the input transcript.
+pub(super) fn verify_input<R: Relation<Gf256>>(
+    relation: &R,
+    statement: &[u8],
+    public: &R::PublicInput,
+    proof: &[u8],
+) -> Result<(), Error> {
+    verify_for(Purpose::Input, relation, statement, public, proof)
 }
 
 pub(super) fn prove_product<R: Relation<Gf256>>(
@@ -524,17 +557,24 @@ mod tests {
         // || i mod 256 for each statement byte || 08).digest(64)
         for (purpose, expected) in [
             (
+                Purpose::Input,
+                concat!(
+                    "74217526bac7669e286d6ed4183ec4f72c016abb4a7972ca5192538e81d21382",
+                    "152cb3d57fdc2eb241e9c38a3040c867c6e56a6e427d47f5e53cedb46c8c7a05"
+                ),
+            ),
+            (
                 Purpose::Product,
                 concat!(
-                    "39048468ed2d147eea76af093724b2210c5a9ef903e2d3291580a3b057e4a055",
-                    "d9ab001d1c32ea6824096cd53909181cb698953e20f0df650d05fe4d2f7f6680"
+                    "06be3eac944b725fbd67055cf088644981699105436b9ce3f55057914edb94fb",
+                    "e73a239163d7a5929db23f3548e7a03689d1a2b5bf67c16f662a81fda890fab3"
                 ),
             ),
             (
                 Purpose::Decryption,
                 concat!(
-                    "401574e26d987f8b60e59e6a334ea016ce1c1179991855d2943139e274e5bc1d",
-                    "b77072f2f6790f2f703cdf12ced9ef945b5008b8a7b515560d8b163d4a16fc31"
+                    "798d6b31fcdbd1263ddc7a91f608e851d8cbdf198d708d27adc5abad31d8abf1",
+                    "b94a825c55e56ea7560357bdc0673e9da700a9f716a452c2c81b4eb874c877b1"
                 ),
             ),
         ] {
@@ -558,24 +598,25 @@ mod tests {
     #[test]
     fn every_workload_matches_the_codec_and_reports_its_hash_inputs() {
         let rows = proof_workload().unwrap();
-        assert_eq!(rows.map(|r| r.repetitions), [65, 48, 256, 1]);
-        assert_eq!(rows.map(|r| r.statement_bytes), [288, 1056, 288, 288]);
+        assert_eq!(rows.map(|r| r.repetitions), [128, 65, 48, 256, 1]);
+        assert_eq!(rows.map(|r| r.statement_bytes), [288, 288, 1056, 288, 288]);
         assert_eq!(
             rows.map(|r| r.params.vole_hash_len()),
-            [3_226_454, 1_814_742, 3_189_334, 357_878]
+            [2_190_798, 3_226_454, 1_809_790, 2_224_142, 357_878]
         );
         assert_eq!(
             rows.map(|r| r.params.constraints() + 1),
-            [6_463_653, 3_629_424, 6_368_538, 716_323]
+            [4_377_733, 6_463_653, 3_619_520, 4_438_154, 716_323]
         );
         assert!(rows.iter().all(|r| !r.params.within_proven_hash_bounds()));
         assert_eq!(
             rows.iter()
                 .map(|r| r.repetitions * r.proof_bytes as u64)
                 .sum::<u64>(),
-            4_598_369_648
+            4_736_460_000
         );
         for (purpose, row) in [
+            Purpose::Input,
             Purpose::Execution,
             Purpose::Product,
             Purpose::Decryption,
@@ -596,7 +637,7 @@ mod tests {
     }
 
     // Small fixed-tape and erasure checks use the transcript directly. Real
-    // proof entry points accept only the four exact circuit dimensions.
+    // proof entry points accept only the five exact circuit dimensions.
     fn bit_proof(public: bool, witness: &[u8]) -> Result<Vec<u8>, Error> {
         let instance = transcript(Purpose::Execution, &BIT, &STATEMENT)?;
         prove_with(&instance, &BIT, &public, witness, fill_random)
@@ -616,6 +657,14 @@ mod tests {
             assert_eq!(verify(&bad, &statement, &true, &[]), Err(Error::Bounds));
         }
         assert_eq!(prove(&BIT, &STATEMENT, &true, &[]), Err(Error::Bounds));
+        assert_eq!(
+            prove_input(&shape, &statement, &true, &[]),
+            Err(Error::Bounds)
+        );
+        assert_eq!(
+            verify_input(&shape, &statement, &true, &[]),
+            Err(Error::Bounds)
+        );
         // Even identical lengths, dimensions and public bytes bind to two
         // different transcripts under the two protocol namespaces.
         assert_ne!(

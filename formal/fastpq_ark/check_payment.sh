@@ -9,6 +9,17 @@ case ${1:-} in
   "") echo "usage: $0 --standalone|ARK_WORK [LEAN_SOURCE]" >&2; exit 2 ;;
   *) work=$(cd "$1" && pwd); model="$work/combined" ;;
 esac
+ledger=$(cd "${FASTPQ_LEDGER_PROJECT:-$src}" && pwd)
+for file in Iroha/Isi/Asset/NumericTransfer.lean tools/Fastpq{TransferAuthority,TransferBridge,LedgerPayment,PlanPayment}.lean; do
+  if [[ ! -f "$ledger/$file" ]]; then
+    echo "Missing $ledger/$file. Set FASTPQ_LEDGER_PROJECT to the extracted ledger project." >&2
+    exit 2
+  fi
+done
+# The joint imports need the same stack as the separate ArkLib build.
+if [[ $(uname -s) == Darwin && $(ulimit -s) != unlimited ]] && (( $(ulimit -s) < 65520 )); then
+  ulimit -s 65520
+fi
 cd "$model"
 lake build Fastpq.Security.ReturnedPayment Fastpq.Security.RuntimeLayout
 build=$(mktemp -d "$model/.lake/payment.XXXXXXXX")
@@ -29,7 +40,35 @@ modules=(HashWriter BlakeCore Digest SignatureInput PaymentInput PrefixRelease
          ManifestTree ManifestCodec ManifestEvidence ManifestIdentity BundleAdmission BundleCapture BundleSelection
          IteratorImage IteratorMachine IteratorFrames IteratorMemory IteratorWire IteratorLayout
          IteratorLink IteratorRoute IteratorSource LedgerHistory LedgerReplay LedgerSource
-         BundleWork IteratorLoop IteratorAdmission IteratorBatch LedgerReveal IteratorOrigin)
+         BundleWork IteratorLoop IteratorAdmission IteratorBatch LedgerReveal IteratorOrigin
+         IteratorExports IteratorOwner SealedRecord SealedView IteratorExecution
+         IteratorFlat IteratorRefinement IteratorSelected
+         FieldDebit TransactionFields TransactionSpans ResolvedAuthority
+         IteratorMapping MappedSelection TransactionBodies PayloadValues
+         SignatureCursor SignedFields SignatureCharge ChargedPayment ChargedSelection
+         SignatureCursorReplay TransactionFieldsReplay
+         AccountSlice PaymentScalars WitnessCharge PaymentChildren PaymentWalk
+         IteratorStop IteratorContinuity IteratorProcess ProcessContinuity
+         PaymentEvidence PaymentExecution AuthorityReplay
+         CompoundDebit RecordDebit PaymentBill
+         IteratorFixups ProcessPlacement LocatedPayment PaymentAccounting
+         PaymentRefinement InstructionShape InstructionDebit InstructionLimits
+         FeeDebit MetadataDebit ComputedPayment PaymentSchedule PaymentAuthorization
+         RouteHint GrantLookup GrantRendering GrantCapacity RoutedDebit RoutedPayment
+         IteratorPlacement IteratorCached BoundPayment
+         PortKey FundedLeaf FundedPair FundedUnits FundedIntervals FundedDictionary
+         FundedStart FundedOrder FundedSelection FundedStatement FundedCharge
+         FundedTree FundedArena FundedBalance FundedContents FundedSearch FundedMerge
+         FundedNeighbours FundedUpdate FundedSize FundedCover FundedWalk FundedWindow
+         FundedCapacity FundedRuntime FundedRotations FundedRebalance FundedStorage
+         FundedIndex FundedInsert FundedRemove FundedIndexed FundedExecution FundedBatch
+         FundedMemory FundedCell FundedPointers FundedBytes
+         FundedSort FundedRuns FundedRanks FundedRows
+         FundedKey FundedScales ScaleCursor ScaleSearch FundedHistory
+         FundedTape FundedSlice FundedPositions ScaleAssets FundedDecimal
+         FundedTrace FundedOrigin FundedBinding FundedAuthority IteratorRetention
+         TapeInput EffectQuantity EffectContext EffectJournal EffectWire EffectTape
+         UserPurpose ArchiveJournal ArchiveBinding)
 for name in "${modules[@]}"; do
   m="Fastpq$name"
   lean --root="$src/tools" -o "$build/$m.olean" "$src/tools/$m.lean"
@@ -41,11 +80,65 @@ lean "$src/tools/FastpqHeapExamples.lean"
 lean "$src/tools/FastpqResidualReplay.lean"
 lean "$src/tools/FastpqBundleReplay.lean"
 lean "$src/tools/FastpqBundleWorkReplay.lean"
+lean "$src/tools/FastpqIteratorOwnerReplay.lean"
+if [[ -n "${FASTPQ_ITERATOR_PROVIDER:-}" ]]; then
+  lean "$src/tools/FastpqIteratorFixupsReplay.lean"
+fi
 if [[ -n "${FASTPQ_ITERATOR_FIXTURES:-}" ]]; then
   lean "$src/tools/FastpqIteratorWireReplay.lean"
 fi
 if [[ -n "${FASTPQ_REVEAL_FIXTURES:-}" ]]; then
   lean "$src/tools/FastpqLedgerRevealReplay.lean"
+  lean "$src/tools/FastpqChargedExample.lean"
+fi
+lean "$src/tools/FastpqFundedBoundary.lean"
+if [[ -n "${FASTPQ_FUNDED_FIXTURES:-}" ]]; then
+  lean "$src/tools/FastpqPortReplay.lean" > "$build/port.txt"
+  cmp "$build/port.txt" "$FASTPQ_FUNDED_FIXTURES/port-rust.txt"
+  for case in core decimal retire; do
+    FASTPQ_TAPE_CASE="$case" FASTPQ_TAPE_INPUT="$FASTPQ_FUNDED_FIXTURES/tape-$case-input.tsv" \
+      lean "$src/tools/FastpqTapeReplay.lean" > "$build/tape-$case.tsv"
+    cmp "$build/tape-$case.tsv" "$FASTPQ_FUNDED_FIXTURES/tape-$case-rows.tsv"
+    FASTPQ_TAPE_CASE="$case" FASTPQ_TAPE_INPUT="$FASTPQ_FUNDED_FIXTURES/tape-$case-input.tsv" \
+      FASTPQ_JOURNAL_CONTEXT="$FASTPQ_FUNDED_FIXTURES/journal-$case-context.tsv" \
+      lean "$src/tools/FastpqJournalReplay.lean" > "$build/journal-$case.tsv"
+    cmp "$build/journal-$case.tsv" "$FASTPQ_FUNDED_FIXTURES/journal-$case-rows.tsv"
+  done
+  echo "All journal frames, prefix hashes and source commitments match"
+  echo "Chronological preparation matches the Core capture and both synthetic tapes"
+  head -n 1820 "$FASTPQ_FUNDED_FIXTURES/funded-input.txt" | lean --run "$src/tools/FastpqFundedReplay.lean" > "$build/pair.txt"
+  head -n 1820 "$FASTPQ_FUNDED_FIXTURES/funded-rust.txt" > "$build/pair-expected.txt"
+  cmp "$build/pair.txt" "$build/pair-expected.txt"
+  FASTPQ_INTERVAL_ROWS="$FASTPQ_FUNDED_FIXTURES/funded-input.txt" \
+    lean "$src/tools/FastpqIntervalReplay.lean" > "$build/funded.txt"
+  cmp "$build/funded.txt" "$FASTPQ_FUNDED_FIXTURES/funded-rust.txt"
+  FASTPQ_TREE_ROWS="$FASTPQ_FUNDED_FIXTURES/funded-input.txt" \
+    lean "$src/tools/FastpqTreeReplay.lean" > "$build/tree.txt"
+  cmp "$build/tree.txt" "$FASTPQ_FUNDED_FIXTURES/funded-tree-rust.txt"
+  FASTPQ_TREE_ROWS="$FASTPQ_FUNDED_FIXTURES/funded-input.txt" \
+    lean "$src/tools/FastpqIndexedReplay.lean" > "$build/indexed.txt"
+  cmp "$build/indexed.txt" "$FASTPQ_FUNDED_FIXTURES/funded-tree-rust.txt"
+  lean "$src/tools/FastpqSlotReplay.lean" > "$build/slots.txt"
+  cmp "$build/slots.txt" "$FASTPQ_FUNDED_FIXTURES/funded-slots-rust.txt"
+  echo "Tree snapshots, indexed arenas and detached slots match the Rust observations"
+  echo "Funded paths and quantity leaf commitments match the Rust observations"
+fi
+if [[ -n "${FASTPQ_ROUTED_ROWS:-}" ]]; then
+  lean "$src/tools/FastpqRoutedReplay.lean" > "$build/routed.txt"
+  cmp "$build/routed.txt" "$(dirname "$FASTPQ_ROUTED_ROWS")/routed-rust.txt"
+  echo "Routed holdings and ordered user checks match the Rust selectors"
+fi
+if [[ -n "${FASTPQ_PAYMENT_BUDGET:-}" ]]; then
+  lean "$src/tools/FastpqPaymentBudget.lean" > "$build/budget.tsv"
+  cmp "$build/budget.tsv" "$FASTPQ_PAYMENT_BUDGET/whole.txt"
+  echo "Signed transfer decisions and budget counters match the Rust decoder"
+fi
+if [[ -n "${FASTPQ_CHILD_COSTS:-}" ]]; then
+  lean "$src/tools/FastpqChildCostsReplay.lean" > "$build/child.tsv"
+  cmp "$build/child.tsv" "$FASTPQ_CHILD_COSTS/child-lean.txt"
+  cut -d' ' -f1-4 "$build/child.tsv" > "$build/child-returns.tsv"
+  cmp "$build/child-returns.tsv" "$FASTPQ_CHILD_COSTS/child-whole.txt"
+  echo "Byte-derived charges match the Rust decisions and counters"
 fi
 if [[ -n "${FASTPQ_MANIFEST_EXPECTED:-}" ]]; then
   lean "$src/tools/FastpqManifestReplay.lean" > "$build/manifest.tsv"
@@ -53,6 +146,18 @@ if [[ -n "${FASTPQ_MANIFEST_EXPECTED:-}" ]]; then
   echo "Canonical manifests match the Rust oracle"
 fi
 if [[ -f "$here/../../crates/fastpq_prover/src/backend/deep_proof.rs" ]]; then
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_funded_paths.py"
+  if [[ -n "${FASTPQ_PORT_DEPS:-}" ]]; then
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_port_replay.py" --deps "$FASTPQ_PORT_DEPS"
+  fi
+  if [[ -n "${FASTPQ_TAPE_FRAME:-}" || -n "${FASTPQ_TAPE_DIGEST:-}" ]]; then
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_tape_replay.py" \
+      --deps "${FASTPQ_TAPE_DEPS:-${FASTPQ_PORT_DEPS:?set FASTPQ_TAPE_DEPS or FASTPQ_PORT_DEPS}}" \
+      --frame "${FASTPQ_TAPE_FRAME:?missing tape}" --digest "${FASTPQ_TAPE_DIGEST:?missing digest}"
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_journal_replay.py" \
+      --deps "${FASTPQ_TAPE_DEPS:-${FASTPQ_PORT_DEPS:?set FASTPQ_TAPE_DEPS or FASTPQ_PORT_DEPS}}" \
+      --frame "${FASTPQ_TAPE_FRAME:?missing tape}" --digest "${FASTPQ_TAPE_DIGEST:?missing digest}"
+  fi
   "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_opening_heap.py" --compare
   "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_local_records.py" --compare
   "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_fiat_source.py" --check
@@ -60,8 +165,17 @@ if [[ -f "$here/../../crates/fastpq_prover/src/backend/deep_proof.rs" ]]; then
   "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_manifest_replay.py" --compare
   "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_ledger_replay.py" --check
   "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_iterator_preflight.py"
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_transaction_fields.py"
+  if [[ -z "${FASTPQ_ROUTED_ROWS:-}" ]]; then
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_routed_authority.py"
+  fi
   if [[ -n "${FASTPQ_REVEAL_DEPS:-}" ]]; then
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_signature_cursor.py" --deps "$FASTPQ_REVEAL_DEPS"
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_authority_replay.py" --deps "$FASTPQ_REVEAL_DEPS"
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_payment_budget.py" --deps "$FASTPQ_REVEAL_DEPS"
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_child_costs.py" --deps "$FASTPQ_REVEAL_DEPS"
     "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_ledger_reveal.py" --deps "$FASTPQ_REVEAL_DEPS"
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_sealed_record.py" --deps "$FASTPQ_REVEAL_DEPS"
   fi
   if [[ -n "${FASTPQ_ITERATOR_NORITO:-}" ]]; then
     "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_iterator_wire.py" --norito "$FASTPQ_ITERATOR_NORITO"
@@ -72,7 +186,19 @@ if [[ -n "${FASTPQ_FIAT_ROWS:-}" ]]; then
   cmp "$build/fiat.tsv" "${FASTPQ_FIAT_EXPECTED:?set FASTPQ_FIAT_EXPECTED to the oracle TSV}"
   echo "Fiat arithmetic and key rows match the Rust oracle"
 fi
-if [[ -z "$work" ]]; then exit 0; fi
+if [[ -z "$work" ]]; then
+  (cd "$ledger" && unset LEAN_PATH && lake build Iroha.Isi.Asset.NumericTransfer)
+  export LEAN_PATH="$ledger/.lake/build/lib/lean:$LEAN_PATH"
+  for name in TransferAuthority TransferBridge LedgerPayment PlanPayment; do
+    m="Fastpq$name"
+    lean --root="$ledger/tools" -o "$build/$m.olean" "$ledger/tools/$m.lean"
+    leanchecker "$m"
+    echo "Checked $m"
+  done
+  lean --root="$src/tools" -o "$build/FastpqSignedAmount.olean" "$src/tools/FastpqSignedAmount.lean"
+  leanchecker FastpqSignedAmount
+  exit 0
+fi
 
 cd "$here"
 export LEAN_PATH="$build:$work/results:$model/.lake/build/lib/lean:$(cat "$work/arkpath")"
@@ -147,3 +273,74 @@ leanexport IteratorPayment -- "${roots[@]}" > "$evidence"
 python3 -B "$here/check_export.py" "$evidence" "${roots[@]}"
 leanchecker --from-export "$evidence"
 mv "$evidence" "$work/results/IteratorPayment.ndjson"
+
+lean -o "$build/ProviderPayment.olean" ProviderPayment.lean
+leanchecker -v ProviderPayment
+roots=()
+for name in projected authorized witness subset play_le classical quantum; do
+  roots+=("Fastpq.Security.ProviderPayment.$name")
+done
+evidence="$build/ProviderPayment.ndjson"
+leanexport ProviderPayment -- "${roots[@]}" > "$evidence"
+python3 -B "$here/check_export.py" "$evidence" "${roots[@]}"
+leanchecker --from-export "$evidence"
+mv "$evidence" "$work/results/ProviderPayment.ndjson"
+
+lean -o "$build/BudgetPayment.olean" BudgetPayment.lean
+leanchecker -v BudgetPayment
+roots=()
+for name in projected authorized witness subset play_le classical quantum; do
+  roots+=("Fastpq.Security.BudgetPayment.$name")
+done
+evidence="$build/BudgetPayment.ndjson"
+leanexport BudgetPayment -- "${roots[@]}" > "$evidence"
+python3 -B "$here/check_export.py" "$evidence" "${roots[@]}"
+leanchecker --from-export "$evidence"
+mv "$evidence" "$work/results/BudgetPayment.ndjson"
+
+roots=()
+for name in BoundPayment.submitted RoutedPayment.submitted RoutedPayment.gate RoutedPayment.choices \
+            RoutedDebit.user_iff RoutedDebit.refused IteratorPlacement.pair IteratorCached.cached; do
+  roots+=("Fastpq.Security.$name")
+done
+evidence="$build/FastpqBoundPayment.ndjson"
+leanexport FastpqBoundPayment -- "${roots[@]}" > "$evidence"
+python3 -B "$here/check_export.py" "$evidence" "${roots[@]}"
+leanchecker --from-export "$evidence"
+mv "$evidence" "$work/results/FastpqBoundPayment.ndjson"
+
+# The joint bounds import the registered transfer. Only this disposable
+# copy uses the syntax and proof-script adjustments for Lean 4.36.
+stage="$build/ledger"
+mkdir -p "$stage/tools"
+cp -R "$ledger/Iroha" "$stage/"
+cp "$here/lean-toolchain" "$stage/"
+printf '%s\n' 'name = "ledger"' 'version = "0.1.0"' '[[lean_lib]]' 'name = "Iroha"' > "$stage/lakefile.toml"
+for name in TransferAuthority TransferBridge LedgerPayment PlanPayment; do
+  cp "$ledger/tools/Fastpq$name.lean" "$stage/tools/"
+done
+(
+  cd "$stage"
+  unset LEAN_PATH
+  patch -s -F 0 -p1 < "$here/ledger436.patch"
+  lake build Iroha.Isi.Asset.NumericTransfer
+)
+export LEAN_PATH="$stage/.lake/build/lib/lean:$LEAN_PATH"
+for name in TransferAuthority TransferBridge LedgerPayment PlanPayment; do
+  m="Fastpq$name"
+  lean --root="$stage/tools" -o "$build/$m.olean" "$stage/tools/$m.lean"
+  leanchecker "$m"
+done
+lean --root="$src/tools" -o "$build/FastpqSignedAmount.olean" "$src/tools/FastpqSignedAmount.lean"
+leanchecker FastpqSignedAmount
+lean -o "$build/PlanBounds.olean" PlanBounds.lean
+leanchecker -v PlanBounds
+roots=()
+for name in executed witness subset play_le classical quantum produced authenticated tape_witness tape_event retained archived archive_witness archive_event; do
+  roots+=("Fastpq.Security.PlanBounds.$name")
+done
+evidence="$build/PlanBounds.ndjson"
+leanexport PlanBounds -- "${roots[@]}" > "$evidence"
+python3 -B "$here/check_export.py" "$evidence" "${roots[@]}"
+leanchecker --from-export "$evidence"
+mv "$evidence" "$work/results/PlanBounds.ndjson"

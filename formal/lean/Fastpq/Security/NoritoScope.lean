@@ -10,6 +10,9 @@ assumed. The results characterize successful runs and their final usage. -/
 -- Rust: crates/norito/src/core.rs::fn enforce_decode_sequence_length(
 -- Rust: crates/norito/src/core.rs::fn enforce_decode_field_length(
 -- Rust: crates/norito/src/core.rs::fn reserve_allocation_in(
+-- Rust: crates/norito/src/core.rs::fn read_charged_field_len(
+-- Rust: crates/norito/src/core.rs::fn check_field_length(
+-- Rust: crates/norito/src/core/budget_scope.rs::fn with_active_in<R>(
 -- Rust: crates/norito/src/core.rs::fn with_decode_limits<
 -- Rust: crates/norito/src/core.rs::const MAX_VALUE_NESTING_DEPTH:
 -- Rust: crates/norito/src/lib.rs::fn canonical_decode_limits(

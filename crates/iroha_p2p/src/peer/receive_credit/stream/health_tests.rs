@@ -676,8 +676,13 @@ enum Gossip {
     Larger(u16),
 }
 
+thread_local! {
+    static GOSSIP_TOPIC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl ClassifyTopic for Gossip {
     fn topic(&self) -> Topic {
+        GOSSIP_TOPIC_CALLS.set(GOSSIP_TOPIC_CALLS.get() + 1);
         match self {
             Self::Public(_) | Self::Larger(_) => Topic::TxGossip,
             Self::Restricted(_) => Topic::TxGossipRestricted,
@@ -801,6 +806,16 @@ impl GossipLink {
         tokio::time::advance(Duration::from_millis(80)).await;
         assert_eq!(step(&mut self.sender).await, None);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn enqueue_reads_the_topic_once_for_grant_cap_and_record_preparation() {
+    let mut link = GossipLink::new(4);
+    GOSSIP_TOPIC_CALLS.set(0);
+    let _head = link.enqueue(Gossip::Public(1));
+    assert_eq!(GOSSIP_TOPIC_CALLS.get(), 1);
+    let _queued = link.enqueue(Gossip::Restricted(2));
+    assert_eq!(GOSSIP_TOPIC_CALLS.get(), 2);
 }
 
 #[tokio::test(start_paused = true)]

@@ -6,11 +6,11 @@ proved [normalizing lowering](#normalizing-lowering) under one
 [fixed public schedule](#fixed-public-schedule) for each class profile. That
 lowering has a cleartext definition and an affine RNS-BGV evaluator under a
 fixed padded 64-output arithmetic schedule with public noise planning. The
-[experimental affine verifier](#private-affine-projections) links the hidden
-program to the output ciphertext and [single-key opening](#experimental-affine-identifier-derivation).
-A claim requires 370 proofs totaling 4.60 GB before framing and commitments.
+[experimental affine verifier](#private-affine-projections) links [client encryption](#private-affine-input),
+the hidden program, the output ciphertext and [single-key opening](#experimental-affine-identifier-derivation).
+A claim requires 498 proofs totaling 4.74 GB before framing and commitments.
 The randomized checks and VOLE backend remain experimental.
-Circuit privacy and authenticated inputs and keys remain open. One generic nonlinear
+Circuit privacy, authenticated key generation and honest sampling remain open. One generic nonlinear
 evaluator implements the fixed bounded and Refresh-class arithmetic schedules;
 their committed normalization/execution proofs and production qualification
 remain unfinished.
@@ -870,11 +870,13 @@ execution it switches the actual ciphertext before routing. An explicit
 source-level plan accepts the precise shape derived by switching a fresh
 ciphertext to that level. This is a public arithmetic choice for the profile.
 All tapes share it. The input checks cover the planned shape and required
-Galois key kinds and profiles. Imported key provenance and input
-well-formedness still require proof. Routing retains its public scratch budget
+Galois key kinds and profiles. The [client proof](#private-affine-input)
+applies to the fresh input of the separate proof schedule. The packed
+routing plan still requires independent input and key validation.
+Routing retains its public scratch budget
 of up to 15 cached/temporary ciphertext residue buffers beyond its output.
-No circuit-privacy sanitizer, complete execution/input proof, security approval
-or complete resource qualification is supplied. The explicit
+This routing plan supplies no circuit-privacy sanitizer, execution or input
+proof, security approval or complete resource qualification. The explicit
 `bgv_affine_maximum_tests` exercise two 256-instruction tapes on N32768/q6
 and the N16384/q6 and N16384/q4 arithmetic controls. The dense-input and 64-output tapes
 each run once at the top level and once at the automatically selected level.
@@ -1399,22 +1401,61 @@ Salted commitments link intermediate residues from zero to the projected
 output. The 1,056-byte statement binds the receipt, challenge digest, a
 48-byte address (little-endian u64 prime, round byte, block byte, zero
 padding), 17 column commitments and both endpoints. All 65 projections
-precede the 48 products in prime, round and block order. Input validity,
-evaluation key generation and circuit privacy remain R.11 obligations.
+precede the 48 products in prime, round and block order. The separate
+client stream proves input validity. Evaluation key generation and circuit
+privacy remain R.11 obligations.
 
-#### Challenge derivation for both streams
+#### Private affine input
+
+The [client](../crates/iroha_core_zk/src/ram_lfe_proof/input.rs) encrypts once
+under the registered public key. The native encryptor lends its sampled
+mask and both errors to a single-use prover. Only the client needs these
+values. The verifier checks the fresh ciphertext shape and reproduces
+the policy, registered key and input ciphertext commitments.
+
+The first stream element carries a blinded message commitment and 128
+ordered coin commitments. The SHA3-384 message preimage is the prefixed
+`input.message` label, a nonzero 32-byte blinding and the private 64-byte
+frame. Its first byte is the length from 0 through 63. The following
+bytes are data up to that length, then zeros. The circuit checks the
+length and padding, appends 64 zero slots and packs the 128 scalars in
+F257. Block `i` uses packed coefficient `i` at polynomial position `256i`.
+The other positions in that block contribute zero.
+
+Each SHA3-384 coin preimage contains the prefixed `input.block` label,
+little-endian u64 block index, a nonzero 32-byte salt and 256 two-byte
+records. Bits 0 and 1 are mutually exclusive mask indicators for +1 and
+−1. Bits 2 through 7 and 8 through 13 hold signed six-bit errors bounded
+in absolute value by 21. Bits 14 and 15 must be zero.
+
+For each prime and round, independent rows project
+`b*m + 257e0 + centered(P) - c0` and `a*m + 257e1 - c1` and the circuit
+checks their sum. Here `(b,a)` is the public key, `m` is the ternary mask
+and `P` is the packed message. The verifier transposes both public-key
+convolutions. The 128 transitions use the [same commitment chain](../crates/iroha_core_zk/src/ram_lfe_proof/transition.rs)
+and 288-byte statement layout as decryption, with the `input.carry`
+domain and the client message commitment. Both endpoints commit to zero.
+These checks demonstrate the existence of bounded coins. They do not
+establish unbiased sampling, key generation or phone ownership.
+
+#### Challenge derivation for the three streams
 
 All labels are ASCII prefixed by `iroha.ram_lfe.v1.`. The SHA3-384 input is
 `batch_commitments`, the length-prefixed relation label and statement,
 the count and all ordered 48-byte commitments. Lengths in bytes and counts
-are little-endian u64 values. The `affine_product_batch` statement is the
+are little-endian u64 values. The `affine_input_batch` statement concatenates
+the policy commitment, execution context ID, associated-data hash and
+input ciphertext commitment (48 bytes each), exclusive expiry in
+milliseconds as a little-endian u64, length-prefixed canonical Norito
+beneficiary and blinded message commitment. The
+`affine_product_batch` statement is the
 receipt commitment. The `affine_decryption_batch` statement concatenates
 the opening and packed plaintext commitments.
 
 Each SHAKE256 input is `batch_weights`, that digest, prime and zero-based
 round as little-endian u64 values, a role byte and the degree as a
 little-endian u64. Roles 0 and 1 select the two ciphertext components in
-execution, or key and phase equations in decryption. Read little-endian
+client encryption and execution, or key and phase equations in decryption. Read little-endian
 u64 words, discard words below `2^64 mod q` and reduce the rest modulo
 the prime `q`. Reject if twice the degree plus 32 words do not suffice.
 
@@ -1499,30 +1540,36 @@ commitment, identifier and packed plaintext commitment in that order. Each
 is 48 bytes. The opening commitment binds the receipt and its policy. The
 288-byte statement is specific to the derivation domain.
 
-`OpeningContext::verify_execution_and_opening` checks both ordered streams
-under the same authority, receipt, key and output frame. The local opener
+`OpeningContext::verify_claim` checks three ordered streams under the same
+authority, request, receipt and key. The local opener
 emits an `OpeningPart::Derivation` header before the first `OpeningPart::Block`.
-The verifier checks the header before reading execution proofs and consumes
-each decryption block once. It returns the identifier only after both exact
-streams end. Missing, repeated or misplaced headers invalidate the stream.
+The verifier checks the header, then reads the complete client stream,
+the execution stream and each decryption block in order. It returns the
+identifier only after all three streams end at their exact lengths.
+Missing, repeated or misplaced headers invalidate the stream.
 The prover still requires a local evaluator result. A standalone remote
 opener needs authenticated delivery of that result. The
 [backend workload](../crates/iroha_core_zk/src/ram_lfe_proof/backend.rs)
 fixes the following sizes. Emitted constraints exclude Booleanity.
+[Weighted digit selection](../crates/iroha_core_zk/src/ram_lfe_proof/arithmetic.rs)
+uses three pairs of bits per signed error. Each phase uses ten unsigned
+six-bit digits and one signed four-bit digit. Reduction starts with the
+high 49 bits, which are below every admitted 50-bit prime.
 
 | Relation | Proofs | Witness bits per proof | Emitted constraints per proof | Bytes per proof |
 | --- | ---: | ---: | ---: | ---: |
+| Client encryption | 128 | 2,190,792 | 2,186,940 | 9,049,325 |
 | Projection | 65 | 3,226,448 | 3,237,204 | 13,321,406 |
-| Encrypted product | 48 | 1,814,736 | 1,814,687 | 7,498,094 |
-| Key and decryption | 256 | 3,189,328 | 3,179,209 | 13,168,286 |
+| Encrypted product | 48 | 1,809,784 | 1,809,735 | 7,477,667 |
+| Key and decryption | 256 | 2,224,136 | 2,214,017 | 9,186,869 |
 | Identifier | 1 | 357,872 | 358,450 | 1,488,530 |
 
-One claim requires 4,598,369,648 proof bytes before framing and
+One claim requires 4,736,460,000 proof bytes before framing and
 commitments. The [full-degree tests](../crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs)
 compare the full ciphertext against independent integer arithmetic, check
-the projection chains, exercise real product and decryption proofs and
+the projection chains, exercise client, product and decryption proofs and
 reject incomplete streams. The opt-in `complete_affine_claim_stream`
-test connects both producers to the public verifier through synchronous
+test connects all three producers to the public verifier through synchronous
 channels, counts every proof and byte by relation and checks the derived
 identifier. Each stage processes at most four proof jobs at once.
 Run the complete stream from the workspace root with
@@ -1536,7 +1583,7 @@ cargo test --locked -p iroha_core_zk -p iroha_zkp_vole --features iroha_zkp_vole
   --lib complete_affine_claim_stream -- --ignored --nocapture
 ```
 
-All four relations exceed the
+All five relations exceed the
 [backend's published hash ranges](../crates/iroha_zkp_vole/src/params.rs).
 Even the identifier row has hash input lengths of 357,878 and 716,323
 against limits of 4,096 and 8,192. Independent backend qualification and
@@ -1627,14 +1674,12 @@ These are not decided by this contract. Each names its owner in the
 3. **Circuit privacy (R.11).** The sanitization construction, its parameters and
    its proof are not chosen. Until then nothing bounds what an opener learns
    from an evaluated ciphertext.
-4. **Client well-formedness (R.11).** A fixture-only offline BGV encryption
-   oracle retains clearing bounded coins and checks the existing equations
-   against its exact borrowed key/plaintext and complete fresh ciphertext.
-   Crypto-layer tests compose scalar-subalgebra decoding, all 64 canonical
-   length/byte input slots and zero upper slots. This variable-time oracle is
-   not a proof or admission route and does not establish honest key/randomness
-   provenance. TODO(R.11): the committed client/key relation, its authenticated
-   binding to input/policy/context and a hiding proof backend remain unimplemented.
+4. **Client well-formedness (R.11).** The [experimental client proof](#private-affine-input)
+   binds the canonical byte frame and both encryption equations to the
+   registered public key and original request. The fixture-only equation
+   oracle independently checks the native encryption. Honest key and
+   randomness provenance, authenticated registration and production
+   qualification remain open.
 5. **Fixed public schedules (C.3, R.3, R.7, R.9, R.11).** Unselected affine
    and complete bounded/Refresh arithmetic schedules are implemented
    under explicit public levels and resource ceilings. No class profile has a

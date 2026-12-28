@@ -139,12 +139,17 @@ PQ-MASP, settlement, ZK-ACE and ZK-AMS qPCS if that PCS uses FASTPQ. Distinct Ha
 Bulletproofs, lattice PCS and Spartan/Nova families retain their mathematical roles.
 VOLE-in-the-head is a further distinct mathematical family with exactly one reusable
 owner crate, `crates/iroha_zkp_vole`. Its experimental consumers are the
-Parliament ballot relations, [RAM-LFE affine execution](ram_lfe_execution_proof.md#private-affine-projections)
+Parliament ballot relations, [RAM-LFE input encryption and affine execution](ram_lfe_execution_proof.md#private-affine-projections)
 and [single-key decryption and identifier derivation](ram_lfe_execution_proof.md#experimental-affine-identifier-derivation).
-The experimental verifier checks a complete claim of 370 proofs totaling
-4.60 GB before framing and commitments. All four relations exceed the
-reviewed hash ranges. Production qualification and practical resource
-limits remain open.
+The affine claim binds the private length-prefixed bytes and their BGV
+encryption under the registered public key to the execution request.
+Each of the 128 input proofs checks 36 projected equations over a block of
+256 coefficients and occupies 9,049,325 bytes. Adding 65 projection proofs,
+48 encrypted product proofs, 256 decryption proofs and one identifier proof
+brings the total to 498 proofs and 4,736,460,000 bytes before framing and
+commitments. The complete stream verifies in the full-degree test.
+All five relations exceed the reviewed hash ranges. Practical resource
+limits and independent backend qualification remain open.
 
 Shared checked derivations include work-security, FRI and commitment error, including
 missing fold/rate checks. Algebraic error sums do not establish Fiat–Shamir or hiding.

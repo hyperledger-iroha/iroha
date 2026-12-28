@@ -72,6 +72,13 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         >,
     },
     ChangedSincePin {
+        // Fresh revisions can restrict a private payment and a beneficiary's epoch spend.
+        name: "iroha_data_model::nexus::fee_sponsor_program::FeeSponsorRuleSelector",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::FeeSponsorRuleSelector,
+        >,
+    },
+    ChangedSincePin {
         // Historical liability starts survive unbonding.
         name: "iroha_data_model::nexus::staking::PublicLaneStakeShare",
         reached_by: iroha_schema::MetaMap::contains_key::<
@@ -297,7 +304,7 @@ fn governed_table_programs_cover_the_exact_source_and_target_positions() {
             ((table, position), (old, new))
         })
         .collect();
-    assert_eq!(fresh.len(), 36);
+    assert_eq!(fresh.len(), 37);
     let pinned = std::fs::read_to_string(PINNED).unwrap();
     let installed: BTreeMap<_, _> = pinned
         .strip_prefix(HEADER)
