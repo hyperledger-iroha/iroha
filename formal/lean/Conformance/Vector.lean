@@ -518,6 +518,7 @@ def Err.name : Err → String
   | .arithmetic => "arithmetic"
   | .spec => "spec"
   | .policy => "policy"
+  | .invalidParameter => "invalid_parameter"
   | .malformed => "malformed"
   | .verification => "verification"
   | .closed => "closed"
