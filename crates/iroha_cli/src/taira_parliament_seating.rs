@@ -16,16 +16,17 @@
 //!   (`--escrow-court-public-key`). Re-signing the
 //!   manifest stays with `kagami genesis sign`;
 //! - the genesis citizen census that `iroha taira public-reset prepare-public-inputs` uses to
-//!   refuse an unseated network ([`require_seated_localnet`]).
+//!   refuse an unseated network (`require_seated_localnet` on Unix).
 //!
 //! Citizens act in Parliament attempts through `iroha gov parliament` (invitation responses,
 //! endorsements and absences) with their generated client configurations; this module never
 //! signs for a citizen.
 
+#[cfg(unix)]
+use std::io::Write as _;
 use std::{
     collections::BTreeSet,
     fs,
-    io::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -981,6 +982,7 @@ fn peer_configs(localnet_dir: &Path) -> Result<Vec<PathBuf>> {
 ///
 /// # Errors
 /// Returns an error when a config is unreadable or two validators disagree.
+#[cfg(unix)]
 pub fn localnet_seating_profile(localnet_dir: &Path) -> Result<SeatingProfile> {
     let mut shared: Option<SeatingProfile> = None;
     for path in peer_configs(localnet_dir)? {
@@ -1006,6 +1008,7 @@ pub fn localnet_seating_profile(localnet_dir: &Path) -> Result<SeatingProfile> {
 ///
 /// # Errors
 /// Returns an error when a validator config is unreadable or any requirement fails.
+#[cfg(unix)]
 pub fn require_seated_localnet(
     localnet_dir: &Path,
     manifest: &iroha_genesis::RawGenesisTransaction,

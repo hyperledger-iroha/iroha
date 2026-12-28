@@ -13,10 +13,11 @@
 use eyre::{Report, Result, WrapErr as _, eyre};
 use std::{
     io::{self, Write as _},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus},
+    process::{Child, ChildStderr, ChildStdout, Command, ExitStatus},
 };
 #[cfg(unix)]
 use std::{
+    process::ChildStdin,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -80,6 +81,7 @@ impl OwnedProcessGroup {
     }
 
     /// The input pipe of the leader, until [`Self::end_input`].
+    #[cfg(unix)]
     pub(crate) fn input(&self) -> Option<&ChildStdin> {
         self.leader.stdin.as_ref()
     }

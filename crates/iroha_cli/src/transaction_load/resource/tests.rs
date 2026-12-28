@@ -395,6 +395,7 @@ fn sampling_geometry_is_exact_bounded_and_covers_final_endpoint() {
     let plan = Plan::new(&args, &schedule, &bounds).unwrap();
     assert_eq!(plan.samples, 22);
     assert_eq!(plan.final_offset_ns, 21 * NS);
+    assert_eq!(plan.lifetime, Duration::from_millis(26_300));
     for (interval, timeout, lag) in [
         (0, 400, 100),
         (3, 1, 0),

@@ -48,6 +48,19 @@ def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore():
     assert job.index(reserve) < job.index("Swatinem/rust-cache@") < job.index("start-core-test-container")
 
 
+def test_cli_native_packaging_has_time_for_cold_release_builds():
+    """Keep the longer timeout local to native packaging, including archive replay."""
+    workflow = (ROOT / ".github/workflows/sorafs-cli-release.yml").read_text(encoding="utf-8")
+    package = workflow.split("\n  package:\n", 1)[1].split("\n  prepare-release-manifest:", 1)[0]
+    assert re.findall(r"(?m)^    timeout-minutes: (\d+)$", package) == ["360"]
+    assert package.count("timeout-minutes:") == 1
+    assert "fail-fast: false" in package
+    assert "macos-15-intel" in package and "aarch64-apple-darwin" in package
+    build = package.index("Build CLI release binaries")
+    replay = package.index("Rebuild deterministic platform archive and run clean-consumer smoke")
+    assert build < replay
+
+
 def test_cli_release_limits_only_the_large_linux_arm64_builds():
     """Bound concurrent CLI and signer builds without changing release inputs."""
     workflow = (ROOT / ".github/workflows/sorafs-cli-release.yml").read_text(encoding="utf-8")

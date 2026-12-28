@@ -422,6 +422,27 @@ pub(super) fn convergence_evidence_fixture(
 }
 
 #[test]
+fn retained_convergence_reauthenticates_only_carriers_in_its_prefix() {
+    let (genesis, peers, encoded) = VerifiedCommittedHeightV1::convergence_evidence_fixture(3);
+    let retained = VerifiedCommittedHeightV1::validate_retained(
+        &genesis,
+        "fc56984b-2be7-431d-840e-21514d1883f0",
+        peers,
+        encoded,
+    )
+    .unwrap();
+    let tip = retained
+        .verified_proof_at(&genesis, retained.committed_height())
+        .unwrap();
+    assert_eq!(tip.header().hash(), retained.block_hash());
+    assert!(
+        retained
+            .verified_proof_at(&genesis, NonZeroU64::new(4).unwrap())
+            .is_err()
+    );
+}
+
+#[test]
 fn authenticated_height_requires_prepared_genesis_roster_and_exact_peer_selection() {
     let fixture = Fixture::new();
     fixture.observer();

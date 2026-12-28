@@ -198,11 +198,13 @@ trait HeightReads: Sync {
     ) -> Result<SumeragiFinalityProof>;
 }
 
+#[cfg(unix)]
 struct NativeReads {
     clients: [Client; VERIFICATION_PEERS],
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
 }
 
+#[cfg(unix)]
 impl HeightReads for NativeReads {
     fn tip(&self, peer: usize) -> Result<u64> {
         Ok(self.clients[peer].get_sumeragi_status()?.committed_height)
@@ -270,6 +272,7 @@ impl AuthenticatedHeightObserverV1 {
     }
 
     /// Observe one bounded turn using the caller's independently configured four native clients.
+    #[cfg(unix)]
     pub(crate) fn observe(
         &mut self,
         clients: &[Client; VERIFICATION_PEERS],

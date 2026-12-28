@@ -511,7 +511,8 @@ jobs:
             target: x86_64-pc-windows-msvc
             binary_suffix: ".exe"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    # Cold native builds on macOS and Linux reached the two-hour job limit.
+    timeout-minutes: 360
     env:
       CARGO_NET_OFFLINE: "false"
       CARGO_TERM_COLOR: never

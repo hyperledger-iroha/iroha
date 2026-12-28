@@ -25,6 +25,7 @@ impl Journal {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn open_unpublished(path: &Path) -> Result<Self> {
         let absolute = std::path::absolute(path)?;
         let parent = PrivateDirectory::open(
