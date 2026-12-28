@@ -147,7 +147,7 @@ fn fee_registered_home_domain_uses_canonical_json_and_preserves_refusal() {
     with_fixture(|tx, native| {
         let mut with_domain = native.clone();
         with_domain.home_domain =
-            Some(iroha_model_base::domain::DomainId::try_new("bsp", "demo").unwrap());
+            Some(iroha_model_base::domain::DomainId::try_new("banka", "demo").unwrap());
         let policy = recorded_multisig_policy(&tx.world, &native.account_id).unwrap();
         persist_multisig_account_state(tx, Some((native, &policy)), &with_domain, &policy).unwrap();
         assert_eq!(

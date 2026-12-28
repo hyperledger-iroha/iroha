@@ -596,9 +596,9 @@ jobs:
                   print "::warning::Large DWARF offsets can slow exception handling in the Apple silicon CLI."
               }'
           elif [[ "$target" == *-unknown-linux-gnu ]]; then
-            # Strip only the final Linux CLI at link time. The release command
-            # verifier reads at most 256 MiB from the exact staged executable.
-            cargo rustc --locked --release -p iroha_cli --bin iroha --target "$target" -- -C strip=symbols
+            # The stripped CLI can still exceed the 256 MiB capture limit.
+            # Optimize its dependency graph for size only for this invocation.
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo rustc --locked --release -p iroha_cli --bin iroha --target "$target" -- -C strip=symbols
             stat -c 'Linux CLI bytes %s' -- "target/${target}/release/iroha"
           else
             cargo build --locked --release -p iroha_cli --bin iroha --target "$target"
