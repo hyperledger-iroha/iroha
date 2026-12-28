@@ -251,9 +251,10 @@ pub use implementation::{CryptoOperation, UnsupportedImplementation};
 /// Securely wipe a supported value before confidential discard.
 ///
 /// This bridge lets dependent crates erase scalars and containers using
-/// [`zeroize::Zeroize`]'s volatile writes and compiler fences without taking a
-/// separate dependency on `zeroize`. The value may intentionally become
-/// invalid and must not be used after this call.
+/// [`zeroize::Zeroize`]'s optimization-resistant erasure without taking a
+/// separate dependency on `zeroize`. A byte slice remains a valid slice of
+/// zeros, including when reused for a fresh allocation. Other types may lose
+/// their invariants and must be discarded unless they document reuse.
 pub fn zeroize_value_for_confidential_discard<T: Zeroize + ?Sized>(value: &mut T) {
     <T as Zeroize>::zeroize(value);
 }

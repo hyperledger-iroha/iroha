@@ -123,17 +123,26 @@ struct PreparedWrite {
 /// Every Core checkout, root or nested, holds a funded image reserved from the
 /// State execution pool; local images serve VMs constructed without a pool.
 enum MemoryImage {
-    Local(crate::cache_memory::OwnedAllocation<u8>),
+    Local(private_disposal::LocalImage),
     Funded(ExecutionBuffer<u8>),
 }
 
 impl From<Vec<u8>> for MemoryImage {
     fn from(values: Vec<u8>) -> Self {
-        Self::Local(values.into())
+        Self::Local(private_disposal::LocalImage::copied(values.into()))
     }
 }
 
 impl MemoryImage {
+    /// Reserve the requested bytes for final erasure before exposing them.
+    #[inline]
+    fn write_range(&mut self, range: std::ops::Range<usize>) -> &mut [u8] {
+        match self {
+            Self::Local(image) => image.write_range(range),
+            Self::Funded(image) => &mut image.as_mut_slice()[range],
+        }
+    }
+
     fn try_retain(&self) -> bool {
         match self {
             Self::Local(image) => image.try_retain(),
@@ -161,7 +170,7 @@ impl Deref for MemoryImage {
 
     fn deref(&self) -> &[u8] {
         match self {
-            Self::Local(image) => image,
+            Self::Local(image) => image.bytes(),
             Self::Funded(image) => image.as_slice(),
         }
     }
@@ -169,10 +178,7 @@ impl Deref for MemoryImage {
 
 impl DerefMut for MemoryImage {
     fn deref_mut(&mut self) -> &mut [u8] {
-        match self {
-            Self::Local(image) => image,
-            Self::Funded(image) => image.as_mut_slice(),
-        }
+        self.write_range(0..self.len())
     }
 }
 /// Bytes committed by one memory Merkle leaf.
@@ -622,7 +628,7 @@ impl Memory {
         Self::new_with_image(
             stack_limit,
             total_size,
-            MemoryImage::Local(data),
+            MemoryImage::Local(private_disposal::LocalImage::fresh(data)),
             None,
             None,
         )
@@ -727,7 +733,7 @@ impl Memory {
                 DiagnosticMemoryAccessKind::HostInputWrite,
             )?;
         }
-        self.data[start..end].copy_from_slice(bytes);
+        self.data.write_range(start..end).copy_from_slice(bytes);
         self.update_merkle(start, bytes.len());
         Ok(())
     }
@@ -850,7 +856,7 @@ impl Memory {
                 DiagnosticMemoryAccessKind::HeapReset,
             )?;
         }
-        self.data[start..end].fill(0);
+        self.data.write_range(start..end).fill(0);
         self.heap_alloc = 0;
         self.update_merkle(start, end - start);
         self.heap_contains_data = false;
@@ -894,9 +900,9 @@ impl Memory {
             recorder.record_code_install(&self.data[..modified_len], code)?;
         }
         self.call_frames.clear();
-        self.data[0..len].copy_from_slice(code);
+        self.data.write_range(0..len).copy_from_slice(code);
         if len < old_len {
-            self.data[len..old_len].fill(0);
+            self.data.write_range(len..old_len).fill(0);
         }
         self.set_code_length(len as u64);
         if modified_len != 0 {
@@ -1178,7 +1184,7 @@ impl Memory {
         let output_cursor = self.checked_output_append_cursor(addr, len)?;
         let tracking = self.prepare_write_tracking(addr, bytes)?;
         self.output_cursor = output_cursor;
-        self.data[start..end].copy_from_slice(bytes);
+        self.data.write_range(start..end).copy_from_slice(bytes);
         self.update_merkle(start, bytes.len());
         self.record_write(tracking);
         Ok(())
@@ -1190,7 +1196,7 @@ impl Memory {
         let output_cursor = self.checked_output_append_cursor(addr, 1)?;
         let tracking = self.prepare_write_tracking(addr, &[value])?;
         self.output_cursor = output_cursor;
-        self.data[addr as usize] = value;
+        self.data.write_range(addr as usize..addr as usize + 1)[0] = value;
         self.update_merkle(addr as usize, 1);
         self.record_write(tracking);
         Ok(())
@@ -1208,7 +1214,9 @@ impl Memory {
         let bytes = value.to_le_bytes();
         let tracking = self.prepare_write_tracking(addr, &bytes)?;
         self.output_cursor = output_cursor;
-        self.data[addr as usize..addr as usize + 4].copy_from_slice(&bytes);
+        self.data
+            .write_range(addr as usize..addr as usize + 4)
+            .copy_from_slice(&bytes);
         self.update_merkle(addr as usize, 4);
         self.record_write(tracking);
         Ok(())
@@ -1226,7 +1234,9 @@ impl Memory {
         let bytes = value.to_le_bytes();
         let tracking = self.prepare_write_tracking(addr, &bytes)?;
         self.output_cursor = output_cursor;
-        self.data[addr as usize..addr as usize + 8].copy_from_slice(&bytes);
+        self.data
+            .write_range(addr as usize..addr as usize + 8)
+            .copy_from_slice(&bytes);
         self.record_write(tracking);
         self.update_merkle(addr as usize, 8);
         Ok(())
@@ -1244,7 +1254,9 @@ impl Memory {
         let bytes = value.to_le_bytes();
         let tracking = self.prepare_write_tracking(addr, &bytes)?;
         self.output_cursor = output_cursor;
-        self.data[addr as usize..addr as usize + 16].copy_from_slice(&bytes);
+        self.data
+            .write_range(addr as usize..addr as usize + 16)
+            .copy_from_slice(&bytes);
         self.update_merkle(addr as usize, 16);
         self.record_write(tracking);
         Ok(())
@@ -1282,7 +1294,7 @@ impl Memory {
                 DiagnosticMemoryAccessKind::OutputReset,
             )?;
         }
-        self.data[start..end].fill(0);
+        self.data.write_range(start..end).fill(0);
         self.output_cursor = 0;
         self.update_merkle(start, end - start);
         Ok(())
@@ -1460,7 +1472,7 @@ impl Memory {
             let mut copied = crate::cache_memory::OwnedAllocation::try_zeroed(self.data.len())
                 .map_err(|_| unavailable())?;
             copied.copy_from_slice(&self.data);
-            MemoryImage::Local(copied)
+            MemoryImage::Local(private_disposal::LocalImage::copied(copied))
         };
         let access_logs = if let Some(logs) = &self.access_logs {
             Some(MemoryAccessLogs {
@@ -1520,7 +1532,9 @@ impl Memory {
                 continue;
             }
             let end = (start + CHUNK).min(self.data.len());
-            self.data[start..end].copy_from_slice(&template.data[start..end]);
+            self.data
+                .write_range(start..end)
+                .copy_from_slice(&template.data[start..end]);
         }
         // Equal geometry already owns every bit; the pending bitmap is rewritten
         // in place without allocating or requesting more execution credit.
