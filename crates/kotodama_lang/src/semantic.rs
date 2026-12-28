@@ -2324,8 +2324,11 @@ fn measure_expanded_type(
     named: &HashMap<String, ExpandedTypeResources>,
 ) -> ExpandedTypeResources {
     let mut resources = ExpandedTypeResources::default();
-    let mut pending = vec![(ty, 1_usize)];
-    while let Some((current, depth)) = pending.pop() {
+    // Check the root and single-child paths without allocating a stack per
+    // expression. Branched types retain the same iterative visit order.
+    let mut next = Some((ty, 1_usize));
+    let mut pending: Vec<(&Type, usize)> = Vec::new();
+    while let Some((current, depth)) = next.take().or_else(|| pending.pop()) {
         match current {
             Type::NamedStruct(name) => {
                 let contribution = named
@@ -2341,12 +2344,12 @@ fn measure_expanded_type(
                 resources.nodes = capped_expanded_nodes(resources.nodes, 1);
                 resources.depth = resources.depth.max(depth);
                 pending.push((value, depth.saturating_add(1)));
-                pending.push((key, depth.saturating_add(1)));
+                next = Some((key, depth.saturating_add(1)));
             }
             Type::Secret(inner) | Type::Option(inner) | Type::List(inner, _) => {
                 resources.nodes = capped_expanded_nodes(resources.nodes, 1);
                 resources.depth = resources.depth.max(depth);
-                pending.push((inner, depth.saturating_add(1)));
+                next = Some((inner, depth.saturating_add(1)));
             }
             Type::Tuple(items) => {
                 resources.nodes = capped_expanded_nodes(resources.nodes, 1);
@@ -13927,12 +13930,10 @@ fn convert_type_expr_inner(
     })
 }
 fn ensure_assignable(expected: &Type, actual: &Type) -> Result<(), SemanticError> {
-    let expected = resolve_struct_type(expected);
-    let actual = resolve_struct_type(actual);
     if expected == actual {
         return Ok(());
     }
-    match (&expected, &actual) {
+    match (expected, actual) {
         (Type::StateMap(ek, ev), Type::StateMap(ak, av)) => {
             ensure_assignable(ek, ak)?;
             ensure_assignable(ev, av)
@@ -13975,8 +13976,8 @@ fn ensure_assignable(expected: &Type, actual: &Type) -> Result<(), SemanticError
             code: "E_TYPE_ANNOTATION_MISMATCH",
             message: format!(
                 "expected {}, found {}",
-                type_help::quoted(&expected),
-                type_help::quoted(&actual)
+                type_help::quoted(expected),
+                type_help::quoted(actual)
             ),
         }),
     }
@@ -16073,23 +16074,23 @@ mod tests {
             })
             .collect();
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_expressions = expressions.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(expressions, cloned_expressions);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_expressions);
 
         let statements: Vec<_> = expressions.into_iter().map(TypedStatement::Expr).collect();
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_statements = statements.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(statements, cloned_statements);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_statements);
 
         let function = TypedFunction {
@@ -16105,23 +16106,23 @@ mod tests {
             name_source: None,
         };
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_function = function.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(function, cloned_function);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_function);
 
         let items = vec![TypedItem::Function(function)];
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_items = items.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(items, cloned_items);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_items);
 
         let program = TypedProgram {
@@ -16143,18 +16144,18 @@ mod tests {
             source_files: BTreeMap::new(),
             test_support_enabled: false,
         };
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_program = program.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(program, cloned_program);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_program);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert!(format!("{program:?}").contains("TypedProgram"));
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
     }
 
     #[test]
@@ -16176,6 +16177,44 @@ mod tests {
             assert_eq!(copy_fields.0.contains_secret.get(), Some(&expected));
             assert_eq!(original, Type::Tuple(copy_fields.iter().cloned().collect()));
         }
+    }
+
+    #[test]
+    fn clone_preserves_order_and_shared_fields_in_a_nested_type() {
+        let fields: Arc<[(String, Type)]> = Arc::from([("quantity".to_owned(), Type::Quantity)]);
+        let ty = Type::Result(
+            Box::new(Type::Option(Box::new(Type::Struct {
+                name: "Position".to_owned(),
+                fields: Arc::clone(&fields),
+            }))),
+            Box::new(Type::StateMap(
+                Box::new(Type::Name),
+                Box::new(Type::List(Box::new(Type::Int), 8)),
+            )),
+        );
+        let copy = ty.clone();
+        assert_eq!(ty, copy);
+        ensure_assignable(&ty, &copy).expect("the nested type is assignable to itself");
+        let resources = measure_expanded_type(&ty, &HashMap::new());
+        assert_eq!((resources.nodes, resources.depth), (8, 4));
+        // The right sibling must still be checked after the left Option.
+        let mut changed = copy.clone();
+        let Type::Result(_, right) = &mut changed else {
+            panic!("expected Result")
+        };
+        **right = Type::Bool;
+        assert_ne!(ty, changed);
+        assert!(ensure_assignable(&ty, &changed).is_err());
+        let Type::Result(ok, _) = &copy else {
+            panic!("expected Result")
+        };
+        let Type::Option(inner) = ok.as_ref() else {
+            panic!("expected Option")
+        };
+        let Type::Struct { fields: copied, .. } = inner.as_ref() else {
+            panic!("expected Position")
+        };
+        assert!(Arc::ptr_eq(&fields, copied));
     }
 
     #[test]
@@ -16209,7 +16248,7 @@ mod tests {
             };
         }
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let (cloned_type, cloned_expression) = std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name("kotodama-small-typed-traits".to_owned())
@@ -16229,7 +16268,7 @@ mod tests {
         assert_eq!(expression, cloned_expression);
         assert!(format!("{ty:?}").starts_with("Option<"));
         assert!(format!("{:?}", expression.expr).starts_with("If("));
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
     }
 
     #[test]

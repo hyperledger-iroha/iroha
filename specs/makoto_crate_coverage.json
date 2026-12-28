@@ -144,14 +144,6 @@
     "evidence": "makoto/libraries/ctr/Kamotsu.toml — Big-endian 32-bit counter blocks for the Iroha Crypto SM4-GCM implementation. Compared 195 full counter blocks including rollover against RustCrypto."
   },
   {
-    "crate": "curve25519-dalek",
-    "version": "5.0.0",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "package": "curve25519_dalek",
-    "status": "partial",
-    "evidence": "makoto/libraries/curve25519_dalek/Kamotsu.toml — Public Edwards25519 arithmetic, prime-order key admission and strict verification equations compared with Rust Dalek. Includes fixed-schedule basepoint encoding and scalar multiply-add for native signing. The Montgomery ladder supplies RFC 7748 u-coordinate multiplication with scalar clamping."
-  },
-  {
     "crate": "ed25519",
     "version": "3.0.0",
     "source": "registry+https://github.com/rust-lang/crates.io-index",
