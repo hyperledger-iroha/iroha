@@ -12,8 +12,11 @@ impl std::fmt::Debug for Type {
 }
 impl PartialEq for Type {
     fn eq(&self, other: &Self) -> bool {
-        let mut pending = vec![(self, other)];
-        while let Some((left, right)) = pending.pop() {
+        // Scalars and single-child wrappers need no work-list allocation.
+        // Keep the next pair inline and stack only deferred siblings.
+        let mut next = Some((self, other));
+        let mut pending: Vec<(&Self, &Self)> = Vec::new();
+        while let Some((left, right)) = next.take().or_else(|| pending.pop()) {
             match (left, right) {
                 (Self::Int, Self::Int)
                 | (Self::Decimal, Self::Decimal)
@@ -49,12 +52,12 @@ impl PartialEq for Type {
                 (Self::Secret(left), Self::Secret(right))
                 | (Self::StateCursor(left), Self::StateCursor(right))
                 | (Self::Option(left), Self::Option(right)) => {
-                    pending.push((left, right));
+                    next = Some((left, right));
                 }
                 (Self::StateMap(left_key, left_value), Self::StateMap(right_key, right_value))
                 | (Self::Result(left_key, left_value), Self::Result(right_key, right_value)) => {
                     pending.push((left_value, right_value));
-                    pending.push((left_key, right_key));
+                    next = Some((left_key, right_key));
                 }
                 (
                     Self::List(left_element, left_capacity),
@@ -63,7 +66,7 @@ impl PartialEq for Type {
                     if left_capacity != right_capacity {
                         return false;
                     }
-                    pending.push((left_element, right_element));
+                    next = Some((left_element, right_element));
                 }
                 (Self::Tuple(left), Self::Tuple(right)) => {
                     if Arc::ptr_eq(&left.0, &right.0) {

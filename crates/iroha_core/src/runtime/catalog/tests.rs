@@ -731,6 +731,13 @@ mod addition_tests {
         // The Oracle host is published independently for review. Publication
         // alone must leave the profile dormant and out of host attestations.
         let oracle = catalog.oracle_candidate.expect("Oracle host candidate");
+        assert_eq!(
+            oracle,
+            crate::smartcontracts::ivm::profile::ResolvedIvmProfile::of_policy(
+                ivm::SyscallPolicy::AbiV1Oracle,
+            )
+            .definition_id()
+        );
         assert!(!catalog.baseline_definitions.contains(&oracle));
         assert!(!catalog.executes_definition(&oracle));
         assert!(!crate::runtime::attestation::release_host_profiles(catalog).contains(&oracle));

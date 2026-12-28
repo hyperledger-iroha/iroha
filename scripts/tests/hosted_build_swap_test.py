@@ -354,3 +354,13 @@ def test_core_test_step_forwards_script_and_exit_status(tmp_path, monkeypatch):
     )
     assert result.returncode == 1
     assert result.stdout == "first\n"
+
+
+def test_debug_network_and_node_harnesses_receive_the_larger_thread_stack():
+    """Keep the stack allowance on the test processes, including inside Docker."""
+    workflows = ROOT / ".github/workflows"
+    pr = (workflows / "pr.yml").read_text(encoding="utf-8")
+    network = pr.split("\n  rust_network:\n", 1)[1].split("\n    steps:", 1)[0]
+    assert 'RUST_MIN_STACK: "33554432"' in network
+    swap_job = pr.split("\n  rust_affected_swap:\n", 1)[1].split("\n  rust_network:", 1)[0]
+    assert "--env RUST_MIN_STACK=33554432" in swap_job

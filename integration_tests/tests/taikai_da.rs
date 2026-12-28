@@ -1016,7 +1016,11 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
                     "{reason}"
                 );
                 for path in previous.iter().flat_map(|(_, receipt)| paths(receipt)) {
-                    assert!(path.try_exists()?, "lost before finality: {path:?}");
+                    assert!(
+                        path.try_exists()?,
+                        "lost before finality: {}",
+                        path.display()
+                    );
                 }
             }
             let client = network.client();
@@ -1036,13 +1040,21 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
             }
             let (signed, receipt, _) = confirm_live_fragment(&network, fragment).await?;
             for path in paths(&receipt) {
-                assert!(path.try_exists()?, "missing live ticket: {path:?}");
+                assert!(
+                    path.try_exists()?,
+                    "missing live ticket: {}",
+                    path.display()
+                );
             }
             live.push((signed, receipt));
         }
         for (expired, receipt) in &previous {
             for path in paths(receipt) {
-                assert!(!path.try_exists()?, "expired ticket remains: {path:?}");
+                assert!(
+                    !path.try_exists()?,
+                    "expired ticket remains: {}",
+                    path.display()
+                );
             }
             // Expiry retires local media custody while preserving the signed history.
             let rejected = post_ingest(&network, expired).await?;
