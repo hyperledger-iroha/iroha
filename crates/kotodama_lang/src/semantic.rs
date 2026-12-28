@@ -48,6 +48,7 @@ use kotodama_surface::builtins::{
 use kotodama_surface::source_policy::{V1_ROUNDING_PATHS, V1_SOURCE_TYPE_NAMES};
 use norito::json::{self, native::Number as JsonNumber};
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, OnceLock},
@@ -4350,7 +4351,7 @@ fn numeric_kind_to_type(kind: NumericKind) -> Type {
     }
 }
 fn typed_int_literal(value: &BigInt) -> Result<TypedExpr, SemanticError> {
-    if value.to_twos_bytes().len() > MAX_MANTISSA_BYTES {
+    if value.twos_byte_len() > MAX_MANTISSA_BYTES {
         return Err(SemanticError {
             code: "E_INT_LITERAL_OVERFLOW",
             message: "integer literal is outside the signed 512-bit Kotodama int domain".into(),
@@ -4551,15 +4552,15 @@ fn runtime_function_call_error(
     }
 }
 /// Reorder builtin call arguments after applying [`builtin_argument_labels`].
-fn reorder_builtin_call_arguments(
+fn reorder_builtin_call_arguments<'a>(
     builtin: Builtin,
     call_name: &str,
-    args: &[Expr],
+    args: &'a [Expr],
     argument_names: Option<&[Option<String>]>,
     implicit_receiver: bool,
     parameter_names: &[String],
     required: &[bool],
-) -> Result<CallArgumentPlan, SemanticError> {
+) -> Result<CallArgumentPlan<'a>, SemanticError> {
     let (labels, labelled) = builtin_argument_labels(
         builtin,
         call_name,
@@ -4586,14 +4587,14 @@ fn reorder_builtin_call_arguments(
 /// This is the label rule's "receiver methods and pure helpers" case for the
 /// List, StateMap paging, rounding and conversion intrinsics that are not
 /// registry builtins.
-fn reorder_flexible_call_arguments(
+fn reorder_flexible_call_arguments<'a>(
     call_name: &str,
-    args: &[Expr],
+    args: &'a [Expr],
     argument_names: Option<&[Option<String>]>,
     implicit_receiver: bool,
     parameter_names: &[String],
     required: &[bool],
-) -> Result<CallArgumentPlan, SemanticError> {
+) -> Result<CallArgumentPlan<'a>, SemanticError> {
     let receiver_count = usize::from(implicit_receiver);
     let user_args = args.get(receiver_count..).unwrap_or_default();
     let mut labelled = false;
@@ -4737,9 +4738,9 @@ fn render_simple_expr(expression: &Expr) -> Option<String> {
     })
 }
 #[derive(Debug)]
-struct CallArgumentPlan {
-    /// Arguments in declaration/ABI order.
-    ordered: Vec<Expr>,
+struct CallArgumentPlan<'a> {
+    /// Borrow source order when it is already in declaration/ABI order.
+    ordered: Cow<'a, [Expr]>,
     /// Indices into `ordered` in source evaluation order.
     evaluation_order: Vec<usize>,
     /// Whether the source call supplied any named arguments.
@@ -4921,15 +4922,15 @@ fn capture_named_argument_help(
         type_help::unknown_labels_help(call_name, &unknown, parameter_names),
     );
 }
-fn reorder_call_arguments(
+fn reorder_call_arguments<'a>(
     call_name: &str,
-    args: &[Expr],
+    args: &'a [Expr],
     argument_names: Option<&[Option<String>]>,
     implicit_receiver: bool,
     parameter_names: &[String],
     required: &[bool],
     positional_prefix: usize,
-) -> Result<CallArgumentPlan, SemanticError> {
+) -> Result<CallArgumentPlan<'a>, SemanticError> {
     let receiver_count = usize::from(implicit_receiver);
     if args.len() < receiver_count || positional_prefix > parameter_names.len() {
         return Err(SemanticError {
@@ -5015,11 +5016,8 @@ fn reorder_call_arguments(
             });
         }
     }
-    let mut ordered = Vec::with_capacity(args.len());
+    let mut next_slot = receiver_count;
     let mut evaluation_order = vec![0; args.len()];
-    if implicit_receiver {
-        ordered.push(args[0].clone());
-    }
     let mut first_omitted_optional = None;
     for (index, source_index) in source_slots.iter().enumerate() {
         let parameter_name = &parameter_names[index];
@@ -5034,8 +5032,8 @@ fn reorder_call_arguments(
                     ),
                 });
             }
-            evaluation_order[source_index + receiver_count] = ordered.len();
-            ordered.push(user_args[*source_index].clone());
+            evaluation_order[source_index + receiver_count] = next_slot;
+            next_slot += 1;
         } else if required.get(index).copied().unwrap_or(true) {
             return Err(SemanticError {
                 code: "E_MISSING_NAMED_ARGUMENT",
@@ -5047,6 +5045,21 @@ fn reorder_call_arguments(
             first_omitted_optional = Some(parameter_name);
         }
     }
+    // Validate all labels and holes before copying any subtrees. A receiver
+    // stays in slot zero even when the remaining arguments are permuted.
+    let ordered = if evaluation_order.iter().copied().eq(0..args.len()) {
+        Cow::Borrowed(args)
+    } else {
+        let mut ordered = Vec::with_capacity(args.len());
+        ordered.extend_from_slice(&args[..receiver_count]);
+        ordered.extend(
+            source_slots
+                .into_iter()
+                .flatten()
+                .map(|i| user_args[i].clone()),
+        );
+        Cow::Owned(ordered)
+    };
     Ok(CallArgumentPlan {
         ordered,
         evaluation_order,
@@ -5105,7 +5118,7 @@ fn append_test_call_site(
     };
     Ok(TypedExpr { expr, ty })
 }
-fn retain_named_call_evaluation_order(typed: TypedExpr, plan: &CallArgumentPlan) -> TypedExpr {
+fn retain_named_call_evaluation_order(typed: TypedExpr, plan: &CallArgumentPlan<'_>) -> TypedExpr {
     if !plan.is_named {
         return typed;
     }
@@ -6602,12 +6615,12 @@ fn analyze_test_assertion_call(
     context: &SemanticContext,
     call: &Expr,
     builtin: Builtin,
-    plan: &CallArgumentPlan,
+    plan: &CallArgumentPlan<'_>,
     vars: &mut HashMap<String, Type>,
 ) -> Result<TypedExpr, SemanticError> {
     use crate::testing::{AssertionKind, AssertionSite};
     validate_builtin_mode(context, builtin)?;
-    let args = plan.ordered.as_slice();
+    let args = plan.ordered.as_ref();
     let (kind, mut typed, value_type) = match builtin {
         Builtin::Assert => {
             if !(1..=2).contains(&args.len()) {
@@ -12924,12 +12937,12 @@ fn analyze_expr_expected_inner(
                     ),
                 });
             }
-            let mut argument_plan = CallArgumentPlan {
-                ordered: args.clone(),
+            let positional = || CallArgumentPlan {
+                ordered: Cow::Borrowed(args.as_slice()),
                 evaluation_order: (0..args.len()).collect(),
                 is_named: false,
             };
-            if let Some(builtin) = source_builtin {
+            let argument_plan = if let Some(builtin) = source_builtin {
                 let canonical_function_call = source_name == builtin.source_name()
                     && matches!(
                         builtin.surface(),
@@ -12981,7 +12994,7 @@ fn analyze_expr_expected_inner(
                     .iter()
                     .map(|parameter| !parameter.ends_with('?'))
                     .collect::<Vec<_>>();
-                argument_plan = reorder_builtin_call_arguments(
+                reorder_builtin_call_arguments(
                     builtin,
                     &source_name,
                     args,
@@ -13033,7 +13046,7 @@ fn analyze_expr_expected_inner(
                         args.len().saturating_sub(usize::from(*implicit_receiver)),
                         &parameter_names,
                     );
-                })?;
+                })?
             } else if is_user_call
                 && let Some(signature) = context.function_params.borrow().get(&name).cloned()
             {
@@ -13078,7 +13091,7 @@ fn analyze_expr_expected_inner(
                             })
                     })
                     .collect::<Vec<_>>();
-                argument_plan = reorder_call_arguments(
+                let mut argument_plan = reorder_call_arguments(
                     &source_name,
                     args,
                     Some(&optional_labels),
@@ -13099,6 +13112,7 @@ fn analyze_expr_expected_inner(
                     );
                 })?;
                 argument_plan.is_named = first_named != usize::MAX;
+                argument_plan
             } else if argument_names.is_some() {
                 let intrinsic_names: &[&str] = match name.as_str() {
                     "option::some"
@@ -13114,22 +13128,26 @@ fn analyze_expr_expected_inner(
                     "expect" | OPTION_OK_OR_INTRINSIC | RESULT_OR_ERR_INTRINSIC => &["error"],
                     _ => &[],
                 };
-                if !intrinsic_names.is_empty() {
+                if intrinsic_names.is_empty() {
+                    positional()
+                } else {
                     let parameter_names = intrinsic_names
                         .iter()
                         .map(|name| (*name).to_owned())
                         .collect::<Vec<_>>();
-                    argument_plan = reorder_flexible_call_arguments(
+                    reorder_flexible_call_arguments(
                         &source_name,
                         args,
                         argument_names.as_deref(),
                         *implicit_receiver,
                         &parameter_names,
                         &vec![true; parameter_names.len()],
-                    )?;
+                    )?
                 }
-            }
-            let args = argument_plan.ordered.as_slice();
+            } else {
+                positional()
+            };
+            let args = argument_plan.ordered.as_ref();
             if matches!(
                 source_builtin,
                 Some(Builtin::PointerConstructor(PointerConstructor::Json))
@@ -16451,6 +16469,50 @@ mod tests {
     }
 
     #[test]
+    fn type_clone_preserves_scalar_roots_and_pending_siblings() {
+        for scalar in [
+            Type::Int,
+            Type::Decimal,
+            Type::Quantity,
+            Type::Bool,
+            Type::String,
+            Type::Bytes,
+            Type::DataSpaceId,
+            Type::AxtDescriptor,
+            Type::AxtAnchoredSpendV1,
+            Type::ProofBlob,
+            Type::SoracloudRequest,
+            Type::SoracloudResponse,
+            Type::AccountId,
+            Type::AssetDefinitionId,
+            Type::AssetId,
+            Type::NftId,
+            Type::DomainId,
+            Type::Name,
+            Type::Json,
+            Type::Unit,
+            Type::PendingAction,
+        ] {
+            assert_eq!(scalar.clone(), scalar);
+        }
+        let original = Type::StateMap(
+            Box::new(Type::Name),
+            Box::new(Type::Result(
+                Box::new(Type::StateCursor(Box::new(Type::AccountId))),
+                Box::new(Type::Secret(Box::new(Type::Quantity))),
+            )),
+        );
+        let copy = original.clone();
+        assert_eq!(copy, original);
+        let (Type::StateMap(key, value), Type::StateMap(copy_key, copy_value)) = (&original, &copy)
+        else {
+            panic!("expected a cloned state map");
+        };
+        assert!(!std::ptr::eq(key.as_ref(), copy_key.as_ref()));
+        assert!(!std::ptr::eq(value.as_ref(), copy_value.as_ref()));
+    }
+
+    #[test]
     fn clone_preserves_order_and_shared_fields_in_a_nested_type() {
         let fields: Arc<[(String, Type)]> = Arc::from([("quantity".to_owned(), Type::Quantity)]);
         let ty = Type::Result(
@@ -17539,6 +17601,15 @@ mod tests {
         assert_eq!(error.code, "E_DECIMAL_SCALE_OVERFLOW");
     }
     #[test]
+    fn typed_int_literals_preserve_values_at_signed_byte_boundaries() {
+        for number in [-129, -128, -1, 0, 1, 127, 128] {
+            let value = BigInt::from_i128(number);
+            let typed = typed_int_literal(&value).expect("in-range integer literal");
+            assert_eq!(typed.ty, Type::Int);
+            assert_eq!(typed.expr, ExprKind::IntLiteral(value));
+        }
+    }
+    #[test]
     fn int_literal_accepts_both_signed_512_bit_endpoints_and_rejects_neighbors() {
         fn decimal_plus_one(value: &str) -> String {
             let mut digits = value.as_bytes().to_vec();
@@ -17913,6 +17984,42 @@ mod tests {
             parse("fn target(int left, int right) {} fn main() { target(right: 2, left: 1); }")
                 .expect("parse repeated-type named call");
         analyze(&named).expect("named repeated-type call should type-check");
+    }
+    #[test]
+    fn named_argument_plans_borrow_identity_and_preserve_receiver_on_permutation() {
+        let args = [
+            Expr::Ident("receiver".into()),
+            Expr::IntLiteral(BigInt::one()),
+            Expr::IntLiteral(BigInt::from(2_u32)),
+        ];
+        let parameters = ["left".to_owned(), "right".to_owned()];
+        let labels = parameters.clone().map(Some);
+        let plan = reorder_flexible_call_arguments(
+            "pair",
+            &args,
+            Some(&labels),
+            true,
+            &parameters,
+            &[true, true],
+        )
+        .unwrap();
+        assert!(matches!(plan.ordered, Cow::Borrowed(slice) if std::ptr::eq(slice, &args[..])));
+        assert_eq!(plan.evaluation_order, [0, 1, 2]);
+        let reversed = [labels[1].clone(), labels[0].clone()];
+        let plan = reorder_flexible_call_arguments(
+            "pair",
+            &args,
+            Some(&reversed),
+            true,
+            &parameters,
+            &[true, true],
+        )
+        .unwrap();
+        assert!(matches!(plan.ordered, Cow::Owned(_)));
+        assert_eq!(plan.evaluation_order, [0, 2, 1]);
+        for (source, slot) in plan.evaluation_order.iter().enumerate() {
+            assert_eq!(plan.ordered[*slot], args[source]);
+        }
     }
     #[test]
     fn named_argument_plans_reject_optional_holes_without_compacting_abi_slots() {

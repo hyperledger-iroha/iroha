@@ -4549,6 +4549,7 @@
         "trigger_metadata_integer_domain_is_exact_through_u128",
         "typed_aggregate_traits_are_spawn_free_for_flat_width",
         "tuple_projections_share_the_parent_schema_and_its_secret_classification",
+        "type_clone_preserves_scalar_roots_and_pending_siblings",
         "clone_preserves_order_and_shared_fields_in_a_nested_type",
         "semantic_type_and_expression_traits_are_iterative_at_the_depth_boundary",
         "public_semantic_apis_handoff_from_a_small_caller",
@@ -4587,6 +4588,7 @@
         "unchecked_list_reads_and_writes_have_actionable_diagnostics",
         "decimal_literals_are_exact_canonical_and_preserve_source_spelling",
         "decimal_literal_normalizes_before_enforcing_scale_twenty_eight",
+        "typed_int_literals_preserve_values_at_signed_byte_boundaries",
         "int_literal_accepts_both_signed_512_bit_endpoints_and_rejects_neighbors",
         "decimal_literal_accepts_signed_minimum_after_combining_unary_minus",
         "decimal_literal_ignores_leading_zeroes_before_width_checks",
@@ -4604,6 +4606,7 @@
         "struct_literals_reject_unknown_missing_and_positional_fields",
         "named_user_call_arguments_are_reordered_to_parameter_order",
         "named_user_calls_reject_unknown_and_missing_arguments",
+        "named_argument_plans_borrow_identity_and_preserve_receiver_on_permutation",
         "named_argument_plans_reject_optional_holes_without_compacting_abi_slots",
         "declared_call_labels_are_independent_of_effects",
         "named_method_arguments_do_not_mix_with_the_receiver",
@@ -4821,7 +4824,7 @@
         "user_lowering_names_do_not_bypass_effect_analysis",
         "lazy_error_helpers_do_not_definitely_initialize_state"
       ],
-      "test_names_sha256": "7c11423436211e9cc80ad0b7738066e2ae789551523003b23235a024698adb6b"
+      "test_names_sha256": "f77ebff45b52609569abc7501c065d035496201cea97e91030f5f6e46bfc3aa9"
     },
     {
       "external_fixtures": [],
@@ -4844,6 +4847,8 @@
         "direct_syscall_lowering_is_exhaustively_registry_driven_and_fail_closed",
         "lower_simple_function",
         "mixed_calls_evaluate_in_source_order_and_permute_only_temp_references",
+        "nested_named_calls_capture_once_and_forward_in_abi_order",
+        "named_call_invalid_orders_report_an_error_and_release_captures",
         "named_list_intrinsic_evaluates_source_order_before_abi_slots",
         "named_quantity_intrinsic_evaluates_dynamic_arguments_in_source_order",
         "require_lowers_declared_error_code_into_abort_ir",
@@ -4862,6 +4867,7 @@
         "typed_query_page_lowers_to_one_host_call_and_two_typed_handles",
         "native_json_lowers_to_one_schema_bound_build_and_one_word_table",
         "list_layout_flattens_nested_sum_handles_to_one_word",
+        "list_stores_use_scalar_and_handle_words_but_flatten_one_word_products",
         "list_len_and_enumerate_materialize_source_int_values",
         "list_get_converts_an_arbitrary_width_index_only_after_bounds_proof",
         "scalar_protocol_arguments_use_checked_adaptive_int_conversion",
@@ -4947,8 +4953,8 @@
         "wrapping_builtins_have_distinct_ir",
         "durable_list_reads_are_not_cached"
       ],
-      "test_names_sha256": "191e4c5c351ad9843550a8e0bca414e2c55111269acea8494473816fc0c096ad"
+      "test_names_sha256": "d328abce6858b58a7be51579266a30a2a236f07e84657ea5a80a84ccd50d7a3e"
     }
   ],
-  "test_inventory_sha256": "a42063ce48120f8b50ee5a0add64f0a07746aa8aa871b5fa29b849ef5376a663"
+  "test_inventory_sha256": "f2f7f25855d3e660a5d34b2a77f5c442b0d141be29c4e0ddebaac13997873a8f"
 }
