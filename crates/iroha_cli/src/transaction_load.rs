@@ -808,7 +808,10 @@ impl Journal {
             Self::start_inner(path, capacity, allocation)
         }
     }
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        any(target_os = "linux", target_os = "android", target_vendor = "apple")
+    ))]
     fn start_with_post_sync_hook(
         path: &Path,
         capacity: usize,

@@ -16,6 +16,10 @@ use iroha_config::{
     base::{read::ConfigReader, toml::TomlSource},
     parameters::user::Sorafs as UserSorafsConfig,
 };
+#[cfg(unix)]
+use iroha_crypto::soranet::token::{
+    AdmissionTokenVerifier, InMemoryTokenStore, TokenStore, TokenStoreLimits,
+};
 use iroha_crypto::{
     Algorithm,
     soranet::{
@@ -28,7 +32,7 @@ use iroha_crypto::{
             compute_issuer_fingerprint,
         },
         handshake::HandshakeSuite,
-        token::{self, AdmissionTokenVerifier, InMemoryTokenStore, TokenStore, TokenStoreLimits},
+        token,
     },
 };
 use iroha_data_model::{
@@ -62,9 +66,11 @@ use std::{
     io::Write,
     path::Path,
     str::FromStr,
-    sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    sync::Arc,
+    time::Duration,
 };
+#[cfg(unix)]
+use std::{sync::Mutex, time::SystemTime};
 use tempfile::{NamedTempFile, TempDir};
 use url::Url;
 

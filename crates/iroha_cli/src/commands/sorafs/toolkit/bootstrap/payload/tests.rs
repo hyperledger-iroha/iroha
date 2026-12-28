@@ -1,7 +1,9 @@
 //! Production constructor tests using explicitly synthetic native key pairs.
 
 use super::*;
-use iroha_crypto::{ExposedPrivateKey, Hash, HashOf, KeyPair};
+#[cfg(unix)]
+use iroha_crypto::ExposedPrivateKey;
+use iroha_crypto::{Hash, HashOf, KeyPair};
 
 const NOW: u64 = 1_800_000_000;
 

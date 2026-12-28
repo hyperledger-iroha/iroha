@@ -15988,7 +15988,7 @@ fn drain_inrou_preseed_stderr(
 }
 
 impl InrouOperatorPreseedSession {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn ensure_alive(&mut self) -> Result<()> {
         let mut trailing = Vec::new();
         drain_inrou_preseed_stdout(&mut self.output.stdout, &mut trailing, &mut self.stdout_eof)?;

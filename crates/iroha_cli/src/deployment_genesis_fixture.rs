@@ -12,8 +12,10 @@ use iroha_model_base::peer::PeerId;
 use iroha_primitives::numeric::NumericSpec;
 use std::{num::NonZeroU64, path::PathBuf};
 
+#[cfg(unix)]
+use crate::taira::parliament_seating::civic_genesis_instructions;
 use crate::taira::parliament_seating::{
-    BallotCustody, CANONICAL_TAIRA_PROFILE, civic_genesis_instructions, fixture_ballot_custody,
+    BallotCustody, CANONICAL_TAIRA_PROFILE, fixture_ballot_custody,
 };
 
 // These fixed test-network pins are shared by every consumer of this executed fixture.
@@ -54,6 +56,7 @@ impl Fixture {
 
     /// The fixture genesis plus sixteen seated Parliament citizens (`specs/sccp.md` §4.14.5),
     /// executed with the fixture's fresh citizenship escrow that `peer0.toml` names.
+    #[cfg(unix)]
     pub(crate) fn seated() -> Self {
         static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
         FIXTURE
@@ -72,6 +75,7 @@ impl Fixture {
     /// The seated fixture as `--citizen-referenda` and `--escrow-court-public-key` found it: the
     /// recipe that combines SCCP with citizen referenda, a voting asset with a fixed scale, the
     /// fixture ballot custody that `referendum_seating_config_toml` names, and one court member.
+    #[cfg(unix)]
     pub(crate) fn seated_with_referenda() -> Self {
         static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
         FIXTURE
@@ -618,6 +622,11 @@ fn native_fixture_rejects_changed_signed_policies_after_draft_binding() {
         Hash::prehashed(bound.nexus_amx_context_hash),
         Hash::prehashed(bound.execution_policy_hash),
     );
+    let bundle = deployment_validated_genesis_fixture();
+    assert_eq!(bundle.expected_hash(), fixture.block.hash());
+    assert_eq!(bundle.public_key(), fixture.genesis.public_key());
+    assert_ne!(bundle.public_key(), fixture.canary.public_key());
+    assert_eq!(Hash::new(&fixture.nexus_context), expected.0);
     assert!(execute_fixture_genesis(&fixture.manifest, &fixture.genesis, None).is_ok());
     for change_execution in [true, false] {
         let mut changed = bound;

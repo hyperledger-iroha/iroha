@@ -2,7 +2,6 @@
 
 use std::{
     fs,
-    io::Write as _,
     process::Command,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},

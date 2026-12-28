@@ -2,7 +2,9 @@
 
 use super::*;
 use clap::Parser as _;
-use iroha_crypto::{Algorithm, ExposedPrivateKey, Hash, HashOf, KeyPair};
+#[cfg(unix)]
+use iroha_crypto::ExposedPrivateKey;
+use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{account::AccountId, sorafs::bootstrap::SorafsBootstrapProviderV1};
 use sorafs_manifest::{
     CouncilSignature, provider_admission::compute_envelope_authorization_digest,

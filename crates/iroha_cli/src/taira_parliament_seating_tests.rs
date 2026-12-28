@@ -2,13 +2,16 @@
 
 use super::*;
 use clap::Parser as _;
+#[cfg(unix)]
+use iroha::data_model::domain::Domain;
 use iroha::data_model::{
     asset::{AssetBalancePolicy, AssetDefinition},
     block::consensus::SumeragiGenesisContextParameters,
-    domain::Domain,
     parameter::{Parameter, system::SumeragiNposParameters},
 };
-use iroha_model_base::{domain::DomainId, peer::PeerId};
+#[cfg(unix)]
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::peer::PeerId;
 use iroha_primitives::numeric::NumericSpec;
 
 const CANONICAL_XOR: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";

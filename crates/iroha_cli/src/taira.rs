@@ -1026,7 +1026,7 @@ impl PreparedOperationPolicyContext<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 /// Exercise the production action and policy validation with actual parent-produced arguments.
 pub fn validate_parent_write_canary_for_test(
     args: &WriteCanary,
@@ -4479,14 +4479,14 @@ prepared_write_pending_reasons! {
     Expired,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn core_pending_report_cases_for_test(
     reason: PreparedWritePendingReason,
 ) -> Result<Vec<(String, Vec<u8>, Value)>> {
     tests::core_report_cases(&PreparedRecoveryClassification::Pending { reason })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn core_rejected_report_cases_for_test(
     evidence: &str,
 ) -> Result<Vec<(String, Vec<u8>, Value)>> {
@@ -4894,7 +4894,7 @@ fn canonical_prepared_envelope_bytes(envelope: &PreparedMutationEnvelopeV1) -> R
     Ok(bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 /// Exercise the actual typed write-envelope producer from authenticated host fixtures.
 pub fn typed_write_envelope_bytes_for_test(value: Value) -> Result<Vec<u8>> {
     let envelope: PreparedMutationEnvelopeV1 = json::from_value(value)?;
@@ -8231,7 +8231,6 @@ mod tests {
         },
         thread,
     };
-    use tempfile::NamedTempFile;
     const TEST_ONBOARDING_TOKEN: &str = "0123456789abcdef0123456789ABCDEF";
 
     #[test]
@@ -9567,6 +9566,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     pub(super) fn core_report_cases(
         classification: &PreparedRecoveryClassification,
     ) -> Result<Vec<(String, Vec<u8>, Value)>> {
@@ -10091,7 +10091,7 @@ mod tests {
                 .into_bytes();
             canonical.push(b'\n');
             assert_eq!(produced, canonical, "host canonical JSON boundary");
-            let mut file = NamedTempFile::new().unwrap();
+            let mut file = tempfile::NamedTempFile::new().unwrap();
             file.write_all(&produced).unwrap();
             file.rewind().unwrap();
             let (reopened, bytes) =
