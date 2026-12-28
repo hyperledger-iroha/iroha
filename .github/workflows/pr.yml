@@ -613,7 +613,7 @@ jobs:
     steps:
       # The container, swap file and the node test binaries share one disk.
       - name: Free space for the Rust node build
-        if: matrix.lane == 'node'
+        if: matrix.lane == 'node' || matrix.node_slice != ''
         shell: bash
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
@@ -659,7 +659,7 @@ jobs:
           path: target/ci/iroha-data-model-compile-units.json
           if-no-files-found: error
       - name: Prepare a private node fixture directory
-        if: matrix.lane == 'node'
+        if: matrix.lane == 'node' || matrix.node_slice != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -669,7 +669,7 @@ jobs:
             install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp
           docker exec iroha-core-tests test -w /iroha-tmp
       - name: Install OpenSSH for the CLI configuration-only probe
-        if: matrix.lane == 'node' && contains(format(',{0},', matrix.packages), ',iroha_cli_lib,')
+        if: (matrix.lane == 'node' || matrix.node_slice != '') && contains(format(',{0},', matrix.packages), ',iroha_cli_lib,')
         shell: bash
         run: |
           docker exec -i --user 0 --workdir / iroha-core-tests bash -s < ci/install_arch_openssh.sh
@@ -682,12 +682,13 @@ jobs:
           --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE
           --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
           --env RUST_MIN_STACK=33554432
-          --env TMPDIR="${{ matrix.lane == 'node' && '/iroha-tmp' || '/tmp' }}"
+          --env TMPDIR="${{ (matrix.lane == 'node' || matrix.node_slice != '') && '/iroha-tmp' || '/tmp' }}"
           iroha-core-tests
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
           --deploy-slice "${{ matrix.deploy_slice }}"
+          --node-slice "${{ matrix.node_slice }}"
       - name: Test the ballot proofs on the CPU's AES and carry-less multiplication
         if: matrix.lane == 'execution-ballot'
         shell: bash

@@ -26,13 +26,15 @@ def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore():
     job = workflow.split("\n  rust_affected_swap:\n", 1)[1].split("\n  rust_privacy:", 1)[0]
     steps = re.split(r"(?m)^      - ", job)[1:]
     (reserve,) = (step for step in steps if "sudo rm" in step)
-    assert "if: matrix.lane == 'node'" in reserve
+    assert "if: matrix.lane == 'node' || matrix.node_slice != ''" in reserve
     assert (
         "timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || "
         "matrix.lane == 'execution-kagemusha' && 300 || 240 }}"
     ) in job
     assert workflow.count('--deploy-slice "${{ matrix.deploy_slice }}"') == 1
     assert '--checks clippy,build,test,doc\n          --deploy-slice "${{ matrix.deploy_slice }}"' in job
+    assert workflow.count('--node-slice "${{ matrix.node_slice }}"') == 1
+    assert '--node-slice "${{ matrix.node_slice }}"' in job
     assert "RUNNER_ENVIRONMENT: ${{ runner.environment }}" in reserve
     commands = [line.strip() for line in reserve.splitlines()]
     cleanup = commands.index(
@@ -50,11 +52,14 @@ def test_node_fixture_root_is_private_and_belongs_to_the_container_user():
     job = workflow.split("\n  rust_affected_swap:\n", 1)[1].split("\n  rust_privacy:\n", 1)[0]
     steps = re.split(r"(?m)^      - ", job)[1:]
     (setup,) = (step for step in steps if "install -d" in step)
-    assert "if: matrix.lane == 'node'" in setup
+    assert "if: matrix.lane == 'node' || matrix.node_slice != ''" in setup
+    assert "if: (matrix.lane == 'node' || matrix.node_slice != '') && contains(" in job
     assert "docker exec --user 0 --workdir / iroha-core-tests" in setup
     assert 'install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp' in setup
     assert "docker exec iroha-core-tests test -w /iroha-tmp" in setup
-    tmpdir = job.index('--env TMPDIR="${{ matrix.lane == \'node\' && \'/iroha-tmp\' || \'/tmp\' }}"')
+    tmpdir = job.index(
+        '--env TMPDIR="${{ (matrix.lane == \'node\' || matrix.node_slice != \'\') && \'/iroha-tmp\' || \'/tmp\' }}"'
+    )
     run = job.index("iroha-core-tests\n          python3 scripts/rust_ci.py run", tmpdir)
     assert job.index("start-core-test-container") < job.index(setup) < tmpdir < run
 
