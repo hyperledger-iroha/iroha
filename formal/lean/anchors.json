@@ -33,7 +33,7 @@
   "crates/iroha_core/src/executor.rs::fn ensure_contract_deployment_permission_mutation_allowed(": "d8ca32b89a2c4d87a7f4750970cd01222b4c72d1fed2aa434ab19d29d6932c11",
   "crates/iroha_core/src/executor.rs::fn ensure_contract_entrypoint_authorization_mutation_allowed(": "d116778a65bc9937883bc627dfd1384bdc41a7e48a0965e348233ce17c9bea0b",
   "crates/iroha_core/src/executor.rs::fn ensure_contract_runtime_permission_mutation_allowed(": "b3e4275eb7320adcdc396e7434d94d4ccdbdd8728ddfbc07bf6a1f8cd447f369",
-  "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(": "ffb758a77df089a271cb7f740c229e42f992736e87092d4cc4438f2a32215bcf",
+  "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(": "c9dae31e55698877bfcbe07503af58dfebd43f055274785a272f989fc5420ff2",
   "crates/iroha_core/src/executor.rs::fn extract_account_metadata_target(": "cd756539c444895a7bf9a0b30eb1f2aa7d3d0fcae4c07288f4a403871b6ddce5",
   "crates/iroha_core/src/executor.rs::fn fee_sponsor_selector_matches_operation(": "48b2b5a3cd8976c9b8690e874c408ef4e66643651a5bb3bddd446335b306db9a",
   "crates/iroha_core/src/executor.rs::fn is_initial_genesis_context(": "03058ac2f5202f379a85c636012b4846d5dd9dc957cd878751d3b29fb0087acc",
