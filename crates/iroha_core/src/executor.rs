@@ -116,6 +116,7 @@ mod settlement_replay;
 pub(crate) mod signed_source_observation;
 mod swap_output;
 pub(crate) use settlement_replay::reject_committed_direct_payment;
+pub(crate) use swap_output::SignedSwapDebit;
 pub(crate) mod root_fees;
 pub use root_fees::private_sponsorship_enabled;
 /// Authenticated root scope for native and contract-generated instruction effects.
@@ -4156,6 +4157,7 @@ pub(crate) struct ResolvedContractInvocation {
     identity: code::BoundContractIdentity,
     contract_subject: AccountId,
     summary: ProgramSummary,
+    swap_debit: Option<SignedSwapDebit>,
 }
 /// Effects and metering information returned by one deployed-contract invocation.
 #[derive(Debug)]
@@ -7847,6 +7849,7 @@ impl Executor {
             identity,
             contract_subject,
             summary,
+            swap_debit: None,
         })
     }
     /// Execute one deployed-contract invocation against the current transaction view.
@@ -7861,7 +7864,7 @@ impl Executor {
         call: &ContractInvocation,
         ivm_cache: &mut IvmCache,
         (effective_limit, logical_time_ms): (u64, u64),
-        trigger_context: Option<(&TriggerId, u64)>,
+        swap_debit: Option<SignedSwapDebit>,
         attachment_frame: Option<attachment_custody::ContractCustody<'_, '_>>,
     ) -> Result<ContractInvocationOutcome, ValidationFail> {
         // A contract frame cannot inherit a native instruction's signed ordinal.
@@ -7877,14 +7880,15 @@ impl Executor {
         state_transaction.current_direct_reputation_policy_origin = None;
         state_transaction.direct_orderbook_ack = None;
         state_transaction.current_direct_musubi_pin_outbox_origin = None;
-        let resolved = Self::resolve_contract_invocation(state_transaction, call, ivm_cache)?;
+        let mut resolved = Self::resolve_contract_invocation(state_transaction, call, ivm_cache)?;
+        resolved.swap_debit = swap_debit;
         Self::execute_resolved_contract_invocation(
             state_transaction,
             authority,
             call,
             resolved,
             (effective_limit, logical_time_ms),
-            trigger_context,
+            None,
             attachment_frame,
         )
     }
@@ -7923,6 +7927,7 @@ impl Executor {
             identity,
             contract_subject,
             summary,
+            swap_debit,
         } = resolved;
         crate::smartcontracts::ivm::host_profile::ensure_in_transaction(
             state_transaction,
@@ -8145,6 +8150,7 @@ impl Executor {
             state_transaction,
             authority,
             lifecycle_transition.map(|pending| (&call.contract_address, pending)),
+            swap_debit,
         )?;
         Ok(ContractInvocationOutcome {
             gas_used,
@@ -8855,13 +8861,14 @@ impl Executor {
                     .map_err(|error| {
                         attachment_direct::custody_validation_error(state_transaction, error)
                     })?;
+                let swap_debit = swap_output::signed_debit(state_transaction, transaction, call)?;
                 let outcome = Self::execute_contract_invocation(
                     state_transaction,
                     authority,
                     call,
                     ivm_cache,
                     (effective_limit, tx_creation_time_ms),
-                    None,
+                    swap_debit,
                     attachment_frame,
                 )?;
                 Self::settle_live_transaction_fees(
@@ -9559,14 +9566,33 @@ impl Executor {
         instruction: &InstructionBox,
         contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
     ) -> Result<(), ValidationFail> {
+        self.execute_queued_instruction(
+            state_transaction,
+            authority,
+            instruction,
+            contract_runtime_context,
+            None,
+        )
+    }
+    /// Only the host applying an authenticated root call can supply input consent.
+    pub(crate) fn execute_queued_instruction(
+        &self,
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        instruction: &InstructionBox,
+        contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
+        swap_debit: Option<SignedSwapDebit>,
+    ) -> Result<(), ValidationFail> {
         state_transaction.clear_direct_parliament_candidate_testing();
         state_transaction.child_runtime_admin_entrypoint = None;
-        self.execute_instruction_with_profile_and_contract_runtime_context(
+        self.execute_instruction_with_policy_context(
             state_transaction,
             authority,
             instruction,
             InstructionExecutionProfile::Runtime,
             contract_runtime_context,
+            None,
+            swap_debit,
         )
     }
     /// Execute [`InstructionBox`] using a specific execution profile.
@@ -9609,6 +9635,7 @@ impl Executor {
             profile,
             contract_runtime_context,
             None,
+            None,
         )
     }
     fn execute_instruction_with_attachment_context(
@@ -9637,8 +9664,10 @@ impl Executor {
             profile,
             contract_runtime_context,
             attachment_invocation,
+            None,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn execute_instruction_with_policy_context(
         &self,
         state_transaction: &mut StateTransaction<'_, '_>,
@@ -9647,6 +9676,7 @@ impl Executor {
         profile: InstructionExecutionProfile,
         contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
         attachment_invocation: Option<attachment_direct::AttachmentExecution<'_, '_, '_>>,
+        swap_debit: Option<SignedSwapDebit>,
     ) -> Result<(), ValidationFail> {
         let origin = if contract_runtime_context.is_some() || matches!(self, Self::UserProvided(_))
         {
@@ -9678,6 +9708,7 @@ impl Executor {
                                 profile,
                                 contract_runtime_context,
                                 attachment_invocation,
+                                swap_debit,
                             )
                         },
                     )
@@ -9685,6 +9716,7 @@ impl Executor {
             )
         })
     }
+    #[allow(clippy::too_many_arguments)]
     fn execute_instruction_within_lifecycle_origin(
         &self,
         state_transaction: &mut StateTransaction<'_, '_>,
@@ -9693,6 +9725,7 @@ impl Executor {
         profile: InstructionExecutionProfile,
         contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
         attachment_invocation: Option<attachment_direct::AttachmentExecution<'_, '_, '_>>,
+        swap_debit: Option<SignedSwapDebit>,
     ) -> Result<(), ValidationFail> {
         // A user executor/contract cannot inherit original native genesis authority.
         if contract_runtime_context.is_some() || matches!(self, Self::UserProvided(_)) {
@@ -9774,6 +9807,7 @@ impl Executor {
                 profile,
                 contract_runtime_context,
                 attachment_invocation,
+                swap_debit,
             ),
             Self::UserProvided(loaded_executor) => dispatch_instruction_with_ivm(
                 loaded_executor,
@@ -9801,6 +9835,7 @@ impl Executor {
         profile: InstructionExecutionProfile,
         contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
         attachment_invocation: Option<attachment_direct::AttachmentExecution<'_, '_, '_>>,
+        swap_debit: Option<SignedSwapDebit>,
     ) -> Result<(), ValidationFail> {
         if matches!(profile, InstructionExecutionProfile::Runtime) {
             iroha_logger::trace!(
@@ -10082,23 +10117,31 @@ impl Executor {
                 "Can't transfer NFT of another account".to_owned(),
             ));
         }
-        if !is_genesis
-            && let Some(transfer_asset) = extract_transfer_asset(instruction)
-            && !can_transfer_asset(
+        // The contract remains the effect authority. Only for the exact
+        // signed input transfer, use the owner as the native debit authority
+        // so the movement kernel enforces its normal user and custody rules.
+        let transfer = extract_transfer_asset(instruction);
+        let mut debit_authority = authority;
+        if !is_genesis && let Some(transfer) = &transfer {
+            if swap_debit.is_some_and(|debit| {
+                debit.authorizes(authority, contract_runtime_context, transfer)
+            }) {
+                debit_authority = transfer.source().account();
+            } else if !can_transfer_asset(
                 &state_transaction.world,
                 authority,
                 contract_runtime_context,
-                &transfer_asset,
-            )?
-        {
-            return Err(ValidationFail::NotPermitted(
-                "Can't transfer asset: source asset owner must sign the transaction".to_owned(),
-            ));
+                transfer,
+            )? {
+                return Err(ValidationFail::NotPermitted(
+                    "Can't transfer asset: source asset owner must sign the transaction".to_owned(),
+                ));
+            }
         }
         let instruction_id = instruction.id();
         attachment_direct::apply_authorized_instruction(
             instruction,
-            authority,
+            debit_authority,
             state_transaction,
             attachment_invocation,
         )
