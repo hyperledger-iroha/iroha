@@ -354,8 +354,11 @@ jobs:
             privacy_sdk_resolve_cargo_lockfile "$GITHUB_WORKSPACE" "$MOBILE_SDK_PYTHON_BINARY")"
           echo "IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH=$release_lock" >> "$GITHUB_ENV"
       - name: Build NoritoBridge XCFramework
+        id: norito-bridge
         run: scripts/build_norito_xcframework.sh --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
       - name: Validate Apple mobile SDK artifact
+        env:
+          MOBILE_SDK_PR_LOADER_SHA256: ${{ github.event_name == 'pull_request' && (steps.norito-bridge.outputs.swift_loader_sha256 || 'missing') || '' }}
         run: bash scripts/check_mobile_sdk_artifacts.sh --apple-only --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
       - name: Test Swift SDK
         working-directory: IrohaSwift
@@ -364,8 +367,12 @@ jobs:
           --disable-automatic-resolution
           --scratch-path "$MOBILE_SDK_SWIFT_SCRATCH_DIR"
       - name: Package Apple mobile SDK artifact
+        env:
+          MOBILE_SDK_PR_LOADER_SHA256: ${{ github.event_name == 'pull_request' && (steps.norito-bridge.outputs.swift_loader_sha256 || 'missing') || '' }}
         run: bash scripts/package_mobile_sdk_artifacts.sh --apple --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH" --version "$MOBILE_SDK_VERSION"
       - name: Execute packaged ZIP and public Swift SDK consumers in Release
+        env:
+          MOBILE_SDK_PR_LOADER_SHA256: ${{ github.event_name == 'pull_request' && (steps.norito-bridge.outputs.swift_loader_sha256 || 'missing') || '' }}
         shell: bash
         run: |
           bridge_version="$(python3 -I -S -B - <<'PY'
@@ -396,7 +403,14 @@ jobs:
             NORITO_BRIDGE_SEAL_RUSTDOC="$RUSTDOC" \
             NORITO_BRIDGE_SEAL_RUSTUP="$MOBILE_SDK_RUSTUP_BINARY" \
             NORITO_BRIDGE_SEAL_DEVELOPER_DIR="$developer_dir" \
+            GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" \
+            GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-}" \
+            GITHUB_WORKFLOW="${GITHUB_WORKFLOW:-}" \
+            GITHUB_JOB="${GITHUB_JOB:-}" \
+            GITHUB_SHA="${GITHUB_SHA:-}" \
+            MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT="${MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT:-}" \
             "$MOBILE_SDK_PYTHON_BINARY" -I -S -B scripts/validate_norito_bridge_archive.py \
+              --pr-loader-sha256 "${MOBILE_SDK_PR_LOADER_SHA256:-}" \
               --root "$GITHUB_WORKSPACE" \
               --archive "$archive" \
               --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH" \

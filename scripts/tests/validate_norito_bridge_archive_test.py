@@ -351,6 +351,75 @@ class NoritoBridgeArchiveTests(unittest.TestCase):
         self.assertNotIn("allow_dirty_source", arguments)
         physical.assert_called_once_with(self.destination / archive_owner.ARCHIVE_ROOT, validator)
 
+    pr_context = {
+        "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_WORKFLOW": "Mobile SDK Artifacts", "GITHUB_JOB": "apple-mobile-sdk",
+        "GITHUB_SHA": "a" * 40, "MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT": "1",
+    }
+
+    def test_pr_projection_authenticates_archived_pins_without_rewriting_the_loader(self) -> None:
+        loader = Path("IrohaSwift/Sources/IrohaSwift/NativeBridge.swift")
+        contents = (ROOT / loader).read_bytes()
+        (self.root / loader).parent.mkdir(parents=True)
+        (self.root / loader).write_bytes(contents)
+        seal = archive_owner._load_native_owner(ROOT, "norito_bridge_source_seal.py")
+        hashes = {key: str(i) * 64 for i, key in enumerate(sorted(seal.SWIFT_NATIVE_BRIDGE_HASH_KEYS))}
+        projected = seal.rewrite_swift_native_bridge_hash_pins(contents, hashes)
+        digest = hashlib.sha256(projected).hexdigest()
+        manifest = {"version": "0.1.0", "source_commit": "a" * 40,
+                    "source_tree_dirty": False, "hashes": hashes}
+        validator = mock.Mock()
+        validator.validate.return_value = manifest
+        inspector = mock.Mock()
+        owners = {"validate_norito_bridge_xcframework.py": validator,
+                  "norito_bridge_source_seal.py": seal,
+                  "archive_norito_xcframework.py": inspector}
+        with mock.patch.dict(os.environ, self.pr_context), \
+             mock.patch.object(archive_owner, "_consumer_git", return_value=b"a" * 40), \
+             mock.patch.object(archive_owner, "_load_native_owner", side_effect=lambda root, name: owners[name]):
+            result = archive_owner.authenticate_archive(
+                self.root, self.archive, self.lockfile, scratch_directory=self.base,
+                pr_loader_sha256=digest,
+            )
+            self.assertIsNone(result["installed"])
+            inspector._validate_native_binaries.assert_called_once()
+            self.assertTrue(validator.validate.call_args.kwargs["verify_repository_provenance"])
+            for changes, expected in [
+                ({"source_commit": "b" * 40}, digest),
+                ({"source_tree_dirty": True}, digest),
+                ({"hashes": dict.fromkeys(hashes, "d" * 64)}, digest),
+                ({}, hashlib.sha256(projected + b"// additional edit").hexdigest()),
+            ]:
+                with self.subTest(changes=changes), mock.patch.dict(manifest, changes):
+                    with self.assertRaisesRegex(archive_owner.ArchiveValidationError, "PR"):
+                        archive_owner.authenticate_archive(
+                            self.root, self.archive, self.lockfile, scratch_directory=self.base,
+                            pr_loader_sha256=expected,
+                        )
+        self.assertEqual((self.root / loader).read_bytes(), contents)
+
+    def test_pr_projection_is_exclusive_to_external_clean_producer_checks(self) -> None:
+        arguments = {"scratch_directory": self.base, "pr_loader_sha256": "1" * 64}
+        with mock.patch.object(archive_owner, "_consumer_git", return_value=b"a" * 40), \
+             mock.patch.object(archive_owner, "_extract_archive") as extract:
+            for environment, overrides in [
+                ({"GITHUB_ACTIONS": "false"}, {}), ({"GITHUB_EVENT_NAME": "push"}, {}),
+                ({"GITHUB_WORKFLOW": "Other"}, {}), ({"GITHUB_JOB": "other"}, {}),
+                ({"MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT": "0"}, {}),
+                ({"GITHUB_SHA": "b" * 40}, {}), ({}, {"pr_loader_sha256": "missing"}),
+                ({}, {"scratch_directory": self.destination}), ({}, {"scratch_directory": None}),
+                ({}, {"install_directory": self.destination}),
+                ({}, {"consumer": True, "expected_source_commit": "a" * 40,
+                      "expected_sha256": hashlib.sha256(self.archive.read_bytes()).hexdigest()}),
+            ]:
+                with self.subTest(environment=environment, overrides=overrides), \
+                     mock.patch.dict(os.environ, self.pr_context | environment):
+                    with self.assertRaisesRegex(archive_owner.ArchiveValidationError, "PR"):
+                        archive_owner.authenticate_archive(
+                            self.root, self.archive, self.lockfile, **(arguments | overrides),
+                        )
+            extract.assert_not_called()
+
     def test_consumer_requires_independent_trust_inputs_before_reading_archive(self) -> None:
         with mock.patch.object(archive_owner, "validate_archive") as read:
             for digest, commit in ((None, "a" * 40), ("A" * 64, "a" * 40),

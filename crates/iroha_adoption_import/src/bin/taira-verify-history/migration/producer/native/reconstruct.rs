@@ -17,12 +17,12 @@ use iroha_data_model::{
 
 pub(super) const USAGE: &str = "native-state GENERATION SHA256 SOURCE RECEIPTS CATALOG CATALOG_SHA256 CUSTODY ALIASES CURRENCY DONOR DONOR_SHA256 [--rehearse-custody | --rehearse-runtime | [--archive-terminal-support] [--prepare-manifests | --manifest-approvals DIRECTORY]] NEW_DIR";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode {
+#[derive(Clone, Copy)]
+pub(super) enum Mode<'a> {
     Strict,
     Archive,
     Runtime,
-    Custody,
+    Custody(&'a PrivateDirectory),
 }
 const LIMIT: usize = 1 << 30;
 const REPORT_LIMIT: usize = 65_536;
@@ -117,6 +117,7 @@ pub(in crate::migration) fn verify_transition(
     request: &iroha_core::runtime::lifecycle_activation::taira_migration::Request,
     approvals: &str,
     committee: &[iroha_crypto::PublicKey],
+    inputs: &PrivateDirectory,
 ) -> Checked<()> {
     let state = parts(source)?;
     super::sccp::verify_transfers(state.get("sccp").ok_or(654u32)?, target_sccp)?;
@@ -124,6 +125,7 @@ pub(in crate::migration) fn verify_transition(
     super::policy::verify_staking_transition(
         original.get("parameters").ok_or(1300u32)?,
         target_world.get("parameters").ok_or(1300u32)?,
+        &super::policy::recover_staking(inputs)?,
     )?;
     super::asset_state::verify_reservations(
         target_world.get("smart_contract_state").ok_or(1320u32)?,
@@ -749,7 +751,7 @@ fn materialize(
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
     review: &mut super::contracts::Review,
-    mode: Mode,
+    mode: Mode<'_>,
 ) -> Checked<(Status, Census, Refusals)> {
     let (state_names, world_names) = cold::schema();
     let mut status = Status::new();
@@ -785,7 +787,7 @@ fn materialize(
     let selection = world.get("runtime_selection").ok_or(1102u32)?;
     // Bind the optional storage review to the untouched donor and original
     // runtime, before deriving any projected fields. No fallback on failure.
-    let closed = if mode == Mode::Custody {
+    let closed = if let Mode::Custody(inputs) = mode {
         let archive = super::runtime::historical::project(
             history,
             selection,
@@ -803,11 +805,12 @@ fn materialize(
             archive.len(),
             archive.commitment(),
             archive.journal().to_owned(),
+            super::policy::recover_staking(inputs)?,
         ))
     } else {
         None
     };
-    let support = if mode != Mode::Strict {
+    let support = if !matches!(mode, Mode::Strict) {
         // Authentic closed decisions still cannot serve as current-format
         // records. Preserve them byte-for-byte, including both storage images.
         super::runtime::historical::verify(
@@ -828,7 +831,7 @@ fn materialize(
         Err(code) => diagnostic.reject(&mut status, format!("world.{CHANGES}"), code),
     }
     let mut change_digest = None;
-    if matches!(mode, Mode::Runtime | Mode::Custody) {
+    if matches!(mode, Mode::Runtime | Mode::Custody(_)) {
         if let Err(code) = support
             && code != 1239
         {
@@ -837,7 +840,7 @@ fn materialize(
         if support.is_ok() {
             return Err(1240);
         }
-        if let Some((_, _, journal)) = &closed {
+        if let Some((_, _, journal, _)) = &closed {
             // Rehearse the actual donor boundary, never the fixed comparison cut.
             let change = review_runtime(&mut world, &mut status, g.height)?;
             change_digest = Some(super::runtime::boundary::review(
@@ -866,15 +869,18 @@ fn materialize(
         }
     }
     let mut multisig_archive = None;
-    if let Some((count, commitment, journal)) = closed {
+    if let Some((count, commitment, journal, staking)) = closed {
         require_blockers(&diagnostic)?;
         // Only the independently authenticated closed donor may project the
         // genesis-bound staking terms. Reopening them grants no authority.
         if status.get("world.parameters") != Some(&"converted") {
             return Err(1300);
         }
-        let recovered =
-            super::policy::review_staking(world.get("parameters").ok_or(1300u32)?, escrow)?;
+        let recovered = super::policy::review_staking(
+            world.get("parameters").ok_or(1300u32)?,
+            escrow,
+            &staking,
+        )?;
         world.insert("parameters", Cow::Owned(recovered));
         let inspection = super::contracts::custody::inspect(
             world.get("contract_code").ok_or(1270u32)?,
@@ -1090,7 +1096,7 @@ fn materialize(
             // the redundant genesis entry. Keep the ordinary importer strict.
             // Verify the original message, its owner and every refund status
             // before Core binds the projected sender to the historical leaf.
-            if mode == Mode::Custody && status.get("state.sccp") == Some(&"converted") {
+            if matches!(mode, Mode::Custody(_)) && status.get("state.sccp") == Some(&"converted") {
                 let raw = state.get("sccp").ok_or(82u32)?;
                 let projection = super::sccp::project_profiles(raw).and_then(|view| {
                     super::sccp::verify_transfers(&original_sccp, &view)?;
@@ -1221,7 +1227,7 @@ fn materialize(
             {
                 return Err(59);
             }
-            if mode == Mode::Custody {
+            if matches!(mode, Mode::Custody(_)) {
                 require_blockers(&diagnostic)?;
                 keyed_custody_read = readback.keyed;
             } else if diagnostic.first.is_none() {
@@ -1232,7 +1238,7 @@ fn materialize(
             // Keep the original failure. The isolated projection can additionally
             // diagnose independent families sharing this one storage field.
             record_failure(&mut status, &mut diagnostic, e);
-            if mode == Mode::Custody && e.field() == "smart_contract_state" {
+            if matches!(mode, Mode::Custody(_)) && e.field() == "smart_contract_state" {
                 match cold::inspect_contract_fields(candidate.as_bytes(), &budget) {
                     Ok(errors) => {
                         for error in errors {
@@ -1269,7 +1275,7 @@ pub(super) fn check(
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
     review: &mut super::contracts::Review,
-    mode: Mode,
+    mode: Mode<'_>,
 ) -> Checked<Vec<u8>> {
     if donor_pin != g.source_snapshot
         || g.network != TAIRA_NETWORK_ID_V1
@@ -1300,7 +1306,7 @@ pub(super) fn check(
     put!("controllers", counts.controllers);
     put!("protocol_accounts", (counts.accounts - counts.controllers));
     put!("aliases", counts.aliases);
-    if mode == Mode::Custody {
+    if matches!(mode, Mode::Custody(_)) {
         require_blockers(&diagnostic)?;
         put!("custody", diagnostic.custody.as_ref().ok_or(1280u32)?);
     }

@@ -1218,27 +1218,17 @@ mod tests {
         );
     }
 
-    /// Taira's historical context preimage (taira-reset-20261022 `nexus-amx-context.v1.bin`). Its
-    /// signed genesis predates genesis-authored policy.
-    const TAIRA_PRE_POLICY_PREIMAGE: &[u8] =
-        include_bytes!("../../tests/fixtures/taira_20261022_nexus_amx_context_v1.bin");
-
     #[test]
-    fn taira_pre_policy_context_decodes_its_original_public_lane() {
-        let commitment: [u8; 32] = iroha_crypto::Hash::new(TAIRA_PRE_POLICY_PREIMAGE).into();
-        assert_eq!(
-            hex::encode(commitment),
-            "0ece466e5e51a311ad24b95c28be07b7f6a448dc9a3294600cdfe46d6add0103"
-        );
-        let (layout, catalog) =
-            decode_nexus_amx_context_any_layout_v1(TAIRA_PRE_POLICY_PREIMAGE).unwrap();
+    fn pre_policy_context_decodes_the_synthetic_public_lane() {
+        let preimage = sample_in(NexusAmxContextLayoutV1::PrePolicy);
+        let (layout, catalog) = decode_nexus_amx_context_any_layout_v1(&preimage).unwrap();
         assert_eq!(layout, NexusAmxContextLayoutV1::PrePolicy);
         let original = catalog.lane(LaneId::new(5)).unwrap();
         assert!(!original.alias().is_empty());
         assert_ne!(original.dataspace_id(), DataSpaceId::UNIVERSAL);
         assert_eq!(original.visibility(), LaneVisibility::Public);
         assert!(matches!(
-            decode_nexus_amx_context_v1(TAIRA_PRE_POLICY_PREIMAGE),
+            decode_nexus_amx_context_v1(&preimage),
             Err(NexusAmxContextError::UnexpectedTag {
                 expected: tag::STAKING_MAX_VALIDATORS,
                 ..

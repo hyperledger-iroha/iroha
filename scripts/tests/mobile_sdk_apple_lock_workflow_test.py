@@ -305,9 +305,9 @@ check_pr_swift_loader "$ARTIFACT" "$ARTIFACT/NoritoBridge.artifacts.json" \
             )
             self.assertEqual(output.read_text(), f"swift_loader_sha256={self.digest}\n" if export else "")
 
-    def test_parity_only_jobs_bind_the_build_output(self) -> None:
-        self.assertNotIn("MOBILE_SDK_PR_LOADER_SHA256", WORKFLOW.read_text())
+    def test_pr_swift_jobs_bind_the_build_output(self) -> None:
         for name, job, count in [
+            ("mobile_sdk_artifacts", "apple-mobile-sdk", 3),
             ("numeric_v1_sdk", "swift", 1),
             ("sorafs-orchestrator-sdk", "sdk-parity", 1),
             ("pr_privacy_sdk_guard", "privacy_swift_sdk_parse", 2),
@@ -324,6 +324,20 @@ check_pr_swift_loader "$ARTIFACT" "$ARTIFACT/NoritoBridge.artifacts.json" \
         builder = (ROOT / "scripts/build_norito_xcframework.sh").read_text()
         self.assertLess(builder.index('assert_bridge_source_seal "pre-publication artifact verification"'),
                         builder.index("swift_loader_sha256="))
+
+    def test_pr_package_and_consumer_archive_checks_preserve_the_projection_context(self) -> None:
+        for path, command in [
+            (WORKFLOW, "scripts/validate_norito_bridge_archive.py"),
+            (ROOT / "scripts/package_mobile_sdk_artifacts.sh", '"$APPLE_ARCHIVE_VALIDATOR"'),
+        ]:
+            with self.subTest(path=path):
+                before, after = path.read_text().rsplit("-I -S -B " + command, 1)
+                context = before.rsplit("env -i", 1)[1]
+                for name in ("GITHUB_ACTIONS", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW",
+                             "GITHUB_JOB", "GITHUB_SHA", "MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT"):
+                    self.assertIn(name + '="${' + name + ':-}"', context)
+                self.assertIn('--pr-loader-sha256 "${MOBILE_SDK_PR_LOADER_SHA256:-}"',
+                              after.split("--scratch-dir", 1)[0])
 
     def test_rejects_missing_or_mismatched_output_and_wrong_context(self) -> None:
         for setting, value in [

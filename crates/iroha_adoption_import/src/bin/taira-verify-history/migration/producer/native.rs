@@ -903,7 +903,9 @@ pub(in crate::migration) fn run(args: &[String], whole: bool) -> Result<()> {
         let flags = &options[5..options.len() - 1];
         let (mode, flags) = match flags {
             [flag] if flag == "--rehearse-runtime" => (reconstruct::Mode::Runtime, &flags[1..]),
-            [flag] if flag == "--rehearse-custody" => (reconstruct::Mode::Custody, &flags[1..]),
+            [flag] if flag == "--rehearse-custody" => {
+                (reconstruct::Mode::Custody(&source.src), &flags[1..])
+            }
             [flag, rest @ ..] if flag == "--archive-terminal-support" => {
                 (reconstruct::Mode::Archive, rest)
             }
