@@ -14,6 +14,7 @@ use norito::json::Value;
 use std::{
     io::{Read as _, Seek as _},
     net::TcpListener,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -617,7 +618,7 @@ fn read_progress(
     floor: u64,
     tip: u64,
 ) -> Result<Progress, String> {
-    // The child can append between samples. Recheck the pinned original and its
+    // The drain can append between samples. Recheck the pinned original and its
     // private reader, without treating an incomplete trailing record as progress.
     owner.revalidate().map_err(|error| error.to_string())?;
     if iroha_fs::FileIdentity::of(reader).map_err(|error| error.to_string())?
@@ -653,6 +654,27 @@ fn read_progress(
     Ok(progress)
 }
 
+// Revalidation compares the retained file and the named file, including length
+// and timestamps. Keep the child off the log descriptor so a legitimate append
+// cannot land between those observations. Never block on pipe input under the lock.
+fn drain_log(mut input: impl std::io::Read, owner: &Mutex<RetainedFile>) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut remaining = LOG_LIMIT;
+    let mut buf = [0; 8192];
+    loop {
+        let count = match input.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        remaining = remaining
+            .checked_sub(count as u64)
+            .ok_or_else(|| std::io::Error::other("bounded daemon log exceeded"))?;
+        owner.lock().unwrap().file_mut().write_all(&buf[..count])?;
+    }
+}
+
 pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonInput; 2]) {
     let binary_snapshot = binary.snapshot().unwrap();
     for mut input in inputs {
@@ -660,8 +682,14 @@ pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonI
         binary.revalidate().unwrap();
         let path = input.directory.path().join("daemon.jsonl");
         let output_owner = RetainedFile::create_new_private(&path).unwrap();
-        let output = output_owner.file().try_clone().unwrap();
         let mut reader = log_reader(&output_owner, &path).unwrap();
+        let output_owner = Arc::new(Mutex::new(output_owner));
+        // One pipe preserves the order of writes across stdout and stderr.
+        let (pipe, output) = std::io::pipe().unwrap();
+        #[cfg(unix)]
+        let output = std::os::fd::OwnedFd::from(output);
+        #[cfg(windows)]
+        let output = std::os::windows::io::OwnedHandle::from(output);
         let mut command = binary.command().unwrap();
         command.current_dir_retained(&input.directory).unwrap();
         command.env_clear();
@@ -681,6 +709,8 @@ pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonI
             drop(port.take());
         }
         let mut child = command.spawn().unwrap();
+        let writer = Arc::clone(&output_owner);
+        let drain = std::thread::spawn(move || drain_log(pipe, &writer));
         let deadline = Instant::now() + STARTUP_LIMIT;
         let mut complete = false;
         while Instant::now() < deadline {
@@ -688,8 +718,17 @@ pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonI
                 child.try_wait().unwrap().is_none(),
                 "daemon exited before native startup"
             );
-            let progress =
-                read_progress(&output_owner, &mut reader, input.floor, input.tip).unwrap();
+            assert!(
+                !drain.is_finished(),
+                "daemon log closed before native startup"
+            );
+            let progress = read_progress(
+                &output_owner.lock().unwrap(),
+                &mut reader,
+                input.floor,
+                input.tip,
+            )
+            .unwrap();
             if progress.listening {
                 complete = true;
                 break;
@@ -715,7 +754,17 @@ pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonI
             "normal Strict native startup was not observed within its deadline"
         );
         assert!(status.success(), "daemon's graceful shutdown failed");
-        let output_owner = output_owner.seal().unwrap();
+        while !drain.is_finished() {
+            assert!(Instant::now() < deadline, "daemon log did not reach EOF");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drain.join().unwrap().expect("drain bounded daemon output");
+        let output_owner = Arc::into_inner(output_owner)
+            .unwrap()
+            .into_inner()
+            .unwrap()
+            .seal()
+            .unwrap();
         assert!(
             read_progress(&output_owner, &mut reader, input.floor, input.tip)
                 .unwrap()
