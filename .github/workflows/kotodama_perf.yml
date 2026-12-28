@@ -173,9 +173,10 @@ jobs:
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
           export IROHA_JS_NATIVE_BUILD_PROFILE=release
           export IROHA_JS_CARGO_LOCKFILE_PATH="$GITHUB_WORKSPACE/Cargo.lock"
-          export IROHA_JS_CARGO_PATH="$(rustup which --toolchain 1.99.1 cargo)"
-          export RUSTC="$(rustup which --toolchain 1.99.1 rustc)"
-          export RUSTDOC="$(rustup which --toolchain 1.99.1 rustdoc)"
+          IROHA_JS_CARGO_PATH="$(rustup which --toolchain 1.99.1 cargo)"
+          RUSTC="$(rustup which --toolchain 1.99.1 rustc)"
+          RUSTDOC="$(rustup which --toolchain 1.99.1 rustdoc)"
+          export IROHA_JS_CARGO_PATH RUSTC RUSTDOC
           npm run build:native --prefix javascript/iroha_js
           npm run test:pack-install --prefix javascript/iroha_js -- --native-kotodama
 
