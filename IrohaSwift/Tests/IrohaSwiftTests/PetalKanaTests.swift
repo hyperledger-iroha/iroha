@@ -615,7 +615,10 @@ final class PetalKanaTests: XCTestCase {
             try check(plane, corrected: corrected)
         }
         // Coarse rounding should preserve K0 while leaving K1 absent.
-        let rounded = pixels.map { UInt8(((Int($0) + 12) / 25 * 25 * 82 + 50) / 100) }
+        let rounded = pixels.map { pixel -> UInt8 in
+            let quantized = (Int(pixel) + 12) / 25 * 25
+            return UInt8((quantized * 82 + 50) / 100)
+        }
         try check(rounded, corrected: [0, 35, 0, nil])
     }
 

@@ -267,6 +267,15 @@ fn broker_server_recovers_exact_stale_socket_after_unclean_exit() {
     let stale = UnixListener::bind(&path).expect("bind stale broker socket");
     set_socket_mode(&path).expect("harden stale broker socket");
     let stale_identity = endpoint_identity(&policy).expect("capture stale socket identity");
+    // Linux can recycle an inode immediately after unlink. Hold the directory
+    // entry's identity without keeping a listener or adding a second hard link.
+    #[cfg(target_os = "linux")]
+    let _stale_inode = rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    )
+    .expect("pin the stale socket inode");
     drop(stale);
     let server_policy = policy.clone();
     let ready_policy = policy.clone();
