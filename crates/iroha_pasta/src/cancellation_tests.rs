@@ -7,48 +7,40 @@ use crate::msm::{
 use crate::{CancellationToken, Ep, Eq, Fp, PastaCurve};
 use ff::Field;
 use group::{Curve, Group};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-fn cancelled_msm_releases_scratch<C: PastaCurve>() {
-    let scalars = vec![C::ScalarExt::from(1_234_567); 1 << 16];
-    let bases = vec![C::generator().to_affine(); scalars.len()];
-    let shared = SharedMemoryBudget::new(64 << 20);
-    let token = CancellationToken::new();
-    let done = Arc::new(AtomicBool::new(false));
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
+/// Cancel a full or streaming MSM while its first scratch permit is held.
+pub(crate) fn cancel_at_admission<C: PastaCurve>(
+    pool: &rayon::ThreadPool,
+    scalars: &[C::ScalarExt],
+    bases: &[C::AffineExt],
+    shared: &SharedMemoryBudget,
+    token: &CancellationToken,
+) {
     std::thread::scope(|scope| {
-        let task = scope.spawn(|| {
-            let result = pool.install(|| {
+        let mut worker_budget = shared.clone();
+        let admissions = worker_budget.pause_reservations_for_testing();
+        let task = scope.spawn(move || {
+            pool.install(|| {
                 msm_secret_cancellable::<C>(
-                    &scalars,
-                    &bases,
+                    scalars,
+                    bases,
                     MemoryBudget::DEFAULT,
-                    &shared,
-                    Some(&token),
+                    &worker_budget,
+                    Some(token),
                 )
-            });
-            done.store(true, Ordering::Release);
-            result
+            })
         });
-        let until = Instant::now() + Duration::from_secs(20);
-        while shared.in_use_bytes() == 0 && !done.load(Ordering::Acquire) && Instant::now() < until
-        {
-            std::thread::yield_now();
-        }
-        let observed_live_scratch = shared.in_use_bytes() > 0;
+        // Hold the reservation until cancellation, even if the controller
+        // is descheduled for longer than the entire MSM would normally take.
+        let (bytes, resume) = admissions
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the kernel must acquire scratch before cancellation");
+        assert!(bytes > 0);
+        assert_eq!(shared.in_use_bytes(), bytes);
         token.cancel();
+        drop((admissions, resume));
         assert_eq!(task.join().unwrap(), Err(MsmError::Cancelled));
-        assert!(
-            observed_live_scratch,
-            "must cancel an admitted, active kernel"
-        );
     });
     assert_eq!(
         shared.in_use_bytes(),
@@ -56,6 +48,18 @@ fn cancelled_msm_releases_scratch<C: PastaCurve>() {
         "all workers released their permits"
     );
     assert!(shared.peak_bytes() <= shared.limit_bytes());
+}
+
+fn cancelled_msm_releases_scratch<C: PastaCurve>() {
+    let scalars = vec![C::ScalarExt::from(1_234_567); 1 << 16];
+    let bases = vec![C::generator().to_affine(); scalars.len()];
+    let shared = SharedMemoryBudget::new(64 << 20);
+    let token = CancellationToken::new();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    cancel_at_admission::<C>(&pool, &scalars, &bases, &shared, &token);
     let fresh = CancellationToken::new();
     let expected =
         C::generator() * (C::ScalarExt::from(1_234_567) * C::ScalarExt::from(scalars.len() as u64));

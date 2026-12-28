@@ -5,8 +5,7 @@ use crate::{Ep, Eq};
 use ff::Field;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 fn mixed_inputs<C: PastaCurve>(n: usize) -> (Vec<C::ScalarExt>, Vec<C::AffineExt>) {
@@ -210,36 +209,7 @@ fn cancellation<C: PastaCurve>() {
         .build()
         .unwrap();
     let token = CancellationToken::new();
-    let done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let task = scope.spawn(|| {
-            let result = pool.install(|| {
-                msm_secret_cancellable::<C>(
-                    &scalars,
-                    &bases,
-                    MemoryBudget::DEFAULT,
-                    &shared,
-                    Some(&token),
-                )
-            });
-            done.store(true, Ordering::Release);
-            result
-        });
-        let until = Instant::now() + Duration::from_secs(20);
-        while shared.in_use_bytes() == 0 && !done.load(Ordering::Acquire) && Instant::now() < until
-        {
-            std::thread::yield_now();
-        }
-        let admitted = shared.in_use_bytes() > 0;
-        token.cancel();
-        assert_eq!(task.join().unwrap(), Err(MsmError::Cancelled));
-        assert!(
-            admitted,
-            "cancel an active streaming kernel, not just its entry"
-        );
-    });
-    assert_eq!(shared.in_use_bytes(), 0);
-    assert!(shared.peak_bytes() <= shared.limit_bytes());
+    crate::cancellation_tests::cancel_at_admission::<C>(&pool, &scalars, &bases, &shared, &token);
     let expected =
         C::generator() * (C::ScalarExt::from(1_234_567) * C::ScalarExt::from(scalars.len() as u64));
     assert_eq!(
