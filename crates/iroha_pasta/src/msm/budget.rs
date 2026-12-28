@@ -66,7 +66,7 @@ static PROCESS_SCRATCH: SharedState = SharedState::new(PROCESS_MSM_SCRATCH_BYTES
 #[derive(Clone, Debug, Default)]
 pub struct SharedMemoryBudget {
     local: Option<Arc<SharedState>>,
-    #[cfg(feature = "test-scratch-observation")]
+    #[cfg(any(test, feature = "test-scratch-observation"))]
     admitted: Option<std::sync::mpsc::Sender<(usize, std::sync::mpsc::Sender<()>)>>,
 }
 
@@ -75,7 +75,7 @@ impl SharedMemoryBudget {
     pub const fn process_default() -> Self {
         Self {
             local: None,
-            #[cfg(feature = "test-scratch-observation")]
+            #[cfg(any(test, feature = "test-scratch-observation"))]
             admitted: None,
         }
     }
@@ -86,7 +86,7 @@ impl SharedMemoryBudget {
             local: Some(Arc::new(SharedState::new(
                 bytes.min(PROCESS_MSM_SCRATCH_BYTES),
             ))),
-            #[cfg(feature = "test-scratch-observation")]
+            #[cfg(any(test, feature = "test-scratch-observation"))]
             admitted: None,
         }
     }
@@ -96,7 +96,7 @@ impl SharedMemoryBudget {
     /// Each event identifies the charged byte count. Dropping its sender or sending
     /// a unit value resumes that worker. Dropping the receiver releases queued workers
     /// and ends observation.
-    #[cfg(feature = "test-scratch-observation")]
+    #[cfg(any(test, feature = "test-scratch-observation"))]
     pub fn pause_reservations_for_testing(
         &mut self,
     ) -> std::sync::mpsc::Receiver<(usize, std::sync::mpsc::Sender<()>)> {
@@ -151,7 +151,7 @@ impl SharedMemoryBudget {
             return None;
         }
         let reservation = ScratchReservation { owner: self, bytes };
-        #[cfg(feature = "test-scratch-observation")]
+        #[cfg(any(test, feature = "test-scratch-observation"))]
         if let Some(admitted) = &self.admitted {
             let (resume, waiting) = std::sync::mpsc::channel();
             if admitted.send((bytes, resume)).is_ok() {
@@ -254,7 +254,6 @@ impl std::error::Error for BudgetExceeded {}
 mod tests {
     use super::*;
 
-    #[cfg(feature = "test-scratch-observation")]
     #[test]
     fn observed_reservation_stays_charged_until_resumed() {
         let budget = SharedMemoryBudget::new(64);
