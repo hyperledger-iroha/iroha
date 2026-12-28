@@ -76,6 +76,71 @@ def test_cli_release_limits_only_the_large_linux_arm64_builds():
     assert 'cargo build --locked --release -p irohad' in after
 
 
+@pytest.mark.parametrize(
+    ("target", "probe", "sections", "status", "mode"),
+    [
+        ("aarch64-apple-darwin", 0, "both", 0, "rustc"),
+        ("aarch64-apple-darwin", 0, "small", 0, "rustc"),
+        ("aarch64-apple-darwin", 0, "no-dwarf", 1, "rustc"),
+        ("aarch64-apple-darwin", 0, "no-compact", 1, "rustc"),
+        ("aarch64-apple-darwin", 0, "invalid", 1, "rustc"),
+        ("aarch64-apple-darwin", 0, "link-error", 42, "rustc"),
+        ("aarch64-apple-darwin", 1, "unused", 0, "build"),
+        ("x86_64-apple-darwin", 0, "unused", 0, "build"),
+        ("x86_64-unknown-linux-gnu", 0, "unused", 0, "build"),
+        ("x86_64-pc-windows-msvc", 0, "unused", 0, "build"),
+    ],
+)
+def test_cli_release_keeps_apple_unwind_tables_and_strict_cargo_warnings(
+    target, probe, sections, status, mode
+):
+    """Exercise the actual binary build branch without invoking Cargo or an Apple toolchain."""
+    workflow = (ROOT / ".github/workflows/sorafs-cli-release.yml").read_text(encoding="utf-8")
+    step = workflow.split("      - name: Build CLI release binaries\n", 1)[1].split("\n      - ", 1)[0]
+    start = step.index('if [[ "$target" == aarch64-apple-darwin ]]')
+    block = step[start:step.index("mkdir -p artifacts/sorafs-cli", start)]
+    stubs = r"""
+        cargo() {
+            [[ "$CARGO_BUILD_WARNINGS" == deny && -z "${RUSTFLAGS+x}" ]] || exit 90
+            echo "cargo $*"
+            if [[ "$sections" == link-error ]]; then return 42; fi
+        }
+        xcrun() {
+            [[ "$target" == aarch64-apple-darwin ]] || exit 91
+            if [[ "$*" == "ld -v -no_warn_eh_frame_too_large" ]]; then return "$probe"; fi
+            [[ "$*" == "size -m target/$target/release/iroha" ]] || exit 92
+            if [[ "$sections" != no-compact ]]; then echo "Section __unwind_info: 128"; fi
+            case "$sections" in
+                both) echo "Section __eh_frame: 16777216" ;;
+                small|no-compact) echo "Section __eh_frame: 512" ;;
+                invalid) echo "Section __eh_frame: invalid" ;;
+                no-dwarf) ;;
+                *) exit 93 ;;
+            esac
+        }
+    """
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", stubs + block],
+        text=True,
+        capture_output=True,
+        env={
+            "target": target,
+            "probe": str(probe),
+            "sections": sections,
+            "CARGO_BUILD_WARNINGS": "deny",
+        },
+        check=False,
+    )
+    assert result.returncode == status, result.stderr
+    command = f"cargo {mode} --locked --release -p iroha_cli --bin iroha --target {target}"
+    if mode == "rustc":
+        command += " -- -C link-arg=-Wl,-no_warn_eh_frame_too_large"
+    assert [row for row in result.stdout.splitlines() if row.startswith("cargo ")] == [command]
+    assert ("::warning::" in result.stdout) == (sections == "both")
+    if status == 1:
+        assert "Missing CLI unwind data" in result.stderr
+
+
 def test_formal_lean_provisions_both_core_builds_before_cache_restore():
     """The MIR and conformance jobs each need capacity on their own hosted VM."""
     workflow = (ROOT / ".github/workflows/formal_lean.yml").read_text(encoding="utf-8")

@@ -559,7 +559,25 @@ jobs:
             free -h
             df -h .
           fi
-          cargo build --locked --release -p iroha_cli --bin iroha --target "$target"
+          # Apple ld uses DWARF for offsets beyond compact unwind's 24-bit range.
+          # Keep both tables and report the size here. Cargo still denies warnings.
+          if [[ "$target" == aarch64-apple-darwin ]] && xcrun ld -v -no_warn_eh_frame_too_large >/dev/null 2>&1; then
+            cargo rustc --locked --release -p iroha_cli --bin iroha --target "$target" -- -C link-arg=-Wl,-no_warn_eh_frame_too_large
+            xcrun size -m "target/${target}/release/iroha" | awk '
+              $1 == "Section" && $2 == "__unwind_info:" { compact = $3 }
+              $1 == "Section" && $2 == "__eh_frame:" { dwarf = $3 }
+              END {
+                if (compact !~ /^[1-9][0-9]*$/ || dwarf !~ /^[1-9][0-9]*$/) {
+                  print "Missing CLI unwind data" > "/dev/stderr"
+                  exit 1
+                }
+                print "CLI unwind bytes", compact, "compact,", dwarf, "DWARF"
+                if (dwarf >= 16777216)
+                  print "::warning::Large DWARF offsets can slow exception handling in the Apple silicon CLI."
+              }'
+          else
+            cargo build --locked --release -p iroha_cli --bin iroha --target "$target"
+          fi
           mkdir -p artifacts/sorafs-cli
           suffix="${{ matrix.binary_suffix }}"
           cp "target/${target}/release/sorafs_cli${suffix}" "artifacts/sorafs-cli/sorafs_cli${suffix}"
