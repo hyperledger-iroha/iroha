@@ -3026,11 +3026,19 @@ mod original_refusal_tests {
         })
         .unwrap_err();
         let original = refused.decode_refusal().unwrap().clone();
+        assert!(matches!(
+            original.resource_error(),
+            norito::core::DecodeResourceError::TotalAllocationExceeded { limit: 0, .. }
+        ));
         norito::with_decode_limits_scope(limits, || {
             assert_eq!(refused.decode_refusal(), Some(&original));
             let mut pending = [&instruction, &instruction].into_iter();
             let refusal = meter_instruction_iter(&mut pending, &DEFAULT_ZK_GAS).unwrap_err();
-            assert_eq!(refusal.decode_refusal(), Some(&original));
+            // The first row incurs the same charge in a fresh budget scope.
+            // Only a clone of a retained refusal shares its original identity.
+            let batch_refusal = refusal.decode_refusal().unwrap();
+            assert_eq!(batch_refusal.resource_error(), original.resource_error());
+            assert_ne!(batch_refusal, &original);
             assert_eq!(pending.len(), 1, "stop at the first refusal");
             assert!(
                 meter_instructions(std::slice::from_ref(&instruction), &DEFAULT_ZK_GAS)

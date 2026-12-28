@@ -1734,7 +1734,7 @@ fn prepare_materialized_transaction_start(
                 fetch_size,
                 first_cursor.get(),
             ),
-            QueryCountMode::Bounded => ErasedQueryIterator::new_streaming_with_cursor(
+            QueryCountMode::Bounded => ErasedQueryIterator::new_bounded_with_cursor(
                 deferred_values.into_iter(),
                 selector,
                 fetch_size,
@@ -2162,7 +2162,7 @@ where
         .ok_or(Error::CapacityLimit)?;
     let deferred_continuation =
         DeferredQueryContinuation::new(first_cursor, Some(remaining_items), move || {
-            ErasedQueryIterator::new_streaming_with_cursor(
+            ErasedQueryIterator::new_with_cursor(
                 deferred_values.into_iter(),
                 selector,
                 fetch_size,
@@ -2418,9 +2418,9 @@ where
         .transpose()?;
     if remaining_limit == Some(0) {
         drop(iter);
-        let mut batch_iter =
-            ErasedQueryIterator::new(first_batch_values.into_iter(), selector, fetch_size);
-        let (first_batch, _next) = batch_iter.next_batch(0)?;
+        let first_batch = ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(
+            first_batch_values,
+        ))?;
         return Ok(PreparedQueryStart {
             first_batch,
             remaining_items: None,
@@ -2470,10 +2470,8 @@ where
         return Err(Error::CapacityLimit);
     }
     drop(iter);
-    let selector_for_deferred = selector.clone();
-    let mut batch_iter =
-        ErasedQueryIterator::new(first_batch_values.into_iter(), selector, fetch_size);
-    let (first_batch, _next) = batch_iter.next_batch(0)?;
+    let first_batch =
+        ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(first_batch_values))?;
     if deferred_values.is_empty() {
         return Ok(PreparedQueryStart {
             first_batch,
@@ -2484,9 +2482,9 @@ where
     let first_cursor = NonZeroU64::new(batch_len_u64)
         .expect("stored bounded continuation requires a non-empty first batch");
     let deferred_continuation = DeferredQueryContinuation::new(first_cursor, None, move || {
-        ErasedQueryIterator::new_streaming_with_cursor(
+        ErasedQueryIterator::new_bounded_with_cursor(
             deferred_values.into_iter(),
-            selector_for_deferred,
+            selector,
             fetch_size,
             first_cursor.get(),
         )
@@ -2794,7 +2792,7 @@ where
 }
 fn apply_query_postprocessing_ephemeral_with_budget_from_stats<I>(
     iter: I,
-    selector: SelectorTuple<I::Item>,
+    _selector: SelectorTuple<I::Item>,
     params: &QueryParams,
     limits: QueryLimits,
     budget: Option<QueryExecutionBudget>,
@@ -2892,9 +2890,9 @@ where
             }
         }
         drop(iter);
-        let mut batch_iter =
-            ErasedQueryIterator::new(first_batch_values.into_iter(), selector, batch_size);
-        let (batch, _next) = batch_iter.next_batch(0)?;
+        let batch = ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(
+            first_batch_values,
+        ))?;
         debug_assert_eq!(
             execution_stats.processed_items(),
             initial_processed_items
@@ -3026,9 +3024,8 @@ where
         }
     }
     let batch_len = first_batch_values.len();
-    let mut batch_iter =
-        ErasedQueryIterator::new(first_batch_values.into_iter(), selector, batch_size);
-    let (batch, _next) = batch_iter.next_batch(0)?;
+    let batch =
+        ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(first_batch_values))?;
     let batch_len = u64::try_from(batch_len).map_err(|_| Error::GasBudgetExceeded)?;
     let remaining_items = count
         .checked_sub(batch_len)
@@ -5432,11 +5429,14 @@ mod tests {
             let mut ids = domain_ids_from_batch(first);
             assert_eq!(ids, domain_ids_from_batch(batch));
             while let Some(current) = cursor {
-                let (batch, _, next) = handle
+                let (batch, remaining, has_more, next) = handle
                     .handle_iter_continue(current, &ALICE_ID)
                     .unwrap()
-                    .into_parts();
+                    .into_parts_with_count_mode();
                 ids.extend(domain_ids_from_batch(batch));
+                let left = expected.len() - ids.len();
+                assert_eq!(remaining, Some(u64::try_from(left).unwrap()));
+                assert_eq!(has_more, left != 0);
                 cursor = next;
             }
             assert_eq!(

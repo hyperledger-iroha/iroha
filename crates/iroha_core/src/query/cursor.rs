@@ -7,7 +7,7 @@ use iroha_data_model::{
         error::QueryExecutionFail,
     },
 };
-use std::{fmt::Debug, iter::Peekable, num::NonZeroU64};
+use std::{fmt::Debug, num::NonZeroU64};
 trait BatchedTrait {
     fn next_batch(
         &mut self,
@@ -23,6 +23,7 @@ where
     iter: I,
     batch_size: NonZeroU64,
     cursor: Option<u64>,
+    report_remaining: bool,
 }
 impl<I> BatchedTrait for BatchedInner<I>
 where
@@ -42,93 +43,39 @@ where
             // the cursor doesn't match
             return Err(QueryExecutionFail::CursorMismatch);
         }
-        let mut current_batch_size: usize = 0;
-        let batch: Vec<I::Item> = self
-            .iter
-            .by_ref()
-            .inspect(|_| current_batch_size += 1)
-            .take(
-                self.batch_size
-                    .get()
-                    .try_into()
-                    .expect("`u32` should always fit into `usize`"),
-            )
-            .collect();
-        let batch = QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::from(batch));
-        // determine if there are elements left after this batch
-        let remaining_after = self.iter.len();
-        if remaining_after > 0 {
-            // continue with the advanced cursor position
-            let batch_len =
-                u64::try_from(current_batch_size).expect("batch size must fit into u64");
-            self.cursor = Some(cursor.strict_add(batch_len));
+        // Both count modes own exact-size iterators. Reserve the page and
+        // column before consuming any rows so allocation refusal is retryable.
+        let limit = usize::try_from(self.batch_size.get()).unwrap_or(usize::MAX);
+        let mut batch = Vec::new();
+        crate::execution_attempt::query_reservation(
+            batch.try_reserve_exact(limit.min(self.iter.len())),
+        )?;
+        let mut columns = Vec::new();
+        crate::execution_attempt::query_reservation(columns.try_reserve_exact(1))?;
+        batch.extend(self.iter.by_ref().take(limit));
+
+        // Once rows have been consumed, a cursor that cannot advance must
+        // become terminal. A last page needs no representable successor.
+        self.cursor = None;
+        let next = if self.iter.len() == 0 {
+            None
         } else {
-            // iterator drained
-            self.cursor = None;
-        }
-        Ok((
-            batch,
-            self.cursor
-                .map(|cursor| NonZeroU64::new(cursor).expect("Cursor is never 0")),
-        ))
-    }
-    fn remaining(&self) -> Option<u64> {
-        Some(self.iter.len() as u64)
-    }
-}
-struct StreamingBatchedInner<I>
-where
-    I: Iterator + Send + Sync,
-    I::Item: HasProjection<SelectorMarker, AtomType = ()> + Send + Sync,
-{
-    iter: Peekable<I>,
-    batch_size: NonZeroU64,
-    cursor: Option<u64>,
-}
-impl<I> BatchedTrait for StreamingBatchedInner<I>
-where
-    I: Iterator + Send + Sync,
-    I::Item: HasProjection<SelectorMarker, AtomType = ()> + Send + Sync + 'static,
-    QueryOutputBatchBox: From<Vec<I::Item>>,
-{
-    fn next_batch(
-        &mut self,
-        cursor: u64,
-    ) -> Result<(QueryOutputBatchBoxTuple, Option<NonZeroU64>), QueryExecutionFail> {
-        let Some(server_cursor) = self.cursor else {
-            return Err(QueryExecutionFail::CursorDone);
+            let count = u64::try_from(batch.len()).map_err(|_| QueryExecutionFail::CursorDone)?;
+            let position = cursor
+                .checked_add(count)
+                .filter(|&position| position > cursor)
+                .and_then(NonZeroU64::new)
+                .ok_or(QueryExecutionFail::CursorDone)?;
+            Some(position)
         };
-        if cursor != server_cursor {
-            return Err(QueryExecutionFail::CursorMismatch);
-        }
-        let mut current_batch_size: usize = 0;
-        let batch: Vec<I::Item> = self
-            .iter
-            .by_ref()
-            .inspect(|_| current_batch_size += 1)
-            .take(
-                self.batch_size
-                    .get()
-                    .try_into()
-                    .expect("`u32` should always fit into `usize`"),
-            )
-            .collect();
-        let batch = QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::from(batch));
-        if self.iter.peek().is_some() {
-            let batch_len =
-                u64::try_from(current_batch_size).expect("batch size must fit into u64");
-            self.cursor = Some(cursor.strict_add(batch_len));
-        } else {
-            self.cursor = None;
-        }
-        Ok((
-            batch,
-            self.cursor
-                .map(|cursor| NonZeroU64::new(cursor).expect("Cursor is never 0")),
-        ))
+        columns.push(QueryOutputBatchBox::from(batch));
+        let page = QueryOutputBatchBoxTuple::new(columns)
+            .map_err(|error| QueryExecutionFail::Conversion(error.to_string()))?;
+        self.cursor = next.map(NonZeroU64::get);
+        Ok((page, next))
     }
     fn remaining(&self) -> Option<u64> {
-        None
+        self.report_remaining.then(|| self.iter.len() as u64)
     }
 }
 /// A query output iterator that combines batching and type erasure.
@@ -172,25 +119,27 @@ impl ErasedQueryIterator {
                 iter,
                 batch_size,
                 cursor: Some(initial_cursor),
+                report_remaining: true,
             }),
         }
     }
-    /// Creates an erased query iterator for an iterator that cannot cheaply
-    /// report an exact remaining length.
-    pub(crate) fn new_streaming_with_cursor<I>(
+    /// A bounded query retains an exact-size tail but does not expose a
+    /// remaining count. Advancing it never needs to read the next page.
+    pub(crate) fn new_bounded_with_cursor<I>(
         iter: I,
         _selector: SelectorTuple<I::Item>,
         batch_size: NonZeroU64,
         initial_cursor: u64,
     ) -> Self
     where
-        I: Iterator + Send + Sync + 'static,
+        I: ExactSizeIterator + Send + Sync + 'static,
         I::Item: HasProjection<SelectorMarker, AtomType = ()> + Send + Sync + 'static,
         QueryOutputBatchBox: From<Vec<I::Item>>,
     {
         Self {
-            inner: Box::new(StreamingBatchedInner {
-                iter: iter.peekable(),
+            inner: Box::new(BatchedInner {
+                iter,
+                report_remaining: false,
                 batch_size,
                 cursor: Some(initial_cursor),
             }),
@@ -205,7 +154,8 @@ impl ErasedQueryIterator {
     /// # Errors
     ///
     /// - The cursor doesn't match the server's cursor.
-    /// - There aren't enough items for the cursor.
+    /// - The cursor is exhausted or cannot advance.
+    /// - Page allocation failed. The caller can retry with the same cursor.
     pub fn next_batch(
         &mut self,
         cursor: u64,
@@ -277,5 +227,81 @@ mod tests {
         // Done path
         let err = it.next_batch(cur).unwrap_err();
         assert!(matches!(err, QueryExecutionFail::CursorDone));
+    }
+
+    #[test]
+    fn bounded_cursor_never_probes_the_next_page_or_reports_a_count() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        let domain = DomainId::try_new("alpha", "universal").unwrap();
+        let rows = (0..3).map(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            domain.clone()
+        });
+        let mut it = ErasedQueryIterator::new_bounded_with_cursor(
+            rows,
+            SelectorTuple::default(),
+            nonzero!(2_u64),
+            7,
+        );
+        assert_eq!(it.remaining(), None);
+        assert_eq!(
+            it.next_batch(6).unwrap_err(),
+            QueryExecutionFail::CursorMismatch
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        let (page, next) = it.next_batch(7).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(next, NonZeroU64::new(9));
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert_eq!(it.remaining(), None);
+        let (last, next) = it.next_batch(9).unwrap();
+        assert_eq!(last.len(), 1);
+        assert_eq!(next, None);
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        assert_eq!(it.remaining(), None);
+    }
+
+    #[test]
+    fn cursor_overflow_is_terminal_but_a_final_page_at_max_is_valid() {
+        let domain = DomainId::try_new("alpha", "universal").unwrap();
+        let mut it = ErasedQueryIterator::new_with_cursor(
+            vec![domain.clone(); 2].into_iter(),
+            SelectorTuple::default(),
+            nonzero!(1_u64),
+            u64::MAX,
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                it.next_batch(u64::MAX).unwrap_err(),
+                QueryExecutionFail::CursorDone
+            );
+        }
+        let mut it = ErasedQueryIterator::new_with_cursor(
+            vec![domain].into_iter(),
+            SelectorTuple::default(),
+            nonzero!(1_u64),
+            u64::MAX,
+        );
+        let (page, next) = it.next_batch(u64::MAX).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn cursor_reservation_failure_preserves_position_and_rows() {
+        let rows = (0..usize::MAX).map(|_| -> DomainId { panic!("read before reservation") });
+        let mut it = ErasedQueryIterator::new(rows, SelectorTuple::default(), NonZeroU64::MAX);
+        for _ in 0..2 {
+            assert_eq!(
+                it.next_batch(0).unwrap_err(),
+                QueryExecutionFail::CapacityLimit
+            );
+            assert_eq!(it.remaining(), Some(usize::MAX as u64));
+        }
     }
 }
