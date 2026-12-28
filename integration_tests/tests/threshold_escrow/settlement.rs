@@ -196,6 +196,20 @@ async fn check_principal(network: &SerializedNetwork, expected: [u32; 3]) -> Res
 async fn exercise(network: &SerializedNetwork) -> Result<()> {
     let client = network.validators()[0].client();
     let driver = read_on_dedicated_thread(proved_driver).await?;
+    // Independently identify the compiler and pricing assumptions of this
+    // harness. The release runner compares them to the deploy compiler's proof.
+    eprintln!(
+        "KOTODAMA_PROFILE abi={} schedule={} policy={} transfer={} codec={} arguments={} utility={} return_bytes={} pricing={}",
+        hex::encode(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1)),
+        ivm::gas::schedule_hash(),
+        CompilerSession::default().policy_fingerprint(),
+        ivm::gas::NATIVE_TRANSFER_GAS,
+        ivm::gas::STATE_VALUE_CODEC_BASE,
+        ivm::max_argument_record_gas(),
+        ivm::value_utilities::BASE_GAS,
+        ivm_abi::entrypoint::MAX_ENTRYPOINT_RETURN_RECORD_BYTES,
+        ivm::gas::prepared::hash(),
+    );
     eprintln!(
         "KOTODAMA_DRIVER image_hash={} gas_limit={}",
         iroha_crypto::Hash::new(&driver),
@@ -261,7 +275,7 @@ async fn exercise(network: &SerializedNetwork) -> Result<()> {
     .await?;
     network.ensure_blocks(status).await?;
     check_principal(network, [20, 0, 0]).await?;
-    let mut deposit = None;
+    let mut payments = Vec::new();
     let mut final_height = status;
     for (method, payload, expected_call, expected) in [
         (
@@ -294,14 +308,16 @@ async fn exercise(network: &SerializedNetwork) -> Result<()> {
         .await?;
         ensure!(height > final_height, "settlement height did not advance");
         final_height = height;
-        if method == "deposit" {
-            deposit = Some((height, hash));
+        if matches!(method, "deposit" | "release_if_ready") {
+            payments.push((height, hash));
         }
         check_principal(network, expected).await?;
     }
-    let (height, hash) = deposit.ok_or_else(|| eyre!("no certified deposit"))?;
+    let payments = payments
+        .try_into()
+        .map_err(|_| eyre!("expected deposit, release and rejected second release"))?;
     network.shutdown().await;
-    replay::verify_deposit(network, final_height, height, hash, artifact.as_ref()).await
+    replay::verify_payments(network, payments, artifact.as_ref()).await
 }
 
 #[tokio::test]

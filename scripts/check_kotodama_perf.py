@@ -33,7 +33,7 @@ BASELINE_CARGO_LOCK_SHA256 = (
     "0ddb3f3938cf32035371317100674cd1601c3cb41232237f7a7d28b3aeab6222"
 )
 CANDIDATE_CARGO_LOCK_SHA256 = (
-    "eacd3aa050f2282eaf7ce2a3eef6e574fd9e633bbc73233fe705e9bbcd2e0c86"
+    "34d4c4dfa0d8b6de3ed239ed47e9f4d6b186284e1815da44f04dcb5bd38c15e8"
 )
 EVIDENCE_SCHEMA = "iroha.kotodama.performance.v1"
 LIST_SUGAR_BENCHMARK = "kotodama_list_comprehension_runtime_64"

@@ -269,7 +269,6 @@ iroha_p2p = { workspace = true, features = ["test-fixtures"] }
 iroha_test_samples = { workspace = true }
 iroha_config_base = { workspace = true }
 iroha_sccp = { path = "../iroha_sccp", features = ["test-fixtures"] }
-hex = { workspace = true }
 expect-test = { workspace = true }
 # The simulator hosts the Sumeragi driver for its §13.5 conformance tests.
 iroha_sumeragi = { workspace = true, features = ["sim"] }

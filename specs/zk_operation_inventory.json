@@ -3456,7 +3456,7 @@
      },
      {
       "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
-      "symbol": "( AbiV1 | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509, ) => Some(Self::PresentX509),"
+      "symbol": "( AbiV1 | AbiV1Oracle | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509, ) => Some(Self::PresentX509),"
      }
     ]
    },
@@ -5192,7 +5192,7 @@
      },
      {
       "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
-      "symbol": "( AbiV1 | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT, ) => Some(Self::SubmitBallot),"
+      "symbol": "( AbiV1 | AbiV1Oracle | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT, ) => Some(Self::SubmitBallot),"
      }
     ]
    },
@@ -8490,7 +8490,7 @@
      "evidence": [
       {
        "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
-       "symbol": "( AbiV1 | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT, ) => Some(Self::SubmitBallot),"
+       "symbol": "( AbiV1 | AbiV1Oracle | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT, ) => Some(Self::SubmitBallot),"
       }
      ]
     },
@@ -8502,7 +8502,7 @@
      "evidence": [
       {
        "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
-       "symbol": "( AbiV1 | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509, ) => Some(Self::PresentX509),"
+       "symbol": "( AbiV1 | AbiV1Oracle | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509, ) => Some(Self::PresentX509),"
       }
      ]
     }
@@ -11469,7 +11469,7 @@
    ]
   },
   "ivm_syscalls": {
-   "what": "Verify syscalls of an IVM invocation. They establish a statement for the running contract and confer no reusable authorization; the only instruction a contract can queue through the bridge is SubmitBallot. The AXT proof syscall requires an exact staged spend and its authenticated source. Publishing spends separately binds them to their issuer and execution.",
+   "what": "Verify syscalls of an IVM invocation. They establish a statement for the running contract and confer no reusable authorization. The typed bridge recognizes SubmitBallot and PresentX509 under AbiV1, AbiV1Oracle and AbiV1RuntimeLifecycle. Only AbiV1RuntimeLifecycle also recognizes the two runtime obligation tags. Each operation still requires its own admission checks. The AXT proof syscall requires an exact staged spend and its authenticated source. Publishing spends separately binds them to their issuer and execution.",
    "sites": [
     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "ivm::syscalls::SYSCALL_ZK_VOTE_VERIFY_BALLOT => {"},
     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "ivm::syscalls::SYSCALL_ZK_VERIFY_BATCH => {"},

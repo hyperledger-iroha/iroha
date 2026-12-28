@@ -305,7 +305,7 @@ const CREATE_NFTS_ALL_GAS: u64 = ivm::gas::HOST_BYTE_GAS_BASE;
 ///
 /// Every call walks the host account snapshot from its first entry and stops
 /// after this many recipients, so no call can observe a later account.
-pub const CREATE_NFTS_FOR_ALL_MAX_RECIPIENTS: usize = 256;
+pub use ivm::gas::native::CREATE_NFTS_FOR_ALL_MAX_RECIPIENTS;
 /// Snapshot the account identifiers `CREATE_NFTS_FOR_ALL_USERS` can observe.
 ///
 /// The syscall reads at most [`CREATE_NFTS_FOR_ALL_MAX_RECIPIENTS`] accounts from
@@ -6736,7 +6736,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             .map(Cow::Owned)
     }
     fn state_query_gas(payload_len: usize) -> u64 {
-        16_u64.saturating_add(u64::try_from(payload_len).unwrap_or(u64::MAX))
+        ivm::gas::syscall_byte_gas(ivm::gas::HOST_BYTE_GAS_BASE, payload_len, 0)
     }
     fn roots_get_response(
         &self,
@@ -6798,7 +6798,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         })
     }
     fn sysvar_gas(payload_len: usize) -> u64 {
-        16_u64.saturating_add(u64::try_from(payload_len).unwrap_or(u64::MAX))
+        ivm::gas::syscall_byte_gas(ivm::gas::HOST_BYTE_GAS_BASE, 0, payload_len)
     }
     fn smartcontract_depth_gas() -> u64 {
         SMARTCONTRACT_DEPTH_GAS
@@ -8252,8 +8252,28 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             processed_bytes,
         )
     }
+    /// Only the unselected Oracle definition distinguishes a completed
+    /// document violation from a local resource refusal on metadata output.
+    fn subscription_json(
+        policy: ivm::SyscallPolicy,
+        value: impl norito::json::JsonSerialize,
+    ) -> Result<Json, ivm::VMError> {
+        match policy {
+            ivm::SyscallPolicy::AbiV1Oracle => {
+                Json::try_new(value).map_err(decode_refusal::norito_failure(VmTrap::NoritoInvalid))
+            }
+            // TODO: Publish and activate a governed replacement before
+            // changing the failure semantics of a selected host definition.
+            ivm::SyscallPolicy::AbiV1 | ivm::SyscallPolicy::AbiV1RuntimeLifecycle => {
+                Ok(Json::new(value))
+            }
+            ivm::SyscallPolicy::AbiV1GenericCarrier => {
+                Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+            }
+        }
+    }
     #[allow(clippy::too_many_lines)]
-    fn subscription_bill(&mut self) -> Result<u64, ivm::VMError> {
+    fn subscription_bill(&mut self, policy: ivm::SyscallPolicy) -> Result<u64, ivm::VMError> {
         struct BillingWindow {
             start_ms: u64,
             end_ms: u64,
@@ -8398,7 +8418,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                     .parse()
                     .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
                 let subscription_json =
-                    iroha_primitives::json::Json::new(subscription_state.clone());
+                    Self::subscription_json(policy, subscription_state.clone())?;
                 let isi = SetKeyValue::nft(
                     context.subscription_nft_id.clone(),
                     subscription_key,
@@ -8515,7 +8535,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         let subscription_key: Name = SUBSCRIPTION_METADATA_KEY
             .parse()
             .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
-        let subscription_json = iroha_primitives::json::Json::new(subscription_state.clone());
+        let subscription_json = Self::subscription_json(policy, subscription_state.clone())?;
         let isi = SetKeyValue::nft(
             context.subscription_nft_id.clone(),
             subscription_key,
@@ -8526,7 +8546,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         let invoice_key: Name = SUBSCRIPTION_INVOICE_METADATA_KEY
             .parse()
             .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
-        let invoice_json = iroha_primitives::json::Json::new(invoice);
+        let invoice_json = Self::subscription_json(policy, invoice)?;
         let invoice_isi = SetKeyValue::nft(
             context.subscription_nft_id.clone(),
             invoice_key,
@@ -8582,7 +8602,10 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         gas = gas.saturating_add(self.queue_instruction(register)?);
         Ok(gas)
     }
-    fn subscription_record_usage(&mut self) -> Result<u64, ivm::VMError> {
+    fn subscription_record_usage(
+        &mut self,
+        policy: ivm::SyscallPolicy,
+    ) -> Result<u64, ivm::VMError> {
         let args = self
             .args
             .as_ref()
@@ -8628,7 +8651,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         let subscription_key: Name = SUBSCRIPTION_METADATA_KEY
             .parse()
             .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
-        let subscription_json = iroha_primitives::json::Json::new(subscription_state);
+        let subscription_json = Self::subscription_json(policy, subscription_state)?;
         let isi = SetKeyValue::nft(
             delta.subscription_nft_id,
             subscription_key,
@@ -9932,8 +9955,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         if batch.entries().is_empty() {
             return Err(ivm::VMError::Trap(VmTrap::DecodeError));
         }
-        let instr = InstructionBox::from(batch);
-        self.queue_instruction(instr)
+        // With a reserve of available gas, a valid batch can cost more than
+        // the reserve. Fail deterministically before publishing an effect.
+        self.queue_instruction_after_preflight(vm, InstructionBox::from(batch))
     }
     fn handle_axt_begin(
         &mut self,
@@ -10891,7 +10915,13 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
             ivm::syscalls::SYSCALL_EMIT_CONTRACT_EVENT => Some(self.quote_contract_event(vm)?),
             ivm::syscalls::SYSCALL_CALL_CONTRACT => {
                 Self::quote_contract_call_descriptors(vm)?;
-                Some(vm.reserve_available_syscall_gas()?)
+                // The Oracle definition funds even a refusal before the
+                // first variable-cost preflight in handle_call_contract.
+                Some(if vm.syscall_policy() == ivm::SyscallPolicy::AbiV1Oracle {
+                    vm.reserve_available_syscall_gas_at_least(metering.minimum_gas)?
+                } else {
+                    vm.reserve_available_syscall_gas()?
+                })
             }
             ivm::syscalls::SYSCALL_ZK_VOTE_VERIFY_BALLOT
             | ivm::syscalls::SYSCALL_ZK_VOTE_VERIFY_TALLY
@@ -10989,7 +11019,7 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
             return vm.reserve_available_syscall_gas_at_least(metering.minimum_gas);
         }
         if metering.formula == ivm::host::HostSyscallGasFormula::NativeInstruction {
-            let gas = crate::gas::queued_instruction_gas(number)
+            let gas = ivm::gas::native::queued_instruction_gas(number)
                 .ok_or(ivm::VMError::Trap(VmTrap::UnknownSyscall(number)))?;
             let extra = match gas.document {
                 Some((register, per_byte)) => match vm.public_register(register)? {
@@ -11880,10 +11910,12 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     Ok(gas)
                 }
                 ivm::syscalls::SYSCALL_SUBSCRIPTION_BILL => {
-                    self.stage_queued_syscall(vm, Self::subscription_bill)
+                    let policy = vm.quote().syscall_policy();
+                    self.stage_queued_syscall(vm, |host| host.subscription_bill(policy))
                 }
                 ivm::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE => {
-                    self.stage_queued_syscall(vm, Self::subscription_record_usage)
+                    let policy = vm.quote().syscall_policy();
+                    self.stage_queued_syscall(vm, |host| host.subscription_record_usage(policy))
                 }
                 ivm::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS => {
                     let gas_remaining = vm.quote().remaining_gas();

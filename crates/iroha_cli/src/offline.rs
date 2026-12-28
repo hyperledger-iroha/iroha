@@ -940,35 +940,49 @@ fn write_gif(
     height: u32,
     delays: &[u32],
 ) -> Result<()> {
-    use image::{
-        Delay, Frame, RgbaImage,
-        codecs::gif::{GifEncoder, Repeat},
-    };
+    use std::io::Write as _;
+
+    let width = u16::try_from(width).wrap_err("GIF width exceeds 16 bits")?;
+    let height = u16::try_from(height).wrap_err("GIF height exceeds 16 bits")?;
+    if width == 0 || height == 0 || delays.is_empty() {
+        return Err(eyre!("GIF requires nonempty frames and timing"));
+    }
+    let rgb_len = usize::from(width)
+        .checked_mul(usize::from(height))
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| eyre!("GIF frame size overflow"))?;
     let file = fs::File::create(path)
         .wrap_err_with(|| format!("failed to create GIF {}", path.display()))?;
-    let mut encoder = GifEncoder::new(BufWriter::new(file));
+    let mut encoder = gif::Encoder::new(BufWriter::new(file), width, height, &[])
+        .wrap_err_with(|| format!("failed to write GIF header {}", path.display()))?;
     encoder
-        .set_repeat(Repeat::Infinite)
+        .set_repeat(gif::Repeat::Infinite)
         .wrap_err_with(|| format!("failed to set GIF repeat {}", path.display()))?;
-    for (&delay_ms, rgb) in delays.iter().zip(frames) {
-        let rgba: Vec<u8> = rgb
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|px| [px[0], px[1], px[2], 255])
-            .collect();
-        let image = RgbaImage::from_raw(width, height, rgba)
-            .ok_or_else(|| eyre!("failed to build GIF frame buffer"))?;
+    let mut frames = frames;
+    for &delay_ms in delays {
+        let rgb = frames.next().ok_or_else(|| eyre!("missing GIF frame"))?;
+        // The codec asserts the exact RGB buffer length before quantization.
+        if rgb.len() != rgb_len {
+            return Err(eyre!("invalid GIF frame buffer"));
+        }
+        if !delay_ms.is_multiple_of(10) {
+            return Err(eyre!("GIF frame timing must use whole centiseconds"));
+        }
+        let mut frame = gif::Frame::from_rgb(width, height, &rgb);
+        frame.delay = u16::try_from(delay_ms / 10).wrap_err("GIF frame delay exceeds 16 bits")?;
+        frame.dispose = gif::DisposalMethod::Background;
         encoder
-            .encode_frame(Frame::from_parts(
-                image,
-                0,
-                0,
-                Delay::from_numer_denom_ms(delay_ms, 1),
-            ))
+            .write_frame(&frame)
             .wrap_err_with(|| format!("failed to write GIF frame {}", path.display()))?;
     }
-    Ok(())
+    if frames.next().is_some() {
+        return Err(eyre!("missing GIF frame delay"));
+    }
+    encoder
+        .into_inner()
+        .wrap_err_with(|| format!("failed to finish GIF {}", path.display()))?
+        .flush()
+        .wrap_err_with(|| format!("failed to flush GIF {}", path.display()))
 }
 
 #[cfg(not(feature = "offline-visual-codecs"))]
@@ -1276,6 +1290,48 @@ mod tests {
 
     #[cfg(feature = "offline-visual-codecs")]
     #[test]
+    fn gif_rejects_malformed_frames_and_timing() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("stream.gif");
+        for len in [0, 2, 4, 6] {
+            assert!(write_gif(&path, [vec![0; len]].into_iter(), 1, 1, &[10]).is_err());
+        }
+        for (width, height) in [(0, 1), (1, 0), (65_536, 1), (1, 65_536)] {
+            assert!(write_gif(&path, [vec![0; 3]].into_iter(), width, height, &[10]).is_err());
+        }
+        for delays in [&[][..], &[10, 10], &[11], &[655_360]] {
+            assert!(write_gif(&path, [vec![0; 3]].into_iter(), 1, 1, delays).is_err());
+        }
+        assert!(write_gif(&path, std::iter::empty(), 1, 1, &[10]).is_err());
+    }
+
+    #[cfg(feature = "offline-visual-codecs")]
+    #[test]
+    fn gif_preserves_opaque_rgb_pixels_and_loop_metadata() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("stream.gif");
+        let frames = [vec![255, 0, 0, 0, 0, 255], vec![0, 255, 0, 0, 0, 0]];
+        write_gif(&path, frames.into_iter(), 2, 1, &[10, 655_350]).expect("write GIF");
+        let bytes = fs::read(path).expect("read GIF");
+        assert_eq!(bytes.last(), Some(&0x3b));
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        let mut decoder = options.read_info(bytes.as_slice()).expect("decode GIF");
+        assert_eq!(decoder.repeat(), gif::Repeat::Infinite);
+        for (delay, rgba) in [
+            (1, [255, 0, 0, 255, 0, 0, 255, 255]),
+            (u16::MAX, [0, 255, 0, 255, 0, 0, 0, 255]),
+        ] {
+            let frame = decoder.read_next_frame().expect("decode").expect("frame");
+            assert_eq!(frame.delay, delay);
+            assert_eq!(frame.dispose, gif::DisposalMethod::Background);
+            assert_eq!(frame.buffer.as_ref(), rgba);
+        }
+        assert!(decoder.read_next_frame().expect("end of GIF").is_none());
+    }
+
+    #[cfg(feature = "offline-visual-codecs")]
+    #[test]
     fn gif_output_is_a_single_looping_animation() {
         let dir = tempdir().expect("tempdir");
         let input = dir.path().join("payload.bin");
@@ -1285,15 +1341,26 @@ mod tests {
         args.size = 256;
         let report = args.encode().expect("encode gif");
         assert_eq!(report.files, vec!["stream.gif".to_owned()]);
-        let bytes = fs::read(dir.path().join("out/stream.gif")).expect("gif");
-        assert_eq!(&bytes[..6], b"GIF89a");
-        use image::{AnimationDecoder, codecs::gif::GifDecoder};
-        let gif = GifDecoder::new(std::io::Cursor::new(bytes)).expect("read GIF");
-        let frames = gif.into_frames().collect_frames().expect("read frames");
-        assert_eq!(frames.len(), 16);
-        let delays: Vec<_> = frames.iter().map(|f| f.delay().numer_denom_ms()).collect();
-        assert_eq!(&delays[..3], &[(80, 1), (90, 1), (80, 1)]);
-        assert_eq!(delays.iter().take(12).map(|d| d.0).sum::<u32>(), 1000);
+        let read_delays = |report: &EncodeReport| {
+            let bytes = fs::read(dir.path().join("out/stream.gif")).expect("gif");
+            assert_eq!(&bytes[..6], b"GIF89a");
+            let mut decoder = gif::Decoder::new(bytes.as_slice()).expect("read GIF");
+            assert_eq!(decoder.repeat(), gif::Repeat::Infinite);
+            let mut delays = Vec::new();
+            while let Some(frame) = decoder.read_next_frame().expect("read frame") {
+                assert_eq!((frame.left, frame.top), (0, 0));
+                assert_eq!(u32::from(frame.width), report.size);
+                assert_eq!(u32::from(frame.height), report.height);
+                assert_eq!(frame.dispose, gif::DisposalMethod::Background);
+                delays.push(u32::from(frame.delay) * 10);
+            }
+            assert_eq!(delays, report.frame_durations_ms);
+            delays
+        };
+        let delays = read_delays(&report);
+        assert_eq!(delays.len(), 16);
+        assert_eq!(&delays[..3], &[80, 90, 80]);
+        assert_eq!(delays.iter().take(12).sum::<u32>(), 1000);
 
         args.fps = None;
         let report = args.encode().expect("automatic gif");
@@ -1301,17 +1368,8 @@ mod tests {
             (report.fps, report.opening_frames, report.recovery_fps),
             (12, 1, 10)
         );
-        let bytes = fs::read(dir.path().join("out/stream.gif")).expect("gif");
-        let gif = GifDecoder::new(std::io::Cursor::new(bytes)).expect("read automatic GIF");
-        let frames = gif.into_frames().collect_frames().expect("read frames");
-        assert_eq!(frames.len(), 17);
-        assert!(
-            frames
-                .iter()
-                .zip(&report.frame_durations_ms)
-                .all(|(f, &delay)| f.delay().numer_denom_ms() == (delay, 1))
-        );
-        let delays: Vec<_> = frames.iter().map(|f| f.delay().numer_denom_ms()).collect();
-        assert_eq!(&delays[..4], &[(80, 1), (100, 1), (100, 1), (120, 1)]);
+        let delays = read_delays(&report);
+        assert_eq!(delays.len(), 17);
+        assert_eq!(&delays[..4], &[80, 100, 100, 120]);
     }
 }

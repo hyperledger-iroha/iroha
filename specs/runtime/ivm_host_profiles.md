@@ -1,6 +1,6 @@
 # First-release IVM host profiles
 
-All artifacts use [header 1.1](../ivm_header.md), the [same 58 opcodes](../../crates/ivm/docs/opcodes.md),
+All installed profiles use [header 1.1](../ivm_header.md), the [same 58 opcodes](../../crates/ivm/docs/opcodes.md),
 32 registers, one 24-bit `SCALL` and one gas schedule. The caller supplies gas.
 Only ZK mode declares a nonzero trace length. The committed pipeline policy
 bounds that length. Host acceleration has no effect on the result or charge.
@@ -44,3 +44,78 @@ terminal layouts at maximum permitted trigger growth. C10 terminal capacity
 remains necessary while a registered C10 contract or trigger can execute,
 including after closure. An unsupported node stops before publishing the
 block. This check leaves the governed outcome and the committed limits intact.
+
+## Oracle candidate gas
+
+The ABI V1 Oracle candidate remains unavailable for selection. Its separate
+`ivm::gas::schedule_hash_for_policy` binds the
+[native prices](../../crates/ivm/src/gas/native.rs) used by Core, including
+rates for charges smaller than the maximum reservation. Each of the 51
+`NativeInstruction` rows (formula 18) appends the maximum native price as
+a little-endian u64 and one document flag byte. Flag 0 ends the row. Flag 1
+adds the argument register and gas per payload byte as two little-endian
+u64s. A missing or extraneous native price prevents schedule construction.
+Installed schedules retain their published encodings.
+
+The VM debits the reservation before dispatch. A flat-price document adds
+64 gas per payload byte to the reservation and refunds all of it on success.
+An absent optional document adds zero. A metadata write reserves 64 plus
+the encoded payload length and charges 64 plus the stored JSON byte length.
+Enabling a trigger charges 68 of 69 reserved units. Disabling it charges 69.
+NFT minting reserves 380 and charges 200 plus 180 only when a transfer is
+queued.
+
+The candidate also binds the actual minimum for 29 Core operations that
+reserve all available gas. The following groups refer to the
+[Oracle overrides](../../crates/ivm/src/host.rs), after any descriptor checks.
+
+| Minimum | Operations |
+| --- | --- |
+| 1 | Three asset controls, four account recovery calls, four AXT operations, public input, ZK roots and tally, instruction execution, bulk NFT creation, setting execution depth, value encoding, blob concatenation, UTF-8 validation, value formatting and both state value codecs |
+| 16 | Batch application, lock opening and nested calls |
+| 32 | Contract event emission |
+| 4096 | Subscription billing and usage |
+
+The Oracle definition checks the nested-call minimum after validating the
+public descriptors. A depth or authorization refusal already costs 16.
+The installed call rule accepts a nonempty reserve, so a refusal with
+1–15 units can exceed it and cause a local deferral. Correcting that
+rule on a running root requires a governed change.
+
+Eleven further preflights have fixed or byte-linear prices. Batch begin
+and end cost 16 each. An epoch seed lookup costs 24 on a miss and 56 on
+a hit. AXT begin and the seven SoraCloud requests cost 16 plus one per
+input payload byte. Core rejects a valid SoraCloud request with a metered
+`NotImplemented` error. Malformed requests can trap during validation.
+
+The three asset controls and account recovery calls charge 128. Finalizing
+recovery adds 32768 for the bounded Kaigi read. Batch application costs 180
+per transfer and lock opening costs 128 plus the full custody-account TLV
+length. These nine native queues preflight their price. A shortfall after
+reservation consumes the reserve and traps before queueing.
+For installed C10 and lifecycle policies the batch keeps its conservative
+reservation of 397312 plus 64 times the payload length. This covers 180 per
+entry even at the weak lower bound of three encoded bytes per entry.
+The generic carrier disallows batch application.
+
+[NativeGas.lean](../../formal/lean/Kotodama/NativeGas.lean) proves that the
+peak reservation is necessary and sufficient for a sequence of successful
+native price rows, with exact net charge after refunds. It separately checks
+reserve thresholds, the nine native preflights, initial debit failure, metered preparation errors,
+metered and unmetered traps, and suppression of pending effects under an
+atomic publication rule. Run `lake build Kotodama` and
+`lake env leanchecker Kotodama.NativeGas` in `formal/lean`.
+
+The model starts after each SCALL opcode debit. It assumes correct dispatch,
+prices, error classification, no independent VM debit in these handlers,
+a valid u64 budget and canonical JSON no larger than its u32-length payload.
+Dynamic preflights assume the minimum was met and the other host checks pass.
+For operations outside these nine queues the threshold theorem covers only
+the initial reserve decision. It does not bound subsequent dynamic work.
+The [Core fixtures](../../crates/iroha_core/src/smartcontracts/ivm/host/oracle_gas_tests.rs)
+exercise these assumptions by comparing quoted and re-metered queued costs
+with VM balance changes. Run `cargo test --locked -p iroha_core --lib oracle_gas_tests::`.
+These comparisons are finite. The proof does not establish Rust refinement,
+atomic ledger publication, fee settlement, or a bound for a complete compiled
+program. The [prepared-call checker](../kotodama_verification.md#71-prepared-call-execution-gas)
+has a separate scope.

@@ -252,7 +252,7 @@ _REVIEWED_PUBLIC_APPLE_FIXTURE_INPUTS = frozenset({
     "experiments/kagemusha-spartan/device/ios/RuntimeFixture.entitlements",
 })
 # Exact public trybuild diagnostics in the maintained package closures.
-# These are 69 expected originals plus three tracked event-set diagnostic copies
+# Include the expected originals and three tracked event-set diagnostic copies
 # retained under iroha_data_model_derive/wip; their full bytes remain sealed.
 # This admits no other .stderr name or material/provider/path/custody exception.
 _REVIEWED_PUBLIC_RUST_DIAGNOSTIC_INPUTS = frozenset({
@@ -261,6 +261,8 @@ _REVIEWED_PUBLIC_RUST_DIAGNOSTIC_INPUTS = frozenset({
     "crates/iroha_data_model_derive/tests/ui_fail/event_set_identity_missing.stderr",
     "crates/iroha_data_model_derive/tests/ui_fail/event_set_too_many.stderr",
     "crates/iroha_data_model_derive/tests/ui_fail/has_origin_multiple_attributes.stderr",
+    "crates/iroha_data_model_derive/tests/ui_fail/id_eq_ord_hash_opaque.stderr",
+    "crates/iroha_data_model_derive/tests/ui_fail/id_eq_ord_hash_placement.stderr",
     "crates/iroha_data_model_derive/tests/ui_fail/registrable_builder_identity_duplicate.stderr",
     "crates/iroha_data_model_derive/tests/ui_fail/registrable_builder_identity_invalid.stderr",
     "crates/iroha_data_model_derive/tests/ui_fail/registrable_builder_identity_missing.stderr",

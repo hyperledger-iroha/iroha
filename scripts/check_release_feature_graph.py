@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "5359e80d06861387d32fbc87a026e59ff715a77e53d92f7e49c0a95015180a8b"
+    "8d4f534dd793b1db1f1eeb2f545b35bdc6661ab8827701f04c772a7339361c8f"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -455,6 +455,23 @@ def trusted_release_surface_paths(repo: Path) -> tuple[Path, ...]:
             ":(top,glob)codec/rans/tables/**",
             # The CLI owns build.rs and delegates Git metadata to this library.
             ":(top,glob)crates/build-support/**",
+            # Bind the distributed compiler, verifier and their qualification
+            # inputs even when their packages have no custom build script.
+            ":(top,glob)crates/ivm/**",
+            ":(top,glob)crates/ivm_abi/**",
+            ":(top,glob)crates/ivm_artifact_admission/**",
+            ":(top,glob)crates/kotodama_lang/**",
+            ":(top,glob)crates/kotodama_surface/**",
+            ":(top,glob)crates/kotodama_toolchain/**",
+            ":(top,glob)crates/kotodama_verify/**",
+            ":(top,literal)formal/lean/Kotodama.lean",
+            ":(top,glob)formal/lean/Kotodama/**",
+            ":(top,literal)formal/lean/lakefile.toml",
+            ":(top,literal)formal/lean/lake-manifest.json",
+            ":(top,literal)formal/lean/lean-toolchain",
+            ":(top,literal)formal/lean/lean-toolchain.sha256",
+            ":(top,literal)integration_tests/tests/threshold_escrow.rs",
+            ":(top,glob)integration_tests/tests/threshold_escrow/**",
             ":(top,glob)configs/soranexus/taira/**",
             ":(top,glob)configs/sorafs/external_software_signer/**",
             ":(top,glob)configs/sorafs/runtime_provider_broker/**",

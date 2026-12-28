@@ -21,6 +21,27 @@ use crate::{VMError, gas, host, metadata::EmbeddedStateType, pointer_abi::Pointe
 
 /// Maximum logical positions examined by one scan, including deleted entries.
 pub const MAX_STATE_SCAN_CANDIDATES_V1: usize = syscalls::STATE_SCAN_MAX_CANDIDATES_V1;
+pub(crate) const MAX_INSTANCE_BYTES: usize = 1024;
+// Admission bounds the value schema. The embedded representation adds fixed child envelopes.
+pub(crate) const SCHEMA_ENCODING_BOUND: usize = ivm_abi::state_value::MAX_STATE_VALUE_SCHEMA_BYTES
+    + (ivm_abi::state_value::MAX_STATE_VALUE_NODES + 2) * 64
+    + 1024;
+
+/// Maximum net charge after a successful V1 scan on a ledger of canonical StatePaths.
+///
+/// Decode bills the path, inbound cursor, schema and instance. Every examined
+/// position (including a tombstone) bills the full physical key. Publication
+/// bills the key page and outgoing cursor. A trap can keep the entire reserve.
+pub const MAX_RETURNED_GAS_V1: u64 = gas::STATE_QUERY_GAS_BASE
+    + (syscalls::STATE_MAX_PATH_FRAME_BYTES
+        + MAX_STATE_CURSOR_BYTES_V1
+        + SCHEMA_ENCODING_BOUND
+        + MAX_INSTANCE_BYTES) as u64
+    + MAX_STATE_SCAN_CANDIDATES_V1 as u64
+        * (gas::STATE_SCAN_ITEM_GAS + syscalls::STATE_MAX_PATH_BYTES as u64)
+    + syscalls::STATE_MAP_MAX_PAGE_BYTES as u64
+    + MAX_STATE_CURSOR_BYTES_V1 as u64;
+
 /// Domain separating a map's exact key/value schema from other ABI hashes.
 pub use iroha_data_model::smart_contract::state_cursor::STATE_CURSOR_SCHEMA_HASH_DOMAIN_V1;
 
@@ -115,7 +136,7 @@ impl StateScanRequest {
     pub fn decode(vm: &dyn crate::host::SyscallContext, instance: &str) -> Result<Self, VMError> {
         let minimum = prepare_minimum(vm)?;
         host::preflight_reserved_syscall_gas(vm, minimum)?;
-        if instance.is_empty() || instance.len() > 1024 {
+        if instance.is_empty() || instance.len() > MAX_INSTANCE_BYTES {
             return Err(VMError::Trap(VmTrap::NoritoInvalid));
         }
         let map_payload = payload_at(vm, 10, syscalls::STATE_MAX_PATH_FRAME_BYTES)?;
@@ -174,9 +195,6 @@ impl StateScanRequest {
         // Admission bounds every value schema to 64 KiB and 256 nodes. The
         // recursive embedded representation adds only fixed child envelopes;
         // reserve those before the encoder builds its bounded temporary tree.
-        const SCHEMA_ENCODING_BOUND: usize = ivm_abi::state_value::MAX_STATE_VALUE_SCHEMA_BYTES
-            + (ivm_abi::state_value::MAX_STATE_VALUE_NODES + 2) * 64
-            + 1024;
         host::preflight_reserved_syscall_gas(
             vm,
             minimum.saturating_add(SCHEMA_ENCODING_BOUND as u64),
@@ -494,6 +512,26 @@ mod tests {
     }
 
     #[test]
+    fn instance_binding_accepts_exact_limit_and_refuses_one_more() {
+        let mut vm = vm(1_000_000);
+        arguments(&mut vm, "orders", None, 1);
+        let base = StateScanRequest::decode(&vm, "a").unwrap().input_gas;
+        // The binding and the input charge both count UTF-8 bytes.
+        let mut binding = "é".repeat(512);
+        assert_eq!(binding.len(), 1024);
+        let request = StateScanRequest::decode(&vm, &binding).unwrap();
+        assert_eq!(request.instance, binding);
+        assert_eq!(request.input_gas, base + 1023);
+        binding.push('x');
+        for invalid in ["", binding.as_str()] {
+            assert!(matches!(
+                StateScanRequest::decode(&vm, invalid),
+                Err(VMError::Trap(VmTrap::NoritoInvalid))
+            ));
+        }
+    }
+
+    #[test]
     fn deployed_wsv_scan_uses_ledger_namespace_for_cursor_and_gas() {
         use crate::mock_wsv::{AccountId, MockWorldStateView, WsvHost, contract_state_path};
 
@@ -525,6 +563,7 @@ mod tests {
                 .is_break()
         );
         let expected = page.publish(&mut ledger).unwrap();
+        assert!(expected <= MAX_RETURNED_GAS_V1);
         let mut diagnostic = vm(u64::MAX);
         arguments(&mut diagnostic, "orders", None, 1);
         let actual = host
@@ -671,7 +710,7 @@ mod tests {
                 break;
             }
         }
-        page.publish(&mut vm).unwrap();
+        assert!(page.publish(&mut vm).unwrap() <= MAX_RETURNED_GAS_V1);
         let (items, cursor, examined) = result(&vm);
         assert!(items.is_empty());
         assert!(cursor.is_some());

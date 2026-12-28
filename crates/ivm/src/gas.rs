@@ -8,6 +8,8 @@
 //! - Gas is the only execution budget. The caller owns it and nested invocations draw
 //!   from their parent's remaining gas; no program header converts into a gas limit.
 use crate::instruction::wide;
+pub mod native;
+pub mod prepared;
 use iroha_crypto::Hash;
 /// Default byte multiplier for syscall host-work gas families.
 pub const SYSCALL_GAS_PER_BYTE: u64 = 1;
@@ -63,7 +65,7 @@ pub const STATE_QUERY_GAS_BASE: u64 = 16;
 /// Charge for visiting one durable-state key in an ordered scan.
 pub const STATE_SCAN_ITEM_GAS: u64 = 1;
 /// Fixed native transfer charge quoted by the production host for a scoped asset transfer.
-/// This is a native instruction price, recorded separately from the IVM schedule hash.
+/// Installed profiles record this separately. The Oracle candidate also binds it in its schedule.
 pub const NATIVE_TRANSFER_GAS: u64 =
     iroha_data_model::block::consensus::RootFeePolicy::NATIVE_TRANSFER_GAS;
 /// Base charge for a successfully encoded or decoded durable-state record.
@@ -450,6 +452,7 @@ struct SyscallMeteringRecord {
     formula: u8,
     parameters: u8,
     minimum_gas: u64,
+    native: Option<native::QueuedInstructionGas>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SyscallMeteringPhaseRecord {
@@ -799,6 +802,7 @@ fn metering_record(spec: &crate::host::HostSyscallMeteringSpec) -> SyscallMeteri
         formula: formula_tag(spec.formula),
         parameters: parameters_tag(spec.parameters),
         minimum_gas: spec.minimum_gas,
+        native: None,
     }
 }
 /// Staged syscall metering phases in the canonical schedule.
@@ -843,6 +847,18 @@ fn encode_gas_schedule_descriptor(descriptor: &GasScheduleDescriptor) -> Vec<u8>
         buffer.push(syscall.formula);
         buffer.push(syscall.parameters);
         buffer.extend_from_slice(&syscall.minimum_gas.to_le_bytes());
+        // Only formula 18 (NativeInstruction) carries this extension. All
+        // installed formula records retain their exact published encodings.
+        if let Some(native) = syscall.native {
+            buffer.extend_from_slice(&native.price.to_le_bytes());
+            if let Some((register, per_byte)) = native.document {
+                buffer.push(1);
+                buffer.extend_from_slice(&(register as u64).to_le_bytes());
+                buffer.extend_from_slice(&per_byte.to_le_bytes());
+            } else {
+                buffer.push(0);
+            }
+        }
     }
     buffer
 }
@@ -866,28 +882,96 @@ pub fn schedule_hash_for_policy(policy: crate::SyscallPolicy) -> Option<Hash> {
         crate::SyscallPolicy::AbiV1
         | crate::SyscallPolicy::AbiV1GenericCarrier
         | crate::SyscallPolicy::AbiV1RuntimeLifecycle => Some(schedule_hash()),
-        crate::SyscallPolicy::AbiV1Oracle => {
-            let calls = crate::syscalls::syscalls_for_policy(policy);
-            if calls.is_empty() {
+        crate::SyscallPolicy::AbiV1Oracle => Some(Hash::new(encode_gas_schedule_descriptor(
+            &oracle_gas_schedule_descriptor()?,
+        ))),
+    }
+}
+fn oracle_gas_schedule_descriptor() -> Option<GasScheduleDescriptor> {
+    let policy = crate::SyscallPolicy::AbiV1Oracle;
+    let calls = crate::syscalls::syscalls_for_policy(policy);
+    if calls.is_empty() {
+        return None;
+    }
+    let mut descriptor = canonical_gas_schedule_descriptor();
+    descriptor.parameters.push(GasParameter {
+        name: "oracle_vrf_epoch_seed_present",
+        value: crate::vrf::epoch_seed_gas(true),
+    });
+    descriptor.parameters.extend(
+        native::PARAMETERS
+            .iter()
+            .map(|&(name, value)| GasParameter { name, value }),
+    );
+    descriptor.syscalls = calls
+        .iter()
+        .map(|&number| {
+            let spec = crate::host::host_syscall_metering_spec(policy, number)?;
+            let mut record = metering_record(&spec);
+            record.native = native::queued_instruction_gas(number);
+            if record.native.is_some()
+                != (spec.formula == crate::host::HostSyscallGasFormula::NativeInstruction)
+            {
                 return None;
             }
-            let mut descriptor = canonical_gas_schedule_descriptor();
-            descriptor.syscalls = calls
-                .iter()
-                .map(|&number| {
-                    let spec = crate::host::host_syscall_metering_spec(policy, number)?;
-                    Some(metering_record(&spec))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            Some(Hash::new(encode_gas_schedule_descriptor(&descriptor)))
-        }
-    }
+            Some(record)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(descriptor)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     fn descriptor_hash(descriptor: &GasScheduleDescriptor) -> Hash {
         Hash::new(encode_gas_schedule_descriptor(descriptor))
+    }
+    #[test]
+    fn oracle_schedule_rejects_registry_without_native_prices() {
+        let policy = crate::SyscallPolicy::AbiV1Oracle;
+        let mut unpriced = canonical_gas_schedule_descriptor();
+        unpriced.syscalls = crate::syscalls::syscalls_for_policy(policy)
+            .iter()
+            .map(|&number| {
+                metering_record(&crate::host::host_syscall_metering_spec(policy, number).unwrap())
+            })
+            .collect();
+        assert_ne!(
+            schedule_hash_for_policy(policy).unwrap(),
+            descriptor_hash(&unpriced),
+            "Oracle must authenticate more than the register of metering formulas"
+        );
+    }
+    #[test]
+    fn oracle_schedule_binds_all_native_rates_and_quote_fields() {
+        let descriptor = oracle_gas_schedule_descriptor().unwrap();
+        let expected = schedule_hash_for_policy(crate::SyscallPolicy::AbiV1Oracle).unwrap();
+        assert_eq!(descriptor_hash(&descriptor), expected);
+        assert!(descriptor.parameters.iter().any(|parameter| {
+            parameter.name == "oracle_vrf_epoch_seed_present" && parameter.value == 56
+        }));
+        let check = |mutate: &dyn Fn(&mut GasScheduleDescriptor)| {
+            let mut altered = descriptor.clone();
+            mutate(&mut altered);
+            assert_ne!(descriptor_hash(&altered), expected);
+        };
+        for i in canonical_gas_parameters().len()..descriptor.parameters.len() {
+            check(&|d| d.parameters[i].value ^= 1);
+            check(&|d| d.parameters[i].name = "wrong_price");
+        }
+        let mut count = 0;
+        for (i, record) in descriptor.syscalls.iter().enumerate() {
+            let Some(price) = record.native else { continue };
+            count += 1;
+            assert_eq!(Some(price), native::queued_instruction_gas(record.number));
+            check(&|d| d.syscalls[i].native.as_mut().unwrap().price ^= 1);
+            check(&|d| d.syscalls[i].native = None);
+            if let Some((register, rate)) = price.document {
+                for document in [None, Some((register + 1, rate)), Some((register, rate + 1))] {
+                    check(&|d| d.syscalls[i].native.as_mut().unwrap().document = document);
+                }
+            }
+        }
+        assert_eq!(count, 51);
     }
     fn assert_descriptor_mutation_changes_hash(mutator: impl FnOnce(&mut GasScheduleDescriptor)) {
         let canonical = canonical_gas_schedule_descriptor();
