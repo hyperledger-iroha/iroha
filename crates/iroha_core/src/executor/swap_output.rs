@@ -1,4 +1,4 @@
-//! Read-only admission for a direct SoraSwap sale into the network's global XOR.
+//! Direct SoraSwap input consent and read-only fee admission for sales into global XOR.
 //! The queue can reserve the signed input. Only execution can establish the proceeds.
 
 use super::*;
@@ -21,13 +21,14 @@ use ivm_abi::{
     },
 };
 
-// The SoraSwap production dlmm_router.to manifest code_hash. The instance alias
-// alone cannot authorize deferred payment. A new router image requires review
-// of the transfer path, state fields and ABI before updating the runtime pin.
-const ROUTER_HASH: &str = "D03C5FE7B438113D430F058F92772BFD2C407A60C7DC8E908E7DEE2799888E77";
+// Review the transfer path, state fields and ABI before updating either image.
+// An alias or entrypoint name alone never authorizes a debit or deferred payment.
+const ROUTER_HASH: &str = "91A06374EF56B6BAFD83FA6C44A5CF9E8E0758638BABE8E5C420A5182E031ED3";
 const ROUTER_ALIAS: &str = "dlmm_router::dlmm.universal";
+const POOL_HASH: &str = "D8DD8A89DB8B1411A1A86CAEC604904D3FC61B597E81723055E39CFAD5CE2FB7";
+const POOL_ALIAS: &str = "dlmm_pool::dlmm.universal";
 
-// Each admitted argument is a single bounded numeric leaf. State reads are
+// Each admitted argument is a single bounded leaf. State reads are
 // single scalar records. Refuse larger records before decoding their contents.
 const MAX_RECORD_BYTES: usize = 1024;
 
@@ -47,14 +48,22 @@ fn schema(selector: &str) -> Check<EntrypointArgumentSchemaV1> {
     let mut fields = vec![field("amount_in", Kind::Quantity)];
     match selector {
         "route_swap" => fields.push(field("input_is_base", Kind::Int)),
-        "route_exact_in_quote" => {}
+        "swap_exact_in" => fields.insert(0, field("input_asset", Kind::AssetDefinitionId)),
+        "route_exact_in_quote"
+        | "route_exact_in_base"
+        | "swap_exact_in_quote"
+        | "swap_exact_in_base" => {}
         _ => return Err(().into()),
     }
     fields.push(field("min_out", Kind::Quantity));
     Ok(EntrypointArgumentSchemaV1 { fields })
 }
 
-fn input(call: &ContractInvocation) -> Check<Quantity> {
+fn input(
+    call: &ContractInvocation,
+    base: &AssetDefinitionId,
+    quote: &AssetDefinitionId,
+) -> Check<(bool, Quantity)> {
     let bytes = call.arguments.as_deref().ok_or(())?;
     if bytes.len() > MAX_RECORD_BYTES {
         return Err(().into());
@@ -63,16 +72,32 @@ fn input(call: &ContractInvocation) -> Check<Quantity> {
         &schema(&call.entrypoint)?,
         bytes,
     ))?;
-    let amount = match record.atoms.as_slice() {
-        [Atom::Pointer(amount), Atom::Pointer(direction), _] => {
+    let (input_is_base, amount) = match (call.entrypoint.as_str(), record.atoms.as_slice()) {
+        ("route_swap", [Atom::Pointer(amount), Atom::Pointer(direction), _]) => {
             let direction = IntValueV1::decode_frame(vm(validate_tlv_bytes(direction))?.payload)
                 .map_err(|_| ())?;
-            if !direction.as_int().is_zero() {
+            let base = match direction.as_int().try_to_u64() {
+                Some(0) => false,
+                Some(1) => true,
+                _ => return Err(().into()),
+            };
+            (base, amount)
+        }
+        ("swap_exact_in", [Atom::Pointer(asset), Atom::Pointer(amount), _]) => {
+            let id: AssetDefinitionId = vm(decode_canonical_norito(
+                vm(validate_tlv_bytes(asset))?.payload,
+            ))?;
+            if &id != base && &id != quote {
                 return Err(().into());
             }
-            amount
+            (&id == base, amount)
         }
-        [Atom::Pointer(amount), _] => amount,
+        ("route_exact_in_base" | "swap_exact_in_base", [Atom::Pointer(amount), _]) => {
+            (true, amount)
+        }
+        ("route_exact_in_quote" | "swap_exact_in_quote", [Atom::Pointer(amount), _]) => {
+            (false, amount)
+        }
         _ => return Err(().into()),
     };
     let amount = QuantityValueV1::decode_frame(vm(validate_tlv_bytes(amount))?.payload)
@@ -81,7 +106,7 @@ fn input(call: &ContractInvocation) -> Check<Quantity> {
     if amount.is_zero() {
         return Err(().into());
     }
-    Ok(amount)
+    Ok((input_is_base, amount))
 }
 
 fn state_key(address: &ContractAddress, field: &str) -> Check<StatePath> {
@@ -125,27 +150,63 @@ fn scalar<T>(
     decode(tlv.payload)
 }
 
-fn qualify(
+/// Single-use consent to one transfer from the signer to the invoked subject.
+/// It is never persisted, cloned, or propagated to a child invocation.
+#[derive(Debug)]
+pub(crate) struct SignedSwapDebit {
+    address: ContractAddress,
+    selector: String,
+    asset: AssetId,
+    amount: Quantity,
+}
+
+impl SignedSwapDebit {
+    pub(super) fn authorizes(
+        self,
+        authority: &AccountId,
+        context: Option<&ContractRuntimeExecutionContext>,
+        transfer: &Transfer<Asset, Quantity, Account>,
+    ) -> bool {
+        context.is_some_and(|ctx| {
+            ctx.contract_address == self.address
+                && ctx.entrypoint == self.selector
+                && &ctx.contract_subject == authority
+        }) && authority == &self.address.subject_id()
+            && transfer.source() == &self.asset
+            && transfer.destination() == authority
+            && !transfer.object().is_zero()
+            && (transfer.object() == &self.amount
+                || (self.selector == "swap_exact_in" && transfer.object() < &self.amount))
+    }
+}
+
+struct Swap {
+    debit: SignedSwapDebit,
+    xor_candidate: Option<AssetDefinitionId>,
+}
+
+fn resolve(
     world: &impl WorldReadOnly,
     payload: &TransactionPayload,
-    xor: &AssetDefinitionId,
     observation_time_ms: u64,
     next_block_height: u64,
-) -> Check<SwapInputReservation> {
+) -> Check<Swap> {
     let Executable::ContractCall(call) = &payload.instructions else {
         return Err(().into());
     };
+    let (hash, alias) = match call.entrypoint.as_str() {
+        "route_swap" | "route_exact_in_base" | "route_exact_in_quote" => {
+            (ROUTER_HASH, ROUTER_ALIAS)
+        }
+        "swap_exact_in" | "swap_exact_in_base" | "swap_exact_in_quote" => (POOL_HASH, POOL_ALIAS),
+        _ => return Err(().into()),
+    };
     let address = &call.contract_address;
-    if !matches!(payload.fee_payment, FeePaymentIntent::Authority(_))
-        || payload.fee_payment.gas_limit().is_none()
-        || payload.attachments.is_some()
+    if payload.attachments.is_some()
         || address.dataspace_id().ok() != Some(DataSpaceId::UNIVERSAL)
-        || ROUTER_HASH.parse::<Hash>().ok() != Some(call.expected_code_hash)
+        || hash.parse::<Hash>().ok() != Some(call.expected_code_hash)
         || world
-            .contract_address_by_alias_at(
-                &ROUTER_ALIAS.parse().map_err(|_| ())?,
-                observation_time_ms,
-            )
+            .contract_address_by_alias_at(&alias.parse().map_err(|_| ())?, observation_time_ms)
             .as_ref()
             != Some(address)
     {
@@ -162,7 +223,98 @@ fn qualify(
     let subject = code::try_borrow_bound_contract_subject_from_world(world, address)
         .map_err(|error| error.map_rejection(|_| ()))?
         .ok_or(())?;
-    let amount = input(call)?;
+    let custody = if alias == POOL_ALIAS {
+        "VaultAccount"
+    } else {
+        "RouterContractAccount"
+    };
+    if subject != &address.subject_id()
+        || subject
+            != &scalar(world, address, custody, Leaf::AccountId, |bytes| {
+                vm(decode_canonical_norito::<AccountId>(bytes))
+            })?
+    {
+        return Err(().into());
+    }
+    let asset_field = |field| {
+        scalar(world, address, field, Leaf::AssetDefinitionId, |bytes| {
+            vm(decode_canonical_norito::<AssetDefinitionId>(bytes))
+        })
+    };
+    let base = asset_field("BaseAsset")?;
+    let quote = asset_field("QuoteAsset")?;
+    if base == quote
+        || (alias == ROUTER_ALIAS
+            && !scalar(world, address, "RouterPaused", Leaf::Int, |bytes| {
+                Ok(IntValueV1::decode_frame(bytes)
+                    .map_err(|_| ())?
+                    .as_int()
+                    .is_zero())
+            })?)
+    {
+        return Err(().into());
+    }
+    let (input_is_base, amount) = input(call, &base, &quote)?;
+    let (sold, output) = if input_is_base {
+        (base, quote)
+    } else {
+        (quote, base)
+    };
+    let definition = world.asset_definition(&sold).map_err(|_| ())?;
+    if definition.balance_scope_policy() != AssetBalancePolicy::Global
+        || definition.spec().check(amount.as_numeric()).is_err()
+    {
+        return Err(().into());
+    }
+    Ok(Swap {
+        debit: SignedSwapDebit {
+            address: address.clone(),
+            selector: call.entrypoint.clone(),
+            asset: AssetId::new(sold, payload.authority.clone()),
+            amount,
+        },
+        xor_candidate: (!input_is_base).then_some(output),
+    })
+}
+
+/// Only the original signed direct call can supply consent. Replay the same
+/// binding and argument checks even when the wallet can already pay its fee.
+pub(super) fn signed_debit(
+    tx: &mut StateTransaction<'_, '_>,
+    transaction: &SignedTransaction,
+    call: &ContractInvocation,
+) -> Result<Option<SignedSwapDebit>, ValidationFail> {
+    if !matches!(transaction.instructions(), Executable::ContractCall(signed) if signed == call) {
+        return Ok(None);
+    }
+    match resolve(
+        &tx.world,
+        transaction.payload(),
+        tx.block_unix_timestamp_ms(),
+        tx.block_height(),
+    ) {
+        Ok(swap) => Ok(Some(swap.debit)),
+        Err(Attempt::Rejected(())) => Ok(None),
+        Err(Attempt::Deferred(reason)) => Err(tx.defer_execution(reason)),
+    }
+}
+
+fn qualify(
+    world: &impl WorldReadOnly,
+    payload: &TransactionPayload,
+    xor: &AssetDefinitionId,
+    observation_time_ms: u64,
+    next_block_height: u64,
+) -> Check<SwapInputReservation> {
+    if !matches!(payload.fee_payment, FeePaymentIntent::Authority(_))
+        || payload.fee_payment.gas_limit().is_none()
+    {
+        return Err(().into());
+    }
+    let swap = resolve(world, payload, observation_time_ms, next_block_height)?;
+    if swap.xor_candidate.as_ref() != Some(xor) {
+        return Err(().into());
+    }
     // Use the global fee identity even on permissioned roots without staking
     // parameters. A present, invalid NPoS pin never selects the network default.
     if crate::block::committed_network_xor_asset_definition(world)
@@ -173,44 +325,7 @@ fn qualify(
         return Err(().into());
     }
     crate::state::validate_xor_definition_shape(world, xor).map_err(|_| ())?;
-    let asset_field = |field| {
-        scalar(world, address, field, Leaf::AssetDefinitionId, |bytes| {
-            vm(decode_canonical_norito::<AssetDefinitionId>(bytes))
-        })
-    };
-    if &asset_field("BaseAsset")? != xor
-        || !scalar(world, address, "RouterPaused", Leaf::Int, |bytes| {
-            Ok(IntValueV1::decode_frame(bytes)
-                .map_err(|_| ())?
-                .as_int()
-                .is_zero())
-        })?
-    {
-        return Err(().into());
-    }
-    let quote = asset_field("QuoteAsset")?;
-    let definition = world.asset_definition(&quote).map_err(|_| ())?;
-    if &quote == xor
-        || definition.balance_scope_policy() != AssetBalancePolicy::Global
-        || definition.spec().check(amount.as_numeric()).is_err()
-    {
-        return Err(().into());
-    }
-    let asset = AssetId::new(quote, payload.authority.clone());
-    // Both exact grants are required by the pinned router. Execution still
-    // checks all live authorizations, including those of its nested pool call.
-    let use_router = executor_permission::smart_contract::CanUseContractPermission {
-        contract: address.clone(),
-        permission: "AssetOps".parse().map_err(|_| ())?,
-    };
-    let debit = executor_permission::asset::CanTransferAsset {
-        asset: asset.clone(),
-    };
-    if !authority_has_permission(world, &payload.authority, &use_router.into()).map_err(|_| ())?
-        || !authority_has_permission(world, subject, &debit.into()).map_err(|_| ())?
-    {
-        return Err(().into());
-    }
+    let SignedSwapDebit { asset, amount, .. } = swap.debit;
     let balance = world.assets().get(&asset).ok_or(())?;
     let reserve = crate::smartcontracts::isi::staking::public_lane_reserve_floor(world, &asset)
         .map_err(|error| error.map_rejection(|_| ()))?;
@@ -266,6 +381,8 @@ mod tests {
     ) -> Executable {
         let args = if name == "route_swap" {
             norito::json!({"amount_in": amount, "input_is_base": direction, "min_out": "0"})
+        } else if name == "swap_exact_in" {
+            norito::json!({"input_asset": direction, "amount_in": amount, "min_out": "0"})
         } else {
             norito::json!({"amount_in": amount, "min_out": "0"})
         };
@@ -276,7 +393,13 @@ mod tests {
         .unwrap();
         Executable::ContractCall(ContractInvocation {
             contract_address: address,
-            expected_code_hash: ROUTER_HASH.parse().unwrap(),
+            expected_code_hash: if name.starts_with("swap_") {
+                POOL_HASH
+            } else {
+                ROUTER_HASH
+            }
+            .parse()
+            .unwrap(),
             entrypoint: name.into(),
             arguments: Some(ContractArgumentRecord::try_new(bytes).unwrap()),
         })
@@ -297,6 +420,13 @@ mod tests {
     }
 
     fn fixture_for_root(npos: bool) -> (World, Nexus, Pipeline, TransactionPayload) {
+        fixture_for_instance(npos, ROUTER_ALIAS)
+    }
+
+    fn fixture_for_instance(
+        npos: bool,
+        alias: &str,
+    ) -> (World, Nexus, Pipeline, TransactionPayload) {
         let network: NetworkId =
             "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
                 .parse()
@@ -339,7 +469,7 @@ mod tests {
                 )
                 .build(&BOB_ID),
             ],
-            [Asset::new(source.clone(), Quantity::from(10_u32))],
+            [Asset::new(source, Quantity::from(10_u32))],
             [],
         );
         let mut nexus = Nexus::default();
@@ -376,20 +506,24 @@ mod tests {
         params.commit();
         let mut block = world.block();
         let mut tx = block.transaction_without_telemetry(Default::default(), 0);
-        tx.bind_active_contract_subject_for_testing(address.clone(), ROUTER_HASH.parse().unwrap());
-        tx.bind_contract_alias(&address, ROUTER_ALIAS.parse().unwrap(), None, None, 0)
+        let (hash, custody, entrypoint) = if alias == ROUTER_ALIAS {
+            (ROUTER_HASH, "RouterContractAccount", "route_swap")
+        } else {
+            (POOL_HASH, "VaultAccount", "swap_exact_in_quote")
+        };
+        tx.bind_active_contract_subject_for_testing(address.clone(), hash.parse().unwrap());
+        tx.bind_contract_alias(&address, alias.parse().unwrap(), None, None, 0)
             .unwrap();
-        tx.add_account_permission(
-            &ALICE_ID,
-            executor_permission::smart_contract::CanUseContractPermission {
-                contract: address.clone(),
-                permission: "AssetOps".parse().unwrap(),
-            }
-            .into(),
-        );
-        tx.add_account_permission(
-            &address.subject_id(),
-            executor_permission::asset::CanTransferAsset { asset: source }.into(),
+        tx.smart_contract_state.insert(
+            state_key(&address, custody).unwrap(),
+            stored(
+                Leaf::AccountId,
+                encode_tlv(
+                    PointerType::AccountId,
+                    &norito::encode_canonical(&address.subject_id()).unwrap(),
+                )
+                .unwrap(),
+            ),
         );
         for (field, id) in [("BaseAsset", &xor), ("QuoteAsset", &quote)] {
             let pointer = encode_tlv(
@@ -420,7 +554,7 @@ mod tests {
             std::num::NonZeroU64::new(1_500_000),
         );
         let payload = TransactionBuilder::new(network, ALICE_ID.clone(), intent)
-            .with_executable(invocation(address, "route_swap", "5", "0"))
+            .with_executable(invocation(address, entrypoint, "5", "0"))
             .into_payload()
             .unwrap();
         (world, nexus, pipeline, payload)
@@ -479,6 +613,93 @@ mod tests {
     }
 
     #[test]
+    fn grant_free_debit_is_limited_to_the_signed_wallet_and_invoked_subject() {
+        for alias in [ROUTER_ALIAS, POOL_ALIAS] {
+            let (world, nexus, _, mut payload) = fixture_for_instance(true, alias);
+            let view = world.view();
+            let xor = &nexus.fees.fee_asset_id;
+            let sale = eligible(&view, &payload, xor, 0, 1).unwrap().unwrap();
+            let Executable::ContractCall(call) = &payload.instructions else {
+                unreachable!()
+            };
+            let address = call.contract_address.clone();
+            let subject = address.subject_id();
+            let mut context = ContractRuntimeExecutionContext {
+                contract_address: address.clone(),
+                contract_subject: subject.clone(),
+                contract_alias: Some(alias.parse().unwrap()),
+                entrypoint: call.entrypoint.clone(),
+            };
+            let debit = || resolve(&view, &payload, 0, 1).unwrap().debit;
+            let transfer = |quantity: u32| {
+                Transfer::asset_quantity(sale.asset.clone(), quantity, subject.clone())
+            };
+            assert!(!can_transfer_asset(&view, &subject, Some(&context), &transfer(5)).unwrap());
+            assert!(debit().authorizes(&subject, Some(&context), &transfer(5)));
+            for amount in [0, 4, 6] {
+                assert!(!debit().authorizes(&subject, Some(&context), &transfer(amount)));
+            }
+            assert!(!debit().authorizes(&subject, None, &transfer(5)));
+            assert!(!debit().authorizes(&BOB_ID, Some(&context), &transfer(5)));
+            for wrong in [
+                Transfer::asset_quantity(sale.asset.clone(), 5u32, BOB_ID.clone()),
+                Transfer::asset_quantity(
+                    AssetId::new(xor.clone(), ALICE_ID.clone()),
+                    5u32,
+                    subject.clone(),
+                ),
+                Transfer::asset_quantity(
+                    AssetId::new(sale.asset.definition().clone(), BOB_ID.clone()),
+                    5u32,
+                    subject.clone(),
+                ),
+            ] {
+                assert!(!debit().authorizes(&subject, Some(&context), &wrong));
+            }
+            context.entrypoint = "other".into();
+            assert!(!debit().authorizes(&subject, Some(&context), &transfer(5)));
+            if alias == POOL_ALIAS {
+                context.entrypoint = "swap_exact_in".into();
+                payload.instructions = invocation(
+                    address.clone(),
+                    "swap_exact_in",
+                    "5",
+                    &sale.asset.definition().to_string(),
+                );
+                let partial = || resolve(&view, &payload, 0, 1).unwrap().debit;
+                assert!(partial().authorizes(&subject, Some(&context), &transfer(4)));
+                assert!(!partial().authorizes(&subject, Some(&context), &transfer(6)));
+            }
+            let selector = if alias == ROUTER_ALIAS {
+                "route_exact_in_base"
+            } else {
+                "swap_exact_in_base"
+            };
+            payload.instructions = invocation(address.clone(), selector, "5", "1");
+            assert_eq!(
+                resolve(&view, &payload, 0, 1)
+                    .unwrap()
+                    .debit
+                    .asset
+                    .definition(),
+                xor
+            );
+            assert!(eligible(&view, &payload, xor, 0, 1).unwrap().is_none());
+            if alias == ROUTER_ALIAS {
+                payload.instructions = invocation(address, "route_swap", "5", "1");
+                assert_eq!(
+                    resolve(&view, &payload, 0, 1)
+                        .unwrap()
+                        .debit
+                        .asset
+                        .definition(),
+                    xor
+                );
+            }
+        }
+    }
+
+    #[test]
     fn reject_substitution_and_preserve_local_read_refusals() {
         let (world, nexus, _, payload) = fixture();
         let xor = &nexus.fees.fee_asset_id;
@@ -501,13 +722,13 @@ mod tests {
             || check(&payload),
         );
         assert!(matches!(error, Err(Attempt::Deferred(_))));
-        let funded_input = check(&payload).unwrap().unwrap();
+        assert!(check(&payload).unwrap().is_some());
         let Executable::ContractCall(call) = &payload.instructions else {
             unreachable!()
         };
         let address = &call.contract_address;
         let mut block = world.block();
-        for defect in 0..7 {
+        for defect in 0..6 {
             let mut tx = block.transaction_without_telemetry(Default::default(), 0);
             match defect {
                 0 => tx.clear_contract_alias(address),
@@ -529,23 +750,14 @@ mod tests {
                     );
                 }
                 4 => {
+                    tx.smart_contract_state
+                        .remove(state_key(address, "RouterContractAccount").unwrap());
+                }
+                _ => {
                     tx.smart_contract_state.insert(
                         state_key(address, "BaseAsset").unwrap(),
                         vec![0; MAX_RECORD_BYTES + 1],
                     );
-                }
-                5 => {
-                    let grant = executor_permission::smart_contract::CanUseContractPermission {
-                        contract: address.clone(),
-                        permission: "AssetOps".parse().unwrap(),
-                    };
-                    assert!(tx.remove_account_permission(&payload.authority, &grant.into()));
-                }
-                _ => {
-                    let grant = executor_permission::asset::CanTransferAsset {
-                        asset: funded_input.asset.clone(),
-                    };
-                    assert!(tx.remove_account_permission(&address.subject_id(), &grant.into()));
                 }
             }
             assert!(

@@ -54,6 +54,13 @@ const PROCESS_TIMEOUT: Duration = Duration::from_secs(600);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const GLOBAL_BEACON_CREDENTIAL_FILE: &str = "iroha-global-beacon-partial-signer-v1.norito";
 
+// Provisioning runs native commands before peers can serve. Honor a longer test
+// startup allowance, bounded by the native beacon commands' --timeout-ms limit.
+// Each ceremony still shares one absolute deadline across all of its phases.
+fn ceremony_timeout(peer_start: Duration) -> Duration {
+    peer_start.clamp(PROCESS_TIMEOUT, Duration::from_secs(3_600))
+}
+
 /// Independently anchored arguments to the native per-seat rotation command.
 #[derive(Clone, Debug)]
 pub struct DisposableRotationProofInput {
@@ -785,7 +792,7 @@ fn spawn_seat(
         .arg("--attempt-root")
         .arg(owner_root.path())
         .arg("--timeout-ms")
-        .arg(PROCESS_TIMEOUT.as_millis().to_string())
+        .arg(ceremony_timeout(peer_start_timeout_env()).as_millis().to_string())
         .env_clear()
         .current_dir(owner_root.path())
         .stdin(Stdio::null())
@@ -982,7 +989,7 @@ fn spawn_genesis_seat(
         .arg("--attempt-root")
         .arg(owner_root.path())
         .arg("--timeout-ms")
-        .arg(PROCESS_TIMEOUT.as_millis().to_string())
+        .arg(ceremony_timeout(peer_start_timeout_env()).as_millis().to_string())
         .env_clear()
         .current_dir(owner_root.path())
         .stdin(Stdio::null())
@@ -1287,7 +1294,7 @@ fn spawn_genesis_config_seat(
         .arg("--attempt-root")
         .arg(owner_root.path())
         .arg("--timeout-ms")
-        .arg(PROCESS_TIMEOUT.as_millis().to_string())
+        .arg(ceremony_timeout(peer_start_timeout_env()).as_millis().to_string())
         .env_clear()
         .current_dir(owner_root.path())
         .stdin(Stdio::null())
@@ -1463,7 +1470,11 @@ async fn run_genesis_public_command(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let waited = timeout(PROCESS_TIMEOUT, command.status_async()).await;
+    let waited = timeout(
+        ceremony_timeout(peer_start_timeout_env()),
+        command.status_async(),
+    )
+    .await;
     let (outcome, exit_code, signal) = match &waited {
         Ok(Ok(status)) => {
             use std::os::unix::process::ExitStatusExt as _;
@@ -1532,7 +1543,11 @@ async fn sign_genesis_draft(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     inherit_native_descriptors(&mut command, [(key.as_fd(), KEY_FD)])?;
-    let waited = timeout(PROCESS_TIMEOUT, command.status_async()).await;
+    let waited = timeout(
+        ceremony_timeout(peer_start_timeout_env()),
+        command.status_async(),
+    )
+    .await;
     let consumed = retire_one_shot_genesis_descriptor(&one_shot_path)?;
     let status = waited??;
     ensure!(
@@ -1581,7 +1596,11 @@ async fn sign_rotation_draft(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     inherit_native_descriptors(&mut command, [(key.as_fd(), KEY_FD)])?;
-    let status = timeout(PROCESS_TIMEOUT, command.status_async()).await??;
+    let status = timeout(
+        ceremony_timeout(peer_start_timeout_env()),
+        command.status_async(),
+    )
+    .await??;
     ensure!(
         status.success(),
         "native incumbent signature failed: {status}"
@@ -1707,7 +1726,11 @@ pub async fn prepare_disposable_pending_custody(
     } else {
         inherit_native_descriptors(&mut command, [(share.as_fd(), KEY_FD)])?;
     }
-    let status = timeout(PROCESS_TIMEOUT, command.status_async()).await??;
+    let status = timeout(
+        ceremony_timeout(peer_start_timeout_env()),
+        command.status_async(),
+    )
+    .await??;
     ensure!(
         status.success(),
         "native pending custody preparation failed: {status}"
@@ -1972,7 +1995,7 @@ where
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    let deadline = Instant::now() + ceremony_timeout(peer_start_timeout_env());
     let crypto = AdaptiveGlobalThresholdBeaconDkgCryptoV1;
 
     let publications = wait_for_snapshots(&mut processes, "publication.norito", deadline).await?;
@@ -2225,7 +2248,7 @@ where
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    let deadline = Instant::now() + ceremony_timeout(peer_start_timeout_env());
     let crypto = AdaptiveGlobalThresholdBeaconDkgCryptoV1;
     // All evidence borrows ended after verification, canonical persistence and spawn.
     // Move the same original journal through each terminal callback; its earlier
@@ -2433,6 +2456,14 @@ where
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsRawFd as _;
+
+    #[test]
+    fn ceremony_timeout_preserves_default_and_respects_native_limit() {
+        assert_eq!(ceremony_timeout(Duration::from_secs(180)), PROCESS_TIMEOUT);
+        let slow_start = Duration::from_secs(2_400);
+        assert_eq!(ceremony_timeout(slow_start), slow_start);
+        assert_eq!(ceremony_timeout(Duration::MAX), Duration::from_secs(3_600));
+    }
 
     #[test]
     fn rotation_incumbent_seats_require_the_complete_exact_verified_peer_order() {

@@ -728,6 +728,14 @@ mod addition_tests {
         assert!(
             !crate::runtime::attestation::release_host_profiles(catalog).contains(&carrier.host)
         );
+        // The Soracles host is compiled for review without enabling execution or support.
+        let oracle = catalog.oracle_candidate.expect("Soracles host candidate");
+        assert!(
+            expected.insert(oracle),
+            "the Soracles host candidate is a distinct definition owner"
+        );
+        assert!(!catalog.executes_definition(&oracle));
+        assert!(!crate::runtime::attestation::release_host_profiles(catalog).contains(&oracle));
         // The authority service adds only its exact compiled profile and native owners
         // composed with that profile; its declared interfaces/storage are counted above.
         for (id, descriptor) in &catalog.definitions {
