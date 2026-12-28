@@ -274,6 +274,16 @@ pub fn prove_axt_bound_batch_when_available(
     let tree_bytes = limits
         .allocation_bytes(limits.max_updates, limits.max_unique_keys)
         .expect("the maintained fixture tree policy fits");
+    prove_axt_bound_batch_with_tree_budget(batch, binding, tree_bytes)
+}
+
+/// Retry only local producer contention, reserving exactly the fixture's tree
+/// budget for each attempt and checking that it is fully released afterwards.
+pub(crate) fn prove_axt_bound_batch_with_tree_budget(
+    batch: &fastpq_prover::TransitionBatch,
+    binding: &iroha_data_model::nexus::AxtFastpqBinding,
+    tree_bytes: usize,
+) -> Vec<u8> {
     let budget = iroha_allocation::AllocationBudget::new(tree_bytes);
     loop {
         let mut reservation = budget

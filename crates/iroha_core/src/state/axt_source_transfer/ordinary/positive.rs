@@ -6,10 +6,8 @@ use fastpq_prover::{
     AXT_DEFAULT_PARAMETER, axt_proof_blob_from_bound_batch, bind_axt_batch_with_proof_metadata,
     gadgets::public_transfer_statement::{PublicTransferLimits, TransferSmtBuildLimits},
     offline_compact::{VerificationLimits, quantity_profile_id},
-    prove_axt_bound_batch, set_axt_remote_spend_claims, set_axt_source_transfer_occurrences,
-    transition_batch_from_model,
+    set_axt_remote_spend_claims, set_axt_source_transfer_occurrences, transition_batch_from_model,
 };
-use iroha_allocation::AllocationBudget;
 use iroha_crypto::{Hash, KeyPair};
 use iroha_data_model::{
     fastpq::{
@@ -188,12 +186,8 @@ pub(super) fn prove_spends(
         .expect("seal both transfer occurrences under the original public metadata");
     assert_eq!(batch.transitions.len(), 4);
     let bytes = limits.allocation_bytes(4, 4).unwrap();
-    let budget = AllocationBudget::new(bytes);
-    let mut reservation = budget.try_reserve_bytes(bytes).unwrap();
-    let proof = prove_axt_bound_batch(&batch, &binding, &budget, &mut reservation)
-        .expect("produce and self-verify the canonical masked AXT artifact");
-    drop(reservation);
-    assert_eq!(budget.reserved_bytes(), 0);
+    let proof =
+        crate::unit_test_support::prove_axt_bound_batch_with_tree_budget(&batch, &binding, bytes);
     let artifact = FastpqAxtCompactArtifactV1::decode_canonical_with_limits(
         &proof,
         quantity_profile_id(),

@@ -41,7 +41,7 @@ fn account_alias_domain_permission_grant_routes_by_scope() {
     let router = ConfigLaneRouter::new(default_routing_policy(), catalog, lane_catalog);
     let permission = Permission::from(CanResolveAccountAlias {
         scope: AccountAliasPermissionScope::Domain(
-            DomainId::try_new("mibank", "paynet").expect("domain id"),
+            DomainId::try_new("bankc", "paynet").expect("domain id"),
         ),
     });
     let tx = sample_transaction(
@@ -80,7 +80,7 @@ fn account_alias_resolution_delegation_routes_by_exact_scope() {
     let router = ConfigLaneRouter::new(default_routing_policy(), catalog, lane_catalog);
     let permission = Permission::from(CanDelegateAccountAliasResolution {
         scope: AccountAliasPermissionScope::Domain(
-            DomainId::try_new("mibank", "paynet").expect("domain id"),
+            DomainId::try_new("bankc", "paynet").expect("domain id"),
         ),
     });
     let tx = sample_transaction(

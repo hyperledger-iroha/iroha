@@ -14789,7 +14789,7 @@ mod tests {
         let target = iroha_data_model::musubi::MusubiPackageIdV1::new(
             dataspace_id,
             iroha_data_model::musubi::MusubiPackageScopeV1::Domain(
-                "mibank".parse().expect("domain scope"),
+                "bankc".parse().expect("domain scope"),
             ),
             "fx".parse().expect("package name"),
         );
@@ -14846,7 +14846,7 @@ mod tests {
         );
         let package = MusubiPackageIdV1::new(
             dataspace_id,
-            MusubiPackageScopeV1::Domain("mibank".parse().expect("domain scope")),
+            MusubiPackageScopeV1::Domain("bankc".parse().expect("domain scope")),
             "fx".parse().expect("package name"),
         );
         let release =
@@ -14880,7 +14880,7 @@ mod tests {
             },
         };
         let instruction = PublishMusubiReleaseV1::new(
-            "mibank.paynet".parse().expect("publication namespace"),
+            "bankc.paynet".parse().expect("publication namespace"),
             publication,
             None,
             1,

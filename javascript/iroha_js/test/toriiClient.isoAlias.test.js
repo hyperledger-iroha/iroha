@@ -128,7 +128,7 @@ test("resolveAlias attaches canonical auth when provided", async () => {
   const fetchImpl = async (input, init) => {
     lastRequest = { input, init };
     return jsonResponse(200, {
-      alias: "tidal-river-4160@mibank.paynet",
+      alias: "tidal-river-4160@bankc.paynet",
       account_id: VALID_ACCOUNT_ID,
       source: "runtime",
     });
@@ -137,7 +137,7 @@ test("resolveAlias attaches canonical auth when provided", async () => {
     fetchImpl,
   });
 
-  const result = await client.resolveAlias("tidal-river-4160@mibank.paynet", {
+  const result = await client.resolveAlias("tidal-river-4160@bankc.paynet", {
     canonicalAuth: { accountId: signerAccountAlias, privateKey },
   });
 
