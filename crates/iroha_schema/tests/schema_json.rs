@@ -251,3 +251,18 @@ fn test_enum_codec_attr() {
         ]}
     );
 }
+
+#[test]
+fn float_schemas_preserve_ieee_754_width() {
+    let mut map = f32::schema();
+    f64::update_schema_map(&mut map);
+    let schema = norito::json::to_value(&map).expect("serialize the float schema");
+    assert_eq!(
+        schema.get("f32"),
+        Some(&norito::json!({"Float": "Binary32"}))
+    );
+    assert_eq!(
+        schema.get("f64"),
+        Some(&norito::json!({"Float": "Binary64"}))
+    );
+}

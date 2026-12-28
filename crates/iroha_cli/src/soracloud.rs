@@ -12860,7 +12860,9 @@ fn build_soracloud_mutation_auth_headers(
     submission_config: &ClientConfig,
     endpoint: &reqwest::Url,
     body: &[u8],
-) -> Result<Vec<(&'static str, String)>> {
+) -> Result<Vec<(&'static str, HeaderValue)>> {
+    let account = HeaderValue::from_bytes(submission_config.account.to_string().as_bytes())
+        .wrap_err("invalid I105 account header")?;
     if let Some(witness_file) = submission_config.soracloud_http_witness_file.as_deref() {
         let witness = load_soracloud_http_witness(witness_file)?;
         if witness.subject_account != submission_config.account {
@@ -12878,11 +12880,11 @@ fn build_soracloud_mutation_auth_headers(
             ));
         }
         return Ok(vec![
-            (HEADER_IROHA_ACCOUNT, submission_config.account.to_string()),
+            (HEADER_IROHA_ACCOUNT, account),
             (
                 HEADER_IROHA_WITNESS,
-                base64::engine::general_purpose::STANDARD
-                    .encode(to_bytes(&witness).wrap_err("failed to encode Soracloud witness")?),
+                HeaderValue::from_str(&base64::engine::general_purpose::STANDARD
+                    .encode(to_bytes(&witness).wrap_err("failed to encode Soracloud witness")?))?,
             ),
         ]);
     }
@@ -12900,13 +12902,13 @@ fn build_soracloud_mutation_auth_headers(
     let signature = Signature::new(submission_config.key_pair.private_key(), &message);
 
     Ok(vec![
-        (HEADER_IROHA_ACCOUNT, submission_config.account.to_string()),
+        (HEADER_IROHA_ACCOUNT, account),
         (
             HEADER_IROHA_SIGNATURE,
-            base64::engine::general_purpose::STANDARD.encode(signature.payload()),
+            HeaderValue::from_str(&base64::engine::general_purpose::STANDARD.encode(signature.payload()))?,
         ),
-        (HEADER_IROHA_TIMESTAMP_MS, timestamp_ms.to_string()),
-        (HEADER_IROHA_NONCE, nonce),
+        (HEADER_IROHA_TIMESTAMP_MS, HeaderValue::from_str(&timestamp_ms.to_string())?),
+        (HEADER_IROHA_NONCE, HeaderValue::from_str(&nonce)?),
     ])
 }
 
@@ -27994,8 +27996,8 @@ await import(`${pathToFileURL(CORE_MODULE_PATH).href}?auth-core=__SCENARIO__`);
         let header_map: BTreeMap<_, _> = headers.into_iter().collect();
 
         assert_eq!(
-            header_map.get(HEADER_IROHA_ACCOUNT),
-            Some(&config.account.to_string())
+            header_map[HEADER_IROHA_ACCOUNT].as_bytes(),
+            config.account.to_string().as_bytes()
         );
         assert!(header_map.contains_key(HEADER_IROHA_SIGNATURE));
         assert!(header_map.contains_key(HEADER_IROHA_TIMESTAMP_MS));
@@ -28031,8 +28033,8 @@ await import(`${pathToFileURL(CORE_MODULE_PATH).href}?auth-core=__SCENARIO__`);
         let header_map: BTreeMap<_, _> = headers.into_iter().collect();
 
         assert_eq!(
-            header_map.get(HEADER_IROHA_ACCOUNT),
-            Some(&config.account.to_string())
+            header_map[HEADER_IROHA_ACCOUNT].as_bytes(),
+            config.account.to_string().as_bytes()
         );
         assert!(header_map.contains_key(HEADER_IROHA_WITNESS));
         assert!(!header_map.contains_key(HEADER_IROHA_SIGNATURE));

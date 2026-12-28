@@ -8924,6 +8924,52 @@ pub mod tests {
     }
 
     #[test]
+    fn expired_transactions_drain_without_panic() {
+        let state = State::new(
+            world_with_test_domains(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let (authority, key_pair) = gen_account_in("wonderland");
+        let (clock, time_source) = TimeSource::new_mock(Duration::from_secs(1));
+        let queue = Arc::new(Queue::test(
+            Config {
+                capacity: nonzero!(4_usize),
+                capacity_per_user: nonzero!(4_usize),
+                transaction_time_to_live: Duration::from_secs(1),
+                ..config_factory()
+            },
+            &time_source,
+        ));
+
+        let ttl = Duration::from_millis(20);
+        for _ in 0..32 {
+            let tx = accepted_tx_with_ttl(authority.clone(), &key_pair, &time_source, ttl);
+            let hash = tx.hash();
+            queue
+                .push(tx, state.view())
+                .expect("admit fresh transaction");
+
+            // Retain the actual shared allocation across removal, without holding a map lock.
+            let retained = Arc::clone(queue.txs.get(&hash).expect("queued transaction").value());
+            clock.advance(ttl);
+            assert!(
+                queue.contains_pending_hash(hash, &state),
+                "valid at the TTL boundary"
+            );
+            clock.advance(Duration::from_millis(1));
+            assert!(queue.is_expired(retained.as_accepted()));
+
+            let mut guards = Vec::new();
+            queue.get_transactions_for_block(&state.view(), nonzero!(1_usize), &mut guards);
+            assert!(guards.is_empty(), "expired tx should not remain available");
+            assert_eq!(queue.queued_len(), 0, "queue drained expired transaction");
+            assert_eq!(queue.active_len(), 0, "expired tx removed from active map");
+            assert_eq!(retained.as_accepted().hash(), hash);
+        }
+    }
+
+    #[test]
     fn expired_cull_sweeps_reduce_active_len() {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();

@@ -183,9 +183,51 @@ pub(crate) mod test_time {
         SCALE.store(scale.max(1), Ordering::Relaxed);
     }
 
+    /// Shorten a test timeout by the configured scale, rounding down to nanoseconds.
     pub fn scale(d: Duration) -> Duration {
-        let s = SCALE.load(Ordering::Relaxed);
-        if s > 1 { d / s } else { d }
+        scale_by(d, SCALE.load(Ordering::Relaxed))
+    }
+
+    fn scale_by(d: Duration, factor: u64) -> Duration {
+        const NANOS_PER_SEC: u128 = 1_000_000_000;
+        if factor <= 1 {
+            return d;
+        }
+        // Duration only implements division by u32. Keep the full factor and
+        // the subsecond remainder even when the input spans more than u64 nanoseconds.
+        let nanos = d.as_nanos() / u128::from(factor);
+        Duration::new(
+            u64::try_from(nanos / NANOS_PER_SEC).expect("division cannot increase the duration"),
+            u32::try_from(nanos % NANOS_PER_SEC).expect("subsecond nanoseconds fit u32"),
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn scaling_preserves_identity_and_rounds_down_to_nanoseconds() {
+            let d = Duration::new(1, 3);
+            assert_eq!(scale_by(d, 0), d);
+            assert_eq!(scale_by(d, 1), d);
+            assert_eq!(scale_by(d, 2), Duration::from_nanos(500_000_001));
+            assert_eq!(scale_by(Duration::from_nanos(1), 2), Duration::ZERO);
+        }
+
+        #[test]
+        fn scaling_keeps_full_width_durations_and_divisors() {
+            let factor = u64::from(u32::MAX) + 1;
+            assert_eq!(
+                scale_by(Duration::from_secs(factor), factor),
+                Duration::from_secs(1)
+            );
+            assert_eq!(scale_by(Duration::MAX, u64::MAX), Duration::from_secs(1));
+            assert_eq!(
+                scale_by(Duration::MAX, 2),
+                Duration::new(u64::MAX / 2, 999_999_999)
+            );
+        }
     }
 }
 

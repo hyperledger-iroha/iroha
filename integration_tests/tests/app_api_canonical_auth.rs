@@ -75,7 +75,7 @@ fn app_api_accepts_canonical_headers_for_get_and_post() -> Result<()> {
     let mut assets_headers = HeaderMap::new();
     assets_headers.insert(
         HeaderName::from_bytes(HEADER_ACCOUNT.as_bytes())?,
-        HeaderValue::from_str(&account_literal)?,
+        HeaderValue::from_bytes(account_literal.as_bytes())?,
     );
     assets_headers.insert(
         HeaderName::from_bytes(HEADER_SIGNATURE.as_bytes())?,
@@ -141,7 +141,7 @@ fn app_api_accepts_canonical_headers_for_get_and_post() -> Result<()> {
     tx_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     tx_headers.insert(
         HeaderName::from_bytes(HEADER_ACCOUNT.as_bytes())?,
-        HeaderValue::from_str(&account_literal)?,
+        HeaderValue::from_bytes(account_literal.as_bytes())?,
     );
     tx_headers.insert(
         HeaderName::from_bytes(HEADER_SIGNATURE.as_bytes())?,

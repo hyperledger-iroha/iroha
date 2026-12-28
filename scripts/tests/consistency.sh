@@ -1,53 +1,49 @@
 #!/bin/bash
 set -euo pipefail
 
-# Makes possible to set e.g. `BIN_KAGAMI=target/release/kagami` without running cargo
-bin_kagami=("${BIN_KAGAMI:-cargo run --release --bin kagami --}")
-bin_iroha=("${BIN_IROHA:-cargo run --release --bin iroha --}")
+bin_kagami=(cargo run --release --bin kagami --)
+bin_iroha=(cargo run --release --bin iroha --)
+if [[ -n "${BIN_KAGAMI:-}" ]]; then bin_kagami=("$BIN_KAGAMI"); fi
+if [[ -n "${BIN_IROHA:-}" ]]; then bin_iroha=("$BIN_IROHA"); fi
 
-# Track overall success/failure
+compose_seed=Iroha
 exit_code=0
 update=0
-
 if [[ "${1:-}" == "--update" ]]; then
     update=1
     shift
 fi
 
-do_check() {
-    local cmd="$1"
-    local target="$2"
+generated=$(mktemp)
+trap 'rm -f "$generated"' EXIT
 
+do_check() {
+    local target="$1"
+    shift
+    # Process substitution hides failed generators from diff. Check the producer
+    # first so a failed or empty result can never pass or replace a fixture.
+    if ! "$@" > "$generated" || [[ ! -s "$generated" ]]; then
+        echo "[ERROR] Failed to generate $target" >&2
+        return 1
+    fi
     if [[ "$update" -eq 1 ]]; then
-        eval "$cmd" > "$target"
+        cat "$generated" > "$target"
         echo "[UPDATED] $target"
+    elif cmp -s "$generated" "$target"; then
+        echo "[OK] $target is up to date"
     else
-        if ! diff <(eval "$cmd") "$target" > /dev/null; then
-            echo "[DIFF] $target is out of date"
-            echo "Run with \"--update\" to regenerate automatically, or run manually:"
-            echo "  $cmd > $target"
-            exit_code=1
-        else
-            echo "[OK] $target is up to date"
-        fi
+        echo "[DIFF] $target is out of date"
+        echo "Run $0 --update $task to regenerate it."
+        exit_code=1
     fi
 }
 
-do_check_swarm() {
-    local peers="$1"
-    local image="$2"
-    local extra="$3"
-    local target="$4"
-    local cmd_base="${bin_kagami[@]} swarm --peers $peers --seed Iroha --healthcheck --config-dir ./defaults --image $image --print"
-    do_check "$cmd_base --out-file $target $extra" "$target"
+do_check_docker() {
+    local peers="$1" image="$2" target="$3"
+    shift 3
+    do_check "$target" "${bin_kagami[@]}" docker --peers "$peers" --seed "$compose_seed" \
+        --healthcheck --config-dir ./defaults --image "$image" --print --out-file "$target" "$@"
 }
-
-cmd_genesis="${bin_kagami[@]} genesis generate --ivm-dir . --genesis-public-key ed01204164BF554923ECE1FD412D241036D863A6AE430476C898248B8237D77534CFC4"
-cmd_schema="${bin_kagami[@]} schema"
-cmd_iroha_help="${bin_iroha[@]} tools markdown-help"
-cmd_kagami_help="${bin_kagami[@]} markdown-help"
-
-tasks=()
 
 case "${1:-}" in
     "all")
@@ -65,19 +61,22 @@ esac
 for task in "${tasks[@]}"; do
     case "$task" in
         "genesis")
-            do_check "$cmd_genesis" "defaults/genesis.json"
+            # Match iroha_swarm's public test signer for the Compose fixtures.
+            genesis_public_key=$("${bin_kagami[@]}" keys --compact --seed "${compose_seed}genesis" | sed -n '1p')
+            do_check defaults/genesis.json "${bin_kagami[@]}" genesis generate --ivm-dir . \
+                --genesis-public-key "$genesis_public_key"
             ;;
         "schema")
-            do_check "$cmd_schema" "docs/source/references/schema.json"
+            do_check docs/source/references/schema.json "${bin_kagami[@]}" advanced schema
             ;;
         "cli-help")
-            do_check "$cmd_iroha_help" "crates/iroha_cli/CommandLineHelp.md"
-            do_check "$cmd_kagami_help" "crates/iroha_kagami/CommandLineHelp.md"
+            do_check crates/iroha_cli/CommandLineHelp.md "${bin_iroha[@]}" tools markdown-help
+            do_check crates/iroha_kagami/CommandLineHelp.md "${bin_kagami[@]}" advanced markdown-help
             ;;
         "docker-compose")
-            do_check_swarm 1 hyperledger/iroha:local "--build ." "defaults/docker-compose.single.yml"
-            do_check_swarm 4 hyperledger/iroha:local "--build ." "defaults/docker-compose.local.yml"
-            do_check_swarm 4 hyperledger/iroha:dev "" "defaults/docker-compose.yml"
+            do_check_docker 1 hyperledger/iroha:local defaults/docker-compose.single.yml --build .
+            do_check_docker 4 hyperledger/iroha:local defaults/docker-compose.local.yml --build .
+            do_check_docker 4 hyperledger/iroha:dev defaults/docker-compose.yml
             ;;
     esac
 done

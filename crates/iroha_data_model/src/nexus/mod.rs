@@ -65,10 +65,7 @@ pub struct LaneLifecyclePlan {
 )]
 #[repr(transparent)]
 #[norito(transparent, decode_from_slice)]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct LaneId(u32);
 
 /// Identifier for a storage shard serving one or more lanes.
@@ -80,10 +77,7 @@ pub struct LaneId(u32);
 )]
 #[repr(transparent)]
 #[norito(transparent, decode_from_slice)]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct ShardId(u32);
 
 impl LaneId {
@@ -254,10 +248,7 @@ impl norito::json::JsonDeserialize for ShardId {
 )]
 #[repr(transparent)]
 #[norito(transparent, decode_from_slice)]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct DataSpaceId(u64);
 
 impl DataSpaceId {

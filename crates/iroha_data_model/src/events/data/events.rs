@@ -28,7 +28,7 @@ macro_rules! data_event {
                 Encode,
                 iroha_schema::IntoSchema,
             )]
-            #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+            #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(opaque))]
             $(#[$meta])* $vis enum $name { $($body)* }
         }
 
@@ -58,7 +58,7 @@ mod model {
     #[derive(
         Debug, Clone, PartialEq, Eq, PartialOrd, Ord, FromVariant, Decode, Encode, IntoSchema,
     )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
     pub enum DataEvent {
         /// Peer event
         Peer(peer::PeerEvent),
@@ -336,10 +336,10 @@ pub mod confidential {
     /// Prelude exports for confidential events.
     #[allow(unused_imports)]
     pub mod prelude {
-        pub use super::{
-            ConfidentialEvent, ConfidentialEventSet, ConfidentialShielded, ConfidentialTransferred,
-            ConfidentialUnshielded,
+        pub use super::model::{
+            ConfidentialShielded, ConfidentialTransferred, ConfidentialUnshielded,
         };
+        pub use super::{ConfidentialEvent, ConfidentialEventSet};
     }
 
     impl ConfidentialEventSet {
@@ -1120,7 +1120,11 @@ mod repo_account {
 
     /// Role played by the account within a repo agreement lifecycle event.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[cfg_attr(
+        any(feature = "ffi_export", feature = "ffi_import"),
+        derive(iroha_ffi::FfiType),
+        ffi_type(opaque)
+    )]
     /// Role carried by accounts participating in the repository subsystem.
     pub enum RepoAccountRole {
         /// Account initiated the agreement (borrower).
@@ -1588,7 +1592,7 @@ mod domain {
         #[derive(
             Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
         #[cfg_attr(
             feature = "json",
             norito(transparent, reuse_archived, decode_from_slice)
@@ -1621,7 +1625,7 @@ mod domain {
         #[derive(
             Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema, Default,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
         #[cfg_attr(
             feature = "json",
             norito(transparent, reuse_archived, decode_from_slice)
@@ -2526,8 +2530,9 @@ mod tests {
 
 #[allow(unused_imports)]
 pub mod prelude {
+    pub use super::model::{DataEvent, MetadataChanged};
     pub use super::{
-        DataEvent, HasOrigin, MetadataChanged,
+        HasOrigin,
         account::{
             AccountControllerReplaced, AccountCreated, AccountEvent, AccountEventSet,
             AccountPermissionChanged, AccountRecoveryApproved, AccountRecoveryCancelled,

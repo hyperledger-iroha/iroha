@@ -4212,18 +4212,25 @@ mod tests {
         use std::sync::Arc;
 
         use iroha_data_model::{
-            metadata::Metadata, prelude::TransactionBuilder, transaction::Executable,
+            metadata::Metadata,
+            prelude::{IvmBytecode, TransactionBuilder},
+            transaction::Executable,
         };
-        use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, load_sample_ivm};
+        use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
+
+        // Exercise the checked-in source without depending on a developer's prebuilt samples.
+        let program = ivm::KotodamaCompiler::new()
+            .compile_source(include_str!(
+                "../../../kotodama_lang/src/samples/smart_contract_can_filter_queries.ko"
+            ))
+            .expect("compile filter-queries sample");
 
         let chain: ChainId = "chain".parse().expect("valid chain id");
         let mut metadata = Metadata::default();
         insert_gas_limit(&mut metadata);
         let tx = TransactionBuilder::new(chain, ALICE_ID.clone())
             .with_metadata(metadata)
-            .with_executable(Executable::Ivm(load_sample_ivm(
-                "smart_contract_can_filter_queries",
-            )))
+            .with_executable(Executable::Ivm(IvmBytecode::from_compiled(program)))
             .sign(ALICE_KEYPAIR.private_key());
 
         let accounts = vec![ALICE_ID.clone()];

@@ -3884,6 +3884,13 @@ fn derive_enum_deserialize(
     };
     quote! {
         impl #impl_generics norito::core::NoritoDeserialize<'de> for #ident #ty_generics #where_clause {
+            #[inline]
+            fn schema_hash() -> [u8; 16] {
+                #[cfg(feature = "schema-structural")]
+                { norito::core::schema_hash_structural::<Self>() }
+                #[cfg(not(feature = "schema-structural"))]
+                { norito::core::type_name_schema_hash::<Self>() }
+            }
             fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
                 match Self::try_deserialize(archived) {
                     Ok(value) => value,

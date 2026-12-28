@@ -196,7 +196,8 @@ pub fn app_signed_request(
     let headers = request.headers_mut();
     headers.insert(
         iroha_torii::HEADER_ACCOUNT,
-        account_id.to_string().parse().expect("account header"),
+        axum::http::HeaderValue::from_bytes(account_id.to_string().as_bytes())
+            .expect("account header"),
     );
     headers.insert(
         iroha_torii::HEADER_SIGNATURE,

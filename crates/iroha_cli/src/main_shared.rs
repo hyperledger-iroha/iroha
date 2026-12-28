@@ -8675,6 +8675,7 @@ mod multisig_json_tests {
 
 #[cfg(all(test, feature = "cli_integration_harness"))]
 mod cli_integration_harness_tests {
+    use super::cli_integration_harness::sample_account_id;
     use super::*;
     use iroha::crypto::KeyPair;
     use iroha::data_model::query::{
@@ -8686,7 +8687,6 @@ mod cli_integration_harness_tests {
         domain::{Domain, DomainId},
         prelude::FindDomains,
     };
-    use iroha_crypto::Algorithm;
     use std::cmp::Ordering as CmpOrdering;
     use std::num::NonZeroU64;
 
@@ -8724,16 +8724,11 @@ mod cli_integration_harness_tests {
         }
     }
 
-    fn sample_account_id(_domain: &str, seed: u8) -> AccountId {
-        let key_pair = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
-        AccountId::new(key_pair.public_key().clone())
-    }
-
     #[test]
     fn compound_predicate_json_roundtrip() {
         use iroha::data_model::query::dsl::CompoundPredicate;
 
-        let owner = sample_account_id("wonderland", 1);
+        let owner = sample_account_id(1);
         let raw = format!(r#"{{"op":"eq","args":[{{"FieldPath":"authority"}},"{owner}"]}}"#);
         let predicate = super::parse_json::<CompoundPredicate<Domain>>(&raw)
             .expect("predicate JSON should parse");
@@ -8840,22 +8835,11 @@ mod cli_integration_harness_tests {
             let domain_id2: iroha::data_model::domain::DomainId = DomainId::try_new("d2", "universal").unwrap();
             let domain_id3: iroha::data_model::domain::DomainId = DomainId::try_new("d3", "universal").unwrap();
             let kp = KeyPair::random();
-            let owner1 = iroha::data_model::account::AccountId::new(
-                domain_id1.clone(),
-                kp.public_key().clone(),
-            );
-            let owner2 = iroha::data_model::account::AccountId::new(
-                domain_id2.clone(),
-                kp.public_key().clone(),
-            );
-            let owner3 = iroha::data_model::account::AccountId::new(
-                domain_id3.clone(),
-                kp.public_key().clone(),
-            );
+            let owner = iroha::data_model::account::AccountId::new(kp.public_key().clone());
 
-            let mut d1 = Domain::new(domain_id1).build(owner1.account());
-            let mut d2 = Domain::new(domain_id2).build(owner2.account());
-            let d3 = Domain::new(domain_id3).build(owner3.account());
+            let mut d1 = Domain::new(domain_id1).build(&owner);
+            let mut d2 = Domain::new(domain_id2).build(&owner);
+            let d3 = Domain::new(domain_id3).build(&owner);
             d1.metadata_mut()
                 .insert("rank".parse().unwrap(), Json::from(norito::json!(2)));
             d2.metadata_mut()
@@ -8956,9 +8940,7 @@ mod cli_integration_harness_tests {
             q: QueryWithParams,
         ) -> Result<(QueryOutputBatchBoxTuple, u64, Option<Self::Cursor>), Self::Error> {
             use iroha::data_model::account::{Account, AccountId};
-            use iroha::data_model::domain::DomainId;
 
-            let domain: DomainId = DomainId::try_new("land", "universal").unwrap();
             let kp1 = KeyPair::random();
             let kp2 = KeyPair::random();
             let kp3 = KeyPair::random();
@@ -8969,7 +8951,7 @@ mod cli_integration_harness_tests {
             // Build accounts; builder API needs an authority, use id1 for simplicity
             let mut a1 = Account::new(id1.clone()).build(&id1);
             let mut a2 = Account::new(id2.clone()).build(&id1);
-            let mut a3 = Account::new(id3.clone()).build(&id1);
+            let a3 = Account::new(id3.clone()).build(&id1);
 
             // Insert ranks: a2=1, a1=2, a3=None
             a1.metadata
@@ -9105,7 +9087,6 @@ mod cli_integration_harness_tests {
             use iroha::data_model::asset::id::AssetDefinitionId;
             use iroha::data_model::domain::DomainId;
 
-            let domain: DomainId = DomainId::try_new("land", "universal").unwrap();
             let kp = KeyPair::random();
             let owner = AccountId::new(kp.public_key().clone());
             let id1: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(DomainId::try_new("land", "universal").unwrap(),
@@ -9722,9 +9703,7 @@ mod cli_integration_harness_tests {
         ) -> Result<(QueryOutputBatchBoxTuple, u64, Option<Self::Cursor>), Self::Error> {
             PSA_ASC_STARTS.fetch_add(1, Ordering::SeqCst);
             use iroha::data_model::account::{Account, AccountId};
-            use iroha::data_model::domain::DomainId;
 
-            let domain: DomainId = DomainId::try_new("land", "universal").unwrap();
             // Build accounts a0..a4 with ranks: a0=2, a1=4, a2=None, a3=1, a4=3
             let mut accounts: Vec<Account> = (0..5)
                 .map(|_| {
@@ -9849,9 +9828,7 @@ mod cli_integration_harness_tests {
         ) -> Result<(QueryOutputBatchBoxTuple, u64, Option<Self::Cursor>), Self::Error> {
             PSA_DESC_STARTS.fetch_add(1, Ordering::SeqCst);
             use iroha::data_model::account::{Account, AccountId};
-            use iroha::data_model::domain::DomainId;
 
-            let domain: DomainId = DomainId::try_new("land", "universal").unwrap();
             let mut accounts: Vec<Account> = (0..5)
                 .map(|_| {
                     let kp = KeyPair::random();
@@ -10420,10 +10397,8 @@ mod cli_integration_harness_tests {
             q: QueryWithParams,
         ) -> Result<(QueryOutputBatchBoxTuple, u64, Option<Self::Cursor>), Self::Error> {
             use iroha::data_model::account::AccountId;
-            use iroha::data_model::domain::DomainId;
             use iroha::data_model::nft::{Nft, NftId};
 
-            let domain: DomainId = DomainId::try_new("art", "universal").unwrap();
             let kp = KeyPair::random();
             let owner = AccountId::new(kp.public_key().clone());
             let id1: NftId = "n1$art".parse().unwrap();
@@ -10554,10 +10529,8 @@ mod cli_integration_harness_tests {
         ) -> Result<(QueryOutputBatchBoxTuple, u64, Option<Self::Cursor>), Self::Error> {
             PSN_ASC_STARTS.fetch_add(1, Ordering::SeqCst);
             use iroha::data_model::account::AccountId;
-            use iroha::data_model::domain::DomainId;
             use iroha::data_model::nft::{Nft, NftId};
 
-            let domain: DomainId = DomainId::try_new("art", "universal").unwrap();
             let owner = AccountId::new(KeyPair::random().public_key().clone());
 
             // Build NFTs n0..n4 with ranks: n0=2, n1=4, n2=None, n3=1, n4=3
@@ -10725,10 +10698,8 @@ mod cli_integration_harness_tests {
             {
                 PSN_DESC_STARTS.fetch_add(1, Ordering::SeqCst);
                 use iroha::data_model::account::AccountId;
-                use iroha::data_model::domain::DomainId;
                 use iroha::data_model::nft::{Nft, NftId};
 
-                let domain: DomainId = DomainId::try_new("art", "universal").unwrap();
                 let owner = AccountId::new(KeyPair::random().public_key().clone());
 
                 let ids: Vec<NftId> = (0..5)
@@ -10898,10 +10869,8 @@ mod cli_integration_harness_tests {
         ) -> Result<(QueryOutputBatchBoxTuple, u64, Option<Self::Cursor>), Self::Error> {
             PAGED_ACCOUNTS_STARTS.fetch_add(1, Ordering::SeqCst);
             use iroha::data_model::account::{Account, AccountId};
-            use iroha::data_model::domain::DomainId;
 
-            // Build 5 accounts a0..a4 in the same domain, annotate metadata pos = index
-            let domain: DomainId = DomainId::try_new("land", "universal").unwrap();
+            // Build five accounts and annotate metadata pos = index
             let mut accounts = Vec::new();
             for i in 0..5 {
                 let kp = KeyPair::random();
@@ -11192,7 +11161,7 @@ mod cli_integration_harness {
     #[cfg(feature = "ids_projection")]
     use iroha::data_model::query::{QueryItemKind, QueryWithFilter};
     use iroha::data_model::{
-        account::ScopedAccountId,
+        account::AccountId,
         asset::{Asset, AssetId},
         domain::DomainId,
         executor::ExecutorDataModel,
@@ -11239,10 +11208,9 @@ mod cli_integration_harness {
         }
     }
 
-    fn sample_account_id(domain: &str, seed: u8) -> ScopedAccountId {
-        let domain_id = DomainId::try_new(domain, "universal").expect("domain id");
+    pub(super) fn sample_account_id(seed: u8) -> AccountId {
         let key_pair = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
-        ScopedAccountId::new(domain_id, key_pair.public_key().clone())
+        AccountId::new(key_pair.public_key().clone())
     }
 
     #[cfg(feature = "ids_projection")]
@@ -11808,8 +11776,8 @@ mod cli_integration_harness {
         use iroha::data_model::query::builder::QueryBuilder;
 
         // Prepare a mock server with two domains
-        let owner_w1 = sample_account_id("w1", 9);
-        let owner_w2 = sample_account_id("w2", 10);
+        let owner_w1 = sample_account_id(9);
+        let owner_w2 = sample_account_id(10);
         let mut server = MockQueryServer::default();
         server.domains = vec![
             Domain::new(DomainId::try_new("w1", "universal").unwrap()).build(owner_w1.account()),
@@ -11831,9 +11799,9 @@ mod cli_integration_harness {
         use iroha_primitives::json::Json;
 
         // Mock server with three domains; two have a rank key
-        let owner_w1 = sample_account_id("w1", 11);
-        let owner_w2 = sample_account_id("w2", 12);
-        let owner_w3 = sample_account_id("w3", 13);
+        let owner_w1 = sample_account_id(11);
+        let owner_w2 = sample_account_id(12);
+        let owner_w3 = sample_account_id(13);
         let mut server = MockQueryServer::default();
         let mut w1 = Domain::new(DomainId::try_new("w1", "universal").unwrap()).build(owner_w1.account());
         let mut w2 = Domain::new(DomainId::try_new("w2", "universal").unwrap()).build(owner_w2.account());
@@ -11864,8 +11832,8 @@ mod cli_integration_harness {
         use iroha::data_model::query::parameters::QueryParams;
         use iroha::data_model::query::{self};
 
-        let owner_w1 = sample_account_id("w1", 1);
-        let owner_w2 = sample_account_id("w2", 2);
+        let owner_w1 = sample_account_id(1);
+        let owner_w2 = sample_account_id(2);
         let mut server = MockQueryServer::default();
         server.domains = vec![
             Domain::new(DomainId::try_new("w1", "universal").unwrap()).build(owner_w1.account()),
@@ -11903,8 +11871,8 @@ mod cli_integration_harness {
         use iroha::data_model::query::parameters::QueryParams;
         use iroha::data_model::query::{self};
 
-        let alice = sample_account_id("w", 1);
-        let bob = sample_account_id("w", 2);
+        let alice = sample_account_id(1);
+        let bob = sample_account_id(2);
         let mut server = MockQueryServer::default();
         server.accounts = vec![
             Account::new(alice.clone()).build(&alice),
@@ -11937,7 +11905,7 @@ mod cli_integration_harness {
         use iroha::data_model::query::parameters::QueryParams;
         use iroha::data_model::query::{self};
 
-        let owner_w = sample_account_id("w", 1);
+        let owner_w = sample_account_id(1);
         let mut server = MockQueryServer::default();
         server.asset_defs = vec![
             {
@@ -11991,7 +11959,7 @@ mod cli_integration_harness {
         use iroha::data_model::query::{self};
         use std::num::NonZeroU64;
 
-        let owner_w = sample_account_id("w", 2);
+        let owner_w = sample_account_id(2);
         let mut server = MockQueryServer::default();
         server.asset_defs = vec![
             {
@@ -12068,9 +12036,9 @@ mod cli_integration_harness {
         use iroha::data_model::query::{self};
         use std::num::NonZeroU64;
 
-        let alice = sample_account_id("w", 3);
-        let bob = sample_account_id("w", 4);
-        let carol = sample_account_id("w", 5);
+        let alice = sample_account_id(3);
+        let bob = sample_account_id(4);
+        let carol = sample_account_id(5);
         let mut server = MockQueryServer::default();
         server.accounts = vec![
             Account::new(alice.clone()).build(&alice),
@@ -12120,9 +12088,9 @@ mod cli_integration_harness {
         use iroha::data_model::query::{self};
         use std::num::NonZeroU64;
 
-        let owner_d1 = sample_account_id("d1", 1);
-        let owner_d2 = sample_account_id("d2", 2);
-        let owner_d3 = sample_account_id("d3", 3);
+        let owner_d1 = sample_account_id(1);
+        let owner_d2 = sample_account_id(2);
+        let owner_d3 = sample_account_id(3);
         let mut server = MockQueryServer::default();
         server.domains = vec![
             Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(owner_d1.account()),
@@ -12173,9 +12141,9 @@ mod cli_integration_harness {
         use std::num::NonZeroU64;
 
         let mut server = MockQueryServer::default();
-        let owner_w1 = sample_account_id("w1", 6);
-        let owner_w2 = sample_account_id("w2", 7);
-        let owner_w3 = sample_account_id("w3", 8);
+        let owner_w1 = sample_account_id(6);
+        let owner_w2 = sample_account_id(7);
+        let owner_w3 = sample_account_id(8);
         let mut w1 = Domain::new(DomainId::try_new("w1", "universal").unwrap()).build(owner_w1.account());
         let mut w2 = Domain::new(DomainId::try_new("w2", "universal").unwrap()).build(owner_w2.account());
         let mut w3 = Domain::new(DomainId::try_new("w3", "universal").unwrap()).build(owner_w3.account());
@@ -12216,7 +12184,7 @@ mod cli_integration_harness {
         let mut server = MockQueryServer::default();
         let asset_def_id =
             AssetDefinitionId::new(DomainId::try_new("wonderland", "universal").unwrap(), "coin".parse().unwrap());
-        let account_id = sample_account_id("wonderland", 14);
+        let account_id = sample_account_id(14);
         let asset_id = AssetId::new(asset_def_id, account_id.account().clone());
         let asset = Asset::new(asset_id.clone(), 77_u32);
         server.assets.insert(asset_id.clone(), asset.clone());
@@ -12239,7 +12207,7 @@ mod cli_integration_harness {
     fn harness_singular_account_roundtrip() {
         use iroha::data_model::{account::Account, query::account::prelude::FindAccountById};
 
-        let account_id = sample_account_id("wonderland", 15);
+        let account_id = sample_account_id(15);
         let account = Account::new(account_id.clone()).build(&account_id);
 
         let mut server = MockQueryServer::default();
@@ -12268,7 +12236,7 @@ mod cli_integration_harness {
             },
         };
 
-        let authority = sample_account_id("wonderland", 16);
+        let authority = sample_account_id(16);
         let trigger_id: TriggerId = "demo_trigger".parse().expect("trigger id");
         let action = Action::new(
             Executable::Ivm(IvmBytecode::from_compiled(Vec::new())),

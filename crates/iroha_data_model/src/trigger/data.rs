@@ -16,7 +16,10 @@ pub type DataTriggerSequence = Vec<DataTriggerStep>;
     derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
 )]
 #[display("DataTriggerStep")]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct DataTriggerStep {
     /// Identifier for this trigger.
     pub id: TriggerId,

@@ -15,6 +15,7 @@ fn encode_bare_with_flags<T: NoritoSerialize>(value: &T, flags: u8) -> Vec<u8> {
 }
 
 #[derive(Debug, Clone, PartialEq, NoritoSerialize, NoritoDeserialize)]
+#[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 struct SelfDelimExample {
     id: u32,
     maybe: Option<u64>,
@@ -23,11 +24,13 @@ struct SelfDelimExample {
 }
 
 #[derive(Debug, Clone, PartialEq, NoritoSerialize, NoritoDeserialize)]
+#[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 struct Nested {
     name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, NoritoSerialize, NoritoDeserialize)]
+#[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 struct NeedsSize {
     id: u32,
     nested: Nested,

@@ -1657,9 +1657,9 @@ pub mod json {
         use std::collections::{BTreeMap, btree_map::Entry as BTreeEntry};
 
         use iroha_schema::{
-            ArrayMeta, BitmapMask, BitmapMeta, EnumMeta, EnumVariant, FixedMeta, Ident, IntMode,
-            IntoSchema, MapMeta, MetaMap, MetaMapEntry, Metadata, NamedFieldsMeta, ResultMeta,
-            TypeId as SchemaTypeId, UnnamedFieldsMeta,
+            ArrayMeta, BitmapMask, BitmapMeta, EnumMeta, EnumVariant, FixedMeta, FloatMode, Ident,
+            IntMode, IntoSchema, MapMeta, MetaMap, MetaMapEntry, Metadata, NamedFieldsMeta,
+            ResultMeta, TypeId as SchemaTypeId, UnnamedFieldsMeta,
         };
 
         use super::{JsonSerialize, Map, Number, Value};
@@ -1715,6 +1715,16 @@ pub mod json {
                     Value::String(lookup(entries, *inner, "Metadata::Option")),
                 ),
                 Metadata::Int(mode) => single_entry("Int", int_mode_to_value(*mode)),
+                Metadata::Float(mode) => single_entry(
+                    "Float",
+                    Value::String(
+                        match mode {
+                            FloatMode::Binary32 => "Binary32",
+                            FloatMode::Binary64 => "Binary64",
+                        }
+                        .to_owned(),
+                    ),
+                ),
                 Metadata::Tuple(tuple) => tuple_metadata_to_value(tuple, entries),
                 Metadata::Struct(named) => {
                     single_entry("Struct", struct_fields_to_value(named, entries))
@@ -6322,7 +6332,7 @@ pub mod json {
     /// Reset cached dynamic libraries used by the Stage-1 GPU/Metal accelerators.
     /// This allows callers to retry loading helper libraries without restarting the process.
     pub fn reset_stage1_backends() {
-        #[cfg(feature = "metal-stage1")]
+        #[cfg(all(feature = "metal-stage1", target_os = "macos", target_arch = "aarch64"))]
         {
             metal::reset_cached_library();
         }

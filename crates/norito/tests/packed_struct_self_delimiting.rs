@@ -9,6 +9,7 @@ use norito::{
 };
 
 #[derive(Debug, PartialEq, Eq, Encode, Decode)]
+#[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 struct NamedPackedSelfDelimiting {
     domains: BTreeSet<String>,
     alias: Option<String>,
@@ -16,9 +17,15 @@ struct NamedPackedSelfDelimiting {
 }
 
 #[derive(Debug, PartialEq, Eq, Encode, Decode)]
+#[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 struct TuplePackedSelfDelimiting(BTreeSet<String>, Option<String>, Vec<String>);
 
 #[derive(Debug, PartialEq, Eq, Encode, Decode)]
+#[cfg_attr(
+    feature = "schema-structural",
+    derive(iroha_schema::IntoSchema),
+    schema(transparent = "schema::PackedSelfDelimitingEnum")
+)]
 enum PackedSelfDelimitingEnum {
     Named {
         domains: BTreeSet<String>,
@@ -26,6 +33,17 @@ enum PackedSelfDelimitingEnum {
         metadata: BTreeMap<String, String>,
     },
     Tuple(BTreeSet<String>, Option<String>, Vec<String>),
+}
+
+// Use the matching struct fixtures for each variant's single schema payload.
+#[cfg(feature = "schema-structural")]
+mod schema {
+    #[derive(iroha_schema::IntoSchema)]
+    #[allow(dead_code)]
+    pub(super) enum PackedSelfDelimitingEnum {
+        Named(super::NamedPackedSelfDelimiting),
+        Tuple(super::TuplePackedSelfDelimiting),
+    }
 }
 
 fn packed_struct_roundtrip<T>(value: &T) -> T

@@ -42,6 +42,9 @@ Codec constraints enforced by the reference implementation:
   deterministic.
 - The optional build feature `streaming-fixed-point-dct` swaps the floating-point DCT/IDCT
   implementation for a fixed-point path to improve determinism and CPU predictability.
+  Each transform multiplies two Q15 factors per sample and rounds the signed Q30
+  sum to the nearest integer, with ties away from zero. The inverse transform then
+  clamps the result to the signed 16-bit range.
 
 For future math upgrades (non-normative), see `docs/source/norito_streaming_math_notes.md`.
 

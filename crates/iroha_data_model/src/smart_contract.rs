@@ -786,7 +786,11 @@ pub mod manifest {
         )
     )]
     #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
+    #[cfg_attr(
+        any(feature = "ffi_export", feature = "ffi_import"),
+        derive(iroha_ffi::FfiType),
+        ffi_type(opaque)
+    )]
     pub struct ContractManifest {
         /// Content-addressed hash of the compiled `.to` bytecode.
         /// If present, nodes compare it to the hash computed from the submitted bytecode.
@@ -905,7 +909,11 @@ pub mod manifest {
         )
     )]
     #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
+    #[cfg_attr(
+        any(feature = "ffi_export", feature = "ffi_import"),
+        derive(iroha_ffi::FfiType),
+        ffi_type(opaque)
+    )]
     pub struct ManifestProvenance {
         /// Public key that signed the manifest payload.
         pub signer: PublicKey,
@@ -924,7 +932,11 @@ pub mod manifest {
         )
     )]
     #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
+    #[cfg_attr(
+        any(feature = "ffi_export", feature = "ffi_import"),
+        derive(iroha_ffi::FfiType),
+        ffi_type(opaque)
+    )]
     pub struct EntrypointDescriptor {
         /// Symbol name as declared in the Kotodama source file.
         pub name: String,
@@ -967,7 +979,11 @@ pub mod manifest {
         )
     )]
     #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
+    #[cfg_attr(
+        any(feature = "ffi_export", feature = "ffi_import"),
+        derive(iroha_ffi::FfiType),
+        ffi_type(opaque)
+    )]
     pub struct EntrypointParamDescriptor {
         /// Stable parameter name as declared in the Kotodama source file.
         pub name: String,
@@ -986,7 +1002,11 @@ pub mod manifest {
         )
     )]
     #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
+    #[cfg_attr(
+        any(feature = "ffi_export", feature = "ffi_import"),
+        derive(iroha_ffi::FfiType),
+        ffi_type(opaque)
+    )]
     pub struct KotobaTranslation {
         /// Language tag, e.g. "en", "ja".
         pub lang: String,
@@ -1005,7 +1025,11 @@ pub mod manifest {
         )
     )]
     #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
+    #[cfg_attr(
+        any(feature = "ffi_export", feature = "ffi_import"),
+        derive(iroha_ffi::FfiType),
+        ffi_type(opaque)
+    )]
     pub struct KotobaTranslationEntry {
         /// Stable message identifier.
         pub msg_id: String,
@@ -1024,7 +1048,11 @@ pub mod manifest {
         )
     )]
     #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
+    #[cfg_attr(
+        any(feature = "ffi_export", feature = "ffi_import"),
+        derive(iroha_ffi::FfiType),
+        ffi_type(opaque)
+    )]
     pub struct TriggerCallback {
         /// Optional contract namespace for cross-contract callbacks.
         #[norito(default)]
@@ -1044,7 +1072,11 @@ pub mod manifest {
         )
     )]
     #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
+    #[cfg_attr(
+        any(feature = "ffi_export", feature = "ffi_import"),
+        derive(iroha_ffi::FfiType),
+        ffi_type(opaque)
+    )]
     pub struct TriggerDescriptor {
         /// Trigger identifier.
         pub id: TriggerId,
@@ -1074,7 +1106,11 @@ pub mod manifest {
     )]
     #[cfg_attr(feature = "json", norito(no_fast_from_json))]
     #[norito(tag = "kind", content = "value")]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
+    #[cfg_attr(
+        any(feature = "ffi_export", feature = "ffi_import"),
+        derive(iroha_ffi::FfiType),
+        ffi_type(opaque)
+    )]
     pub enum EntryPointKind {
         /// Public dispatcher entrypoint (`kotoage fn`).
         Public,
@@ -1097,7 +1133,11 @@ pub mod manifest {
         )
     )]
     #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
+    #[cfg_attr(
+        any(feature = "ffi_export", feature = "ffi_import"),
+        derive(iroha_ffi::FfiType),
+        ffi_type(opaque)
+    )]
     pub struct ContractManifestSignaturePayload {
         /// Content-addressed hash of the compiled `.to` bytecode.
         pub code_hash: Option<Hash>,

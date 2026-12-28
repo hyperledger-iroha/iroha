@@ -129,7 +129,9 @@ fn impl_version(args: TokenStream, item: &TokenStream) -> Result<TokenStream> {
         let item = syn::parse2::<DeriveInput>(item.clone())?;
         match &item.data {
             Data::Struct(_) | Data::Enum(_) => {}
-            _ => bail!("The attribute should be attached to either struct or enum."),
+            _ => {
+                bail!("The attribute should be attached to either struct or enum.");
+            }
         }
         (item.ident, item.generics)
     };
@@ -418,4 +420,18 @@ fn impl_declare_versioned(
 
         #json_impl
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_rejects_a_union() {
+        let args = quote!(version = 1, versioned_alias = "VersionedMessage");
+        let item = quote!(union Message { value: u32 });
+        let error = impl_version(args, &item).expect_err("a union cannot be versioned");
+        let diagnostic = error.to_token_stream().to_string();
+        assert!(diagnostic.contains("The attribute should be attached to either struct or enum."));
+    }
 }

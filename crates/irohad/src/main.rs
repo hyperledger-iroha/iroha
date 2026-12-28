@@ -552,6 +552,15 @@ fn ensure_crypto_snapshot_matches_config(
     Ok(())
 }
 
+/// A manifest may omit the fingerprint. A supplied value must encode exactly 32 bytes.
+fn manifest_fingerprint_matches(raw: Option<&str>, expected: [u8; 32]) -> bool {
+    raw.is_none_or(|value| {
+        let digits = value.strip_prefix("0x").unwrap_or(value);
+        let mut actual = [0; 32];
+        hex::decode_to_slice(digits, &mut actual).is_ok() && actual == expected
+    })
+}
+
 fn read_genesis_manifest(path: &Path) -> ReportResult<RawGenesisTransaction, StartError> {
     let bytes = std::fs::read(path)
         .change_context(StartError::InitKura)
@@ -3603,7 +3612,9 @@ mod snapshot_read_error_tests {
         ));
 
         assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::MissingSpaceDirectoryManifestSection { snapshot_height: 608 }
+            &TryReadSnapshotError::MissingSpaceDirectoryManifestSection {
+                snapshot_height: 608
+            }
         ));
 
         assert!(snapshot_read_error_is_recoverable(
@@ -4071,17 +4082,14 @@ impl Iroha {
                 )));
             }
 
-            if let Some(fp_s) = manifest.consensus_fingerprint() {
-                let fp_clean = fp_s.trim_start_matches("0x");
-                if let Ok(bytes) = hex::decode(fp_clean)
-                    && bytes.len() == 32
-                    && bytes[..] != consensus_caps.consensus_fingerprint
-                {
-                    return Err(
-                        Report::new(GenesisManifestError::ConsensusFingerprintMismatch)
-                            .change_context(StartError::InitKura),
-                    );
-                }
+            if !manifest_fingerprint_matches(
+                manifest.consensus_fingerprint(),
+                consensus_caps.consensus_fingerprint,
+            ) {
+                return Err(
+                    Report::new(GenesisManifestError::ConsensusFingerprintMismatch)
+                        .change_context(StartError::InitKura),
+                );
             }
         }
 
@@ -4483,12 +4491,14 @@ impl Iroha {
         state.set_settlement(settlement_cfg);
         state.set_gov(gov_cfg);
         state.set_merge_ledger_cache_capacity(merge_cache_capacity);
-        log_startup_trace("irohad.state.runtime_config_applied", startup_trace_started_at);
+        log_startup_trace(
+            "irohad.state.runtime_config_applied",
+            startup_trace_started_at,
+        );
         // Recovery: scan recent persisted pipeline sidecars and log DAG fingerprint mismatches (best-effort).
         #[cfg(feature = "dag-recovery-verify")]
         {
             use iroha_core::pipeline::access::{IvmStrategy, derive_for_transaction};
-            use nonzero_ext::nonzero;
             use sha2::{Digest, Sha256};
 
             // Choose strategy based on configured pipeline prepass
@@ -5164,6 +5174,7 @@ async fn start_telemetry(
                     .attach(MSG_SUBSCRIBE)?;
                 let handle = iroha_telemetry::dev::start_file_output(
                     out_file.resolve_relative_path(),
+                    config.telemetry_integrity.clone(),
                     receiver,
                 )
                 .await
@@ -5213,7 +5224,7 @@ async fn start_telemetry(
                 .attach(MSG_SUBSCRIBE)?;
             let metrics_url = telemetry_cfg.telegram_metrics_url.clone().or_else(|| {
                 let addr = config.torii.address.value().to_string();
-                url::Url::parse(&format!("http://{}/metrics", addr)).ok()
+                format!("http://{addr}/metrics").parse().ok()
             });
             let mut cfg = telemetry_cfg.clone();
             cfg.telegram_metrics_url = metrics_url;
@@ -5821,6 +5832,15 @@ pub fn read_config_and_genesis(
         .change_context(ConfigError::ReadConfig)?
         .parse()
         .change_context(ConfigError::ParseConfig)?;
+
+    // Resolve CLI paths from the working directory. Startup validates the
+    // selected manifest against the node's policy before using it.
+    if let Some(path) = &args.genesis_manifest_json {
+        config.genesis.manifest_json = Some(WithOrigin::new(
+            path.clone(),
+            iroha_config::base::ParameterOrigin::custom("--genesis-manifest-json".into()),
+        ));
+    }
 
     if args.sora {
         config.apply_sora_profile();
@@ -7828,14 +7848,39 @@ fn install_fastpq_poseidon_probe(labels: &FastpqDeviceLabels) {
 }
 
 #[cfg(all(feature = "telemetry", feature = "fastpq-gpu", target_os = "macos"))]
+fn fastpq_queue_sample<'a>(
+    stats: &fastpq_prover::QueueDepthStats,
+    lane_buffer: &'a mut Vec<iroha_telemetry::metrics::FastpqMetalQueueLaneSample>,
+) -> iroha_telemetry::metrics::FastpqMetalQueueSample<'a> {
+    use iroha_telemetry::metrics::{FastpqMetalQueueLaneSample, FastpqMetalQueueSample};
+    lane_buffer.clear();
+    for lane in &stats.queues {
+        lane_buffer.push(FastpqMetalQueueLaneSample {
+            index: lane.index as usize,
+            dispatch_count: u64::from(lane.dispatch_count),
+            max_in_flight: u64::from(lane.max_in_flight),
+            busy_ms: lane.busy_ms,
+            overlap_ms: lane.overlap_ms,
+        });
+    }
+    FastpqMetalQueueSample {
+        limit: u64::from(stats.limit),
+        max_in_flight: u64::from(stats.max_in_flight),
+        dispatch_count: u64::from(stats.dispatch_count),
+        window_ms: stats.window_ms,
+        busy_ms: stats.busy_ms,
+        overlap_ms: stats.overlap_ms,
+        lanes: lane_buffer,
+    }
+}
+
+#[cfg(all(feature = "telemetry", feature = "fastpq-gpu", target_os = "macos"))]
 fn install_fastpq_queue_probe(labels: FastpqDeviceLabels) {
     use fastpq_prover::{
         enable_lde_host_stats, enable_queue_depth_stats, snapshot_queue_depth_stats,
         take_lde_host_stats,
     };
-    use iroha_telemetry::metrics::{
-        FastpqMetalQueueLaneSample, FastpqMetalQueueSample, global_or_default,
-    };
+    use iroha_telemetry::metrics::global_or_default;
     use std::{sync::Arc, thread, time::Duration};
 
     enable_queue_depth_stats(true);
@@ -7850,25 +7895,7 @@ fn install_fastpq_queue_probe(labels: FastpqDeviceLabels) {
             loop {
                 thread::sleep(Duration::from_secs(5));
                 if let Some(stats) = snapshot_queue_depth_stats() {
-                    lane_buffer.clear();
-                    for lane in &stats.queues {
-                        lane_buffer.push(FastpqMetalQueueLaneSample {
-                            index: lane.index,
-                            dispatch_count: lane.dispatch_count,
-                            max_in_flight: lane.max_in_flight,
-                            busy_ms: lane.busy_ms,
-                            overlap_ms: lane.overlap_ms,
-                        });
-                    }
-                    let sample = FastpqMetalQueueSample {
-                        limit: stats.limit,
-                        max_in_flight: stats.max_in_flight,
-                        dispatch_count: stats.dispatch_count,
-                        window_ms: stats.window_ms,
-                        busy_ms: stats.busy_ms,
-                        overlap_ms: stats.overlap_ms,
-                        lanes: &lane_buffer,
-                    };
+                    let sample = fastpq_queue_sample(&stats, &mut lane_buffer);
                     metrics.record_fastpq_metal_queue_stats(
                         labels.device_class.as_ref(),
                         labels.chip_family.as_ref(),
@@ -8875,6 +8902,37 @@ mod tests {
     use super::*;
     use iroha_config_base::toml::TomlSource;
 
+    #[cfg(all(feature = "telemetry", feature = "fastpq-gpu", target_os = "macos"))]
+    #[test]
+    fn metal_queue_telemetry_preserves_counts_and_replaces_old_samples() {
+        let mut stats = fastpq_prover::QueueDepthStats {
+            limit: 5,
+            dispatch_count: u32::MAX,
+            max_in_flight: 4,
+            queues: vec![fastpq_prover::QueueLaneStats {
+                index: 3,
+                dispatch_count: u32::MAX - 1,
+                max_in_flight: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut lanes = Vec::new();
+        let sample = super::fastpq_queue_sample(&stats, &mut lanes);
+        assert_eq!(sample.limit, 5);
+        assert_eq!(sample.dispatch_count, u64::from(u32::MAX));
+        assert_eq!(sample.max_in_flight, 4);
+        assert_eq!(sample.lanes[0].index, 3);
+        assert_eq!(sample.lanes[0].dispatch_count, u64::from(u32::MAX - 1));
+        assert_eq!(sample.lanes[0].max_in_flight, 2);
+        stats.queues.clear();
+        assert!(
+            super::fastpq_queue_sample(&stats, &mut lanes)
+                .lanes
+                .is_empty()
+        );
+    }
+
     mod scheduler_banner {
         use super::*;
 
@@ -9404,6 +9462,31 @@ mod tests {
         }
 
         #[test]
+        fn manifest_fingerprint_is_optional_but_must_match_when_present() {
+            let expected = [0xab; 32];
+            let encoded = hex::encode(expected);
+            assert!(manifest_fingerprint_matches(None, expected));
+            assert!(manifest_fingerprint_matches(Some(&encoded), expected));
+            assert!(manifest_fingerprint_matches(
+                Some(&format!("0x{encoded}")),
+                expected
+            ));
+            for invalid in [
+                String::new(),
+                "zz".repeat(32),
+                "ab".repeat(31),
+                "ab".repeat(33),
+                "cd".repeat(32),
+                format!("0x0x{encoded}"),
+            ] {
+                assert!(
+                    !manifest_fingerprint_matches(Some(&invalid), expected),
+                    "accepted {invalid:?}"
+                );
+            }
+        }
+
+        #[test]
         fn manifest_crypto_matches_config() {
             let manifest = sample_manifest();
             let config = sample_config();
@@ -9429,6 +9512,7 @@ mod tests {
             let mut manifest = sample_manifest();
             let crypto = ManifestCrypto {
                 allowed_signing: vec![Algorithm::Ed25519, Algorithm::Sm2],
+                allowed_curve_ids: Vec::new(),
                 default_hash: "sm3-256".to_owned(),
                 ..Default::default()
             };
@@ -9552,7 +9636,8 @@ mod tests {
 
             let chain_id = ChainId::from("00000000-0000-0000-0000-000000000000");
             let genesis_account_id = SAMPLE_GENESIS_ACCOUNT_ID.clone();
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("valid domain id");
+            let domain_id: DomainId =
+                DomainId::try_new("wonderland", "universal").expect("valid domain id");
             let bls_keypair = iroha_crypto::KeyPair::random_with_algorithm(Algorithm::BlsNormal);
             let bls_account_id = AccountId::new(bls_keypair.public_key().clone());
 
@@ -9808,8 +9893,16 @@ mod tests {
         #[cfg(feature = "sm")]
         #[test]
         fn manifest_crypto_applies_without_genesis_block() -> eyre::Result<()> {
-            let genesis_keys = KeyPair::random();
-            let mut config_table = config_factory(genesis_keys.public_key());
+            let mut config_table = sample_config_table();
+            // Both sides opt in to SM2. A manifest may not override node policy.
+            let crypto = toml::toml! {
+                default_hash = "sm3-256"
+                allowed_signing = ["ed25519", "sm2"]
+                sm2_distid_default = "CN1234567812345678"
+                [curves]
+                allowed_curve_ids = []
+            };
+            config_table.insert("crypto".into(), toml::Value::Table(crypto));
             iroha_config::base::toml::Writer::new(&mut config_table)
                 .write(["kura", "store_dir"], "./storage")
                 .write(["snapshot", "store_dir"], "./snapshots")
@@ -9822,16 +9915,20 @@ mod tests {
             }
 
             let mut manifest_crypto = ManifestCrypto::default();
+            manifest_crypto.allowed_curve_ids.clear();
             manifest_crypto.default_hash = "sm3-256".to_owned();
             manifest_crypto.allowed_signing = vec![Algorithm::Ed25519, Algorithm::Sm2];
             manifest_crypto.sm2_distid_default = "CN1234567812345678".to_owned();
 
             let manifest = GenesisBuilder::new_without_executor(
-                ChainId::from("test-chain"),
+                ChainId::from("00000000-0000-0000-0000-000000000000"),
                 PathBuf::from("."),
             )
             .with_crypto(manifest_crypto)
-            .build_raw();
+            .build_raw()
+            .with_consensus_mode(
+                iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned,
+            );
 
             let temp_dir = tempfile::tempdir()?;
             let config_path = temp_dir.path().join("config.toml");
@@ -9842,17 +9939,33 @@ mod tests {
 
             let (config, genesis) = read_config_and_genesis(&Args {
                 config: Some(config_path),
-                genesis_manifest_json: Some(manifest_path),
+                genesis_manifest_json: Some(manifest_path.clone()),
                 terminal_colors: false,
                 trace_config: false,
                 language: None,
                 sora: false,
                 fastpq_execution_mode: None,
                 fastpq_poseidon_mode: None,
+                fastpq_device_class: None,
+                fastpq_chip_family: None,
+                fastpq_gpu_kind: None,
             })
             .map_err(|report| eyre::eyre!("{report:?}"))?;
 
             assert!(genesis.is_none());
+            let selected = config
+                .genesis
+                .manifest_json
+                .as_ref()
+                .expect("CLI manifest")
+                .resolve_relative_path();
+            assert_eq!(selected, manifest_path);
+            let selected_manifest =
+                read_genesis_manifest(&selected).map_err(|report| eyre::eyre!("{report:?}"))?;
+            ensure_manifest_crypto_matches(&selected_manifest, &config)
+                .expect("matching SM2 policy");
+            ensure_manifest_crypto_matches(&selected_manifest, &sample_config())
+                .expect_err("manifest cannot override the default policy");
             assert!(config.crypto.default_hash.eq_ignore_ascii_case("sm3-256"));
             assert!(config.crypto.allowed_signing.contains(&Algorithm::Sm2));
             assert_eq!(config.crypto.sm2_distid_default, "CN1234567812345678");

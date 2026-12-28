@@ -676,7 +676,10 @@ impl Default for OracleEventFilter {
 
 /// An event filter for [`super::offline::OfflineNoteEvent`] values.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema)]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct OfflineNoteEventFilter {
     /// Optional note commitment matcher.
     pub(super) note_matcher: Option<iroha_crypto::Hash>,
@@ -688,7 +691,10 @@ pub struct OfflineNoteEventFilter {
 
 /// Filter for oracle feed aggregation events.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema)]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct OracleEventFilter {
     /// Optional feed identifier matcher.
     pub(super) feed_matcher: Option<crate::oracle::FeedId>,
@@ -1757,15 +1763,15 @@ fn governance_matches(
 
 pub mod prelude {
     #[cfg(feature = "governance")]
-    pub use super::GovernanceEventFilter;
-    pub use super::{
-        AccountEventFilter, AssetDefinitionEventFilter, AssetEventFilter, BridgeEventFilter,
-        ConfidentialEventFilter, ConfigurationEventFilter, DataEventFilter, DomainEventFilter,
-        EscrowEventFilter, ExecutorEventFilter, NftEventFilter, OfflineNoteEventFilter,
-        OracleEventFilter, PeerEventFilter, ProofEventFilter, RoleEventFilter, RwaEventFilter,
-        SocialEventFilter, SoradnsDirectoryEventFilter, SorafsGatewayEventFilter,
+    pub use super::model::GovernanceEventFilter;
+    pub use super::model::{
+        AccountEventFilter, AssetDefinitionEventFilter, AssetEventFilter, ConfidentialEventFilter,
+        ConfigurationEventFilter, DataEventFilter, DomainEventFilter, EscrowEventFilter,
+        ExecutorEventFilter, NftEventFilter, PeerEventFilter, ProofEventFilter, RoleEventFilter,
+        RwaEventFilter, SocialEventFilter, SoradnsDirectoryEventFilter, SorafsGatewayEventFilter,
         TriggerEventFilter, VerifyingKeyEventFilter,
     };
+    pub use super::{BridgeEventFilter, OfflineNoteEventFilter, OracleEventFilter};
 }
 #[cfg(test)]
 #[cfg(feature = "transparent_api")]

@@ -3,17 +3,20 @@ use std::io::Cursor;
 use norito::{Error, codec::Decode as NoritoDecode};
 
 #[derive(norito::derive::Encode, norito::derive::Decode)]
+#[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 struct Wrapper {
     value: String,
 }
 
 #[derive(norito::derive::Encode, norito::derive::Decode)]
+#[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 struct Dual {
     first: String,
     second: String,
 }
 
 #[derive(norito::derive::Encode, norito::derive::Decode)]
+#[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 struct TupleDual(String, String);
 
 #[test]

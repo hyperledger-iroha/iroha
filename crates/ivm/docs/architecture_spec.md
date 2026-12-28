@@ -153,26 +153,7 @@ The reference implementation of IVM is written in Rust, chosen for its safety an
 
 * **Dependency Graph & Scheduling:** In Rust, we implement the dependency analysis either as a static preprocessing pass or on the fly. A simple approach uses an adjacency list representing which registers or memory locations each instruction reads and writes. We then perform a topological sort that groups independent instructions. This is done per basic block to avoid complexity across branches. The scheduler might be a custom piece of code or leverage Rayon’s ability to spawn tasks and join them deterministically. We have to be careful to impose an order on commits – one strategy is to assign a sequence number to each instruction equal to its original program position, and have each thread log its results along with that number. A coordinator thread (or the main thread) then waits for threads and applies results in increasing sequence order. Rust’s ownership model helps here: each worker thread gets a clone of the state or exclusive access to certain registers such that data races are avoided by design.
 
-* **Transactional Memory in Rust:** For HTM on x86, there is no direct stable Rust API, but we can use `core::arch::x86_64::_xbegin()` and `_xend()` intrinsics (nightly or via a crate) to interact with Intel TSX. We’ll wrap those in a safe abstraction that attempts a hardware transaction for a critical section of code. For example, when executing a set of transactions in parallel, we could do:
-
-  ```rust
-  if htm_supported {
-      if _xbegin() == _XBEGIN_STARTED {
-          // perform transaction operations
-          let res = execute_transaction(tx);
-          // if no conflict/abort:
-          _xend();
-          res
-      } else {
-          // abort path
-          execute_transaction_with_locks(tx)
-      }
-  } else {
-      execute_transaction_with_locks(tx)
-  }
-  ```
-
-  This is a simplified sketch – in practice, if an abort happens, we might get an error code to distinguish a conflict vs. other abort reason. We will implement exponential backoff or give up after a few tries to avoid live-lock. The STM fallback (`execute_transaction_with_locks`) would use something like acquiring a global lock or versioning system to run the transaction exclusively. All of this is encapsulated so that the higher-level scheduler just calls an `execute(tx)` which internally decides to use HTM or STM. Ensuring determinism, as discussed, comes from always resolving conflicts in the same order (the code that detects conflict will choose the victim based on transaction ordering and not on thread race conditions – e.g., using a sorted list of running transactions and always aborting the one with the larger index first).
+* **Transactional memory in Rust** — With the `htm` feature, `State::apply_atomic` checks for Intel RTM on supported x86-64 targets. It uses inline assembly to join an existing transaction or try a new transaction for the update batch. When RTM is unavailable, a tag conflicts or the transaction aborts, the same updates run under the fallback mutex.
 
 * **SIMD in Rust:** We take advantage of Rust’s powerful support for SIMD via crates like `packed_simd` or stable `std::arch` intrinsics. For each vector opcode, we will have multiple implementations selected at runtime:
 

@@ -2,11 +2,17 @@
 use w3f_bls::SerializableToBytes as _;
 
 use super::{
-    implementation::{BlsConfiguration, BlsImpl, PreparedPublicKeyCacheAccess},
+    implementation::{BlsConfiguration, BlsImpl},
     normal::NormalConfiguration,
     small::SmallConfiguration,
 };
 use crate::KeyGenOption;
+
+// Only the w3f implementation requires access to a configuration-specific cache.
+#[cfg(feature = "bls-backend-blstrs")]
+use super::implementation::BlsConfiguration as VerificationConfig;
+#[cfg(not(feature = "bls-backend-blstrs"))]
+use super::implementation::PreparedPublicKeyCacheAccess as VerificationConfig;
 
 const MESSAGE_1: &[u8; 22] = b"This is a test message";
 const MESSAGE_2: &[u8; 20] = b"Another test message";
@@ -33,7 +39,7 @@ fn test_keypair_generation_from_seed<C: BlsConfiguration>() {
     }
 }
 
-fn test_signature_verification<C: BlsConfiguration + PreparedPublicKeyCacheAccess>() {
+fn test_signature_verification<C: VerificationConfig>() {
     let (pk, sk) = BlsImpl::<C>::keypair(KeyGenOption::Random);
 
     let signature_1 = BlsImpl::<C>::sign(MESSAGE_1, &sk);
@@ -41,9 +47,7 @@ fn test_signature_verification<C: BlsConfiguration + PreparedPublicKeyCacheAcces
         .expect("Signature verification should succeed");
 }
 
-fn test_signature_verification_different_messages<
-    C: BlsConfiguration + PreparedPublicKeyCacheAccess,
->() {
+fn test_signature_verification_different_messages<C: VerificationConfig>() {
     let (pk, sk) = BlsImpl::<C>::keypair(KeyGenOption::Random);
 
     let signature = BlsImpl::<C>::sign(MESSAGE_1, &sk);
@@ -52,9 +56,7 @@ fn test_signature_verification_different_messages<
 }
 
 #[allow(clippy::similar_names)]
-fn test_signature_verification_different_keys<
-    C: BlsConfiguration + PreparedPublicKeyCacheAccess,
->() {
+fn test_signature_verification_different_keys<C: VerificationConfig>() {
     let (_pk_1, sk_1) = BlsImpl::<C>::keypair(KeyGenOption::Random);
     let (pk_2, _sk_2) = BlsImpl::<C>::keypair(KeyGenOption::Random);
 

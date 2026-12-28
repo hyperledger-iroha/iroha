@@ -246,6 +246,7 @@ fn raw_stark_envelope_bytes() -> Vec<u8> {
             },
             queries: Vec::new(),
             comp_values: None,
+            air: None,
         },
         transcript_label: "RAW-STARK".to_owned(),
     };

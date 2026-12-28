@@ -14,6 +14,7 @@ use norito::{
 
 #[cfg(feature = "packed-struct")]
 #[derive(Debug, Clone, PartialEq, Eq, norito::NoritoSerialize, norito::NoritoDeserialize)]
+#[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 struct PackedRow {
     id: u32,
     tag: u16,

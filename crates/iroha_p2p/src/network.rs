@@ -3812,6 +3812,7 @@ mod accept_stream_tests {
             false,
             0,
             soranet.clone(),
+            false, // local_scion_supported
             RelayRole::Disabled,
             true,
             None,

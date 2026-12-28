@@ -91,6 +91,7 @@ impl PeerSettings {
                             [override_.p2p_port, override_.api_port],
                             key_pair,
                             pop,
+                            peer::streaming_key_pair(seed, nth),
                         ),
                     )
                 })
@@ -311,6 +312,36 @@ mod tests {
     }
 
     #[test]
+    fn only_the_first_peer_can_write_the_signed_genesis() {
+        for (healthcheck, condition) in [(true, "service_healthy"), (false, "service_started")] {
+            for build in [None, Some(".")] {
+                let output =
+                    build_as_string(nonzero_ext::nonzero!(4u16), healthcheck, build, false, None);
+                assert_eq!(output.matches("GENESIS_PRIVATE_KEY:").count(), 1);
+                assert_eq!(
+                    output
+                        .matches("GENESIS: /opt/iroha/shared/genesis.signed.nrt")
+                        .count(),
+                    4
+                );
+                assert_eq!(
+                    output
+                        .matches("signed-genesis:/opt/iroha/shared/:rw")
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    output
+                        .matches("signed-genesis:/opt/iroha/shared/:ro")
+                        .count(),
+                    3
+                );
+                assert_eq!(output.matches(condition).count(), 3);
+            }
+        }
+    }
+
+    #[test]
     fn single_build_banner() {
         expect_test::expect!([r##"
             # Single-line banner
@@ -327,31 +358,33 @@ mod tests {
                       jq \\
                           --arg executor \"$$EXECUTOR_ABSOLUTE_PATH\" \\
                           --arg ivm_dir \"$$IVM_DIR_ABSOLUTE_PATH\" \\
-                          'if ($executor|length)>0 then .executor = $$executor else del(.executor) end | if ($ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
+                          'if ($$executor|length)>0 then .executor = $$executor else del(.executor) end | if ($$ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
                           >/tmp/genesis.json && \\
                       kagami genesis sign /tmp/genesis.json \\
-                          --public-key $$GENESIS_PUBLIC_KEY \\
                           --private-key $$GENESIS_PRIVATE_KEY \\
-                          ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-                          ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-                          ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
+                          $${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
+                          $${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
+                          $${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
                           --topology \"$$TOPOLOGY\" \\
-                          ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
-                          --out-file $$GENESIS \\
+                          $${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
+                          --out-file $$GENESIS.tmp \\
+                      && mv -f $$GENESIS.tmp $$GENESIS \\
                       && \\
-                      exec irohad
+                      exec docker_entrypoint.sh --compose-peer
                   "
                 environment:
                   API_ADDRESS: 0.0.0.0:8080
                   CHAIN: 00000000-0000-0000-0000-000000000000
-                  GENESIS: /tmp/genesis.signed.nrt
+                  GENESIS: /opt/iroha/shared/genesis.signed.nrt
                   GENESIS_PEER_POPS: '--peer-pop ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39=0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5'
-                  GENESIS_PRIVATE_KEY: 802620AEEBAD4A796FCC2E15DC4C6061B45ED9B373F26ADFC798CA7D2D8CC58182718E
+                  GENESIS_PRIVATE_KEY: aeebad4a796fcc2e15dc4c6061b45ed9b373f26adfc798ca7d2d8cc58182718e
                   GENESIS_PUBLIC_KEY: ed0120CB6D05AFB7B05D488ACD6B5558FA285ECCCA40DC59D188338AB364494A629B82
                   P2P_ADDRESS: 0.0.0.0:1337
                   P2P_PUBLIC_ADDRESS: irohad0:1337
                   PRIVATE_KEY: 8926207AAB38417AB8226BEA595EB47FE1138165550E3BB5667F8AE4FFECBF6B2AC13D
                   PUBLIC_KEY: ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39
+                  STREAMING_IDENTITY_PRIVATE_KEY: 802620A1036249D0B1A136A82E75320F96C849D09A535DF0F4CBE548B222A10FFD7712
+                  STREAMING_IDENTITY_PUBLIC_KEY: ed0120D28BAF132AF044FDA630AF82AE54D088084C8070ADF412780BDFBD8AC28039F9
                   TOPOLOGY: '["ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"]'
                   TRUSTED_PEERS_POP: '[{"pop_hex":"0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5","public_key":"ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"}]'
                 image: hyperledger/iroha:dev
@@ -363,6 +396,9 @@ mod tests {
                 volumes:
                   - ./genesis.json:/config/genesis.json:ro
                   - ./client.toml:/config/client.toml:ro
+                  - signed-genesis:/opt/iroha/shared/:rw
+            volumes:
+              signed-genesis: {}
         "##]).assert_eq(&build_as_string(
             nonzero_ext::nonzero!(1u16),
             false,
@@ -390,31 +426,33 @@ mod tests {
                       jq \\
                           --arg executor \"$$EXECUTOR_ABSOLUTE_PATH\" \\
                           --arg ivm_dir \"$$IVM_DIR_ABSOLUTE_PATH\" \\
-                          'if ($executor|length)>0 then .executor = $$executor else del(.executor) end | if ($ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
+                          'if ($$executor|length)>0 then .executor = $$executor else del(.executor) end | if ($$ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
                           >/tmp/genesis.json && \\
                       kagami genesis sign /tmp/genesis.json \\
-                          --public-key $$GENESIS_PUBLIC_KEY \\
                           --private-key $$GENESIS_PRIVATE_KEY \\
-                          ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-                          ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-                          ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
+                          $${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
+                          $${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
+                          $${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
                           --topology \"$$TOPOLOGY\" \\
-                          ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
-                          --out-file $$GENESIS \\
+                          $${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
+                          --out-file $$GENESIS.tmp \\
+                      && mv -f $$GENESIS.tmp $$GENESIS \\
                       && \\
-                      exec irohad
+                      exec docker_entrypoint.sh --compose-peer
                   "
                 environment:
                   API_ADDRESS: 0.0.0.0:8080
                   CHAIN: 00000000-0000-0000-0000-000000000000
-                  GENESIS: /tmp/genesis.signed.nrt
+                  GENESIS: /opt/iroha/shared/genesis.signed.nrt
                   GENESIS_PEER_POPS: '--peer-pop ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39=0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5'
-                  GENESIS_PRIVATE_KEY: 802620AEEBAD4A796FCC2E15DC4C6061B45ED9B373F26ADFC798CA7D2D8CC58182718E
+                  GENESIS_PRIVATE_KEY: aeebad4a796fcc2e15dc4c6061b45ed9b373f26adfc798ca7d2d8cc58182718e
                   GENESIS_PUBLIC_KEY: ed0120CB6D05AFB7B05D488ACD6B5558FA285ECCCA40DC59D188338AB364494A629B82
                   P2P_ADDRESS: 0.0.0.0:1337
                   P2P_PUBLIC_ADDRESS: irohad0:1337
                   PRIVATE_KEY: 8926207AAB38417AB8226BEA595EB47FE1138165550E3BB5667F8AE4FFECBF6B2AC13D
                   PUBLIC_KEY: ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39
+                  STREAMING_IDENTITY_PRIVATE_KEY: 802620A1036249D0B1A136A82E75320F96C849D09A535DF0F4CBE548B222A10FFD7712
+                  STREAMING_IDENTITY_PUBLIC_KEY: ed0120D28BAF132AF044FDA630AF82AE54D088084C8070ADF412780BDFBD8AC28039F9
                   TOPOLOGY: '["ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"]'
                   TRUSTED_PEERS_POP: '[{"pop_hex":"0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5","public_key":"ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"}]'
                 image: hyperledger/iroha:dev
@@ -426,6 +464,9 @@ mod tests {
                 volumes:
                   - ./genesis.json:/config/genesis.json:ro
                   - ./client.toml:/config/client.toml:ro
+                  - signed-genesis:/opt/iroha/shared/:rw
+            volumes:
+              signed-genesis: {}
         "##]).assert_eq(&build_as_string(
             nonzero_ext::nonzero!(1u16),
             false,
@@ -452,33 +493,35 @@ mod tests {
                       jq \\
                           --arg executor \"$$EXECUTOR_ABSOLUTE_PATH\" \\
                           --arg ivm_dir \"$$IVM_DIR_ABSOLUTE_PATH\" \\
-                          'if ($executor|length)>0 then .executor = $$executor else del(.executor) end | if ($ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
+                          'if ($$executor|length)>0 then .executor = $$executor else del(.executor) end | if ($$ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
                           >/tmp/genesis.json && \\
                       kagami genesis sign /tmp/genesis.json \\
-                          --public-key $$GENESIS_PUBLIC_KEY \\
                           --private-key $$GENESIS_PRIVATE_KEY \\
-                          ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-                          ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-                          ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
+                          $${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
+                          $${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
+                          $${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
                           --topology \"$$TOPOLOGY\" \\
-                          ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
-                          --out-file $$GENESIS \\
+                          $${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
+                          --out-file $$GENESIS.tmp \\
+                      && mv -f $$GENESIS.tmp $$GENESIS \\
                       && \\
-                      exec irohad
+                      exec docker_entrypoint.sh --compose-peer
                   "
                 environment:
                   API_ADDRESS: 0.0.0.0:8080
                   CHAIN: 00000000-0000-0000-0000-000000000000
-                  GENESIS: /tmp/genesis.signed.nrt
+                  GENESIS: /opt/iroha/shared/genesis.signed.nrt
                   GENESIS_PEER_POPS: '--peer-pop ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39=0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5 --peer-pop ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0=0x932e9c24c0cee5b3c79174f89bffca9068ab96a5a183e29d2b0ca64ce688ca3caba4e63bd67fb2532b8ee1cdee19f479014a8df44540fda6853b161efcc8afc1561dbbc6422830d713087de8cb29f176f678fc8793c589f9bedbee53d84e1c73 --peer-pop ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A=0x92116175995869a1e32d7964fcea60289c50c9fd1bb7baa35453b4cea19e20e2cd75db3456f969217f2332662678632b074b46d6d23b91d2049023a8acd40d1de304fcd4bdd09b5e1e62bc0ef2e7f3c1e4a0d0f587c98f36b7be9d1744d9e165 --peer-pop ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9=0xb9e4f1ef4aae8b525ceccf97cdbdd598d9a70bd72821796c41311f5c0a475e3c7506f1717680038a9836e8a79516a85a0a7a1c4677e9a26d80dd567d42e81683eb35f7257a286469fdfa9e4ea8a0e399dc8e9749b488bf5180b0eb048c880457'
-                  GENESIS_PRIVATE_KEY: 802620AEEBAD4A796FCC2E15DC4C6061B45ED9B373F26ADFC798CA7D2D8CC58182718E
+                  GENESIS_PRIVATE_KEY: aeebad4a796fcc2e15dc4c6061b45ed9b373f26adfc798ca7d2d8cc58182718e
                   GENESIS_PUBLIC_KEY: ed0120CB6D05AFB7B05D488ACD6B5558FA285ECCCA40DC59D188338AB364494A629B82
                   P2P_ADDRESS: 0.0.0.0:1337
                   P2P_PUBLIC_ADDRESS: irohad0:1337
                   PRIVATE_KEY: 8926207AAB38417AB8226BEA595EB47FE1138165550E3BB5667F8AE4FFECBF6B2AC13D
                   PUBLIC_KEY: ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39
+                  STREAMING_IDENTITY_PRIVATE_KEY: 802620A1036249D0B1A136A82E75320F96C849D09A535DF0F4CBE548B222A10FFD7712
+                  STREAMING_IDENTITY_PUBLIC_KEY: ed0120D28BAF132AF044FDA630AF82AE54D088084C8070ADF412780BDFBD8AC28039F9
                   TOPOLOGY: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9","ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"]'
-                  TRUSTED_PEERS: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"]'
+                  TRUSTED_PEERS: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9@irohad3:1340","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A@irohad2:1339","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0@irohad1:1338"]'
                   TRUSTED_PEERS_POP: '[{"pop_hex":"0xb9e4f1ef4aae8b525ceccf97cdbdd598d9a70bd72821796c41311f5c0a475e3c7506f1717680038a9836e8a79516a85a0a7a1c4677e9a26d80dd567d42e81683eb35f7257a286469fdfa9e4ea8a0e399dc8e9749b488bf5180b0eb048c880457","public_key":"ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9"},{"pop_hex":"0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5","public_key":"ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"},{"pop_hex":"0x92116175995869a1e32d7964fcea60289c50c9fd1bb7baa35453b4cea19e20e2cd75db3456f969217f2332662678632b074b46d6d23b91d2049023a8acd40d1de304fcd4bdd09b5e1e62bc0ef2e7f3c1e4a0d0f587c98f36b7be9d1744d9e165","public_key":"ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A"},{"pop_hex":"0x932e9c24c0cee5b3c79174f89bffca9068ab96a5a183e29d2b0ca64ce688ca3caba4e63bd67fb2532b8ee1cdee19f479014a8df44540fda6853b161efcc8afc1561dbbc6422830d713087de8cb29f176f678fc8793c589f9bedbee53d84e1c73","public_key":"ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"}]'
                 image: hyperledger/iroha:dev
                 init: true
@@ -489,18 +532,24 @@ mod tests {
                 volumes:
                   - ./genesis.json:/config/genesis.json:ro
                   - ./client.toml:/config/client.toml:ro
+                  - signed-genesis:/opt/iroha/shared/:rw
               irohad1:
+                command: '--compose-peer'
                 depends_on:
-                  - irohad0
+                  irohad0:
+                    condition: service_started
                 environment:
                   API_ADDRESS: 0.0.0.0:8081
                   CHAIN: 00000000-0000-0000-0000-000000000000
+                  GENESIS: /opt/iroha/shared/genesis.signed.nrt
                   GENESIS_PUBLIC_KEY: ed0120CB6D05AFB7B05D488ACD6B5558FA285ECCCA40DC59D188338AB364494A629B82
                   P2P_ADDRESS: 0.0.0.0:1338
                   P2P_PUBLIC_ADDRESS: irohad1:1338
                   PRIVATE_KEY: 892620C0E8730DDB91DF6EA2049A6C92B8CB76C5FAEEB61AD87D969B07585650E2D94C
                   PUBLIC_KEY: ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0
-                  TRUSTED_PEERS: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9","ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A"]'
+                  STREAMING_IDENTITY_PRIVATE_KEY: 802620C4642BA3B01D783330B355A1F5C31189B7BD2D182C24A1E55C7798F3666739D7
+                  STREAMING_IDENTITY_PUBLIC_KEY: ed01206E14ED0A939FCE894861F328D597B13C920E5963615CC84CF3397194E7C59B72
+                  TRUSTED_PEERS: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9@irohad3:1340","ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39@irohad0:1337","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A@irohad2:1339"]'
                   TRUSTED_PEERS_POP: '[{"pop_hex":"0xb9e4f1ef4aae8b525ceccf97cdbdd598d9a70bd72821796c41311f5c0a475e3c7506f1717680038a9836e8a79516a85a0a7a1c4677e9a26d80dd567d42e81683eb35f7257a286469fdfa9e4ea8a0e399dc8e9749b488bf5180b0eb048c880457","public_key":"ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9"},{"pop_hex":"0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5","public_key":"ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"},{"pop_hex":"0x92116175995869a1e32d7964fcea60289c50c9fd1bb7baa35453b4cea19e20e2cd75db3456f969217f2332662678632b074b46d6d23b91d2049023a8acd40d1de304fcd4bdd09b5e1e62bc0ef2e7f3c1e4a0d0f587c98f36b7be9d1744d9e165","public_key":"ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A"},{"pop_hex":"0x932e9c24c0cee5b3c79174f89bffca9068ab96a5a183e29d2b0ca64ce688ca3caba4e63bd67fb2532b8ee1cdee19f479014a8df44540fda6853b161efcc8afc1561dbbc6422830d713087de8cb29f176f678fc8793c589f9bedbee53d84e1c73","public_key":"ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"}]'
                 image: hyperledger/iroha:dev
                 init: true
@@ -511,18 +560,24 @@ mod tests {
                 volumes:
                   - ./genesis.json:/config/genesis.json:ro
                   - ./client.toml:/config/client.toml:ro
+                  - signed-genesis:/opt/iroha/shared/:ro
               irohad2:
+                command: '--compose-peer'
                 depends_on:
-                  - irohad0
+                  irohad0:
+                    condition: service_started
                 environment:
                   API_ADDRESS: 0.0.0.0:8082
                   CHAIN: 00000000-0000-0000-0000-000000000000
+                  GENESIS: /opt/iroha/shared/genesis.signed.nrt
                   GENESIS_PUBLIC_KEY: ed0120CB6D05AFB7B05D488ACD6B5558FA285ECCCA40DC59D188338AB364494A629B82
                   P2P_ADDRESS: 0.0.0.0:1339
                   P2P_PUBLIC_ADDRESS: irohad2:1339
                   PRIVATE_KEY: 892620D48701E56C55E12E34FFE323E9073A99FB020D24EA5136415C1724C78270790F
                   PUBLIC_KEY: ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A
-                  TRUSTED_PEERS: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9","ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"]'
+                  STREAMING_IDENTITY_PRIVATE_KEY: 80262026EB6A18B1E0212812C687F70C2C58F4F929CE14F7F979F671C3626031E419B6
+                  STREAMING_IDENTITY_PUBLIC_KEY: ed0120B5732E681D4BC1849BBA36F876F930434B516CE56B69FB3C9D536BFBC43317DB
+                  TRUSTED_PEERS: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9@irohad3:1340","ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39@irohad0:1337","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0@irohad1:1338"]'
                   TRUSTED_PEERS_POP: '[{"pop_hex":"0xb9e4f1ef4aae8b525ceccf97cdbdd598d9a70bd72821796c41311f5c0a475e3c7506f1717680038a9836e8a79516a85a0a7a1c4677e9a26d80dd567d42e81683eb35f7257a286469fdfa9e4ea8a0e399dc8e9749b488bf5180b0eb048c880457","public_key":"ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9"},{"pop_hex":"0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5","public_key":"ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"},{"pop_hex":"0x92116175995869a1e32d7964fcea60289c50c9fd1bb7baa35453b4cea19e20e2cd75db3456f969217f2332662678632b074b46d6d23b91d2049023a8acd40d1de304fcd4bdd09b5e1e62bc0ef2e7f3c1e4a0d0f587c98f36b7be9d1744d9e165","public_key":"ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A"},{"pop_hex":"0x932e9c24c0cee5b3c79174f89bffca9068ab96a5a183e29d2b0ca64ce688ca3caba4e63bd67fb2532b8ee1cdee19f479014a8df44540fda6853b161efcc8afc1561dbbc6422830d713087de8cb29f176f678fc8793c589f9bedbee53d84e1c73","public_key":"ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"}]'
                 image: hyperledger/iroha:dev
                 init: true
@@ -533,18 +588,24 @@ mod tests {
                 volumes:
                   - ./genesis.json:/config/genesis.json:ro
                   - ./client.toml:/config/client.toml:ro
+                  - signed-genesis:/opt/iroha/shared/:ro
               irohad3:
+                command: '--compose-peer'
                 depends_on:
-                  - irohad0
+                  irohad0:
+                    condition: service_started
                 environment:
                   API_ADDRESS: 0.0.0.0:8083
                   CHAIN: 00000000-0000-0000-0000-000000000000
+                  GENESIS: /opt/iroha/shared/genesis.signed.nrt
                   GENESIS_PUBLIC_KEY: ed0120CB6D05AFB7B05D488ACD6B5558FA285ECCCA40DC59D188338AB364494A629B82
                   P2P_ADDRESS: 0.0.0.0:1340
                   P2P_PUBLIC_ADDRESS: irohad3:1340
                   PRIVATE_KEY: 892620A58A3381FD2BB62E71F093EED8EDF9B7963A0BD2E6FF7F8E04994E0D70E7CF50
                   PUBLIC_KEY: ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9
-                  TRUSTED_PEERS: '["ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"]'
+                  STREAMING_IDENTITY_PRIVATE_KEY: 8026208D94EEFC2A865FED3717265D004455D7348B9B5C9493FA9D8523A543B090884A
+                  STREAMING_IDENTITY_PUBLIC_KEY: ed01205CCD66D235693117C8C88A70F37F6EA9BD77F08FC5014C7BA4BC013E424E4822
+                  TRUSTED_PEERS: '["ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39@irohad0:1337","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A@irohad2:1339","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0@irohad1:1338"]'
                   TRUSTED_PEERS_POP: '[{"pop_hex":"0xb9e4f1ef4aae8b525ceccf97cdbdd598d9a70bd72821796c41311f5c0a475e3c7506f1717680038a9836e8a79516a85a0a7a1c4677e9a26d80dd567d42e81683eb35f7257a286469fdfa9e4ea8a0e399dc8e9749b488bf5180b0eb048c880457","public_key":"ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9"},{"pop_hex":"0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5","public_key":"ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"},{"pop_hex":"0x92116175995869a1e32d7964fcea60289c50c9fd1bb7baa35453b4cea19e20e2cd75db3456f969217f2332662678632b074b46d6d23b91d2049023a8acd40d1de304fcd4bdd09b5e1e62bc0ef2e7f3c1e4a0d0f587c98f36b7be9d1744d9e165","public_key":"ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A"},{"pop_hex":"0x932e9c24c0cee5b3c79174f89bffca9068ab96a5a183e29d2b0ca64ce688ca3caba4e63bd67fb2532b8ee1cdee19f479014a8df44540fda6853b161efcc8afc1561dbbc6422830d713087de8cb29f176f678fc8793c589f9bedbee53d84e1c73","public_key":"ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"}]'
                 image: hyperledger/iroha:dev
                 init: true
@@ -555,6 +616,9 @@ mod tests {
                 volumes:
                   - ./genesis.json:/config/genesis.json:ro
                   - ./client.toml:/config/client.toml:ro
+                  - signed-genesis:/opt/iroha/shared/:ro
+            volumes:
+              signed-genesis: {}
         "##]).assert_eq(&build_as_string(
             nonzero_ext::nonzero!(4u16),
             false,
@@ -578,31 +642,33 @@ mod tests {
                       jq \\
                           --arg executor \"$$EXECUTOR_ABSOLUTE_PATH\" \\
                           --arg ivm_dir \"$$IVM_DIR_ABSOLUTE_PATH\" \\
-                          'if ($executor|length)>0 then .executor = $$executor else del(.executor) end | if ($ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
+                          'if ($$executor|length)>0 then .executor = $$executor else del(.executor) end | if ($$ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
                           >/tmp/genesis.json && \\
                       kagami genesis sign /tmp/genesis.json \\
-                          --public-key $$GENESIS_PUBLIC_KEY \\
                           --private-key $$GENESIS_PRIVATE_KEY \\
-                          ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-                          ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-                          ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
+                          $${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
+                          $${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
+                          $${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
                           --topology \"$$TOPOLOGY\" \\
-                          ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
-                          --out-file $$GENESIS \\
+                          $${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
+                          --out-file $$GENESIS.tmp \\
+                      && mv -f $$GENESIS.tmp $$GENESIS \\
                       && \\
-                      exec irohad
+                      exec docker_entrypoint.sh --compose-peer
                   "
                 environment:
                   API_ADDRESS: 0.0.0.0:8080
                   CHAIN: 00000000-0000-0000-0000-000000000000
-                  GENESIS: /tmp/genesis.signed.nrt
+                  GENESIS: /opt/iroha/shared/genesis.signed.nrt
                   GENESIS_PEER_POPS: '--peer-pop ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39=0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5'
-                  GENESIS_PRIVATE_KEY: 802620AEEBAD4A796FCC2E15DC4C6061B45ED9B373F26ADFC798CA7D2D8CC58182718E
+                  GENESIS_PRIVATE_KEY: aeebad4a796fcc2e15dc4c6061b45ed9b373f26adfc798ca7d2d8cc58182718e
                   GENESIS_PUBLIC_KEY: ed0120CB6D05AFB7B05D488ACD6B5558FA285ECCCA40DC59D188338AB364494A629B82
                   P2P_ADDRESS: 0.0.0.0:1337
                   P2P_PUBLIC_ADDRESS: irohad0:1337
                   PRIVATE_KEY: 8926207AAB38417AB8226BEA595EB47FE1138165550E3BB5667F8AE4FFECBF6B2AC13D
                   PUBLIC_KEY: ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39
+                  STREAMING_IDENTITY_PRIVATE_KEY: 802620A1036249D0B1A136A82E75320F96C849D09A535DF0F4CBE548B222A10FFD7712
+                  STREAMING_IDENTITY_PUBLIC_KEY: ed0120D28BAF132AF044FDA630AF82AE54D088084C8070ADF412780BDFBD8AC28039F9
                   TOPOLOGY: '["ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"]'
                   TRUSTED_PEERS_POP: '[{"pop_hex":"0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5","public_key":"ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"}]'
                 healthcheck:
@@ -620,6 +686,9 @@ mod tests {
                 volumes:
                   - ./genesis.json:/config/genesis.json:ro
                   - ./client.toml:/config/client.toml:ro
+                  - signed-genesis:/opt/iroha/shared/:rw
+            volumes:
+              signed-genesis: {}
         "#]).assert_eq(&build_as_string(
             nonzero_ext::nonzero!(1u16),
             true,
@@ -643,33 +712,35 @@ mod tests {
                       jq \\
                           --arg executor \"$$EXECUTOR_ABSOLUTE_PATH\" \\
                           --arg ivm_dir \"$$IVM_DIR_ABSOLUTE_PATH\" \\
-                          'if ($executor|length)>0 then .executor = $$executor else del(.executor) end | if ($ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
+                          'if ($$executor|length)>0 then .executor = $$executor else del(.executor) end | if ($$ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
                           >/tmp/genesis.json && \\
                       kagami genesis sign /tmp/genesis.json \\
-                          --public-key $$GENESIS_PUBLIC_KEY \\
                           --private-key $$GENESIS_PRIVATE_KEY \\
-                          ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-                          ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-                          ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
+                          $${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
+                          $${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
+                          $${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
                           --topology \"$$TOPOLOGY\" \\
-                          ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
-                          --out-file $$GENESIS \\
+                          $${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
+                          --out-file $$GENESIS.tmp \\
+                      && mv -f $$GENESIS.tmp $$GENESIS \\
                       && \\
-                      exec irohad
+                      exec docker_entrypoint.sh --compose-peer
                   "
                 environment:
                   API_ADDRESS: 0.0.0.0:8080
                   CHAIN: 00000000-0000-0000-0000-000000000000
-                  GENESIS: /tmp/genesis.signed.nrt
+                  GENESIS: /opt/iroha/shared/genesis.signed.nrt
                   GENESIS_PEER_POPS: '--peer-pop ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39=0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5 --peer-pop ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0=0x932e9c24c0cee5b3c79174f89bffca9068ab96a5a183e29d2b0ca64ce688ca3caba4e63bd67fb2532b8ee1cdee19f479014a8df44540fda6853b161efcc8afc1561dbbc6422830d713087de8cb29f176f678fc8793c589f9bedbee53d84e1c73 --peer-pop ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A=0x92116175995869a1e32d7964fcea60289c50c9fd1bb7baa35453b4cea19e20e2cd75db3456f969217f2332662678632b074b46d6d23b91d2049023a8acd40d1de304fcd4bdd09b5e1e62bc0ef2e7f3c1e4a0d0f587c98f36b7be9d1744d9e165 --peer-pop ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9=0xb9e4f1ef4aae8b525ceccf97cdbdd598d9a70bd72821796c41311f5c0a475e3c7506f1717680038a9836e8a79516a85a0a7a1c4677e9a26d80dd567d42e81683eb35f7257a286469fdfa9e4ea8a0e399dc8e9749b488bf5180b0eb048c880457'
-                  GENESIS_PRIVATE_KEY: 802620AEEBAD4A796FCC2E15DC4C6061B45ED9B373F26ADFC798CA7D2D8CC58182718E
+                  GENESIS_PRIVATE_KEY: aeebad4a796fcc2e15dc4c6061b45ed9b373f26adfc798ca7d2d8cc58182718e
                   GENESIS_PUBLIC_KEY: ed0120CB6D05AFB7B05D488ACD6B5558FA285ECCCA40DC59D188338AB364494A629B82
                   P2P_ADDRESS: 0.0.0.0:1337
                   P2P_PUBLIC_ADDRESS: irohad0:1337
                   PRIVATE_KEY: 8926207AAB38417AB8226BEA595EB47FE1138165550E3BB5667F8AE4FFECBF6B2AC13D
                   PUBLIC_KEY: ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39
+                  STREAMING_IDENTITY_PRIVATE_KEY: 802620A1036249D0B1A136A82E75320F96C849D09A535DF0F4CBE548B222A10FFD7712
+                  STREAMING_IDENTITY_PUBLIC_KEY: ed0120D28BAF132AF044FDA630AF82AE54D088084C8070ADF412780BDFBD8AC28039F9
                   TOPOLOGY: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9","ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"]'
-                  TRUSTED_PEERS: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"]'
+                  TRUSTED_PEERS: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9@irohad3:1340","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A@irohad2:1339","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0@irohad1:1338"]'
                   TRUSTED_PEERS_POP: '[{"pop_hex":"0xb9e4f1ef4aae8b525ceccf97cdbdd598d9a70bd72821796c41311f5c0a475e3c7506f1717680038a9836e8a79516a85a0a7a1c4677e9a26d80dd567d42e81683eb35f7257a286469fdfa9e4ea8a0e399dc8e9749b488bf5180b0eb048c880457","public_key":"ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9"},{"pop_hex":"0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5","public_key":"ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"},{"pop_hex":"0x92116175995869a1e32d7964fcea60289c50c9fd1bb7baa35453b4cea19e20e2cd75db3456f969217f2332662678632b074b46d6d23b91d2049023a8acd40d1de304fcd4bdd09b5e1e62bc0ef2e7f3c1e4a0d0f587c98f36b7be9d1744d9e165","public_key":"ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A"},{"pop_hex":"0x932e9c24c0cee5b3c79174f89bffca9068ab96a5a183e29d2b0ca64ce688ca3caba4e63bd67fb2532b8ee1cdee19f479014a8df44540fda6853b161efcc8afc1561dbbc6422830d713087de8cb29f176f678fc8793c589f9bedbee53d84e1c73","public_key":"ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"}]'
                 healthcheck:
                   interval: 2s
@@ -686,16 +757,24 @@ mod tests {
                 volumes:
                   - ./genesis.json:/config/genesis.json:ro
                   - ./client.toml:/config/client.toml:ro
+                  - signed-genesis:/opt/iroha/shared/:rw
               irohad1:
+                command: '--compose-peer'
+                depends_on:
+                  irohad0:
+                    condition: service_healthy
                 environment:
                   API_ADDRESS: 0.0.0.0:8081
                   CHAIN: 00000000-0000-0000-0000-000000000000
+                  GENESIS: /opt/iroha/shared/genesis.signed.nrt
                   GENESIS_PUBLIC_KEY: ed0120CB6D05AFB7B05D488ACD6B5558FA285ECCCA40DC59D188338AB364494A629B82
                   P2P_ADDRESS: 0.0.0.0:1338
                   P2P_PUBLIC_ADDRESS: irohad1:1338
                   PRIVATE_KEY: 892620C0E8730DDB91DF6EA2049A6C92B8CB76C5FAEEB61AD87D969B07585650E2D94C
                   PUBLIC_KEY: ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0
-                  TRUSTED_PEERS: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9","ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A"]'
+                  STREAMING_IDENTITY_PRIVATE_KEY: 802620C4642BA3B01D783330B355A1F5C31189B7BD2D182C24A1E55C7798F3666739D7
+                  STREAMING_IDENTITY_PUBLIC_KEY: ed01206E14ED0A939FCE894861F328D597B13C920E5963615CC84CF3397194E7C59B72
+                  TRUSTED_PEERS: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9@irohad3:1340","ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39@irohad0:1337","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A@irohad2:1339"]'
                   TRUSTED_PEERS_POP: '[{"pop_hex":"0xb9e4f1ef4aae8b525ceccf97cdbdd598d9a70bd72821796c41311f5c0a475e3c7506f1717680038a9836e8a79516a85a0a7a1c4677e9a26d80dd567d42e81683eb35f7257a286469fdfa9e4ea8a0e399dc8e9749b488bf5180b0eb048c880457","public_key":"ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9"},{"pop_hex":"0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5","public_key":"ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"},{"pop_hex":"0x92116175995869a1e32d7964fcea60289c50c9fd1bb7baa35453b4cea19e20e2cd75db3456f969217f2332662678632b074b46d6d23b91d2049023a8acd40d1de304fcd4bdd09b5e1e62bc0ef2e7f3c1e4a0d0f587c98f36b7be9d1744d9e165","public_key":"ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A"},{"pop_hex":"0x932e9c24c0cee5b3c79174f89bffca9068ab96a5a183e29d2b0ca64ce688ca3caba4e63bd67fb2532b8ee1cdee19f479014a8df44540fda6853b161efcc8afc1561dbbc6422830d713087de8cb29f176f678fc8793c589f9bedbee53d84e1c73","public_key":"ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"}]'
                 healthcheck:
                   interval: 2s
@@ -712,16 +791,24 @@ mod tests {
                 volumes:
                   - ./genesis.json:/config/genesis.json:ro
                   - ./client.toml:/config/client.toml:ro
+                  - signed-genesis:/opt/iroha/shared/:ro
               irohad2:
+                command: '--compose-peer'
+                depends_on:
+                  irohad0:
+                    condition: service_healthy
                 environment:
                   API_ADDRESS: 0.0.0.0:8082
                   CHAIN: 00000000-0000-0000-0000-000000000000
+                  GENESIS: /opt/iroha/shared/genesis.signed.nrt
                   GENESIS_PUBLIC_KEY: ed0120CB6D05AFB7B05D488ACD6B5558FA285ECCCA40DC59D188338AB364494A629B82
                   P2P_ADDRESS: 0.0.0.0:1339
                   P2P_PUBLIC_ADDRESS: irohad2:1339
                   PRIVATE_KEY: 892620D48701E56C55E12E34FFE323E9073A99FB020D24EA5136415C1724C78270790F
                   PUBLIC_KEY: ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A
-                  TRUSTED_PEERS: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9","ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"]'
+                  STREAMING_IDENTITY_PRIVATE_KEY: 80262026EB6A18B1E0212812C687F70C2C58F4F929CE14F7F979F671C3626031E419B6
+                  STREAMING_IDENTITY_PUBLIC_KEY: ed0120B5732E681D4BC1849BBA36F876F930434B516CE56B69FB3C9D536BFBC43317DB
+                  TRUSTED_PEERS: '["ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9@irohad3:1340","ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39@irohad0:1337","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0@irohad1:1338"]'
                   TRUSTED_PEERS_POP: '[{"pop_hex":"0xb9e4f1ef4aae8b525ceccf97cdbdd598d9a70bd72821796c41311f5c0a475e3c7506f1717680038a9836e8a79516a85a0a7a1c4677e9a26d80dd567d42e81683eb35f7257a286469fdfa9e4ea8a0e399dc8e9749b488bf5180b0eb048c880457","public_key":"ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9"},{"pop_hex":"0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5","public_key":"ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"},{"pop_hex":"0x92116175995869a1e32d7964fcea60289c50c9fd1bb7baa35453b4cea19e20e2cd75db3456f969217f2332662678632b074b46d6d23b91d2049023a8acd40d1de304fcd4bdd09b5e1e62bc0ef2e7f3c1e4a0d0f587c98f36b7be9d1744d9e165","public_key":"ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A"},{"pop_hex":"0x932e9c24c0cee5b3c79174f89bffca9068ab96a5a183e29d2b0ca64ce688ca3caba4e63bd67fb2532b8ee1cdee19f479014a8df44540fda6853b161efcc8afc1561dbbc6422830d713087de8cb29f176f678fc8793c589f9bedbee53d84e1c73","public_key":"ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"}]'
                 healthcheck:
                   interval: 2s
@@ -738,16 +825,24 @@ mod tests {
                 volumes:
                   - ./genesis.json:/config/genesis.json:ro
                   - ./client.toml:/config/client.toml:ro
+                  - signed-genesis:/opt/iroha/shared/:ro
               irohad3:
+                command: '--compose-peer'
+                depends_on:
+                  irohad0:
+                    condition: service_healthy
                 environment:
                   API_ADDRESS: 0.0.0.0:8083
                   CHAIN: 00000000-0000-0000-0000-000000000000
+                  GENESIS: /opt/iroha/shared/genesis.signed.nrt
                   GENESIS_PUBLIC_KEY: ed0120CB6D05AFB7B05D488ACD6B5558FA285ECCCA40DC59D188338AB364494A629B82
                   P2P_ADDRESS: 0.0.0.0:1340
                   P2P_PUBLIC_ADDRESS: irohad3:1340
                   PRIVATE_KEY: 892620A58A3381FD2BB62E71F093EED8EDF9B7963A0BD2E6FF7F8E04994E0D70E7CF50
                   PUBLIC_KEY: ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9
-                  TRUSTED_PEERS: '["ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"]'
+                  STREAMING_IDENTITY_PRIVATE_KEY: 8026208D94EEFC2A865FED3717265D004455D7348B9B5C9493FA9D8523A543B090884A
+                  STREAMING_IDENTITY_PUBLIC_KEY: ed01205CCD66D235693117C8C88A70F37F6EA9BD77F08FC5014C7BA4BC013E424E4822
+                  TRUSTED_PEERS: '["ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39@irohad0:1337","ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A@irohad2:1339","ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0@irohad1:1338"]'
                   TRUSTED_PEERS_POP: '[{"pop_hex":"0xb9e4f1ef4aae8b525ceccf97cdbdd598d9a70bd72821796c41311f5c0a475e3c7506f1717680038a9836e8a79516a85a0a7a1c4677e9a26d80dd567d42e81683eb35f7257a286469fdfa9e4ea8a0e399dc8e9749b488bf5180b0eb048c880457","public_key":"ea013081877D45ECCFCDB08F4CE36B9E948F0C6367E0A6066712D989E4E40BD8577417AD633132C935DF04D5AF546FDEC356E9"},{"pop_hex":"0xb9cd3633f028c577f15527ce9ea028e5b80223d380465f50cbc1cb0fbae7b608e63e28a0b10078e7a7f6e8954b35bb5712ad7d22e23469a11943052c035959444cde9cf2fc7524f4a17200c4e9f08620985f456f75c010c9d9682f8caa6c3cd5","public_key":"ea01308F5DE301D031B70D0E3B5410135371DB3F9639030F3FAC945925C94F7FF94E5D4FEEEA8965412A9E3348FF237DE0BF39"},{"pop_hex":"0x92116175995869a1e32d7964fcea60289c50c9fd1bb7baa35453b4cea19e20e2cd75db3456f969217f2332662678632b074b46d6d23b91d2049023a8acd40d1de304fcd4bdd09b5e1e62bc0ef2e7f3c1e4a0d0f587c98f36b7be9d1744d9e165","public_key":"ea0130A3C2A34B6C65EEC10C3B044F4F29401B43E8A8A4E104BA6B2ED9D00C0706FC196811D4BC96A88989F7FA6904FEF5F90A"},{"pop_hex":"0x932e9c24c0cee5b3c79174f89bffca9068ab96a5a183e29d2b0ca64ce688ca3caba4e63bd67fb2532b8ee1cdee19f479014a8df44540fda6853b161efcc8afc1561dbbc6422830d713087de8cb29f176f678fc8793c589f9bedbee53d84e1c73","public_key":"ea0130AF63B2147C0EF0F20FD16CEDB429F427BCEA17EEC18224324B996077D9BBD53EF7842E96B670ECA000EA82B3A88CD8F0"}]'
                 healthcheck:
                   interval: 2s
@@ -764,6 +859,9 @@ mod tests {
                 volumes:
                   - ./genesis.json:/config/genesis.json:ro
                   - ./client.toml:/config/client.toml:ro
+                  - signed-genesis:/opt/iroha/shared/:ro
+            volumes:
+              signed-genesis: {}
         "#]).assert_eq(&build_as_string(
             nonzero_ext::nonzero!(4u16),
             true,

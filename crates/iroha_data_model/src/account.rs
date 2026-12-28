@@ -276,10 +276,7 @@ impl ParsedAccountId {
 )]
 #[repr(transparent)]
 #[norito(transparent, decode_from_slice)]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct OpaqueAccountId(Hash);
 
 impl OpaqueAccountId {

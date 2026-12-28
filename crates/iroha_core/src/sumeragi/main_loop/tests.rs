@@ -88771,7 +88771,16 @@ async fn proposal_clears_no_pending_stale_frontier_owner_without_qc_lock() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn proposal_clears_hard_stale_no_pending_frontier_owner_after_remote_vote_lockout() {
+async fn proposal_clears_hard_stale_no_pending_frontier_owner_below_remote_vote_lockout() {
+    check_hard_stale_frontier_owner(1, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn proposal_preserves_hard_stale_no_pending_frontier_owner_during_remote_vote_lockout() {
+    check_hard_stale_frontier_owner(2, true).await;
+}
+
+async fn check_hard_stale_frontier_owner(remote_votes: usize, expect_lockout: bool) {
     use std::borrow::Cow;
 
     let mut consensus_cfg = test_sumeragi_config();
@@ -88804,7 +88813,7 @@ async fn proposal_clears_hard_stale_no_pending_frontier_owner_after_remote_vote_
                 .saturating_mul(3)
                 .saturating_add(Duration::from_millis(1)),
         )
-        .unwrap_or(now);
+        .expect("hard yield age should fit in Instant range");
     actor
         .phase_tracker
         .start_new_round(frontier_height, stale_at);
@@ -88836,42 +88845,56 @@ async fn proposal_clears_hard_stale_no_pending_frontier_owner_after_remote_vote_
     ));
 
     let commit_topology = super::network_topology::Topology::new(actor.effective_commit_topology());
-    let required = commit_topology.min_votes_for_commit().max(1);
-    assert!(
-        required >= 3,
-        "test requires enough remote validators to form a near-quorum without the local signer"
-    );
+    assert_eq!(commit_topology.as_ref().len(), 4);
+    assert_eq!(commit_topology.min_votes_for_commit(), 3);
     let seeded = seed_remote_commit_votes_for_block(
         actor,
         &harness.key_pairs,
         owner_hash,
         frontier_height,
         owner_view,
-        required.saturating_sub(1),
+        remote_votes,
     );
-    assert_eq!(seeded, required.saturating_sub(1));
-    assert!(
-        actor
-            .frontier_slot_live_local_owner_for_round(frontier_height, fresh_view)
-            .is_some(),
-        "remote near-quorum math should initially keep the no-pending owner live"
+    assert_eq!(seeded, remote_votes);
+    let votes =
+        actor.commit_vote_quorum_status_for_block_detail(owner_hash, frontier_height, owner_view);
+    assert_eq!(votes.vote_count, remote_votes);
+    assert!(!actor.pending.pending_blocks.contains_key(&owner_hash));
+    assert_eq!(
+        actor.frontier_slot_live_local_owner_for_round(frontier_height, fresh_view),
+        expect_lockout.then_some((owner_hash, owner_view)),
+        "only votes that rule out a fresh quorum should keep the no-pending owner live"
     );
 
-    assert!(
-        actor.maybe_yield_stale_frontier_owner_for_fresh_proposal(
-            frontier_height,
-            fresh_view,
-            owner_hash,
-            owner_view,
-            now,
-            actor.queue.queued_len(),
-        ),
-        "hard-stale no-pending owner metadata should be cleared after repair is exhausted even when old remote votes block fresh quorum math"
+    // Expiry ends the repair wait but cannot restore votes for a competing branch.
+    let yielded = actor.maybe_yield_stale_frontier_owner_for_fresh_proposal(
+        frontier_height,
+        fresh_view,
+        owner_hash,
+        owner_view,
+        now,
+        actor.queue.queued_len(),
     );
-    assert!(
-        actor.frontier_slot.is_none(),
-        "yielding should clear the remote-vote-locked stale frontier owner"
-    );
+    if expect_lockout {
+        assert!(
+            !yielded,
+            "a fresh branch cannot collect three of four votes"
+        );
+        assert_eq!(
+            actor.frontier_slot_live_local_owner_for_round(frontier_height, fresh_view),
+            Some((owner_hash, owner_view)),
+            "recovery must stay anchored to the vote-locked owner"
+        );
+    } else {
+        assert!(
+            yielded,
+            "a fresh branch can still collect three of four votes"
+        );
+        assert!(
+            actor.frontier_slot.is_none(),
+            "the stale owner should be cleared"
+        );
+    }
 
     harness.shutdown.send();
 }
@@ -89439,6 +89462,15 @@ async fn retired_aborted_frontier_owner_without_commit_qc_does_not_preserve_loca
     harness.shutdown.send();
 }
 
+fn cached_proposal_repair_window(actor: &Actor) -> Duration {
+    actor
+        .frontier_slot_lag_window()
+        .max(actor.recovery_deferred_qc_ttl())
+        .max(actor.quorum_timeout(actor.runtime_da_enabled()))
+        .max(actor.rebroadcast_cooldown())
+        .max(super::PACEMAKER_QUEUE_NUDGE_MIN_INTERVAL)
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn cached_recovery_proposal_without_pending_rotates_view() {
     use std::borrow::Cow;
@@ -89476,10 +89508,29 @@ async fn cached_recovery_proposal_without_pending_rotates_view() {
         .proposal_cache
         .insert_proposal(sample_proposal(parent, height, view));
 
-    let proposed = actor.on_pacemaker_propose_ready(Instant::now());
+    let observed_at = actor
+        .subsystems
+        .propose
+        .proposal_cache
+        .observed_at(height, view)
+        .expect("proposal should have an observation time");
+    let expires_at = observed_at + cached_proposal_repair_window(actor);
+    assert!(!actor.on_pacemaker_propose_ready(expires_at - Duration::from_nanos(1)));
+    assert_eq!(actor.phase_tracker.current_view(height), Some(view));
+    assert!(
+        actor
+            .subsystems
+            .propose
+            .proposal_cache
+            .get_proposal(height, view)
+            .is_some(),
+        "the body may still materialize before the cache window expires"
+    );
+
+    let proposed = actor.on_pacemaker_propose_ready(expires_at);
     assert!(
         !proposed,
-        "first pass should rotate away from the orphaned cached proposal"
+        "expiry should rotate away from the orphaned cached proposal"
     );
     assert!(
         actor
@@ -89592,26 +89643,26 @@ async fn cached_recovery_proposal_with_hint_repairs_missing_body_before_rotation
         "resilience repair should issue an immediate FetchBlockBody for the cached hint"
     );
 
-    let repair_window = actor
-        .frontier_slot_lag_window()
-        .max(actor.recovery_deferred_qc_ttl())
-        .max(actor.quorum_timeout(true))
-        .max(actor.rebroadcast_cooldown());
+    let repair_window = cached_proposal_repair_window(actor);
     assert!(
         repair_window > Duration::ZERO,
         "test requires a finite exact-repair wait window"
     );
-    let stale_started_at = Instant::now()
-        .checked_sub(repair_window.saturating_add(Duration::from_millis(1)))
-        .expect("repair window should fit in Instant range");
-    actor
+    let observed_at = actor
+        .subsystems
+        .propose
+        .proposal_cache
+        .observed_at(height, view)
+        .expect("cached hint and proposal should share an observation time");
+    let repair_started_at = actor
         .frontier_slot
-        .as_mut()
+        .as_ref()
         .expect("frontier slot should remain armed")
-        .timers
-        .lag_window_started_at = Some(stale_started_at);
+        .lag_started_at();
 
-    let rotated = actor.on_pacemaker_propose_ready(Instant::now());
+    // The proposal must age out as well as the exact body fetch.
+    let expires_at = observed_at.max(repair_started_at) + repair_window;
+    let rotated = actor.on_pacemaker_propose_ready(expires_at);
     assert!(
         !rotated,
         "expired body repair should rotate away from the orphaned cached proposal"

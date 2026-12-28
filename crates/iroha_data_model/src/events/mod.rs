@@ -174,7 +174,7 @@ mod model {
     use super::*;
 
     #[derive(Debug, Clone, PartialEq, Eq, FromVariant, Decode, Encode, IntoSchema)]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
     /// Top-level wrapper for all streamed event payloads.
     pub enum EventBox {
         /// Pipeline event.
@@ -209,7 +209,7 @@ mod model {
     #[derive(
         Debug, Clone, PartialEq, Eq, PartialOrd, Ord, FromVariant, Decode, Encode, IntoSchema,
     )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
     pub enum EventFilterBox {
         /// Listen to pipeline events with filter.
         Pipeline(pipeline::PipelineEventFilterBox),

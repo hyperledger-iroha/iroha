@@ -16,6 +16,7 @@ import org.hyperledger.iroha.sdk.norito.NoritoAdapters
 import org.hyperledger.iroha.sdk.norito.NoritoCodec
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
+import org.hyperledger.iroha.sdk.norito.SchemaHash
 import org.hyperledger.iroha.sdk.norito.TypeAdapter
 import org.hyperledger.iroha.sdk.tx.MultisigSignature
 import org.hyperledger.iroha.sdk.tx.MultisigSignatures
@@ -31,6 +32,19 @@ import kotlin.test.assertTrue
 
 class NoritoJavaCodecAdapterParityTest {
     private val adapter = NoritoJavaCodecAdapter()
+
+    @Test
+    fun `structural schema hashes distinguish floating point widths`() {
+        val vectors = mapOf(
+            32 to "867d77a614143366867d77a614143366",
+            64 to "7224de014cfd287e7224de014cfd287e",
+        )
+        for ((width, expected) in vectors) {
+            val schema = mapOf("f$width" to mapOf("Float" to "Binary$width"))
+            val hash = SchemaHash.hash16FromStructural(schema)
+            assertEquals(expected, hash.joinToString("") { "%02x".format(it) })
+        }
+    }
 
     @Test
     fun `codec round-trips payload as bare payload`() {

@@ -2,8 +2,8 @@
 //!
 //! Provides deterministic helpers for sorting, deduplicating, and intersecting
 //! small u32 sets. A scalar baseline is always available; when the crate
-//! feature `simd` is enabled the helpers transparently switch to portable SIMD
-//! implementations with identical results.
+//! feature `simd` is enabled the helpers transparently switch to fixed-width kernels
+//! suitable for auto-vectorization with identical results.
 
 use core::cmp::Ordering;
 
@@ -79,17 +79,12 @@ mod scalar {
 
 #[cfg(feature = "simd")]
 mod simd {
-    use core::simd::{LaneCount, Simd, SimdOrd, SimdPartialEq, SupportedLaneCount};
-
-    use super::{Ordering, scalar};
+    use super::scalar;
 
     const LANES: usize = 8;
 
     #[inline]
-    pub(super) fn sort_dedup_u32(slice: &mut [u32]) -> Option<usize>
-    where
-        LaneCount<LANES>: SupportedLaneCount,
-    {
+    pub(super) fn sort_dedup_u32(slice: &mut [u32]) -> Option<usize> {
         if slice.len() <= 1 {
             return Some(slice.len());
         }
@@ -102,56 +97,39 @@ mod simd {
     }
 
     #[inline]
-    pub(super) fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Option<Vec<u32>>
-    where
-        LaneCount<LANES>: SupportedLaneCount,
-    {
+    pub(super) fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Option<Vec<u32>> {
         if a.is_empty() || b.is_empty() {
             return Some(Vec::new());
         }
-
         let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
         if small.len() < LANES {
             return None;
         }
-
         let mut result = Vec::new();
         let mut last: Option<u32> = None;
         let mut idx_small = 0usize;
         let mut idx_large = 0usize;
-
         while idx_small + LANES <= small.len() && idx_large < large.len() {
-            let chunk = Simd::<u32, LANES>::from_slice(&small[idx_small..idx_small + LANES]);
-            let chunk_arr = chunk.to_array();
-            let min = chunk.reduce_min();
-            let max = chunk.reduce_max();
-
+            let chunk = &small[idx_small..idx_small + LANES];
+            let min = chunk[0];
+            let max = chunk[LANES - 1];
             while idx_large < large.len() && large[idx_large] < min {
                 idx_large += 1;
             }
-
             let mut probe = idx_large;
             while probe < large.len() && large[probe] <= max {
-                let mask = chunk.simd_eq(Simd::splat(large[probe]));
-                let mut bits = mask.to_bitmask() as u32;
-                while bits != 0 {
-                    let lane = bits.trailing_zeros() as usize;
-                    let value = chunk_arr[lane];
-                    if last != Some(value) {
-                        result.push(value);
-                        last = Some(value);
-                    }
-                    bits &= bits - 1;
+                let value = large[probe];
+                if chunk.contains(&value) && last != Some(value) {
+                    result.push(value);
+                    last = Some(value);
                 }
                 probe += 1;
             }
-
             if probe > idx_large {
                 idx_large = probe;
             }
             idx_small += LANES;
         }
-
         if idx_small < small.len() && idx_large < large.len() {
             let tail = scalar::intersect_sorted_u32(&small[idx_small..], &large[idx_large..]);
             for value in tail {
@@ -161,106 +139,54 @@ mod simd {
                 }
             }
         }
-
         Some(result)
     }
 
     #[inline]
-    fn bitonic_sort_small(slice: &mut [u32])
-    where
-        LaneCount<LANES>: SupportedLaneCount,
-        LaneCount<{ LANES / 2 }>: SupportedLaneCount,
-    {
+    fn bitonic_sort_small(slice: &mut [u32]) {
         let len = slice.len();
         let mut buf = [u32::MAX; LANES];
         buf[..len].copy_from_slice(slice);
 
-        stage_pairwise(&mut buf, [0, 2, 4, 6], [1, 3, 5, 7]);
-        stage_pairwise(&mut buf, [0, 1, 4, 5], [2, 3, 6, 7]);
-        stage_pairwise(&mut buf, [1, 3, 5, 7], [2, 4, 6, 7]);
-        stage_pairwise(&mut buf, [0, 1, 2, 3], [4, 5, 6, 7]);
-        stage_pairwise(&mut buf, [0, 1, 4, 5], [2, 3, 6, 7]);
-        stage_pairwise(&mut buf, [1, 3, 5, 7], [2, 4, 6, 7]);
+        // A fixed eight-lane bitonic network avoids unstable `portable_simd`
+        // while retaining a branch-bounded kernel that LLVM can vectorize.
+        let mut width = 2usize;
+        while width <= LANES {
+            let mut stride = width / 2;
+            while stride > 0 {
+                for left in 0..LANES {
+                    let right = left ^ stride;
+                    if right > left {
+                        let ascending = left & width == 0;
+                        let lhs = buf[left];
+                        let rhs = buf[right];
+                        if (ascending && lhs > rhs) || (!ascending && lhs < rhs) {
+                            buf.swap(left, right);
+                        }
+                    }
+                }
+                stride /= 2;
+            }
+            width *= 2;
+        }
 
         slice.copy_from_slice(&buf[..len]);
     }
 
     #[inline]
-    fn stage_pairwise(buf: &mut [u32; LANES], left: [usize; LANES / 2], right: [usize; LANES / 2])
-    where
-        LaneCount<{ LANES / 2 }>: SupportedLaneCount,
-    {
-        let lhs = gather(buf, &left);
-        let rhs = gather(buf, &right);
-        let mins = lhs.simd_min(rhs);
-        let maxs = lhs.simd_max(rhs);
-        scatter(buf, &left, mins);
-        scatter(buf, &right, maxs);
-    }
-
-    #[inline]
-    fn gather(buf: &[u32; LANES], idx: &[usize; LANES / 2]) -> Simd<u32, { LANES / 2 }>
-    where
-        LaneCount<{ LANES / 2 }>: SupportedLaneCount,
-    {
-        let mut values = [0u32; LANES / 2];
-        values[0] = buf[idx[0]];
-        values[1] = buf[idx[1]];
-        values[2] = buf[idx[2]];
-        values[3] = buf[idx[3]];
-        Simd::from_array(values)
-    }
-
-    #[inline]
-    fn scatter(buf: &mut [u32; LANES], idx: &[usize; LANES / 2], values: Simd<u32, { LANES / 2 }>)
-    where
-        LaneCount<{ LANES / 2 }>: SupportedLaneCount,
-    {
-        let arr = values.to_array();
-        buf[idx[0]] = arr[0];
-        buf[idx[1]] = arr[1];
-        buf[idx[2]] = arr[2];
-        buf[idx[3]] = arr[3];
-    }
-
-    #[inline]
-    fn compact_sorted(slice: &mut [u32]) -> usize
-    where
-        LaneCount<LANES>: SupportedLaneCount,
-    {
+    fn compact_sorted(slice: &mut [u32]) -> usize {
         if slice.is_empty() {
             return 0;
         }
         let mut write = 1usize;
         let mut prev = slice[0];
-        let mut idx = 1usize;
-        while idx + LANES <= slice.len() {
-            let chunk = Simd::<u32, LANES>::from_slice(&slice[idx..idx + LANES]);
-            let mut prev_arr = [prev; LANES];
-            prev_arr[1..].copy_from_slice(&slice[idx..idx + LANES - 1]);
-            let prev_simd = Simd::from_array(prev_arr);
-            let mask = chunk.simd_ne(prev_simd);
-            let mut bits = mask.to_bitmask() as u32;
-            let arr = chunk.to_array();
-            while bits != 0 {
-                let lane = bits.trailing_zeros() as usize;
-                let value = arr[lane];
-                slice[write] = value;
-                write += 1;
-                prev = value;
-                bits &= bits - 1;
-            }
-            prev = arr[LANES - 1];
-            idx += LANES;
-        }
-        while idx < slice.len() {
+        for idx in 1..slice.len() {
             let value = slice[idx];
             if value != prev {
                 slice[write] = value;
                 write += 1;
                 prev = value;
             }
-            idx += 1;
         }
         write
     }
@@ -303,6 +229,7 @@ mod tests {
             vec![5, 4, 3, 2, 1, 0, 0, 1],
             vec![1, 1, 1, 1, 1],
             vec![7, 2, 7, 3],
+            vec![u32::MAX, 0, 9, 9, 4, u32::MAX, 1],
             vec![8, 7, 6, 5, 4, 3, 2, 1],
         ];
 
@@ -333,5 +260,16 @@ mod tests {
             .expect("SIMD path should activate for eight-element chunk");
 
         assert_eq!(simd_out, scalar_out);
+    }
+
+    #[cfg(feature = "simd")]
+    #[test]
+    fn intersect_keeps_one_copy_across_chunk_and_tail_boundaries() {
+        let a = [0, 1, 2, 3, 4, 5, 6, 7, 7, 9, u32::MAX];
+        let b = [1, 1, 1, 3, 4, 6, 7, 7, 7, 8, 9, 11, u32::MAX];
+        for (left, right) in [(&a[..], &b[..]), (&b[..], &a[..])] {
+            let expected = scalar::intersect_sorted_u32(left, right);
+            assert_eq!(intersect_sorted_u32(left, right), expected);
+        }
     }
 }

@@ -23,9 +23,14 @@ const TARGET_NOFILE_LIMIT: u64 = 4_096;
 
 // Prefer ports below the OS ephemeral range to avoid racing outbound client sockets.
 const PORT_RANGE_START: u16 = 30_000;
-const PORT_RANGE_PREFERRED_END: u16 = 49_151;
+// Linux normally assigns outbound sockets from 32768, including during peer startup.
+const PORT_RANGE_PREFERRED_END: u16 = if cfg!(target_os = "linux") {
+    32_767
+} else {
+    49_151
+};
 const PORT_RANGE_FALLBACK_END: u16 = 65_535;
-const PORT_RANGE_EPHEMERAL_START: u16 = 49_152;
+const PORT_RANGE_FALLBACK_START: u16 = PORT_RANGE_PREFERRED_END + 1;
 
 const DATA_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/.iroha_test_network_run.json");
 const LOCK_FILE: &str = concat!(
@@ -51,6 +56,24 @@ fn randomized_port_start() -> u16 {
     let seed = now ^ (pid << 32);
     let offset = u64::try_from(seed % u128::from(range)).unwrap_or(0);
     PORT_RANGE_START.saturating_add(offset as u16)
+}
+
+// The helper advances a process-wide counter past the preferred range. Wrap
+// before falling back so a client connection cannot easily take a peer's port
+// between the bind probe and the daemon opening its listener.
+fn listener_port(suggested: Option<u16>, excluded: &BTreeSet<u16>) -> Option<u16> {
+    let preferred = PORT_RANGE_START..=PORT_RANGE_PREFERRED_END;
+    if let Some(port) = suggested
+        && preferred.contains(&port)
+        && !excluded.contains(&port)
+    {
+        return Some(port);
+    }
+    let start = randomized_port_start();
+    (start..=PORT_RANGE_PREFERRED_END)
+        .chain(PORT_RANGE_START..start)
+        .chain(PORT_RANGE_FALLBACK_START..=PORT_RANGE_FALLBACK_END)
+        .find(|port| !excluded.contains(port))
 }
 
 impl LockContent {
@@ -143,34 +166,10 @@ impl AllocatedPort {
         // persisted set but do not persist transient failures.
         let mut excluded = value.ports_in_use.clone();
 
-        fn try_os_ephemeral() -> Option<u16> {
-            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                .ok()
-                .and_then(|sock| sock.local_addr().ok().map(|addr| addr.port()))
-        }
-
-        fn get_free_port(avoid: &BTreeSet<u16>) -> Option<u16> {
-            // 1) Try helper crate
-            if let Ok(p) = unique_port::get_unique_free_port()
-                && !avoid.contains(&p)
-            {
-                return Some(p);
-            }
-            // 2) Try OS-provided ephemeral bind; if it lands in the preferred range, accept it.
-            if let Some(p) = try_os_ephemeral()
-                && !avoid.contains(&p)
-            {
-                return Some(p);
-            }
-            // 3) Last resort: scan preferred range first, then fall back to the rest.
-            (PORT_RANGE_START..=PORT_RANGE_PREFERRED_END)
-                .chain(PORT_RANGE_EPHEMERAL_START..=PORT_RANGE_FALLBACK_END)
-                .find(|&p| !avoid.contains(&p))
-        }
-
         let mut i = 0;
         let port = loop {
-            let Some(port) = get_free_port(&excluded) else {
+            let suggested = unique_port::get_unique_free_port().ok();
+            let Some(port) = listener_port(suggested, &excluded) else {
                 // If all strategies failed, abort with a clear error to avoid using port 0
                 panic!("Failed to get empty port");
             };
@@ -301,7 +300,7 @@ impl AllocatedPortBlock {
         let base = try_range(PORT_RANGE_START, PORT_RANGE_PREFERRED_END, count, &excluded)
             .or_else(|| {
                 try_range(
-                    PORT_RANGE_EPHEMERAL_START,
+                    PORT_RANGE_FALLBACK_START,
                     PORT_RANGE_FALLBACK_END,
                     count,
                     &excluded,
@@ -412,11 +411,26 @@ mod tests {
     }
 
     #[test]
+    fn listener_wraps_before_using_a_client_port() {
+        let end = if cfg!(target_os = "linux") {
+            32_767
+        } else {
+            49_151
+        };
+        let mut excluded: BTreeSet<_> = (PORT_RANGE_START..end).collect();
+        for suggestion in [None, Some(PORT_RANGE_START), Some(end + 1), Some(34_424)] {
+            assert_eq!(listener_port(suggestion, &excluded), Some(end));
+        }
+        excluded.insert(end);
+        assert_eq!(listener_port(None, &excluded), Some(end + 1));
+    }
+
+    #[test]
     fn allocated_port_stays_below_ephemeral_range() {
         let port = AllocatedPort::new();
         assert!(port.0 >= PORT_RANGE_START);
         assert!(
-            port.0 < PORT_RANGE_EPHEMERAL_START,
+            port.0 < PORT_RANGE_FALLBACK_START,
             "allocated port should avoid OS ephemeral range; got {}",
             port.0
         );

@@ -15,7 +15,9 @@ ARG PROFILE="deploy"
 ARG RUSTFLAGS=""
 ARG FEATURES=""
 ARG CARGOFLAGS=""
-ARG CARGO_BUILD_JOBS=""
+ARG CARGO_BUILD_JOBS="default"
+# Kagami is outside the workspace default members. Select its package when
+# building the Compose image, leaving daemon-only release builds unchanged.
 ARG BINARIES="irohad iroha kagami"
 ARG USE_PREBUILT="0"
 ARG IROHA_GIT_COMMIT_HASH=""
@@ -31,6 +33,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         done; \
     else \
         set -- cargo ${CARGOFLAGS} build --profile "${PROFILE}" --features "${FEATURES}"; \
+        case " ${BINARIES} " in \
+            *" kagami "*) set -- "$@" -p irohad -p iroha_cli -p iroha_kagami ;; \
+        esac; \
         for bin in ${BINARIES}; do \
             set -- "$@" --bin "$bin"; \
         done; \
@@ -77,7 +82,7 @@ RUN <<EOT
   mkdir -p "$APP_DIR"
   mkdir -p $CONFIG_DIR
   mkdir -p $STORAGE
-  mkdir -p "$APP_DIR/configs/soranexus"
+  mkdir -p "$APP_DIR/configs/soranexus" "$APP_DIR/shared"
   chown $USER:$USER $STORAGE
   chown $USER:$USER $CONFIG_DIR
   chown -R $USER:$USER "$APP_DIR"

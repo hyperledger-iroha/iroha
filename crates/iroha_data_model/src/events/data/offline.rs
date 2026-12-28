@@ -95,7 +95,7 @@ impl_json_via_norito_bytes!(
 
 /// Prelude exports for Offline V2 note events.
 pub mod prelude {
-    pub use super::{
+    pub use super::model::{
         OfflineNoteAuditRecorded, OfflineNoteEvent, OfflineNoteIssued, OfflineNoteRedeemed,
     };
 }

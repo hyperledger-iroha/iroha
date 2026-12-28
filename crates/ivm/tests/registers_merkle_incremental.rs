@@ -5,10 +5,11 @@
 #[cfg(feature = "merkle_incremental")]
 use iroha_crypto::MerkleTree;
 #[cfg(feature = "merkle_incremental")]
-use ivm::Registers;
+use ivm::{Registers, parallel::REGISTER_COUNT};
 
 #[cfg(feature = "merkle_incremental")]
 fn register_leaf_digest(value: u64, tag: bool) -> [u8; 32] {
+    use sha2::Digest as _;
     let mut bytes = [0u8; 9];
     bytes[0] = if tag { 1 } else { 0 };
     bytes[1..].copy_from_slice(&value.to_le_bytes());
@@ -19,12 +20,12 @@ fn register_leaf_digest(value: u64, tag: bool) -> [u8; 32] {
 #[test]
 fn registers_incremental_matches_canonical_rebuild() {
     let mut regs = Registers::new();
-    let mut gpr = [0u64; 512];
-    let mut tags = [false; 512];
+    let mut gpr = [0u64; REGISTER_COUNT];
+    let mut tags = [false; REGISTER_COUNT];
 
     // Perform a sequence of mixed writes and tag updates
     for i in 1..=2000u32 {
-        let idx = (i as usize) % 512;
+        let idx = 1 + (i as usize) % (REGISTER_COUNT - 1);
         if i % 7 == 0 {
             tags[idx] = !tags[idx];
             regs.set_tag(idx, tags[idx]);
@@ -47,7 +48,7 @@ fn registers_incremental_matches_canonical_rebuild() {
     assert_eq!(root, regs.merkle_root());
 
     // Path equality at a few indices
-    for &idx in &[0usize, 3, 17, 255, 511] {
+    for &idx in &[0usize, 3, 17, 127, REGISTER_COUNT - 1] {
         let proof = canonical.get_proof(idx as u32).expect("proof");
         let path_bytes: Vec<[u8; 32]> = proof
             .audit_path()

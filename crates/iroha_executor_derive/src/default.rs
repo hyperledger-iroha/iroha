@@ -297,7 +297,7 @@ fn check_required_fields(ast: &ExecutorData, emitter: &mut Emitter) {
                     .as_ref()
                     .expect("Required field should be named"),
                 required_field.ty.to_token_stream()
-            )
+            );
         }
     });
 }
@@ -360,6 +360,22 @@ mod tests {
 
     use super::*;
     use crate::emitter_ext::EmitterExt;
+
+    #[test]
+    fn execute_reports_each_missing_required_field() {
+        let mut emitter = Emitter::new();
+        let input = parse_quote!(
+            struct Executor {}
+        );
+        let _ = impl_derive_execute(&mut emitter, &input);
+        let diagnostic = emitter.finish_token_stream().to_string();
+        for field in ["host", "context", "verdict"] {
+            assert!(
+                diagnostic.contains(&format!("required field named `{field}`")),
+                "{diagnostic}"
+            );
+        }
+    }
 
     #[test]
     fn darling_result_integrates_with_emitter() {

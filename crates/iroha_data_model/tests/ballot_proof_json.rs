@@ -3,6 +3,7 @@
 
 #[test]
 fn ballot_proof_json_base64() {
+    use base64::Engine as _;
     use iroha_data_model::isi::governance::BallotProof;
     let v = BallotProof {
         backend: "halo2/pasta/tiny-add".into(),

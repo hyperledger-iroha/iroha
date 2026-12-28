@@ -1421,6 +1421,19 @@ pub struct RansTablesBodyV1 {
     pub groups: Vec<RansGroupTableV1>,
 }
 
+impl RansTablesBodyV1 {
+    /// Hash the V1 table body's uncompressed, fixed-width, type-name Norito frame.
+    ///
+    /// # Errors
+    /// Returns an error if serializing the table body fails.
+    pub fn checksum_sha256(&self) -> Result<[u8; 32], CoreError> {
+        use sha2::Digest as _;
+        let _flags = norito_core::DecodeFlagsGuard::enter_with_hint(0, 0);
+        let frame = norito_core::to_bytes_for_type_name_checksum(self)?;
+        Ok(sha2::Sha256::digest(frame).into())
+    }
+}
+
 const fn default_bundle_width() -> u8 {
     0
 }
@@ -1441,7 +1454,7 @@ pub struct RansTablesV1 {
     pub generated_at: Timestamp,
     /// Git commit hash of the generator producing the tables.
     pub generator_commit: String,
-    /// SHA-256 checksum of the [`RansTablesBodyV1`] Norito payload.
+    /// V1 checksum computed by [`RansTablesBodyV1::checksum_sha256`].
     pub checksum_sha256: [u8; 32],
     /// Deterministic table body.
     pub body: RansTablesBodyV1,
@@ -2746,7 +2759,7 @@ pub mod chunk {
                 }
 
                 #[cfg(feature = "streaming-neural-filter")]
-                apply_neural_filter(&mut reconstructed, aligned_dims);
+                super::codec::apply_neural_filter(&mut reconstructed, aligned_dims);
 
                 let cropped =
                     crate::streaming::codec::crop_frame_luma(&reconstructed, dims, aligned_dims);
@@ -2956,6 +2969,8 @@ pub mod chunk {
 }
 
 pub mod codec {
+    #[cfg(feature = "schema-structural")]
+    mod schema;
     use std::{
         collections::{BTreeMap, VecDeque},
         convert::TryInto,
@@ -2983,7 +2998,7 @@ pub mod codec {
             ChunkError, CodecError, FrameCountOverflowInfo, FrameLengthMismatch, chunk_commitments,
             derive_nonce_salt, merkle_root,
         },
-        json, norito_core, saturating_usize_to_u32, saturating_usize_to_u64,
+        json, saturating_usize_to_u32, saturating_usize_to_u64,
     };
     use crate as norito;
 
@@ -3172,6 +3187,7 @@ pub mod codec {
 
     /// Mapping from raw bundle contexts to a pruned/remapped domain.
     #[derive(Clone, Debug)]
+    #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::IntoSchema))]
     pub struct BundleContextRemap {
         mapping: BTreeMap<BundleContextId, BundleContextId>,
         escape_context: BundleContextId,
@@ -3275,10 +3291,13 @@ pub mod codec {
     }
 
     #[derive(Clone, Debug)]
+    #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::IntoSchema))]
     pub struct BundleAnsTables {
         precision_bits: u8,
         checksum: Hash,
         max_width: u8,
+        // Derived lookup caches are identified by the table checksum.
+        #[cfg_attr(feature = "schema-structural", codec(skip))]
         tables: [SymbolTable; MAX_BUNDLE_WIDTH],
     }
 
@@ -4058,17 +4077,11 @@ pub mod codec {
     }
 
     fn verify_signed_tables(signed: &SignedRansTablesV1) -> Result<(), BundleTableError> {
-        let bytes = {
-            // Table checksums are part of signed TOML artefacts, so keep their
-            // hash input pinned to the legacy canonical Norito layout rather
-            // than whichever layout is the current encode default.
-            let _guard = norito_core::DecodeFlagsGuard::enter_with_hint(0, 0);
-            norito_core::to_bytes(&signed.payload.body)
-                .map_err(|_| BundleTableError::InvalidStructure("failed to encode table body"))?
-        };
-        let digest = Sha256::digest(bytes);
-        let mut checksum = [0u8; 32];
-        checksum.copy_from_slice(digest.as_ref());
+        let checksum = signed
+            .payload
+            .body
+            .checksum_sha256()
+            .map_err(|_| BundleTableError::InvalidStructure("failed to encode table body"))?;
         if checksum != signed.payload.checksum_sha256 {
             return Err(BundleTableError::ChecksumMismatch);
         }
@@ -4652,7 +4665,7 @@ pub mod codec {
 
     /// Errors emitted when validating a manifest against an encoded segment.
     #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-    #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::IntoSchema))]
+    #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::TypeId))]
     pub enum ManifestError {
         #[error(transparent)]
         Segment(#[from] SegmentError),
@@ -5609,6 +5622,15 @@ pub mod codec {
         }
     }
 
+    /// Round Q30 sums to nearest, with ties away from zero as in f64::round.
+    #[cfg(feature = "streaming-fixed-point-dct")]
+    fn round_dct_sum(sum: i64) -> i64 {
+        const SCALE: i64 = 1 << DCT_SHIFT;
+        // Signed division truncates toward zero. The signed remainder gives
+        // the adjustment without overflowing for either saturated endpoint.
+        sum / SCALE + (sum % SCALE) / DCT_ROUND
+    }
+
     /// TODO: consider SIMD/GPU acceleration for the fixed-point DCT path.
     #[cfg(feature = "streaming-fixed-point-dct")]
     pub(crate) fn forward_dct(block: &[i16; BLOCK_PIXELS]) -> [i32; BLOCK_PIXELS] {
@@ -5626,11 +5648,7 @@ pub mod codec {
                         );
                     }
                 }
-                let rounded = if sum >= 0 {
-                    (sum + DCT_ROUND) >> DCT_SHIFT
-                } else {
-                    (sum - DCT_ROUND) >> DCT_SHIFT
-                };
+                let rounded = round_dct_sum(sum);
                 out[u * 8 + v] = rounded as i32;
             }
         }
@@ -5671,11 +5689,7 @@ pub mod codec {
                         );
                     }
                 }
-                let rounded = if sum >= 0 {
-                    (sum + DCT_ROUND) >> DCT_SHIFT
-                } else {
-                    (sum - DCT_ROUND) >> DCT_SHIFT
-                };
+                let rounded = round_dct_sum(sum);
                 out[x * 8 + y] = rounded.clamp(-32768, 32767) as i32;
             }
         }
@@ -5901,7 +5915,7 @@ pub mod codec {
     }
 
     #[derive(Clone, Copy, Debug, NoritoSerialize, NoritoDeserialize)]
-    #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::IntoSchema))]
+    #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::TypeId))]
     pub enum BundledToken {
         DcDiff(i16),
         Ac { run: u8, value: i16 },
@@ -7681,7 +7695,7 @@ pub mod codec {
     }
 
     #[cfg(feature = "streaming-neural-filter")]
-    fn apply_neural_filter(frame: &mut [u8], dims: FrameDimensions) {
+    pub(super) fn apply_neural_filter(frame: &mut [u8], dims: FrameDimensions) {
         let width = usize::from(dims.width);
         let height = usize::from(dims.height);
         if width == 0 || height == 0 {
@@ -9610,6 +9624,28 @@ pub mod codec {
             ));
         }
 
+        #[cfg(feature = "streaming-fixed-point-dct")]
+        #[test]
+        fn fixed_point_dct_rounds_signed_ties_away_from_zero() {
+            let unit = 1_i64 << DCT_SHIFT;
+            for (sum, expected) in [
+                (0, 0),
+                (DCT_ROUND - 1, 0),
+                (DCT_ROUND, 1),
+                (unit, 1),
+                (unit + DCT_ROUND, 2),
+            ] {
+                assert_eq!(round_dct_sum(sum), expected);
+                assert_eq!(round_dct_sum(-sum), -expected);
+            }
+            assert_eq!(round_dct_sum(i64::MAX), 1 << (63 - DCT_SHIFT));
+            assert_eq!(round_dct_sum(i64::MIN), -(1 << (63 - DCT_SHIFT)));
+
+            let mut negative_dc = [0; BLOCK_PIXELS];
+            negative_dc[0] = -1;
+            assert_eq!(inverse_dct(&negative_dc), [0; BLOCK_PIXELS]);
+        }
+
         #[test]
         fn forward_dct_quantization_matches_golden() {
             let dct = forward_dct(&JPEG_SAMPLE_BLOCK);
@@ -9805,8 +9841,6 @@ pub use codec::{
 
 #[cfg(test)]
 mod tests {
-    use sha2::{Digest, Sha256};
-
     use super::*;
     use crate::{
         deserialize_from, json,
@@ -10371,14 +10405,7 @@ mod tests {
                 },
             ],
         };
-        let checksum = {
-            let _guard = norito_core::DecodeFlagsGuard::enter_with_hint(0, 0);
-            let bytes = to_bytes(&body).expect("encode tables");
-            let digest = Sha256::digest(bytes);
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&digest);
-            out
-        };
+        let checksum = body.checksum_sha256().expect("checksum tables");
         let payload = RansTablesV1 {
             version: 1,
             generated_at: 0,
@@ -10390,6 +10417,12 @@ mod tests {
             payload,
             signature: None,
         };
+        let mut changed = signed.clone();
+        changed.payload.body.seed += 1;
+        assert!(matches!(
+            BundleAnsTables::from_signed_for_tests(&changed),
+            Err(codec::BundleTableError::ChecksumMismatch)
+        ));
         let tables = BundleAnsTables::from_signed_for_tests(&signed).expect("load tables");
         assert_eq!(tables.max_width(), 3);
         assert_eq!(
@@ -10445,6 +10478,8 @@ mod tests {
 
     #[test]
     fn load_bundle_tables_accepts_repo_fixture() {
+        // The checksum must not depend on the caller's active codec layout.
+        let _flags = norito_core::DecodeFlagsGuard::enter(norito_core::header_flags::COMPACT_LEN);
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../codec/rans/tables/rans_seed0.toml");
         let tables = load_bundle_tables_from_toml(&path)

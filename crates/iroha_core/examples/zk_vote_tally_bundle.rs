@@ -1,35 +1,43 @@
 //! Developer helper for regenerating the vote tally Halo2 bundle artifacts.
 #![allow(unexpected_cfgs)]
 
-#[cfg(not(all(feature = "dev-tests", feature = "halo2-dev-tests")))]
+#[cfg(not(all(
+    feature = "dev-tests",
+    feature = "halo2-dev-tests",
+    feature = "zk-halo2-ipa"
+)))]
 fn main() {
-    eprintln!("Enable both `dev-tests` and `halo2-dev-tests` features to build this example.");
+    eprintln!("Enable `dev-tests`, `halo2-dev-tests` and `zk-halo2-ipa` to build this example.");
 }
 
-#[cfg(all(feature = "dev-tests", feature = "halo2-dev-tests"))]
-fn main() -> anyhow::Result<()> {
+#[cfg(all(
+    feature = "dev-tests",
+    feature = "halo2-dev-tests",
+    feature = "zk-halo2-ipa"
+))]
+fn main() -> eyre::Result<()> {
     vote_tally_bundle::run()
 }
 
-#[cfg(all(feature = "dev-tests", feature = "halo2-dev-tests"))]
+#[cfg(all(
+    feature = "dev-tests",
+    feature = "halo2-dev-tests",
+    feature = "zk-halo2-ipa"
+))]
+#[path = "../tests/zk_testkit.rs"]
+mod zk_testkit;
+
+#[cfg(all(
+    feature = "dev-tests",
+    feature = "halo2-dev-tests",
+    feature = "zk-halo2-ipa"
+))]
 mod vote_tally_bundle {
     use std::{env, fs, path::PathBuf};
 
-    use anyhow::{Context, Result};
-    use halo2_proofs::{
-        halo2curves::pasta::{EqAffine as Curve, Fp as Scalar},
-        plonk::{keygen_pk, keygen_vk},
-        poly::{
-            commitment::CommitmentScheme,
-            ipa::{commitment::ParamsIPA, multiopen::ProverIPA},
-        },
-        transcript::{Blake2bWrite, Challenge255},
-    };
-    use iroha_core::zk::{self, hash_vk, zk1_test_helpers};
-    use iroha_crypto::Hash as CryptoHash;
-    use iroha_data_model::proof::VerifyingKeyBox;
+    use eyre::{Result, WrapErr};
+    use iroha_data_model::zk::OpenVerifyEnvelope;
     use norito::json::{self, Value};
-    use rand::rngs::OsRng;
 
     pub fn run() -> Result<()> {
         let out_dir = env::args()
@@ -37,25 +45,27 @@ mod vote_tally_bundle {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("artifacts/zk_vote_tally"));
         fs::create_dir_all(&out_dir)
-            .with_context(|| format!("failed to create {}", out_dir.display()))?;
+            .wrap_err_with(|| format!("failed to create {}", out_dir.display()))?;
 
         let bundle = generate_bundle()?;
 
         let vk_path = out_dir.join("vote_tally_vk.zk1");
         fs::write(&vk_path, &bundle.vk_bytes)
-            .with_context(|| format!("failed to write {}", vk_path.display()))?;
+            .wrap_err_with(|| format!("failed to write {}", vk_path.display()))?;
 
         let proof_path = out_dir.join("vote_tally_proof.zk1");
         fs::write(&proof_path, &bundle.proof_bytes)
-            .with_context(|| format!("failed to write {}", proof_path.display()))?;
+            .wrap_err_with(|| format!("failed to write {}", proof_path.display()))?;
 
-        let meta = json::json!({
-            "generated_unix_ms": chrono::Utc::now().timestamp_millis(),
-            "bundle": vote_tally::summary_to_json(&bundle.summary),
+        let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let generated_unix_ms = u64::try_from(elapsed.as_millis())?;
+        let meta = norito::json!({
+            "generated_unix_ms": (generated_unix_ms),
+            "bundle": (vote_tally::summary_to_json(&bundle.summary)),
         });
         let meta_path = out_dir.join("vote_tally_meta.json");
         fs::write(&meta_path, json::to_vec_pretty(&meta)?)
-            .with_context(|| format!("failed to write {}", meta_path.display()))?;
+            .wrap_err_with(|| format!("failed to write {}", meta_path.display()))?;
 
         let summary_json = vote_tally::summary_to_json(&bundle.summary);
         println!("wrote vote tally bundle artifacts to {}", out_dir.display());
@@ -73,41 +83,24 @@ mod vote_tally_bundle {
     }
 
     fn generate_bundle() -> Result<VoteTallyArtifacts> {
-        const BACKEND: &str = "halo2/pasta/ipa/vote-bool-commit-merkle8";
-        const CIRCUIT_ID: &str = "halo2/pasta/vote-bool-commit-merkle8";
-        const K: u32 = 6;
-
-        let params = ParamsIPA::<Curve>::new(K);
-        let circuit = zk::depth::VoteBoolCommitMerkle::<8>;
-        let vk = keygen_vk(&params, &circuit)?;
-        let pk = keygen_pk(&params, vk.clone(), &circuit)?;
-        let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let instances = zk1_test_helpers::vote_bundle_instances();
-        halo2_axiom::plonk::create_proof::<_, _, _, _>(
-            &params,
-            &pk,
-            &[circuit],
-            &[&instances
-                .iter()
-                .map(|column| &column[..])
-                .collect::<Vec<_>>()],
-            OsRng,
-            &mut transcript,
-        )?;
-        let proof_bytes = transcript.finalize();
-
-        let commit = instances[0][0];
-        let root = instances[1][0];
-
-        let vk_bytes = zk::write_vk_bytes(&VerifyingKeyBox::try_from(&vk)?)?;
-        let vk_commitment = hash_vk(&vk_bytes);
+        // The shared fixture verifies the proof before returning its Norito envelope.
+        // The two artifact files contain the inner ZK1 payloads.
+        let bundle = super::zk_testkit::vote_merkle8_bundle();
+        let envelope: OpenVerifyEnvelope = norito::decode_from_bytes(&bundle.proof_bytes)?;
+        let vk = bundle
+            .vk_record
+            .key
+            .as_ref()
+            .ok_or_else(|| eyre::eyre!("missing inline vote tally verifying key"))?;
+        let vk_bytes = vk.bytes.clone();
+        let proof_bytes = envelope.proof_bytes;
         let summary = vote_tally::BundleSummary {
-            backend: BACKEND.to_owned(),
-            circuit_id: CIRCUIT_ID.to_owned(),
-            commit_hex: hex::encode(commit.to_repr()),
-            root_hex: hex::encode(root.to_repr()),
-            schema_hash_hex: hex::encode(zk1_test_helpers::vote_bundle_schema_hash()),
-            vk_commit_hex: hex::encode(vk_commitment),
+            backend: envelope.circuit_id,
+            circuit_id: bundle.circuit_id.to_owned(),
+            commit_hex: hex::encode(bundle.commit_bytes()),
+            root_hex: hex::encode(bundle.root_bytes()),
+            schema_hash_hex: hex::encode(bundle.vk_record.public_inputs_schema_hash),
+            vk_commit_hex: hex::encode(envelope.vk_hash),
             vk_len: vk_bytes.len(),
             proof_len: proof_bytes.len(),
         };
@@ -117,6 +110,23 @@ mod vote_tally_bundle {
             vk_bytes,
             proof_bytes,
         })
+    }
+
+    #[test]
+    fn generated_bundle_contains_zk1_payloads() {
+        let artifacts = generate_bundle().expect("generate a verified vote tally proof");
+        assert!(artifacts.vk_bytes.starts_with(b"ZK1\0"));
+        assert!(artifacts.proof_bytes.starts_with(b"ZK1\0"));
+        assert_eq!(artifacts.summary.vk_len, artifacts.vk_bytes.len());
+        assert_eq!(artifacts.summary.proof_len, artifacts.proof_bytes.len());
+        assert_eq!(
+            artifacts.summary.backend,
+            "halo2/pasta/ipa/vote-bool-commit-merkle8"
+        );
+        assert_eq!(
+            artifacts.summary.circuit_id,
+            "halo2/pasta/vote-bool-commit-merkle8"
+        );
     }
 
     mod vote_tally {
@@ -135,15 +145,15 @@ mod vote_tally_bundle {
         }
 
         pub fn summary_to_json(summary: &BundleSummary) -> Value {
-            json::json!({
-                "backend": summary.backend,
-                "circuit_id": summary.circuit_id,
-                "commit_hex": summary.commit_hex,
-                "root_hex": summary.root_hex,
-                "schema_hash_hex": summary.schema_hash_hex,
-                "vk_commit_hex": summary.vk_commit_hex,
-                "vk_len": summary.vk_len,
-                "proof_len": summary.proof_len,
+            norito::json!({
+                "backend": (summary.backend),
+                "circuit_id": (summary.circuit_id),
+                "commit_hex": (summary.commit_hex),
+                "root_hex": (summary.root_hex),
+                "schema_hash_hex": (summary.schema_hash_hex),
+                "vk_commit_hex": (summary.vk_commit_hex),
+                "vk_len": (summary.vk_len),
+                "proof_len": (summary.proof_len),
             })
         }
 

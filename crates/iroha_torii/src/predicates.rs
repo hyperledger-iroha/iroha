@@ -48,6 +48,7 @@
 #![allow(dead_code)]
 
 use iroha_data_model::{
+    account::AccountId,
     name::Name,
     query::{
         CommittedTransaction, CommittedTxFilters,
@@ -59,12 +60,15 @@ use norito::json::Value;
 
 use crate::filter::FilterExpr;
 
+fn parse_acc(s: &str) -> Option<AccountId> {
+    AccountId::parse_encoded(s)
+        .ok()
+        .map(|parsed| parsed.into_account_id())
+}
+
 /// Build a server-side predicate for `CommittedTransaction` from the JSON DSL.
 pub fn build_tx_predicate(expr: &FilterExpr) -> CP<CommittedTransaction> {
     // Map a JSON DSL filter into a typed predicate tree for committed transactions
-    fn parse_acc(s: &str) -> Option<iroha_data_model::account::AccountId> {
-        s.parse().ok()
-    }
     fn parse_hash(
         s: &str,
     ) -> Option<iroha_crypto::HashOf<iroha_data_model::transaction::signed::TransactionEntrypoint>>
@@ -311,4 +315,19 @@ pub fn build_tx_predicate(expr: &FilterExpr) -> CP<CommittedTransaction> {
     }
     let tree = map(expr);
     CP::from_committed_tx_predicate(tree)
+}
+
+#[cfg(test)]
+mod tests {
+    use iroha_test_samples::ALICE_ID;
+
+    use super::parse_acc;
+
+    #[test]
+    fn authority_filters_parse_canonical_accounts_and_reject_aliases() {
+        let literal = ALICE_ID.canonical_i105().expect("canonical account");
+        assert_eq!(parse_acc(&literal).as_ref(), Some(&*ALICE_ID));
+        assert!(parse_acc(&format!("{literal}@wonderland")).is_none());
+        assert!(parse_acc("alice@wonderland").is_none());
+    }
 }

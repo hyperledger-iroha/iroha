@@ -1,3 +1,4 @@
+//! Exercise ECDSA circuit with the matching random source.
 #![cfg(feature = "ivm_zk_tests")]
 use ivm::halo2::{EcdsaVerifyCircuit, Secp256k1AddCircuit, Secp256k1MulCircuit};
 use k256::{
@@ -5,7 +6,7 @@ use k256::{
     ecdsa::{SigningKey, signature::Signer},
     elliptic_curve::sec1::ToEncodedPoint,
 };
-use rand_core::OsRng;
+use rand_core_06::OsRng;
 use sha2::Digest;
 
 #[test]

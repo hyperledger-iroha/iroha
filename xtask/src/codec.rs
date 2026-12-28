@@ -7,7 +7,6 @@ use std::{
 
 use iroha_crypto::{Algorithm, KeyPair, PrivateKey, PublicKey, Signature, SignatureOf};
 use norito::{
-    core::to_bytes,
     json::{self, Map as NoritoMap, Number as NoritoNumber, Value as NoritoValue},
     streaming::{
         RansGroupTableV1, RansTablesBodyV1, RansTablesSignatureV1, RansTablesV1,
@@ -17,7 +16,6 @@ use norito::{
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use crate::workspace_root;
@@ -295,9 +293,7 @@ fn normalize_frequencies(frequencies: &mut [u32], target_sum: u32) {
 }
 
 fn compute_checksum(body: &RansTablesBodyV1) -> Result<[u8; 32], Box<dyn Error>> {
-    let bytes = to_bytes(body)?;
-    let digest = Sha256::digest(bytes);
-    Ok(digest.into())
+    Ok(body.checksum_sha256()?)
 }
 
 fn sign_payload(

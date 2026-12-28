@@ -43,59 +43,64 @@ pub const BLS_SMALL: &str = "bls_small";
 /// String algorithm representation
 pub const SM2: &str = "sm2";
 
-crate::ffi::ffi_item! {
-    /// Algorithm for hashing & signing
-    ///
-    /// Discriminants are part of the on-wire format; keep them stable and aligned
-    /// with `Algorithm::try_from` and `PublicKeyCompact` tag mappings.
-    #[derive(
-        Debug,
-        Clone,
-        Copy,
-        PartialEq,
-        Eq,
-        PartialOrd,
-        Ord,
-        Hash,
-        Default,
-        Decode,
-        Encode,
-        TypeId
-    )]
-    #[repr(u8)]
-    pub enum Algorithm {
-        /// Ed25519 digital signature scheme
-        #[default]
-        Ed25519 = 0,
-        /// ECDSA over secp256k1
-        Secp256k1 = 1,
-        #[cfg(feature = "bls")]
-        /// BLS12-381 (normal) scheme
-        BlsNormal = 2,
-        #[cfg(feature = "bls")]
-        /// BLS12-381 (small) scheme
-        BlsSmall = 3,
-        /// ML‑DSA (Dilithium) post-quantum signature scheme
-        MlDsa = 4,
-        #[cfg(feature = "gost")]
-        /// GOST R 34.10-2012 256-bit curve, TC26 param set A
-        Gost3410_2012_256ParamSetA = 5,
-        #[cfg(feature = "gost")]
-        /// GOST R 34.10-2012 256-bit curve, TC26 param set B
-        Gost3410_2012_256ParamSetB = 6,
-        #[cfg(feature = "gost")]
-        /// GOST R 34.10-2012 256-bit curve, TC26 param set C
-        Gost3410_2012_256ParamSetC = 7,
-        #[cfg(feature = "gost")]
-        /// GOST R 34.10-2012 512-bit curve, TC26 param set A
-        Gost3410_2012_512ParamSetA = 8,
-        #[cfg(feature = "gost")]
-        /// GOST R 34.10-2012 512-bit curve, TC26 param set B
-        Gost3410_2012_512ParamSetB = 9,
-        #[cfg(feature = "sm")]
-        /// SM2 signature scheme (GM/T 0003-2012)
-        Sm2 = 10,
+/// Algorithm for hashing & signing
+///
+/// Discriminants are part of the on-wire format; keep them stable and aligned
+/// with `Algorithm::try_from` and `PublicKeyCompact` tag mappings.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Decode, Encode, TypeId,
+)]
+#[repr(u8)]
+pub enum Algorithm {
+    /// Ed25519 digital signature scheme
+    #[default]
+    Ed25519 = 0,
+    /// ECDSA over secp256k1
+    Secp256k1 = 1,
+    #[cfg(feature = "bls")]
+    /// BLS12-381 (normal) scheme
+    BlsNormal = 2,
+    #[cfg(feature = "bls")]
+    /// BLS12-381 (small) scheme
+    BlsSmall = 3,
+    /// ML‑DSA (Dilithium) post-quantum signature scheme
+    MlDsa = 4,
+    #[cfg(feature = "gost")]
+    /// GOST R 34.10-2012 256-bit curve, TC26 param set A
+    Gost3410_2012_256ParamSetA = 5,
+    #[cfg(feature = "gost")]
+    /// GOST R 34.10-2012 256-bit curve, TC26 param set B
+    Gost3410_2012_256ParamSetB = 6,
+    #[cfg(feature = "gost")]
+    /// GOST R 34.10-2012 256-bit curve, TC26 param set C
+    Gost3410_2012_256ParamSetC = 7,
+    #[cfg(feature = "gost")]
+    /// GOST R 34.10-2012 512-bit curve, TC26 param set A
+    Gost3410_2012_512ParamSetA = 8,
+    #[cfg(feature = "gost")]
+    /// GOST R 34.10-2012 512-bit curve, TC26 param set B
+    Gost3410_2012_512ParamSetB = 9,
+    #[cfg(feature = "sm")]
+    /// SM2 signature scheme (GM/T 0003-2012)
+    Sm2 = 10,
+}
+
+// The generic fieldless-enum derive assumes contiguous discriminants. Optional
+// algorithms leave gaps, so use the same byte validation as the wire decoder.
+#[cfg(feature = "ffi_export")]
+iroha_ffi::ffi_type! {
+    // SAFETY: Algorithm is repr(u8). TryFrom accepts precisely the enabled
+    // discriminants, and u8::MAX is reserved outside that set.
+    unsafe impl Transparent for Algorithm {
+        type Target = u8;
+        validation_fn=unsafe {|value: &u8| Algorithm::try_from(*value).is_ok()},
+        niche_value=u8::MAX
     }
+}
+
+#[cfg(feature = "ffi_export")]
+impl iroha_ffi::WrapperTypeOf<Algorithm> for u8 {
+    type Type = Algorithm;
 }
 
 impl Algorithm {
@@ -279,6 +284,19 @@ impl NoritoJsonDeserialize for Algorithm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ffi_export")]
+    #[test]
+    fn ffi_accepts_exactly_the_enabled_algorithm_tags() {
+        use iroha_ffi::FfiConvert as _;
+
+        for tag in u8::MIN..=u8::MAX {
+            // SAFETY: the FFI input is a plain byte with no borrowed storage.
+            #[expect(unsafe_code, reason = "exercise the FFI conversion on plain bytes")]
+            let decoded = unsafe { Algorithm::try_from_ffi(tag, &mut ()) };
+            assert_eq!(decoded.ok(), Algorithm::try_from(tag).ok(), "tag {tag}");
+        }
+    }
+
     #[test]
     fn conversions_are_consistent() {
         let mut cases = Vec::new();

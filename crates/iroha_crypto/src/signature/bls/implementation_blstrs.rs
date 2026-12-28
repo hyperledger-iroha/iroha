@@ -5,12 +5,12 @@ use std::{
     vec::Vec,
 };
 
+#[cfg(feature = "rand")]
+use crate::rng::os_rng;
 use blstrs::{G1Affine, G1Projective, G2Affine, G2Prepared, G2Projective};
 use group::{Curve, Group as _, prime::PrimeCurveAffine};
 use pairing::{MillerLoopResult as _, MultiMillerLoop};
 use parking_lot::Mutex;
-#[cfg(feature = "rand")]
-use rand::rngs::OsRng;
 use w3f_bls::SerializableToBytes as _;
 use zeroize::Zeroize as _;
 
@@ -68,9 +68,9 @@ impl<C: BlsConfiguration> BlsImpl<C> {
             #[cfg(feature = "rand")]
             KeyGenOption::Random => {
                 let bytes = if C::NORMAL {
-                    w3f_bls::SecretKeyVT::<w3f_bls::ZBLS>::generate(OsRng).to_bytes()
+                    w3f_bls::SecretKeyVT::<w3f_bls::ZBLS>::generate(os_rng()).to_bytes()
                 } else {
-                    w3f_bls::SecretKeyVT::<w3f_bls::TinyBLS381>::generate(OsRng).to_bytes()
+                    w3f_bls::SecretKeyVT::<w3f_bls::TinyBLS381>::generate(os_rng()).to_bytes()
                 };
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&bytes);
@@ -131,7 +131,7 @@ impl<C: BlsConfiguration> BlsImpl<C> {
                 .ok_or_else(|| ParseError("invalid BLS signature encoding".to_string()))?;
             let pk = to_g1_public_key(&pk.bytes)
                 .ok_or_else(|| ParseError("invalid BLS public key encoding".to_string()))?;
-            let h = hash_msg_to_g2(message);
+            let h = hash_msg_to_g2(message)?;
             let terms: [(&G1Affine, &G2Prepared); 2] = [
                 (&G1Affine::generator(), &G2Prepared::from(sig)),
                 (&(-G1Projective::from(pk)).to_affine(), &G2Prepared::from(h)),
@@ -147,7 +147,7 @@ impl<C: BlsConfiguration> BlsImpl<C> {
                 .ok_or_else(|| ParseError("invalid BLS signature encoding".to_string()))?;
             let pk = to_g2_prepared(&pk.bytes)
                 .ok_or_else(|| ParseError("invalid BLS public key encoding".to_string()))?;
-            let h = hash_msg_to_g1(message);
+            let h = hash_msg_to_g1(message)?;
             let terms: [(&G1Affine, &G2Prepared); 2] = [
                 (&sig, g2_prepared_generator().as_ref()),
                 (&(-G1Projective::from(h)).to_affine(), pk.as_ref()),
@@ -197,7 +197,7 @@ impl<C: BlsConfiguration> BlsImpl<C> {
             }
             let sig = sig.to_affine();
             let pk = pk.to_affine();
-            let h = hash_msg_to_g2(message);
+            let h = hash_msg_to_g2(message)?;
             let terms: [(&G1Affine, &G2Prepared); 2] = [
                 (&G1Affine::generator(), &G2Prepared::from(sig)),
                 (&(-G1Projective::from(pk)).to_affine(), &G2Prepared::from(h)),
@@ -235,7 +235,7 @@ impl<C: BlsConfiguration> BlsImpl<C> {
             }
             let sig = sig.to_affine();
             let pk = pk.to_affine();
-            let h = hash_msg_to_g1(message);
+            let h = hash_msg_to_g1(message)?;
             let prepared_pk = G2Prepared::from(pk);
             let terms: [(&G1Affine, &G2Prepared); 2] = [
                 (&sig, g2_prepared_generator().as_ref()),
@@ -301,7 +301,7 @@ impl<C: BlsConfiguration> BlsImpl<C> {
                 agg_pk += G1Projective::from(pk);
             }
             let pk = agg_pk.to_affine();
-            let h = hash_msg_to_g2(message);
+            let h = hash_msg_to_g2(message)?;
             let terms: [(&G1Affine, &G2Prepared); 2] = [
                 (&G1Affine::generator(), &G2Prepared::from(sig)),
                 (&(-G1Projective::from(pk)).to_affine(), &G2Prepared::from(h)),
@@ -323,7 +323,7 @@ impl<C: BlsConfiguration> BlsImpl<C> {
                 agg_pk += G2Projective::from(pk);
             }
             let pk = agg_pk.to_affine();
-            let h = hash_msg_to_g1(message);
+            let h = hash_msg_to_g1(message)?;
             let prepared_pk = G2Prepared::from(pk);
             let terms: [(&G1Affine, &G2Prepared); 2] = [
                 (&sig, g2_prepared_generator().as_ref()),
@@ -367,7 +367,7 @@ impl<C: BlsConfiguration> BlsImpl<C> {
             {
                 let sig = to_g2(s_bytes).ok_or(Error::BadSignature)?;
                 let pk = to_g1_public_key(pk_bytes).ok_or(Error::BadSignature)?;
-                let h = hash_msg_to_g2(m);
+                let h = hash_msg_to_g2(m)?;
                 pairs.push((G1Affine::generator(), G2Prepared::from(sig)));
                 pairs.push(((-G1Projective::from(pk)).to_affine(), G2Prepared::from(h)));
             }
@@ -389,7 +389,7 @@ impl<C: BlsConfiguration> BlsImpl<C> {
             {
                 let sig = to_g1(s_bytes).ok_or(Error::BadSignature)?;
                 let pk = to_g2_prepared(pk_bytes).ok_or(Error::BadSignature)?;
-                let h = hash_msg_to_g1(m);
+                let h = hash_msg_to_g1(m)?;
                 pairs.push((sig, Arc::clone(generator)));
                 pairs.push(((-G1Projective::from(h)).to_affine(), pk));
             }
@@ -509,7 +509,7 @@ fn to_g1(bytes: &[u8]) -> Option<G1Affine> {
     let mut arr = [0u8; 48];
     arr.copy_from_slice(bytes);
     let ct = G1Affine::from_compressed(&arr);
-    if !ct.is_some().into() {
+    if !bool::from(ct.is_some()) {
         return None;
     }
     let point = ct.unwrap();
@@ -528,7 +528,7 @@ fn to_g2(bytes: &[u8]) -> Option<G2Affine> {
     let mut arr = [0u8; 96];
     arr.copy_from_slice(bytes);
     let ct = G2Affine::from_compressed(&arr);
-    if !ct.is_some().into() {
+    if !bool::from(ct.is_some()) {
         return None;
     }
     let point = ct.unwrap();
@@ -541,20 +541,21 @@ fn to_g2(bytes: &[u8]) -> Option<G2Affine> {
     Some(point)
 }
 
-fn hash_msg_to_g2(msg: &[u8]) -> G2Affine {
-    // Concatenation variant: MESSAGE_CONTEXT || msg with standard RO ciphersuite
-    const DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_";
-    let mut buf = Vec::with_capacity(MESSAGE_CONTEXT.len() + msg.len());
-    buf.extend_from_slice(MESSAGE_CONTEXT);
-    buf.extend_from_slice(msg);
-    G2Projective::hash_to_curve(&buf, DST, &[]).to_affine()
+// Signing and both verification backends must use the same ciphersuite and
+// message context. Convert the library's canonical points at the backend boundary.
+fn hash_msg_to_g2(msg: &[u8]) -> Result<G2Affine, Error> {
+    let message = w3f_bls::Message::new(MESSAGE_CONTEXT, msg);
+    let point =
+        w3f_bls::Signature::<w3f_bls::ZBLS>(message.hash_to_signature_curve::<w3f_bls::ZBLS>());
+    to_g2(&point.to_bytes()).ok_or(Error::BadSignature)
 }
-fn hash_msg_to_g1(msg: &[u8]) -> G1Affine {
-    const DST: &[u8] = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_";
-    let mut buf = Vec::with_capacity(MESSAGE_CONTEXT.len() + msg.len());
-    buf.extend_from_slice(MESSAGE_CONTEXT);
-    buf.extend_from_slice(msg);
-    G1Projective::hash_to_curve(&buf, DST, &[]).to_affine()
+
+fn hash_msg_to_g1(msg: &[u8]) -> Result<G1Affine, Error> {
+    let message = w3f_bls::Message::new(MESSAGE_CONTEXT, msg);
+    let point = w3f_bls::Signature::<w3f_bls::TinyBLS381>(
+        message.hash_to_signature_curve::<w3f_bls::TinyBLS381>(),
+    );
+    to_g1(&point.to_bytes()).ok_or(Error::BadSignature)
 }
 
 #[cfg(test)]

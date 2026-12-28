@@ -28,6 +28,7 @@ fastpq-gpu = ["fastpq_prover/fastpq-gpu"]
 zk-stark = ["iroha_core/zk-stark", "iroha_torii/zk-stark"]
 sm = [
     "iroha_core/sm",
+    "iroha_genesis/sm",
     "iroha_crypto/sm",
     "iroha_data_model/sm",
     "iroha_config/sm",

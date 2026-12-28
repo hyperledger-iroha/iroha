@@ -543,18 +543,30 @@ def run_kotlin_parity_checks() -> None:
     if not gradlew_path.exists():
         raise CheckError(f"Kotlin Gradle wrapper not found at {gradlew_path}")
 
-    run_command(
-        [
-            gradlew_path,
-            ":core-jvm:test",
-            "--console=plain",
-            "--tests",
-            "org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapterParityTest",
-            "--tests",
-            "org.hyperledger.iroha.sdk.tx.norito.TransactionFixtureParityTest",
-        ],
-        cwd=root,
-    )
+    # Cargo may build Norito for the host and target concurrently. Both
+    # invocations write the same Kotlin incremental cache. On Unix runners,
+    # keep the lock until Gradle exits, including on a failed compilation.
+    with gradlew_path.open("rb") as wrapper:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(wrapper, fcntl.LOCK_EX)
+        run_command(
+            [
+                gradlew_path,
+                ":core-jvm:test",
+                "--console=plain",
+                "--no-daemon",
+                "--max-workers=1",
+                "-Dorg.gradle.jvmargs=-Xmx2g",
+                "-Pkotlin.compiler.execution.strategy=in-process",
+                "--tests",
+                "org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapterParityTest",
+                "--tests",
+                "org.hyperledger.iroha.sdk.tx.norito.TransactionFixtureParityTest",
+            ],
+            cwd=root,
+        )
 
 
 def java_checks_are_strict() -> bool:

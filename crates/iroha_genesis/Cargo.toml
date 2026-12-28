@@ -10,6 +10,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Match the configuration and model used to validate SM-enabled manifests.
+sm = ["iroha_config/sm", "iroha_crypto/sm", "iroha_data_model/sm"]
+
 [dependencies]
 norito = {workspace = true}
 iroha_crypto = { workspace = true }

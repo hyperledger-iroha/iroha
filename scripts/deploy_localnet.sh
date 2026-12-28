@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Purpose: Build Iroha binaries and spin up a local multi-peer network using `kagami localnet`.
-# Prerequisites: Rust toolchain (cargo), curl, and this repository checked out locally.
+# Prerequisites: curl, Python 3 and this checkout. Cargo is required only for builds.
 # Environment overrides:
 #   IROHA_DIR        Path to the workspace root (default: repository root).
 #   CARGO_TARGET_DIR Cargo target directory override (default: <IROHA_DIR>/target).
@@ -295,7 +295,11 @@ if [[ -z "$BLOCK_TIME_MS" && -z "$COMMIT_TIME_MS" && "$PROFILE" == "debug" ]]; t
   echo "Debug build: defaulting block/commit time to 1000ms for localnet stability."
 fi
 
-for cmd in cargo curl; do
+required_tools=(curl)
+if [[ "$SKIP_TOOL_BUILD" != true ]]; then
+  required_tools+=(cargo)
+fi
+for cmd in "${required_tools[@]}"; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "Missing prerequisite: $cmd" >&2
     exit 1
@@ -336,7 +340,7 @@ elif [[ "${FAST_ZERO_DEBUG}" == true || "${FAST_NO_INCREMENTAL}" == true ]]; the
 fi
 
 if [[ -n "${TARGET_DIR_OVERRIDE}" ]]; then
-  export CARGO_TARGET_DIR="$(resolve_dir "${TARGET_DIR_OVERRIDE}")"
+  CARGO_TARGET_DIR="$(resolve_dir "${TARGET_DIR_OVERRIDE}")"
 fi
 TARGET_DIR="$(resolve_dir "${CARGO_TARGET_DIR:-target}")"
 export CARGO_TARGET_DIR="${TARGET_DIR}"

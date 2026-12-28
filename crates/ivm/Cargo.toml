@@ -62,9 +62,16 @@ objc2-foundation = { version = "0.3.2", optional = true }
 
 
 [dev-dependencies]
+rand_core_06 = { workspace = true }
 criterion = { workspace = true }
 tiny-keccak = { version = "2.0.2", features = ["keccak"] }
 hex-literal = "1.1.0"
+
+# Norito derives inspect this cfg. Enabling it would require IntoSchema on every type.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(feature, values("schema-structural"))',
+] }
 
 [features]
 # Compile-time toggles remain only for external acceleration backends that pull
@@ -74,7 +81,7 @@ hex-literal = "1.1.0"
 # - `cuda`: enables CUDA PTX kernels when available. Falls back to CPU otherwise.
 default = ["halo2"]
 bench = []
-## Hardware transactional memory experiments on x86_64 (requires nightly RTM intrinsics).
+## Hardware transactional memory experiments on x86_64 with runtime RTM detection.
 htm = []
 beep = ["dep:rodio"]
 cuda = ["dep:cust"]
@@ -98,10 +105,6 @@ schema_fallback = []
 ## Placeholder feature to switch to an incremental Merkle update path for
 ## the register file once `iroha_crypto` exposes a canonical builder.
 merkle_incremental = []
-## Accepts Norito derive internal cfg used to pick schema-hash strategy.
-## This is a noop here; present only to silence unexpected-cfg warnings from
-## proc-macros that reference `feature = "schema-structural"`.
-schema-structural = []
 ## Dev-only test gate used by poseidon_simd.rs; declared to silence unexpected-cfg warnings.
 ivm_zk_tests = []
 ## Dev-only test gate used by vrf_verify_chain.rs; declared to silence unexpected-cfg warnings.

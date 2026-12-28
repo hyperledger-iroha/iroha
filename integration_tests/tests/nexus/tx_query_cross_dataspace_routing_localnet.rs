@@ -616,10 +616,13 @@ fn add_client_headers(
         if !include_content_type && name.eq_ignore_ascii_case("content-type") {
             continue;
         }
-        if !include_account_header && name.eq_ignore_ascii_case("x-iroha-account") {
-            continue;
+        if name.eq_ignore_ascii_case(HEADER_ACCOUNT) {
+            if include_account_header {
+                request = request.header(name, value.as_bytes());
+            }
+        } else {
+            request = request.header(name, value);
         }
-        request = request.header(name, value);
     }
     request
 }
@@ -723,7 +726,7 @@ async fn torii_json_get_as_account(
     let response = reqwest::Client::new()
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json")
-        .header(HEADER_ACCOUNT, account.to_string())
+        .header(HEADER_ACCOUNT, account.to_string().as_bytes())
         .header(HEADER_SIGNATURE, signature_header_value(&signature))
         .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
         .header(HEADER_NONCE, nonce)

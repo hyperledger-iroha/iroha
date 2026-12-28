@@ -19,6 +19,14 @@ fn peer_env_to_value(env: &PeerEnv<'_>) -> norito::json::Value {
         json::to_value(env.private_key).expect("serialize private key"),
     );
     map.insert(
+        "STREAMING_IDENTITY_PUBLIC_KEY".into(),
+        json::to_value(&env.streaming.0).expect("serialize streaming public key"),
+    );
+    map.insert(
+        "STREAMING_IDENTITY_PRIVATE_KEY".into(),
+        json::to_value(&env.streaming.1).expect("serialize streaming private key"),
+    );
+    map.insert(
         "P2P_PUBLIC_ADDRESS".into(),
         Value::String(env.p2p_public_address.to_string()),
     );
@@ -35,11 +43,21 @@ fn peer_env_to_value(env: &PeerEnv<'_>) -> norito::json::Value {
         json::to_value(env.genesis_public_key).expect("serialize genesis public key"),
     );
 
+    if let Some(mode) = env.consensus_mode {
+        map.insert(
+            "GENESIS_CONSENSUS_MODE".into(),
+            Value::String(mode.to_owned()),
+        );
+    }
+    map.insert(
+        "GENESIS".into(),
+        Value::String(CONTAINER_SIGNED_GENESIS.to_string()),
+    );
     if !env.trusted_peers.is_empty() {
         let peers: Vec<String> = env
             .trusted_peers
             .iter()
-            .map(|peer| peer.id().to_string())
+            .map(|peer| peer.to_string())
             .collect();
         let trusted = json::to_json(&peers).expect("serialize trusted peers list");
         map.insert("TRUSTED_PEERS".into(), Value::String(trusted));
@@ -93,9 +111,10 @@ fn genesis_env_to_value(env: &GenesisEnv<'_>) -> norito::json::Value {
         }
         map.insert(
             "GENESIS_PRIVATE_KEY".into(),
-            json::to_value(env.genesis_private_key).expect("serialize genesis private key"),
+            // Kagami signs with the raw Ed25519 payload. The daemon's peer
+            // identity still uses the encoded key from peer_env_to_value.
+            Value::String(encode_hex(&env.genesis_private_key.0.to_bytes().1)),
         );
-        map.insert("GENESIS".into(), Value::String(env.genesis.to_string()));
         let ids: Vec<String> = env
             .topology
             .iter()
@@ -131,7 +150,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 fn peer_pop_entries(network: &std::collections::BTreeMap<u16, peer::PeerInfo>) -> Vec<String> {
     network
         .values()
-        .map(|(_, _, (public_key, _), pop)| format!("{public_key}=0x{}", encode_hex(pop)))
+        .map(|(_, _, (public_key, _), pop, _)| format!("{public_key}=0x{}", encode_hex(pop)))
         .collect()
 }
 
@@ -139,7 +158,7 @@ fn trusted_peers_pop_map(
     network: &std::collections::BTreeMap<u16, peer::PeerInfo>,
 ) -> std::collections::BTreeMap<iroha_crypto::PublicKey, Vec<u8>> {
     let mut pops = std::collections::BTreeMap::new();
-    for (_, _, (public_key, _), pop) in network.values() {
+    for (_, _, (public_key, _), pop, _) in network.values() {
         pops.insert(public_key.clone(), pop.clone());
     }
     pops
@@ -193,8 +212,10 @@ mod json_value_tests {
     #[test]
     fn peer_env_to_value_matches_expected_fields() {
         let (primary_pair, ports, genesis_pair, chain, topology, trusted_pops) = sample_topology();
+        let streaming = peer::streaming_key_pair(Some(b"fixture"), 0);
         let env = PeerEnv::new(
             &primary_pair,
+            &streaming,
             ports,
             &chain,
             &genesis_pair.0,
@@ -209,6 +230,14 @@ mod json_value_tests {
         expected.insert(
             "PRIVATE_KEY".into(),
             json::to_value(env.private_key).unwrap(),
+        );
+        expected.insert(
+            "STREAMING_IDENTITY_PUBLIC_KEY".into(),
+            json::to_value(&streaming.0).unwrap(),
+        );
+        expected.insert(
+            "STREAMING_IDENTITY_PRIVATE_KEY".into(),
+            json::to_value(&streaming.1).unwrap(),
         );
         expected.insert(
             "P2P_PUBLIC_ADDRESS".into(),
@@ -226,11 +255,15 @@ mod json_value_tests {
             "GENESIS_PUBLIC_KEY".into(),
             json::to_value(env.genesis_public_key).unwrap(),
         );
+        expected.insert(
+            "GENESIS".into(),
+            Value::String(CONTAINER_SIGNED_GENESIS.to_string()),
+        );
         if !env.trusted_peers.is_empty() {
             let peers: Vec<String> = env
                 .trusted_peers
                 .iter()
-                .map(|peer| peer.id().to_string())
+                .map(|peer| format!("{}@{}", peer.id(), peer.address()))
                 .collect();
             let trusted = json::to_json(&peers).unwrap();
             expected.insert("TRUSTED_PEERS".into(), Value::String(trusted.clone()));
@@ -261,8 +294,10 @@ mod json_value_tests {
     #[test]
     fn genesis_env_to_value_extends_peer_payload() {
         let (primary_pair, ports, genesis_pair, chain, topology, trusted_pops) = sample_topology();
+        let streaming = peer::streaming_key_pair(Some(b"fixture"), 0);
         let env = GenesisEnv::new(
             &primary_pair,
+            &streaming,
             ports,
             &chain,
             (&genesis_pair.0, &genesis_pair.1),
@@ -278,11 +313,19 @@ mod json_value_tests {
         let Value::Object(mut expected) = peer_env_to_value(&env.base) else {
             panic!("peer env must serialize to object");
         };
-        expected.insert(
-            "GENESIS_PRIVATE_KEY".into(),
-            json::to_value(env.genesis_private_key).unwrap(),
+        let Value::Object(mut actual) = actual else {
+            panic!("genesis env must serialize to object");
+        };
+        let Some(Value::String(payload)) = actual.remove("GENESIS_PRIVATE_KEY") else {
+            panic!("missing genesis signing payload");
+        };
+        let signing_key =
+            iroha_crypto::PrivateKey::from_hex(iroha_crypto::Algorithm::Ed25519, &payload)
+                .expect("Kagami must be able to read the genesis payload");
+        assert_eq!(
+            iroha_crypto::KeyPair::from(signing_key).public_key(),
+            &genesis_pair.0
         );
-        expected.insert("GENESIS".into(), Value::String(env.genesis.to_string()));
         let ids: Vec<String> = env
             .topology
             .iter()
@@ -293,14 +336,35 @@ mod json_value_tests {
         assert!(matches!(parsed, Value::Array(_)));
         expected.insert("TOPOLOGY".into(), Value::String(topology));
 
-        assert_eq!(actual, Value::Object(expected));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn compose_defers_genesis_expansion_to_the_container() {
+        assert!(SIGN_AND_SUBMIT_GENESIS.contains("exec docker_entrypoint.sh --compose-peer"));
+        assert!(!SIGN_AND_SUBMIT_GENESIS.contains("--public-key"));
+        assert!(SIGN_AND_SUBMIT_GENESIS.contains("--private-key $$GENESIS_PRIVATE_KEY"));
+        // Compose consumes one dollar. The remaining variables belong to
+        // the service shell or jq, even when the host has no genesis settings.
+        for expression in [
+            "($$executor|length)",
+            "($$ivm_dir|length)",
+            "$${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE}",
+            "$${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE}",
+            "$${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT}",
+            "$${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS}",
+        ] {
+            assert!(SIGN_AND_SUBMIT_GENESIS.contains(expression), "{expression}");
+        }
     }
 
     #[test]
     fn genesis_env_includes_consensus_overrides() {
         let (primary_pair, ports, genesis_pair, chain, topology, trusted_pops) = sample_topology();
+        let streaming = peer::streaming_key_pair(Some(b"fixture"), 0);
         let env = GenesisEnv::new(
             &primary_pair,
+            &streaming,
             ports,
             &chain,
             (&genesis_pair.0, &genesis_pair.1),
@@ -466,7 +530,6 @@ const IROHAD0: &str = "irohad0";
 /// Image that has been built.
 #[derive(Copy, Clone, Debug)]
 struct BuiltImage<'a> {
-    depends_on: [&'static str; 1],
     image: ImageId<'a>,
     pull_policy: UseBuilt,
 }
@@ -481,7 +544,6 @@ struct PulledImage<'a> {
 impl<'a> BuiltImage<'a> {
     fn new(image: ImageId<'a>) -> Self {
         Self {
-            depends_on: [IROHAD0],
             image,
             pull_policy: UseBuilt::UseCached,
         }
@@ -491,15 +553,6 @@ impl<'a> BuiltImage<'a> {
 impl ComposeImageFields for BuiltImage<'_> {
     fn into_fields(self) -> norito::json::Map {
         let mut map = norito::json::Map::new();
-        map.insert(
-            "depends_on".into(),
-            norito::json::Value::Array(
-                self.depends_on
-                    .iter()
-                    .map(|dep| norito::json::Value::String((*dep).to_owned()))
-                    .collect(),
-            ),
-        );
         map.insert("image".into(), self.image.as_value());
         if !self.pull_policy.is_on_cache_miss() {
             map.insert(
@@ -542,6 +595,8 @@ struct PeerEnv<'a> {
     chain: &'a iroha_data_model::ChainId,
     public_key: &'a iroha_crypto::PublicKey,
     private_key: &'a iroha_crypto::ExposedPrivateKey,
+    streaming: &'a peer::ExposedKeyPair,
+    consensus_mode: Option<&'a str>,
     p2p_public_address: iroha_primitives::addr::SocketAddr,
     p2p_address: iroha_primitives::addr::SocketAddr,
     api_address: iroha_primitives::addr::SocketAddr,
@@ -553,6 +608,7 @@ struct PeerEnv<'a> {
 impl<'a> PeerEnv<'a> {
     fn new(
         (public_key, private_key): &'a peer::ExposedKeyPair,
+        streaming: &'a peer::ExposedKeyPair,
         [port_p2p, port_api]: [u16; 2],
         chain: &'a iroha_data_model::ChainId,
         genesis_public_key: &'a iroha_crypto::PublicKey,
@@ -569,6 +625,8 @@ impl<'a> PeerEnv<'a> {
             chain,
             public_key,
             private_key,
+            streaming,
+            consensus_mode: None,
             p2p_public_address,
             p2p_address: iroha_primitives::addr::socket_addr!(0.0.0.0:port_p2p),
             api_address: iroha_primitives::addr::socket_addr!(0.0.0.0:port_api),
@@ -592,7 +650,6 @@ impl ComposeEnvironmentValue for PeerEnv<'_> {
 struct GenesisEnv<'a> {
     base: PeerEnv<'a>,
     genesis_private_key: &'a iroha_crypto::ExposedPrivateKey,
-    genesis: ContainerFile<'a>,
     topology: std::collections::BTreeSet<&'a iroha_data_model::peer::PeerId>,
     consensus_mode: Option<&'a str>,
     next_consensus_mode: Option<&'a str>,
@@ -604,6 +661,7 @@ impl<'a> GenesisEnv<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         key_pair: &'a peer::ExposedKeyPair,
+        streaming: &'a peer::ExposedKeyPair,
         ports: [u16; 2],
         chain: &'a iroha_data_model::ChainId,
         (genesis_public_key, genesis_private_key): peer::ExposedKeyRefPair<'a>,
@@ -617,6 +675,7 @@ impl<'a> GenesisEnv<'a> {
         Self {
             base: PeerEnv::new(
                 key_pair,
+                streaming,
                 ports,
                 chain,
                 genesis_public_key,
@@ -624,7 +683,6 @@ impl<'a> GenesisEnv<'a> {
                 trusted_peers_pop,
             ),
             genesis_private_key,
-            genesis: CONTAINER_SIGNED_GENESIS,
             topology: topology
                 .iter()
                 .map(iroha_data_model::prelude::Peer::id)
@@ -692,12 +750,13 @@ const CONFIG_FILE: Filename = Filename("client.toml");
 const GENESIS_SIGNED_NRT: Filename = Filename("genesis.signed.nrt");
 
 const CONTAINER_CONFIG_DIR: ContainerPath = ContainerPath("/config/");
-const CONTAINER_TMP_DIR: ContainerPath = ContainerPath("/tmp/");
+const SIGNED_VOLUME: &str = "signed-genesis";
+const SHARED_GENESIS_DIR: ContainerPath = ContainerPath("/opt/iroha/shared/");
 
 const CONTAINER_GENESIS_CONFIG: ContainerFile = ContainerFile(CONTAINER_CONFIG_DIR, GENESIS_FILE);
 const CONTAINER_CLIENT_CONFIG: ContainerFile = ContainerFile(CONTAINER_CONFIG_DIR, CONFIG_FILE);
 const CONTAINER_SIGNED_GENESIS: ContainerFile =
-    ContainerFile(CONTAINER_TMP_DIR, GENESIS_SIGNED_NRT);
+    ContainerFile(SHARED_GENESIS_DIR, GENESIS_SIGNED_NRT);
 
 #[derive(Copy, Clone, Debug)]
 struct ReadOnly;
@@ -789,8 +848,26 @@ where
         }
     }
 
-    fn into_map(self) -> norito::json::Map {
+    fn into_map(self, signs_genesis: bool) -> norito::json::Map {
         let mut map = self.image.into_fields();
+        // All peers must read the exact same signed consensus parameters.
+        // Only the leader may publish them, and each peer keeps its own Kura.
+        let access = if signs_genesis {
+            "rw"
+        } else {
+            let condition = if self.healthcheck.is_some() {
+                "service_healthy"
+            } else {
+                "service_started"
+            };
+            let dependency = Map::from([("condition".into(), Value::String(condition.into()))]);
+            map.insert(
+                "depends_on".into(),
+                Value::Object(Map::from([(IROHAD0.into(), Value::Object(dependency))])),
+            );
+            map.insert("command".into(), Value::String("--compose-peer".into()));
+            "ro"
+        };
         map.insert("environment".into(), self.environment.into_value());
         map.insert(
             "ports".into(),
@@ -811,6 +888,9 @@ where
                     .map(|mapping| {
                         norito::json::Value::String(format!("{}:{}:ro", mapping.0, mapping.1))
                     })
+                    .chain(std::iter::once(Value::String(format!(
+                        "{SIGNED_VOLUME}:{SHARED_GENESIS_DIR}:{access}"
+                    ))))
                     .collect(),
             ),
         );
@@ -830,19 +910,19 @@ const SIGN_AND_SUBMIT_GENESIS: &str = r#"/bin/sh -c "
     jq \\
         --arg executor \"$$EXECUTOR_ABSOLUTE_PATH\" \\
         --arg ivm_dir \"$$IVM_DIR_ABSOLUTE_PATH\" \\
-        'if ($executor|length)>0 then .executor = $$executor else del(.executor) end | if ($ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
+        'if ($$executor|length)>0 then .executor = $$executor else del(.executor) end | if ($$ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
         >/tmp/genesis.json && \\
     kagami genesis sign /tmp/genesis.json \\
-        --public-key $$GENESIS_PUBLIC_KEY \\
         --private-key $$GENESIS_PRIVATE_KEY \\
-        ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-        ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-        ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
+        $${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
+        $${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
+        $${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
         --topology \"$$TOPOLOGY\" \\
-        ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
-        --out-file $$GENESIS \\
+        $${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
+        --out-file $$GENESIS.tmp \\
+    && mv -f $$GENESIS.tmp $$GENESIS \\
     && \\
-    exec irohad
+    exec docker_entrypoint.sh --compose-peer
 ""#;
 
 /// Configuration of the `irohad` service that submits genesis.
@@ -872,7 +952,7 @@ where
     }
 
     fn into_map(self) -> norito::json::Map {
-        let mut map = self.base.into_map();
+        let mut map = self.base.into_map(true);
         map.insert(
             "command".into(),
             norito::json::Value::String(SIGN_AND_SUBMIT_GENESIS.into()),
@@ -943,6 +1023,7 @@ impl<'a> BuildOrPull<'a> {
                 network,
                 topology,
                 &trusted_peers_pop,
+                consensus_mode,
             ),
         }
     }
@@ -986,6 +1067,7 @@ impl<'a> BuildOrPull<'a> {
                 network,
                 topology,
                 &trusted_peers_pop,
+                consensus_mode,
             ),
         }
     }
@@ -1005,11 +1087,12 @@ impl<'a> BuildOrPull<'a> {
         mode_activation_height: Option<u64>,
         peer_pops: Vec<String>,
     ) -> Irohad0<'a, Image> {
-        let (_, ports, key_pair, _) = network.get(&0).expect("irohad0 must be present");
+        let (_, ports, key_pair, _, streaming) = network.get(&0).expect("irohad0 must be present");
         Irohad0::new(
             image,
             GenesisEnv::new(
                 key_pair,
+                streaming,
                 *ports,
                 chain,
                 (genesis_public_key, genesis_private_key),
@@ -1036,27 +1119,25 @@ impl<'a> BuildOrPull<'a> {
         network: &'a std::collections::BTreeMap<u16, peer::PeerInfo>,
         topology: &'a std::collections::BTreeSet<iroha_data_model::peer::Peer>,
         trusted_peers_pop: &std::collections::BTreeMap<iroha_crypto::PublicKey, Vec<u8>>,
+        consensus_mode: Option<&'a str>,
     ) -> std::collections::BTreeMap<IrohadRef, Irohad<'a, Image>> {
         network
             .iter()
             .skip(1)
-            .map(|(id, (_, ports, key_pair, _))| {
+            .map(|(id, (_, ports, key_pair, _, streaming))| {
+                let mut env = PeerEnv::new(
+                    key_pair,
+                    streaming,
+                    *ports,
+                    chain,
+                    genesis_public_key,
+                    topology,
+                    (*trusted_peers_pop).clone(),
+                );
+                env.consensus_mode = consensus_mode;
                 (
                     IrohadRef(*id),
-                    Irohad::new(
-                        image,
-                        PeerEnv::new(
-                            key_pair,
-                            *ports,
-                            chain,
-                            genesis_public_key,
-                            topology,
-                            (*trusted_peers_pop).clone(),
-                        ),
-                        *ports,
-                        volumes,
-                        healthcheck,
-                    ),
+                    Irohad::new(image, env, *ports, volumes, healthcheck),
                 )
             })
             .collect()
@@ -1073,7 +1154,7 @@ impl<'a> BuildOrPull<'a> {
                 for (service_ref, service) in irohads {
                     services.insert(
                         service_ref.service_name(),
-                        norito::json::Value::Object(service.into_map()),
+                        norito::json::Value::Object(service.into_map(false)),
                     );
                 }
             }
@@ -1085,7 +1166,7 @@ impl<'a> BuildOrPull<'a> {
                 for (service_ref, service) in irohads {
                     services.insert(
                         service_ref.service_name(),
-                        norito::json::Value::Object(service.into_map()),
+                        norito::json::Value::Object(service.into_map(false)),
                     );
                 }
             }
@@ -1177,6 +1258,13 @@ impl<'a> DockerCompose<'a> {
             "services".into(),
             norito::json::Value::Object(self.services.into_services_map()),
         );
+        root.insert(
+            "volumes".into(),
+            Value::Object(Map::from([(
+                SIGNED_VOLUME.into(),
+                Value::Object(Map::new()),
+            )])),
+        );
         norito::json::Value::Object(root)
     }
 
@@ -1239,8 +1327,10 @@ mod tests {
         let ports = [BASE_PORT_P2P, BASE_PORT_API];
         let chain = peer::chain();
         let topology = [peer::peer("dummy", BASE_PORT_API, key_pair.0.clone())].into();
+        let streaming = peer::streaming_key_pair(Some(b"fixture"), 0);
         let env = PeerEnv::new(
             &key_pair,
+            &streaming,
             ports,
             &chain,
             &genesis_key_pair.0,
@@ -1264,8 +1354,10 @@ mod tests {
         let ports = [BASE_PORT_P2P, BASE_PORT_API];
         let chain = peer::chain();
         let topology = [peer::peer("dummy", BASE_PORT_API, key_pair.0.clone())].into();
+        let streaming = peer::streaming_key_pair(Some(b"fixture"), 0);
         let env = GenesisEnv::new(
             &key_pair,
+            &streaming,
             ports,
             &chain,
             (genesis_public_key, genesis_private_key),
@@ -1299,8 +1391,10 @@ mod tests {
         let ports = [BASE_PORT_P2P, BASE_PORT_API];
         let chain = peer::chain();
         let topology = [peer::peer("dummy", BASE_PORT_API, key_pair.0.clone())].into();
+        let streaming = peer::streaming_key_pair(Some(b"fixture"), 0);
         let env = GenesisEnv::new(
             &key_pair,
+            &streaming,
             ports,
             &chain,
             (genesis_public_key, genesis_private_key),

@@ -22,7 +22,7 @@ mod model {
         Encode,
         iroha_schema::IntoSchema,
     )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
     pub enum SorafsGatewayEvent {
         /// The gateway rejected a request due to a GAR policy violation.
         GarViolation(SorafsGarViolation),
@@ -38,7 +38,7 @@ mod model {
     #[derive(
         Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, iroha_schema::IntoSchema,
     )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
     pub enum SorafsGarPolicy {
         /// Manifest envelope requirements.
         ManifestEnvelope,
@@ -58,7 +58,7 @@ mod model {
     #[derive(
         Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, iroha_schema::IntoSchema,
     )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
     pub enum SorafsGarPolicyDetail {
         /// Manifest envelope was required but not supplied.
         ManifestEnvelopeMissing,
@@ -356,7 +356,7 @@ mod json_support {
 
 /// Prelude exports for `SoraFS` gateway events.
 pub mod prelude {
-    pub use super::{
+    pub use super::model::{
         SorafsGarPolicy, SorafsGarPolicyDetail, SorafsGarViolation, SorafsGatewayEvent,
         SorafsGatewayEventSet, SorafsProofHealthAlert,
     };

@@ -673,7 +673,7 @@ pub mod error {
             Encode,
             IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
         pub enum BlockRejectionReason {
             /// Block was rejected during consensus.
             ConsensusBlockRejection,

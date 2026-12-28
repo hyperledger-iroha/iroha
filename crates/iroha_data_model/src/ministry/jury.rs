@@ -48,8 +48,9 @@ impl PolicyJuryVoteChoice {
 }
 
 /// Ballot channel used for a juror's vote.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(not(feature = "zk-ballot"), derive(Copy))]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cfg_attr(not(feature = "zk-ballot"), derive(Copy, IntoSchema))]
+#[cfg_attr(feature = "zk-ballot", derive(iroha_schema::TypeId))]
 #[cfg_attr(
     feature = "json",
     derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
@@ -67,6 +68,46 @@ pub enum PolicyJuryBallotMode {
         #[norito(default)]
         attachments: Vec<String>,
     },
+}
+
+// The schema model has one payload type per variant. Describe the named
+// fields separately so the existing Norito enum and JSON representations stay fixed.
+#[cfg(feature = "zk-ballot")]
+#[derive(IntoSchema)]
+#[allow(dead_code)]
+struct PolicyJuryZkEnvelopeFields {
+    proof_uri: String,
+    attachments: Vec<String>,
+}
+
+#[cfg(feature = "zk-ballot")]
+impl IntoSchema for PolicyJuryBallotMode {
+    fn type_name() -> String {
+        "PolicyJuryBallotMode".to_owned()
+    }
+
+    fn update_schema_map(map: &mut iroha_schema::MetaMap) {
+        use iroha_schema::{EnumMeta, EnumVariant, Metadata};
+
+        if map.contains_key::<Self>() {
+            return;
+        }
+        map.insert::<Self>(Metadata::Enum(EnumMeta {
+            variants: vec![
+                EnumVariant {
+                    tag: "Plaintext".into(),
+                    discriminant: 0,
+                    ty: None,
+                },
+                EnumVariant {
+                    tag: "ZkEnvelope".into(),
+                    discriminant: 1,
+                    ty: Some(std::any::TypeId::of::<PolicyJuryZkEnvelopeFields>()),
+                },
+            ],
+        }));
+        PolicyJuryZkEnvelopeFields::update_schema_map(map);
+    }
 }
 
 /// Juror ballot commitment produced during the sealed phase.
@@ -576,6 +617,40 @@ mod tests {
             committed_at_unix_ms: 1_738_000_000_000,
             mode,
         }
+    }
+
+    #[cfg(feature = "zk-ballot")]
+    #[test]
+    fn ballot_mode_schema_and_wire_keep_the_named_envelope() {
+        use iroha_schema::Metadata;
+        let mut map = PolicyJuryBallotMode::schema();
+        let count = map.iter().count();
+        PolicyJuryBallotMode::update_schema_map(&mut map);
+        assert_eq!(map.iter().count(), count);
+        let Some(Metadata::Enum(mode)) = map.get::<PolicyJuryBallotMode>() else {
+            panic!("expected a jury ballot enum");
+        };
+        assert_eq!(mode.variants.len(), 2);
+        assert_eq!(mode.variants[0].tag, "Plaintext");
+        assert_eq!(mode.variants[1].tag, "ZkEnvelope");
+        assert_eq!(mode.variants[1].discriminant, 1);
+        assert_eq!(
+            mode.variants[1].ty,
+            Some(std::any::TypeId::of::<PolicyJuryZkEnvelopeFields>())
+        );
+        let Some(Metadata::Struct(payload)) = map.get::<PolicyJuryZkEnvelopeFields>() else {
+            panic!("expected the named envelope fields");
+        };
+        assert_eq!(payload.declarations[0].name, "proof_uri");
+        assert_eq!(payload.declarations[1].name, "attachments");
+        let ballot = PolicyJuryBallotMode::ZkEnvelope {
+            proof_uri: "sorafs://proofs/ballot".into(),
+            attachments: vec!["transcript".into()],
+        };
+        let frame = norito::to_bytes(&ballot).expect("encode ballot");
+        let decoded: PolicyJuryBallotMode =
+            norito::decode_from_bytes(&frame).expect("decode ballot");
+        assert_eq!(decoded, ballot);
     }
 
     #[test]

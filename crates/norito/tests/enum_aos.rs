@@ -31,6 +31,11 @@ enum AoSEnum {
 
 #[derive(norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize, Debug, PartialEq)]
 #[norito(decode_from_slice)]
+#[cfg_attr(
+    feature = "schema-structural",
+    derive(iroha_schema::IntoSchema),
+    schema(transparent = "schema::AoSNamedEnum")
+)]
 enum AoSNamedEnum {
     StructLike {
         label: String,
@@ -49,15 +54,84 @@ enum AoSU8ArrayEnum {
 }
 
 #[derive(norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "schema-structural",
+    derive(iroha_schema::IntoSchema),
+    schema(transparent = "schema::NamedArrayEnum")
+)]
 enum NamedArrayEnum {
     Raw { prefix: i32, bytes: [u8; 32] },
 }
 
 #[derive(norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize, Debug, PartialEq)]
+#[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 struct NestedNamedArray {
     first: String,
     value: NamedArrayEnum,
     last: String,
+}
+
+// The schema model represents each named variant with a single payload type.
+// Keep the codec fixtures named so they still exercise the named-field derives.
+#[cfg(feature = "schema-structural")]
+mod schema {
+    use iroha_schema::IntoSchema;
+
+    #[derive(IntoSchema)]
+    #[allow(dead_code)]
+    pub(super) enum AoSNamedEnum {
+        StructLike(StructLikeFields),
+        Unit,
+    }
+
+    #[derive(IntoSchema)]
+    #[allow(dead_code)]
+    pub(super) struct StructLikeFields {
+        label: String,
+        data: Vec<u8>,
+        code: u16,
+    }
+
+    #[derive(IntoSchema)]
+    #[allow(dead_code)]
+    pub(super) enum NamedArrayEnum {
+        Raw(RawFields),
+    }
+
+    #[derive(IntoSchema)]
+    #[allow(dead_code)]
+    pub(super) struct RawFields {
+        prefix: i32,
+        bytes: [u8; 32],
+    }
+}
+
+#[cfg(feature = "schema-structural")]
+#[test]
+fn named_variant_schemas_include_their_fields() {
+    let named = AoSNamedEnum::schema();
+    assert!(named.contains_key::<schema::StructLikeFields>());
+    assert!(named.contains_key::<u16>());
+    let nested = NestedNamedArray::schema();
+    assert!(nested.contains_key::<schema::RawFields>());
+    assert!(nested.contains_key::<[u8; 32]>());
+}
+
+#[test]
+fn enum_decode_checks_the_same_schema_as_encode() {
+    let expected = <AoSEnum as norito::NoritoSerialize>::schema_hash();
+    assert_eq!(<AoSEnum as NoritoDeserialize>::schema_hash(), expected);
+    #[cfg(feature = "schema-structural")]
+    assert_eq!(expected, norito::core::schema_hash_structural::<AoSEnum>());
+    #[cfg(not(feature = "schema-structural"))]
+    assert_eq!(expected, norito::core::type_name_schema_hash::<AoSEnum>());
+
+    // Both enums have a unit variant at tag zero, but their schemas differ.
+    let bytes = to_bytes(&AoSEnum::Unit).unwrap();
+    assert!(matches!(
+        from_bytes::<AoSU8ArrayEnum>(&bytes),
+        Err(norito::core::Error::SchemaMismatch)
+    ));
 }
 
 #[test]

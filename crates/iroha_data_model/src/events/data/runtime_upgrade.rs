@@ -24,7 +24,7 @@ mod model {
         Encode,
         iroha_schema::IntoSchema,
     )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
     pub enum RuntimeUpgradeEvent {
         Proposed(RuntimeUpgradeProposed),
         Activated(RuntimeUpgradeActivated),

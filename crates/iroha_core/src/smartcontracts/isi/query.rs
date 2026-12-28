@@ -6147,6 +6147,7 @@ mod tests {
 
         let qwp = QueryWithParams {
             query: (),
+            query_payload: Vec::new(),
             item: QueryItemKind::Account,
             predicate_bytes: norito::codec::Encode::encode(&CompoundPredicate::<Account>::PASS),
             selector_bytes: norito::codec::Encode::encode(&SelectorTuple::<Account>::ids_only()),
@@ -6203,6 +6204,7 @@ mod tests {
 
         let qwp = QueryWithParams {
             query: (),
+            query_payload: Vec::new(),
             item: QueryItemKind::AssetDefinition,
             predicate_bytes: norito::codec::Encode::encode(
                 &CompoundPredicate::<AssetDefinition>::PASS,
@@ -6270,6 +6272,8 @@ mod tests {
             SelectorTuple::<Nft>::ids_only(),
         );
         let qbox: QueryBox<query::QueryOutputBatchBox> = qwf.into();
+        #[cfg(feature = "fast_dsl")]
+        let qbox = &qbox;
         let qwp = QueryWithParams::new(qbox, query::parameters::QueryParams::default());
         let req = ValidQueryRequest::validate_for_client_parts(
             QueryRequest::Start(qwp),
@@ -6339,6 +6343,8 @@ mod tests {
             SelectorTuple::<Role>::ids_only(),
         );
         let qbox: QueryBox<query::QueryOutputBatchBox> = qwf.into();
+        #[cfg(feature = "fast_dsl")]
+        let qbox = &qbox;
         let qwp = QueryWithParams::new(qbox, query::parameters::QueryParams::default());
         let req = ValidQueryRequest::validate_for_client_parts(
             QueryRequest::Start(qwp),
@@ -6418,6 +6424,8 @@ mod tests {
             SelectorTuple::<Trigger>::ids_only(),
         );
         let qbox: QueryBox<query::QueryOutputBatchBox> = qwf.into();
+        #[cfg(feature = "fast_dsl")]
+        let qbox = &qbox;
         let qwp = QueryWithParams::new(qbox, query::parameters::QueryParams::default());
         let req = ValidQueryRequest::validate_for_client_parts(
             QueryRequest::Start(qwp),

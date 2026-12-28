@@ -510,11 +510,13 @@ mod avx2 {
 
     use super::{gf_mul, tables_u32};
 
-    /// AVX2 path that vectorizes the XOR accumulation and gf_mul table lookups.
+    /// AVX2 path that vectorizes the XOR accumulation and `gf_mul` table lookups.
     #[allow(unsafe_code)]
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn mul_add_row_avx2(coef: u16, data_row: &[u16], out: &mut [u16]) {
         // SAFETY: Caller ensures AVX2 is available and slices are equal length.
+        // The slices guarantee only u16 alignment. Each loadu/storeu accesses
+        // one complete vector, bounded by the corresponding loop condition.
         unsafe {
             debug_assert_eq!(data_row.len(), out.len());
             if coef == 0 {
@@ -524,16 +526,10 @@ mod avx2 {
             let mut idx = 0usize;
             if coef == 1 {
                 while idx + 16 <= len {
-                    let data_vec = arch::_mm256_loadu_si256(
-                        data_row.as_ptr().add(idx) as *const arch::__m256i
-                    );
-                    let out_vec =
-                        arch::_mm256_loadu_si256(out.as_ptr().add(idx) as *const arch::__m256i);
+                    let data_vec = arch::_mm256_loadu_si256(data_row.as_ptr().add(idx).cast());
+                    let out_vec = arch::_mm256_loadu_si256(out.as_ptr().add(idx).cast());
                     let merged = arch::_mm256_xor_si256(out_vec, data_vec);
-                    arch::_mm256_storeu_si256(
-                        out.as_mut_ptr().add(idx) as *mut arch::__m256i,
-                        merged,
-                    );
+                    arch::_mm256_storeu_si256(out.as_mut_ptr().add(idx).cast(), merged);
                     idx += 16;
                 }
                 for (slot, symbol) in out.iter_mut().zip(data_row.iter()).skip(idx) {
@@ -543,14 +539,14 @@ mod avx2 {
             }
 
             let tables = tables_u32();
-            let log_table = tables.log.as_ptr() as *const i32;
-            let exp_table = tables.exp.as_ptr() as *const i32;
-            let log_coef = tables.log[coef as usize] as i32;
+            let log_table = tables.log.as_ptr().cast::<i32>();
+            let exp_table = tables.exp.as_ptr().cast::<i32>();
+            let log_coef = i32::try_from(tables.log[usize::from(coef)])
+                .expect("RS16 logarithms are widened u16 values");
             let log_coef_vec = arch::_mm256_set1_epi32(log_coef);
             let zero = arch::_mm256_setzero_si256();
             while idx + 8 <= len {
-                let data_vec =
-                    arch::_mm_loadu_si128(data_row.as_ptr().add(idx) as *const arch::__m128i);
+                let data_vec = arch::_mm_loadu_si128(data_row.as_ptr().add(idx).cast());
                 let indices = arch::_mm256_cvtepu16_epi32(data_vec);
                 let zero_mask = arch::_mm256_cmpeq_epi32(indices, zero);
                 let log_vec = arch::_mm256_i32gather_epi32(log_table, indices, 4);
@@ -560,9 +556,9 @@ mod avx2 {
                 let term_lo = arch::_mm256_castsi256_si128(term_vec);
                 let term_hi = arch::_mm256_extracti128_si256(term_vec, 1);
                 let packed = arch::_mm_packus_epi32(term_lo, term_hi);
-                let out_vec = arch::_mm_loadu_si128(out.as_ptr().add(idx) as *const arch::__m128i);
+                let out_vec = arch::_mm_loadu_si128(out.as_ptr().add(idx).cast());
                 let merged = arch::_mm_xor_si128(out_vec, packed);
-                arch::_mm_storeu_si128(out.as_mut_ptr().add(idx) as *mut arch::__m128i, merged);
+                arch::_mm_storeu_si128(out.as_mut_ptr().add(idx).cast(), merged);
                 idx += 8;
             }
             for (slot, symbol) in out.iter_mut().zip(data_row.iter()).skip(idx) {
@@ -729,6 +725,30 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "simd-accel")]
+    #[test]
+    fn offset_rows_and_scalar_tail_match_reference() {
+        #[repr(align(32))]
+        struct Row([u16; 19]);
+
+        // Offset one symbol from a vector boundary and leave a scalar tail.
+        let mut input = Row([u16::MAX; 19]);
+        input.0[2] = 0;
+        input.0[9] = 1;
+        let _guard = SIMULATED_GUARD
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let backend = choose_backend();
+        for coef in [0, 1, 0xF123] {
+            let mut output = Row([0xA55A; 19]);
+            let mut expected = output.0;
+            mul_add_row_scalar(coef, &input.0[1..18], &mut expected[1..18]);
+            mul_add_row(coef, &input.0[1..18], &mut output.0[1..18], backend);
+            assert_eq!(output.0, expected, "coefficient {coef} on {backend:?}");
+        }
+    }
+
     #[test]
     #[cfg(all(
         feature = "simd-accel",
@@ -744,14 +764,14 @@ mod tests {
         exp_indices.sort_unstable();
         exp_indices.dedup();
         for idx in exp_indices {
-            assert_eq!(tables.exp[idx], tables_u32.exp[idx] as u16);
+            assert_eq!(u32::from(tables.exp[idx]), tables_u32.exp[idx]);
         }
 
         let mut log_indices = vec![0usize, 1, 2, 17, 1024, tables.log.len() - 1];
         log_indices.sort_unstable();
         log_indices.dedup();
         for idx in log_indices {
-            assert_eq!(tables.log[idx], tables_u32.log[idx] as u16);
+            assert_eq!(u32::from(tables.log[idx]), tables_u32.log[idx]);
         }
     }
 

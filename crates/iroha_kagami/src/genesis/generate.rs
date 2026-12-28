@@ -5,10 +5,11 @@ use std::{
 
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use color_eyre::eyre::WrapErr as _;
+use iroha_config::parameters::defaults::nexus::staking::STAKE_ESCROW_ACCOUNT_ID;
 use iroha_core::sumeragi::network_topology::redundant_send_r_from_len;
 use iroha_crypto::Algorithm;
 use iroha_data_model::{
-    account::address::ChainDiscriminantGuard,
+    account::{AccountAddress, address::ChainDiscriminantGuard},
     isi::verifying_keys,
     parameter::{
         Parameter, Parameters,
@@ -711,6 +712,13 @@ pub fn generate_default(
     let wants_npos_defaults =
         active_npos || matches!(next_consensus_mode, Some(SumeragiConsensusMode::Npos));
     if wants_npos_defaults {
+        // Validator registration transfers the initial stake to this account.
+        // Decode the built-in literal independently of the target chain's prefix.
+        let escrow = AccountAddress::from_i105_for_discriminant(STAKE_ESCROW_ACCOUNT_ID, None)?
+            .to_account_id()?;
+        if escrow != genesis_account_id {
+            builder = builder.append_instruction(Register::account(Account::new(escrow)));
+        }
         if profile_defaults.is_none() {
             parameters.sumeragi.collectors_k = 3;
             parameters.sumeragi.collectors_redundant_send_r = redundant_send_r_from_len(4);
@@ -841,6 +849,37 @@ mod da_tests {
             Some(5),
             "genesis should include mode_activation_height when requested"
         );
+    }
+
+    #[test]
+    fn default_genesis_registers_staking_escrow_only_when_needed() -> color_eyre::Result<()> {
+        let escrow = AccountAddress::from_i105_for_discriminant(STAKE_ESCROW_ACCOUNT_ID, None)?
+            .to_account_id()?;
+        let registration: InstructionBox = Register::account(Account::new(escrow.clone())).into();
+        let genesis = SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key();
+        for (mode, signer, expected) in [
+            (SumeragiConsensusMode::Npos, genesis, 1),
+            (SumeragiConsensusMode::Npos, escrow.signatory(), 0),
+            (SumeragiConsensusMode::Permissioned, genesis, 0),
+        ] {
+            let manifest = generate_default(
+                GenesisBuilder::new_without_executor(ChainId::from("escrow"), PathBuf::from(".")),
+                signer,
+                None,
+                mode,
+                None,
+                None,
+                None,
+                None,
+                BuildLine::Iroha3,
+            )?;
+            let registrations = manifest
+                .instructions()
+                .filter(|instruction| *instruction == &registration)
+                .count();
+            assert_eq!(registrations, expected, "mode {mode:?}, signer {signer}");
+        }
+        Ok(())
     }
 
     #[test]
