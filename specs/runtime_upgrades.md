@@ -1176,6 +1176,11 @@ separate source tree, builds its Core test binary, and invokes the candidate-lin
 Only the extracted `account_signing_key/execute.rs` is omitted. Exact reviewed edits remove its
 module and dispatch hooks and executable-support advertising; the public reader, instruction and
 stored-value codecs, immutable catalog descriptors, and archived source preimages remain.
+An ordinary Core test checks all five reviewed preimages and requires each of the four hook
+edits to match exactly once. During catalog assembly, Stock replay still projects the original
+native descriptors. The rebuilt consumer compares the complete ordered set of signing-key
+definition IDs with the parent's set and checks that the finished catalog offers neither
+native dispatch nor executable support for any of them.
 The staging helper rejects stale reviewed hook hashes, links, changed original file identities,
 altered candidate membership and changed bytes. Its explicit native build-input census excludes
 runtime credential material; a missing compiler input must fail the isolated build. The build
