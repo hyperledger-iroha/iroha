@@ -192,6 +192,52 @@ fn committed_height(network: &Network) -> Result<u64> {
         .committed_height)
 }
 
+/// Query the fixed set of lane participants in parallel so a slow HTTP response
+/// cannot use up the deadline before the other peers get a request. Preserve
+/// peer order, including failures, for the all-peer check and diagnostics.
+fn poll_lane_participants<P: Sync, T: Send>(
+    peers: &[P],
+    query: impl Fn(&P) -> Result<T> + Sync,
+) -> Vec<Result<T>> {
+    std::thread::scope(|scope| {
+        let query = &query;
+        let requests: Vec<_> = peers
+            .iter()
+            .map(|peer| scope.spawn(move || query(peer)))
+            .collect();
+        requests
+            .into_iter()
+            .map(|request| request.join().expect("lane status worker panicked"))
+            .collect()
+    })
+}
+
+#[test]
+fn a_blocked_lane_probe_does_not_starve_later_peers() -> Result<()> {
+    let (send, receive) = std::sync::mpsc::channel();
+    let receive = std::sync::Mutex::new(receive);
+    let observations = poll_lane_participants(&[0, 1, 2], |&peer| {
+        match peer {
+            0 => receive
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))?,
+            1 => bail!("peer unavailable"),
+            _ => send.send(())?,
+        }
+        Ok(peer)
+    });
+    let mut observations = observations.into_iter();
+    assert_eq!(observations.next().unwrap()?, 0);
+    assert_eq!(
+        observations.next().unwrap().unwrap_err().to_string(),
+        "peer unavailable"
+    );
+    assert_eq!(observations.next().unwrap()?, 2);
+    assert!(observations.next().is_none());
+    Ok(())
+}
+
 /// Lane startup follows applied global state. Committee-only peers also need
 /// the activating block, even though they never vote on the global chain.
 fn wait_for_applied(network: &Network, height: u64, deadline: Instant) -> Result<()> {
@@ -205,10 +251,7 @@ fn wait_for_applied(network: &Network, height: u64, deadline: Instant) -> Result
         })
         .collect();
     loop {
-        let statuses: Vec<_> = peers
-            .iter()
-            .map(|(_, client)| client.get_sumeragi_status())
-            .collect();
+        let statuses = poll_lane_participants(&peers, |(_, client)| client.get_sumeragi_status());
         if sumeragi_statuses_applied_through_commit(&statuses, height)? {
             return Ok(());
         }
@@ -285,7 +328,9 @@ fn register_account_everywhere(network: &Network) -> Result<()> {
         .wait_for_transaction_applied_local(hash, iroha::client::TransactionWaitOptions::default())?
         .block_height
         .ok_or_else(|| eyre::eyre!("missing application height for setup registration {hash}"))?;
-    wait_for_applied(network, height, deadline)
+    // Local finality may consume most of the transaction wait. Give all
+    // validators and committee-only peers the same sync budget as at startup.
+    wait_for_applied(network, height, Instant::now() + network.sync_timeout())
 }
 
 /// A Global rescue can share a block with a merge that drops the same input.
