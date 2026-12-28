@@ -235,12 +235,43 @@ impl Drop for Fixture {
 #[test]
 fn bounded_hash_reads_whole_input_and_rejects_one_extra_byte() {
     assert_eq!(stream_digest(&b""[..], 0).unwrap(), (digest(b""), 0));
-    let bytes = vec![37_u8; 2 * 64 * 1024 + 3];
+    let bytes = vec![37_u8; 2 * 1024 + 3];
     assert_eq!(
         stream_digest(bytes.as_slice(), bytes.len() as u64).unwrap(),
         (digest(&bytes), bytes.len() as u64)
     );
     assert!(stream_digest(bytes.as_slice(), bytes.len() as u64 - 1).is_err());
+    let mut excess = bytes.as_slice();
+    assert!(stream_digest(&mut excess, 1024).is_err());
+    assert_eq!(excess, &bytes[1025..]);
+}
+
+#[test]
+fn executable_digest_amortizes_inventory_checks_and_hashes_the_final_partial_read() {
+    struct Counted<'a> {
+        bytes: &'a [u8],
+        reads: usize,
+    }
+
+    impl io::Read for Counted<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            self.bytes.read(buffer)
+        }
+    }
+
+    let mut bytes = vec![37_u8; 8 * 1024 * 1024];
+    bytes.extend_from_slice(b"end");
+    let mut reader = Counted {
+        bytes: &bytes,
+        reads: 0,
+    };
+    assert_eq!(
+        stream_digest(&mut reader, bytes.len() as u64).unwrap(),
+        (digest(&bytes), bytes.len() as u64)
+    );
+    // Two 4 MiB reads, the tail and the EOF probe each carry two custody checks.
+    assert_eq!(reader.reads, 4);
 }
 
 #[test]

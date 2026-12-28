@@ -96,37 +96,79 @@ async fn metrics_text(http: &reqwest::Client, url: &reqwest::Url) -> eyre::Resul
     Ok(response.text().await?)
 }
 
-// Kura can have the block before the driver acknowledges BlockApplied and publishes
-// its gauges. Wait only on a valid genesis observation, retaining the whole scrape.
-async fn wait_for_global_apply<F, Fut>(
+// A scrape schedules a lazy refresh. Keep one complete observation, never a
+// mixture of fields from different scrapes, and bound the HTTP read itself.
+async fn wait_for_metrics<F, Fut>(
     deadline: Instant,
     mut read: F,
+    ready: impl Fn(&MetricsReader) -> eyre::Result<bool>,
 ) -> eyre::Result<MetricsReader>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = eyre::Result<String>>,
 {
     loop {
-        ensure!(
-            Instant::now() < deadline,
-            "global application metrics deadline elapsed"
-        );
+        ensure!(Instant::now() < deadline, "metrics deadline elapsed");
         let text = tokio::time::timeout_at(deadline, read()).await??;
         let snapshot = MetricsReader::new(&text);
-        let height = snapshot.get("sumeragi_applied_height{lane=\"global\"}");
-        ensure!(
-            Instant::now() < deadline,
-            "global application metrics deadline elapsed"
-        );
-        ensure!(
-            height.is_finite() && height >= 1.0 && height.fract() == 0.0,
-            "invalid global applied height {height}"
-        );
-        if height >= 2.0 {
+        ensure!(Instant::now() < deadline, "metrics deadline elapsed");
+        if ready(&snapshot)? {
             return Ok(snapshot);
         }
         tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(100))).await;
     }
+}
+
+// Status can already report genesis while the first export is still adding
+// account labels. Domain count is published before those individual gauges.
+fn genesis_export_ready(snapshot: &MetricsReader) -> eyre::Result<bool> {
+    let domains = snapshot.get("domains");
+    ensure!(
+        domains.is_finite() && domains >= 0.0 && domains.fract() == 0.0,
+        "invalid domain count {domains}"
+    );
+    Ok(domains > 0.0
+        && TELEMETRY_REQUIRED_KEYS
+            .iter()
+            .filter(|key| key.starts_with("accounts{"))
+            .all(|key| snapshot.map.contains_key(*key)))
+}
+
+// Kura can have the block before the driver acknowledges BlockApplied.
+async fn wait_for_global_apply<F, Fut>(deadline: Instant, read: F) -> eyre::Result<MetricsReader>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = eyre::Result<String>>,
+{
+    wait_for_metrics(deadline, read, |snapshot| {
+        let height = snapshot.get("sumeragi_applied_height{lane=\"global\"}");
+        ensure!(
+            height.is_finite() && height >= 1.0 && height.fract() == 0.0,
+            "invalid global applied height {height}"
+        );
+        Ok(height >= 2.0)
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn genesis_waits_for_one_complete_lazy_export() -> eyre::Result<()> {
+    let start = Instant::now();
+    let mut observations = [
+        "domains 0\nmarker 1",
+        "domains 8\naccounts{domain=\"genesis\"} 0\nmarker 2",
+        "domains 8\naccounts{domain=\"genesis\"} 0\naccounts{domain=\"wonderland\"} 0\naccounts{domain=\"garden_of_live_flowers\"} 0\nmarker 3",
+    ].into_iter();
+    let snapshot = wait_for_metrics(
+        start + Duration::from_secs(1),
+        || std::future::ready(Ok(observations.next().unwrap().to_owned())),
+        genesis_export_ready,
+    )
+    .await?;
+    assert_eq!(Instant::now() - start, Duration::from_millis(200));
+    assert!(snapshot.get("marker") >= 3.0);
+    assert!(genesis_export_ready(&MetricsReader::new("domains NaN")).is_err());
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
@@ -203,13 +245,13 @@ async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
         .timeout(integration_tests::http::request_timeout())
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let metrics = metrics_text(
-        &http_client,
-        &network.client().client().endpoint().join("/metrics")?,
+    let url = network.client().client().endpoint().join("/metrics")?;
+    let metrics = wait_for_metrics(
+        Instant::now() + network.sync_timeout(),
+        || metrics_text(&http_client, &url),
+        genesis_export_ready,
     )
     .await?;
-    println!("{metrics}");
-    let metrics = MetricsReader::new(&metrics);
     let keys = metrics
         .keys()
         .map(String::as_str)
@@ -220,8 +262,8 @@ async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
             "missing metric key {key}; available keys: {keys:?}"
         );
     }
-    // The current signed bootstrap includes all four validators' funded stakes
-    // and the reserved system domains, in addition to the sample account assets.
+    // Permissioned genesis provisions fees for the validators, the sample
+    // account assets and the reserved system domains.
     assert_eq!(metrics.get("tx_amount_sum"), 15_000_057.0);
     assert_eq!(metrics.get("tx_amount_count"), 24.0);
     assert_eq!(metrics.get("tx_amount_bucket{le=\"0\"}"), 0.0);
