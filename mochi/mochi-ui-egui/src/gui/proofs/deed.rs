@@ -15,7 +15,6 @@ use eframe::egui::{
     RichText, Role, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, text::LayoutJob,
 };
 use mochi_core::proofs::{CheckerStatus, Obligation, ProofStatus, ProofUnit};
-use std::path::Path;
 
 impl ProofsView {
     /// The obligations on the left, the selected one in full on the right.
@@ -148,6 +147,9 @@ impl ProofsView {
         detail_heading(ui, palette, unit, obligation);
         ui.add_space(2.0);
         statement(ui, palette, volume.language(), &obligation.title);
+        if !volume.catalog() {
+            widgets::hint(ui, words::guidance(obligation.status));
+        }
         if obligation.status == ProofStatus::Refuted {
             counterexample(ui, palette, obligation);
         }
@@ -159,8 +161,8 @@ impl ProofsView {
             };
             widgets::banner(ui, tone, reason, false);
         }
-        evidence(ui, palette, volume, unit, obligation);
         source_panel(ui, palette, volume, obligation);
+        evidence(ui, palette, volume, unit, obligation);
         transcript(ui, palette, volume, unit, obligation);
     }
 
@@ -482,6 +484,13 @@ fn source_panel(ui: &mut Ui, palette: &Palette, volume: &Volume, obligation: &Ob
         );
         return;
     };
+    if !volume.vouched() && volume.source_state.warning().is_some() {
+        widgets::hint(
+            ui,
+            "Source highlighting is unavailable because the local file differs from the report.",
+        );
+        return;
+    }
     let lines = source::excerpt(text, location);
     if lines.is_empty() {
         widgets::hint(
@@ -493,21 +502,7 @@ fn source_panel(ui: &mut Ui, palette: &Palette, volume: &Volume, obligation: &Ob
         );
         return;
     }
-    let root = volume
-        .report()
-        .subject
-        .source
-        .as_deref()
-        .is_some_and(|source| {
-            Path::new(source).file_name() == Path::new(&location.file).file_name()
-        });
-    if root && volume.proof.source_matches() == Some(false) {
-        let changed = format!(
-            "{} changed after this report. Prove it again before relying on the lines shown.",
-            location.file
-        );
-        widgets::banner(ui, widgets::Tone::Warning, &changed, false);
-    }
+    let (accent, _) = Petals::legend(palette, obligation.status);
     egui::Frame::new()
         .fill(palette.inset)
         .stroke(Stroke::new(1.0, palette.border))
@@ -524,9 +519,12 @@ fn source_panel(ui: &mut Ui, palette: &Palette, volume: &Volume, obligation: &Ob
                         .color(palette.text),
                 );
                 ui.label(
-                    RichText::new(format!("line {}", location.line))
-                        .size(12.5)
-                        .color(palette.muted),
+                    RichText::new(format!(
+                        "line {} · column {}",
+                        location.line, location.column
+                    ))
+                    .size(12.5)
+                    .color(palette.muted),
                 );
             });
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -542,7 +540,7 @@ fn source_panel(ui: &mut Ui, palette: &Palette, volume: &Volume, obligation: &Ob
                         line.number,
                         FontId::monospace(11.5),
                         if line.marked.is_some() {
-                            palette.sakura
+                            accent
                         } else {
                             palette.muted
                         },
@@ -571,7 +569,7 @@ fn source_panel(ui: &mut Ui, palette: &Palette, volume: &Volume, obligation: &Ob
                         Shape::rect_filled(
                             Rect::from_min_size(full.min, Vec2::new(3.0, full.height())),
                             CornerRadius::ZERO,
-                            palette.sakura,
+                            accent,
                         ),
                     );
                 }

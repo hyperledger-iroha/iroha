@@ -131,21 +131,10 @@ impl Desktop {
             });
             ui.horizontal_wrapped(|ui| {
                 // The stream starts at the next block, so the height is unknown until one arrives.
-                let height = self.latest_height.map_or_else(
-                    || "—".to_owned(),
-                    |height| {
-                        // The counter rolls up to each new height instead of jumping.
-                        #[allow(clippy::cast_precision_loss)]
-                        let rolled = ui.ctx().animate_value_with_time(
-                            egui::Id::unique("mochi-chain-height"),
-                            height as f32,
-                            0.6,
-                        );
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        let shown = rolled.round().max(0.0) as u64;
-                        format!("#{shown}")
-                    },
-                );
+                // Show the exact observed integer even above f32's consecutive integer range.
+                let height = self
+                    .latest_height
+                    .map_or_else(|| "—".to_owned(), |height| format!("#{height}"));
                 stat_tile(ui, palette, "Height", &height, palette.sky);
                 let block_time = figures.mean_interval_ms.map_or_else(
                     || "—".to_owned(),
@@ -175,7 +164,7 @@ impl Desktop {
                 if self.blocks_feed.is_empty() {
                     "Bars appear as blocks commit. Idle chains create no blocks."
                 } else {
-                    "Each bar is a committed block: transactions in blue, rejected ones in red."
+                    "Select a bar to open its block. Red marks rejected transactions."
                 },
             );
         });
@@ -183,7 +172,7 @@ impl Desktop {
 
     fn block_bars(&mut self, ui: &mut Ui, palette: &Palette, window: usize, now: f64) {
         let width = ui.available_width().max(120.0);
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 92.0), Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 92.0), Sense::click());
         let painter = ui.painter_at(rect);
         let chart = Rect::from_min_max(
             rect.min + Vec2::new(0.0, 6.0),
@@ -233,7 +222,11 @@ impl Desktop {
                 );
                 continue;
             };
-            let age = now - self.motion.arrival(row.height, now);
+            let age = if ui.style().animation_time > 0.0 {
+                now - self.motion.arrival(row.height, now)
+            } else {
+                GLOW_SECONDS
+            };
             let grow = ease_out(age / GROW_SECONDS);
             animating |= age < GLOW_SECONDS;
             #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
@@ -299,19 +292,25 @@ impl Desktop {
             ui.ctx().request_repaint();
         }
         if let Some(row) = hovered {
-            response.on_hover_text(format!(
-                "Block #{}\n{} transaction{}{}\n{} signatures · {} bytes",
-                row.height,
-                row.transactions,
-                if row.transactions == 1 { "" } else { "s" },
-                if row.rejected > 0 {
-                    format!(" · {} rejected", row.rejected)
-                } else {
-                    String::new()
-                },
-                row.signatures,
-                row.bytes
-            ));
+            if response.clicked() {
+                self.view = super::View::Blocks;
+                self.open_block(row.height);
+            }
+            response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!(
+                    "Block #{}\n{} transaction{}{}\n{} signatures · {} bytes",
+                    row.height,
+                    row.transactions,
+                    if row.transactions == 1 { "" } else { "s" },
+                    if row.rejected > 0 {
+                        format!(" · {} rejected", row.rejected)
+                    } else {
+                        String::new()
+                    },
+                    row.signatures,
+                    row.bytes
+                ));
         }
     }
 }
@@ -364,6 +363,10 @@ fn petal(area: Rect, seed: u64, index: usize, elapsed: f64) -> Option<(Pos2, f32
 
 /// Paint any running sakura shower above every view; it never takes input.
 pub(crate) fn paint_shower(context: &egui::Context, motion: &mut Motion) {
+    if context.global_style().animation_time <= 0.0 {
+        motion.shower = None;
+        return;
+    }
     let now = context.input(|input| input.time);
     let (started, seed) = match motion.shower {
         None => return,
@@ -505,6 +508,23 @@ mod tests {
             petal(area, 7, 3, 1.0),
             "petals are deterministic"
         );
+    }
+
+    #[test]
+    fn reduced_motion_keeps_heights_exact_and_skips_celebration() {
+        let context = egui::Context::default();
+        context.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut desktop = Desktop::model("unused".into());
+        desktop.latest_height = Some(16_777_217);
+        desktop.motion.celebrate();
+        desktop.blocks_feed.push_back(row(16_777_217, 1, 0, 1));
+        let frame =
+            super::super::tests::run_headless_frame(&context, egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| desktop.chain_pulse(ui, 5));
+                paint_shower(ui.ctx(), &mut desktop.motion);
+            });
+        assert!(super::super::tests::text_position(&frame, "#16777217").is_some());
+        assert!(desktop.motion.shower.is_none() && desktop.motion.first_seen.is_empty());
     }
 
     #[test]

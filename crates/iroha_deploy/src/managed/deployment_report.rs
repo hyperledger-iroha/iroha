@@ -193,7 +193,11 @@ impl ManagedStore {
 }
 
 impl ManagedDeploymentTarget {
-    pub(super) fn fee_asset(&self) -> Result<iroha_data_model::asset::AssetDefinitionId> {
+    /// Native asset in which the captured root authorizes bounded contract calls.
+    ///
+    /// # Errors
+    /// Returns an error if the retained private fee policy cannot be resolved.
+    pub fn fee_asset(&self) -> Result<iroha_data_model::asset::AssetDefinitionId> {
         match &self.root_kind {
             RootKind::Global => Ok(crate::sora_network::localnet_xor_asset_definition_id()),
             RootKind::Private { spec } => crate::sora_network::private_fee_asset(spec)

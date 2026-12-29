@@ -76,6 +76,25 @@ impl CompletedContract {
     pub fn artifact(&self) -> &[u8] {
         &self.artifact
     }
+    /// Derive the callable interface from the retained artifact bound to this receipt.
+    ///
+    /// # Errors
+    /// Rejects inadmissible bytes or a different artifact or ABI identity.
+    pub fn manifest(
+        &self,
+    ) -> DeploymentResult<iroha::data_model::smart_contract::manifest::ContractManifest> {
+        let verified =
+            ivm_artifact_admission::verify_contract_artifact_with_declared_profile(self.artifact())
+                .map_err(|error| DeploymentError::Artifact(error.to_string()))?;
+        if verified.code_hash != self.receipt.code_hash
+            || verified.abi_hash != self.receipt.abi_hash
+        {
+            return Err(DeploymentError::Artifact(
+                "contract interface differs from the verified deployment receipt".into(),
+            ));
+        }
+        Ok(verified.manifest)
+    }
 }
 /// Categorized deployment failure, retaining underlying SDK diagnostics.
 #[derive(Debug, thiserror::Error)]

@@ -323,3 +323,76 @@ fn change_set_proposals_need_the_committed_provenance() {
         "the endorsed change set reaches Parliament"
     );
 }
+
+#[test]
+fn taira_referendum_and_delegation_keep_supported_world_schemas_across_time_and_ironwood() {
+    use iroha_core::runtime::{
+        citizen_referenda_keyless_custody, ironwood::activation_change_set_for_selection,
+        release_catalog, trigger_lifecycle_enabled,
+    };
+    use iroha_data_model::{
+        runtime::{definition::RootSelectionV1, lifecycle::ChangeSetV1, lifecycle_binding_owners},
+        sumeragi_finality::{native_world_schemas_for_anchor_v1, world_state_selection_schema_v1},
+    };
+
+    let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+        iroha_crypto::Hash::new(b"public-runtime-cutover-test"),
+    ));
+    let catalog = release_catalog().unwrap();
+    let mut published = catalog
+        .baseline_definitions
+        .iter()
+        .map(|id| (*id, catalog.definitions[id].clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut selected = catalog.baseline.clone();
+    let schema = |s: &RootSelectionV1| world_state_selection_schema_v1(s).unwrap();
+    let trusted = native_world_schemas_for_anchor_v1(schema(&selected));
+    for (height, module) in [
+        (2291, "iroha.governance.parliament.anonymous.v1"),
+        (3720, "iroha.account.signing_key.v1"),
+        (19000, "iroha.governance.referenda.keyless.v1"),
+        (19100, "iroha.dataspace.restricted_read_delegation.v1"),
+    ] {
+        let change = catalog
+            .activation(module, &selected, &published, network, height, [1; 32])
+            .unwrap();
+        let applied = change.apply(&selected, &published).unwrap();
+        published.extend(applied.published);
+        if height == 19000 {
+            assert_eq!(
+                applied.selection.id().unwrap().to_string(),
+                "e29912b914a80f6ae1f9bd12824e1ddf63398198c6956621b3ca9ca1a12f45bf"
+            );
+        }
+        if height == 19100 {
+            assert_eq!(schema(&selected), schema(&applied.selection));
+        }
+        selected = applied.selection;
+        assert!(trusted.contains(&schema(&selected)));
+    }
+    let custody = citizen_referenda_keyless_custody(&selected)
+        .unwrap()
+        .unwrap();
+    assert!(!trigger_lifecycle_enabled(&selected).unwrap());
+    let change =
+        activation_change_set_for_selection(network, 20_100, [3; 32], &selected, &published)
+            .unwrap();
+    let frame = norito::to_bytes(&change).unwrap();
+    let decoded: ChangeSetV1 = norito::decode_from_bytes(&frame).unwrap();
+    assert_eq!(decoded.id().unwrap(), change.id().unwrap());
+    let applied = decoded.apply(&selected, &published).unwrap();
+    published.extend(applied.published);
+    let next = applied.selection;
+    next.check_closure(&published).unwrap();
+    assert!(trusted.contains(&schema(&next)));
+    assert!(trigger_lifecycle_enabled(&next).unwrap());
+    assert_eq!(
+        citizen_referenda_keyless_custody(&next).unwrap(),
+        Some(custody)
+    );
+    let owners = lifecycle_binding_owners(&next).unwrap();
+    assert_eq!(
+        catalog.native_module(&owners.restricted_read.unwrap()),
+        Some("iroha.dataspace.restricted_read_delegation.v1")
+    );
+}

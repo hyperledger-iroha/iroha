@@ -73,6 +73,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 bytes = { workspace = true }
 futures-util = { version = "0.3.31", default-features = false, features = [
+  "async-await",
   "sink",
   "std",
 ] }

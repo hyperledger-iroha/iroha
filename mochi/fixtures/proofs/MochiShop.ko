@@ -1,0 +1,17 @@
+seiyaku MochiShop {
+    state int order_size;
+
+    // Set the order once. Try three cups.
+    hajimari(int cups)
+        ensures(order_size == cups)
+    {
+        order_size = cups;
+    }
+
+    // Read the total at ten units per cup.
+    view fn quote() authorize(anyone) -> int
+        ensures(result == order_size * 10)
+    {
+        return order_size * 10;
+    }
+}

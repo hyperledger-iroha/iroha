@@ -76,12 +76,12 @@ IROHA_TEST_REAL_NETWORK=1 cargo test -p iroha_core <test_name> -- --nocapture
 Start from a clean run directory so previous artifacts do not hide new issues. The scripts below collect logs in formats that downstream Norito tooling can consume.
 
 - Use [`scripts/analyze_telemetry.sh`](../scripts/analyze_telemetry.sh) after test execution to aggregate node metrics into timestamped Norito JSON snapshots.
-- When investigating networking issues, run [`scripts/run_iroha_monitor_demo.py`](../scripts/run_iroha_monitor_demo.py) to stream Torii events into `monitor_output.norito.json`.
+- Capture ten [Iroha Monitor](iroha_monitor.md) observations with `cargo run -p iroha_monitor -- --attach http://127.0.0.1:8080 --headless-max-frames 10 > monitor.log`.
 - Integration test logs are stored under `integration_tests/target/`; archive the exact run directory when sharing them with other teams.
 - Export Python client logs alongside captured telemetry with a dry-run report before filing an issue:
   ```bash
   python3 scripts/report_red_team_failures.py \
-    --logs path/to/pytest.log monitor_output.norito.json \
+    --logs path/to/pytest.log monitor.log \
     --artifact-dir out/logs \
     --surface "Python client tests" \
     --mitigation "Inspect the archived logs and captured telemetry" \

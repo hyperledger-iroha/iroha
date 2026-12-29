@@ -11,8 +11,10 @@ use std::time::Duration;
 struct Scripted(Result<ProofReport, ProofRunError>);
 
 impl ProofRunner for Scripted {
-    fn verify(&self, _source: &Path) -> Result<ProofReport, ProofRunError> {
-        self.0.clone()
+    fn verify(&self, source: &Path) -> Result<LoadedProof, ProofRunError> {
+        self.0
+            .clone()
+            .map(|report| LoadedProof::verified(report, source))
     }
 }
 
@@ -36,6 +38,7 @@ fn bundled(report: ProofReport) -> LoadedProof {
         report,
         origin: ProofOrigin::Bundled,
         sources: BTreeMap::new(),
+        graph_fingerprint: None,
     }
 }
 
@@ -561,7 +564,7 @@ fn only_vouched_reports_are_called_sealed_without_qualification() {
     let here = LoadedProof::verified(samples::savings(), &samples::fixture("savings.ko"));
     let mut proved = showing(here);
     let shown = texts(&settled(&context, &mut proved));
-    assert!(shown.contains("Everything is proved. Sealed!"));
+    assert!(shown.contains("All obligations proved. Sealed!"));
     assert!(!shown.contains("Sealed by the report"));
 }
 
@@ -600,6 +603,159 @@ fn numbers_and_names_read_well() {
     }
     assert!(words::is_safety("bounds") && !words::is_safety("ensures"));
     assert_eq!(file_name(Path::new("a/b.ko")), "b.ko");
+}
+
+#[test]
+fn a_stale_source_or_failed_checker_cannot_display_a_seal() {
+    let context = egui::Context::default();
+    let mut changed = samples::open("savings.proof.json");
+    changed
+        .sources
+        .insert("savings.ko".into(), "seiyaku Changed {}".into());
+    let mut view = showing(changed);
+    let shown = texts(&settled(&context, &mut view));
+    assert!(shown.contains("Source changed"), "{shown}");
+    assert!(!shown.contains("Sealed by the report"));
+    let mut unconfirmed = samples::open("savings.proof.json");
+    unconfirmed.report.contract_proved = false;
+    let mut view = showing(unconfirmed);
+    let shown = texts(&settled(&context, &mut view));
+    assert!(shown.contains("No positive contract verdict"), "{shown}");
+    assert!(!shown.contains("No checker listed"));
+    for status in ProofStatus::ALL {
+        assert!(!words::guidance(status).is_empty());
+    }
+}
+
+#[test]
+fn filtered_navigation_keeps_the_selected_issue_visible() {
+    let mut view = showing(samples::open("auction.proof.json"));
+    view.filter.status = Some(ProofStatus::Unsupported);
+    view.refresh_filter();
+    assert_eq!(view.canvas.matches.len(), 1);
+    let selected = view.canvas.matches[0];
+    assert_eq!(view.selected, Some(selected));
+    view.step_open(true);
+    view.step_unit(false);
+    assert_eq!(view.selected, Some(selected));
+    view.step_unit(true);
+    assert_eq!(view.selected, Some(selected));
+    view.filter.search = "absent".into();
+    view.refresh_filter();
+    assert_eq!(view.selected, None);
+}
+
+#[test]
+fn sample_guides_without_dispatch_and_retains_its_report_by_path() {
+    use crate::gui::{Desktop, View};
+
+    let project = tempfile::tempdir().unwrap();
+    let original = project.path().join("MochiShop.ko");
+    std::fs::write(&original, "project file").unwrap();
+    let mut desktop = Desktop::model(project.path().to_owned());
+    desktop.auto_approve = true;
+    desktop.open_sample_contract();
+    assert_eq!(desktop.view, View::Contracts);
+    assert!(!desktop.auto_approve && !desktop.busy);
+    assert!(desktop.review.is_none() && desktop.receipt.is_none());
+    assert_eq!(std::fs::read_to_string(&original).unwrap(), "project file");
+    let path = PathBuf::from(&desktop.contract_path);
+    assert_ne!(path, original);
+    assert!(wait(|| {
+        desktop.poll();
+        desktop.proofs.run.is_none()
+    }));
+    let index = desktop.proofs.verified_index(&path).expect("sample report");
+    assert!(desktop.proofs.verified_index(&original).is_none());
+    assert_eq!(
+        desktop.proofs.shelf[index].source_state,
+        SourceState::Matched
+    );
+    let fingerprint = desktop.proofs.shelf[index]
+        .proof
+        .graph_fingerprint
+        .clone()
+        .unwrap();
+    std::fs::write(&path, "seiyaku Changed {}").unwrap();
+    assert_eq!(
+        SourceState::check(&path, &fingerprint),
+        SourceState::Changed
+    );
+    let context = egui::Context::default();
+    let frame = |desktop: &mut Desktop, events| {
+        render_frame(&context, events, &mut |ui| {
+            egui::CentralPanel::default().show(ui, |ui| match desktop.view {
+                View::Contracts => desktop.contract_proof_controls(ui),
+                View::Proofs => desktop.proofs(ui),
+                _ => panic!("unexpected navigation"),
+            });
+        })
+    };
+    assert!(wait(
+        || texts(&frame(&mut desktop, vec![])).contains("Source changed")
+    ));
+    assert!(desktop.proofs.shelf[index].seal_blocker().is_some());
+    click_desktop(&mut desktop, &frame, "Open proof garden");
+    assert_eq!(desktop.view, View::Proofs);
+    desktop.contract_path.clear();
+    click_desktop(&mut desktop, &frame, "Open in Contracts");
+    assert_eq!(desktop.view, View::Contracts);
+    assert_eq!(Path::new(&desktop.contract_path), path);
+    assert!(desktop.proofs.take_source().is_none());
+    assert!(!desktop.busy);
+}
+
+/// Click a visible control using the same frame loop as the rest of the desktop.
+fn click_desktop(
+    desktop: &mut crate::gui::Desktop,
+    frame: impl Fn(&mut crate::gui::Desktop, Vec<egui::Event>) -> egui::FullOutput,
+    label: &str,
+) {
+    let _ = frame(desktop, vec![]);
+    let output = frame(desktop, vec![]);
+    let pos = text_position(&output, label).unwrap_or_else(|| panic!("missing button {label}"));
+    for pressed in [true, false] {
+        let _ = frame(
+            desktop,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+}
+
+#[test]
+fn sample_presets_require_the_matching_instance_and_only_fill_the_form() {
+    use crate::gui::{Desktop, develop::tests_shop};
+    let mut desktop = Desktop::model(PathBuf::from("unused"));
+    let context = egui::Context::default();
+    let frame = |desktop: &mut Desktop, events| {
+        render_frame(&context, events, &mut |ui| {
+            egui::CentralPanel::default().show(ui, |ui| desktop.sample_call_controls(ui));
+        })
+    };
+    assert!(!texts(&frame(&mut desktop, vec![])).contains("Load order"));
+    let instance = tests_shop();
+    desktop.call.instance = Some(instance.clone());
+    desktop.call.alias = "different".into();
+    assert!(!texts(&frame(&mut desktop, vec![])).contains("Load order"));
+    desktop.call.alias = instance.alias.clone();
+    for (label, entrypoint, arguments) in [
+        ("1. Load order for 3 cups", "hajimari", r#"{"cups":"3"}"#),
+        ("2. Load quote", "quote", "{}"),
+    ] {
+        click_desktop(&mut desktop, &frame, label);
+        assert_eq!(desktop.call.entrypoint, entrypoint);
+        assert_eq!(desktop.call.arguments, arguments);
+        assert!(!desktop.busy && !desktop.call.reviewing);
+        assert!(desktop.call.output.is_none());
+    }
 }
 
 #[derive(Default)]

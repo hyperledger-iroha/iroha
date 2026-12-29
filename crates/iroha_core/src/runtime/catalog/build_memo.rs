@@ -16,9 +16,22 @@ use super::*;
 #[derive(Clone, Debug, Default)]
 pub(super) struct BuildMemo {
     lists: BTreeSet<DefinitionIds>,
-    identities: BTreeMap<DefinitionDescriptorV1, DefinitionId>,
+    // A projection usually inherits all its lists. Retain the canonical allocations
+    // in `lists` for the entire build so their nonempty buffers cannot be recycled.
+    shared: BTreeSet<usize>,
+    // Service profiles differ near the end of the descriptor, after the large
+    // access lists. Narrow the search first, then compare the whole descriptor.
+    identities: BTreeMap<Option<DefinitionId>, BTreeMap<DefinitionDescriptorV1, DefinitionId>>,
     // A private pool must not initialize the node's global scheduler before it is configured.
     workers: OnceLock<Option<Arc<rayon::ThreadPool>>>,
+}
+
+fn profile(descriptor: &DefinitionDescriptorV1) -> Option<DefinitionId> {
+    match descriptor {
+        DefinitionDescriptorV1::Implementation(owner) => Some(owner.services_profile),
+        DefinitionDescriptorV1::Migration(migration) => Some(migration.services_profile),
+        _ => None,
+    }
 }
 
 impl BuildMemo {
@@ -40,11 +53,19 @@ impl BuildMemo {
         &mut self,
         descriptor: &DefinitionDescriptorV1,
     ) -> Result<DefinitionId, DefinitionError> {
-        if let Some(id) = self.identities.get(descriptor) {
+        let key = profile(descriptor);
+        if let Some(id) = self
+            .identities
+            .get(&key)
+            .and_then(|family| family.get(descriptor))
+        {
             return Ok(*id);
         }
         let id = descriptor.id()?;
-        self.identities.insert(descriptor.clone(), id);
+        self.identities
+            .entry(key)
+            .or_default()
+            .insert(descriptor.clone(), id);
         Ok(id)
     }
 
@@ -83,9 +104,14 @@ impl BuildMemo {
         let results: Vec<_> = pool.install(|| {
             descriptors
                 .par_iter()
-                .map(|descriptor| match identities.get(descriptor) {
-                    Some(&id) => Ok((id, false)),
-                    None => descriptor.id().map(|id| (id, true)),
+                .map(|descriptor| {
+                    match identities
+                        .get(&profile(descriptor))
+                        .and_then(|family| family.get(descriptor))
+                    {
+                        Some(&id) => Ok((id, false)),
+                        None => descriptor.id().map(|id| (id, true)),
+                    }
                 })
                 .collect()
         });
@@ -95,7 +121,10 @@ impl BuildMemo {
             .map(|(descriptor, result)| {
                 let (id, fresh) = result?;
                 if fresh {
-                    self.identities.insert(descriptor.clone(), id);
+                    self.identities
+                        .entry(profile(descriptor))
+                        .or_default()
+                        .insert(descriptor.clone(), id);
                 }
                 Ok(id)
             })
@@ -104,9 +133,17 @@ impl BuildMemo {
 
     /// Replace `list` by the equal list an earlier descriptor holds, if there is one.
     pub(super) fn share(&mut self, list: &mut DefinitionIds) {
+        // This index only avoids interning a second time. Addresses never
+        // determine an identity, descriptor order or the result of validation.
+        if !list.is_empty() && self.shared.contains(&list.as_ptr().addr()) {
+            return;
+        }
         if let Some(held) = self.lists.get(list) {
             list.clone_from(held);
         } else {
+            if !list.is_empty() {
+                self.shared.insert(list.as_ptr().addr());
+            }
             self.lists.insert(list.clone());
         }
     }
@@ -216,7 +253,7 @@ mod tests {
             published.push((id, descriptor));
         }
         assert_eq!(published[0].0, published[3].0);
-        assert_eq!(memo.identities.len(), 3);
+        assert_eq!(memo.identities[&Some(id(8))].len(), 3);
         // Distinct values: the interface, the event, the empty list and two storage lists.
         assert_eq!(memo.lists.len(), 5);
         for (_, descriptor) in &mut published {
@@ -258,11 +295,72 @@ mod tests {
             let mut cold = BuildMemo::default();
             cold.workers.set(workers).unwrap();
             assert_eq!(cold.identify_batch(&batch), Err(first.clone()));
-            assert_eq!(cold.identities.len(), 5);
+            assert_eq!(cold.identities.len(), 1);
+            let family = &cold.identities[&Some(id(8))];
+            assert_eq!(family.len(), 5);
             for (item, id) in batch[..5].iter().zip(&expected) {
-                assert_eq!(cold.identities.get(item), Some(id));
+                assert_eq!(family.get(item), Some(id));
             }
         }
+    }
+
+    #[test]
+    fn mixed_services_share_lists_but_keep_their_exact_descriptor_ids() {
+        let mut memo = BuildMemo::default();
+        let mut template = implementation("iroha.test.shared", &[1, 2, 5]);
+        for list in lists(&mut template) {
+            memo.share(list);
+        }
+        let mut batch = Vec::new();
+        for i in 0..40 {
+            let mut item = template.clone();
+            let DefinitionDescriptorV1::Implementation(owner) = &mut item else {
+                unreachable!()
+            };
+            owner.services_profile = id(i % 4);
+            // A profile is only an index. Different descriptors under the
+            // same service still have to be checked and identified separately.
+            owner.limits.max_effects = 1 + u32::from(i % 3);
+            batch.push(item);
+        }
+        let expected: Vec<_> = batch.iter().map(|item| item.id().unwrap()).collect();
+        assert_eq!(memo.identify_batch(&batch).unwrap(), expected);
+        assert_eq!(memo.identities.len(), 4);
+        assert!(memo.identities.values().all(|family| family.len() == 3));
+        let mut copy = batch.clone();
+        assert_eq!(memo.identify_batch(&copy).unwrap(), expected);
+        let DefinitionDescriptorV1::Implementation(owner) = &mut copy[0] else {
+            unreachable!()
+        };
+        assert!(owner.reads.shares_storage_with(&owner.writes));
+        owner.reads.push(id(7));
+        assert!(!owner.reads.shares_storage_with(&owner.writes));
+        assert_ne!(memo.identify(&mut copy[0]).unwrap(), expected[0]);
+        assert_eq!(memo.identify(&mut batch[0]).unwrap(), expected[0]);
+        assert_eq!(memo.identities[&Some(id(0))].len(), 4);
+    }
+
+    #[test]
+    fn service_projection_batches_keep_each_owners_exact_replacement() {
+        let catalog = release_catalog().unwrap();
+        let mut count = 0;
+        for (profile, projection) in &catalog.axt_receipt_compositions {
+            for (before, after) in &projection.replacements {
+                let DefinitionDescriptorV1::Implementation(mut expected) =
+                    catalog.definitions[before].clone()
+                else {
+                    panic!("a native service must replace an implementation")
+                };
+                assert_eq!(expected.services_profile, *profile);
+                expected.services_profile = projection.services;
+                assert_eq!(
+                    catalog.definitions[after],
+                    DefinitionDescriptorV1::Implementation(expected)
+                );
+                count += 1;
+            }
+        }
+        assert!(count > 512, "exercise more than one publication batch");
     }
 
     #[test]

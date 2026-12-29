@@ -1,209 +1,110 @@
 # Iroha Monitor
 
-The refactored Iroha monitor pairs a lightweight terminal UI with a small
-festival motif and a builtin Etenraku intro. It focuses on two simple
-workflows:
+Iroha Monitor opens directly on the dashboard. With no endpoints it runs a
+four-peer simulation marked **DEMO**. Use **LIVE** mode to compare Torii
+endpoints on the same network.
 
-- **Spawn-lite mode** – start ephemeral status/metrics stubs that mimic peers.
-- **Attach mode** – point the monitor at existing Torii HTTP endpoints.
-
-The UI renders a monitoring-first layout on every refresh:
-
-1. **Overview panel** – online/healthy/degraded counts, aggregate throughput,
-   queue/gas totals, latency, and the currently selected peer summary.
-2. **Peer table** – scrollable peer rows with health-aware colouring and a
-   compact status note.
-3. **Selected peer & alerts** – a detail panel for the focused peer plus a
-   severity-tagged activity log for recoveries, warnings, and outages.
-4. **Optional gas trend** – enable `--show-gas-trend` to add a sparkline
-   summarising total gas usage across all peers.
-
-New in this refactor:
-
-- Monitoring-first layout that keeps the peer table and alerts visible on
-  medium terminals.
-- Small torii/Fuji banner so the festival identity remains without dominating
-  the telemetry.
-- Simplified command surface (`--spawn-lite`, `--attach`, `--interval`).
-- Intro banner with optional audio playback of the gagaku theme (external MIDI
-  player or the built-in soft synth when the platform/audio stack supports it).
-- `--no-theme` / `--no-audio` flags for CI or fast smoke runs.
-- Per-peer status column showing health plus the latest warning, commit time,
-  or uptime.
-
-## Quickstart
-
-Build the monitor and run it against the stubbed peers:
-
-```bash
-cargo run -p iroha_monitor -- --spawn-lite --peers 3
+```sh
+cargo run -p iroha_monitor -- --spawn-lite --peers 4
+cargo run -p iroha_monitor -- --attach http://127.0.0.1:8080 http://127.0.0.1:8081 --show-gas-trend
 ```
 
-Attach to existing Torii endpoints:
+The default refresh is 800 ms. Set `--interval` in milliseconds, with a
+200 ms minimum. Redirected input or output selects one timestamped text line
+per frame. The first frame waits for initial polls within a bounded deadline.
+Headless output stops after 240 frames by default. Use `--headless-max-frames 1`
+for a single observation or `--headless-max-frames 0` for continuous output.
 
-```bash
-cargo run -p iroha_monitor -- \
-  --attach http://127.0.0.1:8080 http://127.0.0.1:8081 \
-  --interval 500
-```
+## Reading the dashboard
 
-CI-friendly invocation (skip intro animation and audio):
+- **1 Overview** shows the highest fresh observed height, peers at that
+  height, individual lag, health and the selected peer's measurements.
+  Replicas report the same ledger. Each transaction, fee and gas figure
+  belongs to one peer. The UTC incident log retains 32 recent events and
+  reports outage durations on recovery. `--show-gas-trend` plots the newest
+  selected-peer samples, with gaps for missing readings.
+- **2 Consensus** compares rounds, leaders, views, committed and applied
+  heights. The selected round counts distinct eligible signing keys reporting
+  the same configuration, instance, height, view and leader. This observation
+  cannot establish votes or a quorum certificate. Set `--committee-size`
+  to the actual global validator count (4, 7, …, 31) to compare against
+  `n - f`. The threshold stays unknown without it in live mode. Mixed
+  instances disable the common tip and lag comparison.
+- **3 Pipeline** shows approved and rejected transactions per second,
+  rejection percentage, queue depth, in-flight work, limits and commit times.
+  Rates use per-peer counter changes over up to 60 seconds of uninterrupted
+  observations. Catch-up can increase the observed rate. Sample p95 uses one
+  commit time per distinct observed height, so skipped blocks are absent.\n  Taller terminals also chart queue depth, approvals between samples and\n  commit times by observed height.
+- **4 Data spaces** groups each peer's reported routes by data space, then
+  lane. It pairs backlog and scheduler usage with the corresponding lane's
+  certified and merged heights. A catalog entry alone establishes neither
+  an independent data space root nor local lane participation.
 
-```bash
-cargo run -p iroha_monitor -- --spawn-lite --no-theme --no-audio
-```
+Press Tab to cycle views. Arrow keys or `n` and `p` select peers. Use `s` to
+cycle sorts, `f` for issues only, `/` to search and Enter to apply. Use `x` to
+clear the search or Esc to cancel editing. Page Up, Page Down and Home
+navigate alerts and detail reports. Press `q`, Esc or Ctrl-C to quit.
 
-### CLI flags
+## Observation contract
 
-```
---spawn-lite         start local status/metrics stubs (default if no --attach)
---attach <URL...>    attach to existing Torii endpoints
---interval <ms>      refresh interval (default 800ms)
---peers <N>          stub count when spawn-lite is active (default 4)
---no-theme           skip the animated intro splash
---no-audio           mute theme playback (still prints the intro frames)
---midi-player <cmd>  external MIDI player for the built-in Etenraku .mid
---midi-file <path>   custom MIDI file for --midi-player
---show-gas-trend     render the aggregate gas sparkline panel
---art-speed <1-8>    multiply the animation step rate (1 = default)
---art-theme <name>   choose between night, dawn, or sakura palettes
---headless-max-frames <N>
-                     cap headless fallback to N frames (0 = unlimited)
-```
+The monitor decodes Torii's shared `/status` document, including structured
+uptime. Sample age measures local time since the last distinct
+`observed_at_ms`. A sample becomes stale after the greater of five seconds
+and three refresh periods. Failed polls and counter resets break rate
+windows. An empty queue can stay idle indefinitely. A stall requires 15
+seconds of observed queued or in-flight work without a height advance or
+queue reduction.
 
-## Theme intro
+`INVALID` identifies malformed or oversized status data. `NO DATA` indicates
+a reachable service without usable status. `DOWN` indicates a transport
+failure. Optional `/metrics` access restrictions leave ledger health intact.
+A dash means unavailable. Fees use the reported decimal scale or display
+raw units when scale is unknown. Requests have a two-second deadline, a
+128 KiB cap per status or lane response and a 512 KiB metrics cap.
 
-By default, startup plays a short ASCII animation while the Etenraku score
-begins.  Audio selection order:
+Direct Torii access to `/v1/sumeragi/status` and `/v1/sumeragi/lanes` requires
+operator authorization. For an authorized operator on the attached network,
+supply both `--network-id` (the checked genesis hash literal) and
+`--operator-private-key-file` (a private file containing one canonical key).
+Only the two Sumeragi GET requests carry fresh operator signatures.
+These requests do not follow redirects. Without credentials the monitor can
+read an authorized service that already exposes these observations. The
+dashboard reports denied access separately and retains public status data.
 
-1. If `--midi-player` is provided, generate the demo MIDI (or use `--midi-file`)
-   and spawn the command.
-2. Otherwise, on macOS/Windows (or Linux with `--features iroha_monitor/linux-builtin-synth`)
-   render the score with the built-in gagaku soft synth (no external audio
-   assets required).
-3. If audio is disabled or initialization fails, the intro still prints the
-   animation and immediately enters the TUI.
+## Etenraku background music
 
-The CPAL-powered synth auto-enables on macOS and Windows. On Linux it is
-opt-in to avoid missing ALSA/Pulse headers during workspace builds; enable it
-with `--features iroha_monitor/linux-builtin-synth` if your system provides a
-working audio stack.
+Run `cargo run -p iroha_monitor -- --spawn-lite --bgm` in an interactive terminal
+to hear the ensemble while the dashboard updates. Use `--intro` for the same
+music with the animated banner, or `--intro --no-audio` for the banner alone.
+The monitor starts quietly without either option. Redirected input or output
+and demo snapshots skip playback.
 
-Use `--no-theme` or `--no-audio` when running in CI or headless shells.
+On macOS, Windows and default Linux builds, the monitor renders the MIDI note
+events in `etenraku.rs` directly into a 48 kHz stereo device callback. It needs
+no player, soundfont or temporary audio file. The ryūteki opens the piece,
+the hichiriki slide between pitches, and the shō sustains common pipes across
+chord changes. Koto, biwa, kakko, taiko and shōkō complete the arrangement.
+The 48-beat score loops with its natural releases until the monitor exits.
+If the device cannot start, monitoring continues silently.
 
-The soft synth now aims closer to gagaku chamber colour than a retro game
-arrangement: hichiriki remains the leading line, ryūteki is lighter and more
-heterophonic, shō forms the sustained bed, and the plucked layers are sparse
-punctuation. The timed note data lives in `etenraku.rs`; it powers both the
-CPAL callback and the generated demo MIDI. When audio output is unavailable the
-monitor skips playback but still renders the ASCII animation.
+Linux builds with `--no-default-features` omit device output. Enable
+`linux-builtin-synth` to include it. The explicit `--intro --midi-player <cmd>`
+override passes the exported score or a supplied `--midi-file <path>` to that
+command. The external player controls its own timbres and playback duration.
 
-## UI overview
+## Validation and snapshots
 
-- **Overview panel** – shows online peers, healthy/degraded/down counts,
-  reported peer count, block totals, tx approvals/rejections, queue depth, gas,
-  latency, refresh rate, and the current focus summary.
-- **Peer table** – columns for peer name, block height, transactions, queue
-  size, gas usage, latency, and a health/status note. The selected peer stays
-  centred in the visible window when the list grows beyond the viewport.
-- **Selected peer** – endpoint, health, height, transaction counters, queue,
-  latency, commit time, view changes, uptime, gas, fees, and the current note.
-- **Alerts & activity** – rolling severity-tagged log of recoveries, warnings,
-  outages, payload limit breaches, and slow endpoints (latest on top).
-- **Festival signal** – a compact torii/Fuji panel that preserves the identity
-  without taking over the screen.
-
-Keyboard shortcuts:
-
-- `n` / Right / Down – move focus to the next peer.
-- `p` / Left / Up – move focus to the previous peer.
-- `s` – cycle sort order (`health` → `height` → `latency` → `name`).
-- `f` – toggle the issues-only filter.
-- `/` – start an endpoint/name search.
-- `x` / `Esc` while searching – clear or cancel the current search.
-- `q` / Esc / Ctrl-C – exit and restore the terminal.
-
-The monitor uses crossterm + ratatui with an alternate-screen buffer; on exit it
-restores the cursor and clears the screen.
-
-## Smoke tests
-
-The crate ships integration tests that exercise both modes and the HTTP limits:
-
-- `spawn_lite_smoke_renders_frames`
-- `attach_mode_with_stubs_runs_cleanly`
-- `invalid_endpoint_surfaces_warning`
-- `status_limit_warning_is_rendered`
-- `attach_mode_with_slow_peer_renders_multiple_frames`
-
-Run just the monitor tests:
-
-```bash
-cargo test -p iroha_monitor -- --nocapture
-```
-
-The workspace has heavier integration tests (`cargo test --workspace`). Running
-the monitor tests separately is still useful for quick validation when you do
-not need the full suite.
-
-## Updating screenshots
-
-The docs demo now captures the default monitoring view and a search-focused
-view. To refresh the assets, run:
-
-```bash
+```sh
+cargo test --locked -p iroha_monitor
+cargo build --locked -p iroha_monitor
 make monitor-screenshots
+make check-iroha-monitor-docs
 ```
 
-This wraps `scripts/iroha_monitor_demo.sh` (spawn-lite mode, fixed seed/viewport,
-no intro/audio, dawn palette, art-speed 1, headless cap 24) and writes the
-SVG/ANSI frames plus `manifest.json` and `checksums.json` into
-`specs/images/iroha_monitor_demo/`. `make check-iroha-monitor-docs`
-wraps both CI guards (`ci/check_iroha_monitor_assets.sh` and
-`ci/check_iroha_monitor_screenshots.sh`) so generator hashes, manifest fields,
-and checksums stay in sync; the screenshot check also ships as
-`python3 scripts/check_iroha_monitor_screenshots.py`. Pass `--no-fallback` to
-the demo script if you want the capture to fail instead of falling back to the
-baked frames when the monitor output is empty; when fallback is used the raw
-`.ans` files are rewritten with the baked frames so the manifest/checksums stay
-deterministic.
+The capture script renders the actual dashboard with a fixed clock, four
+simulated peers and a 120 × 48 viewport. It fails on incomplete frames.
+Set `MONITOR_BIN` to use a binary outside `target/debug`. The documentation
+check compares fresh renders, generator hashes and recorded checksums.
 
-## Deterministic screenshots
-
-The shipped snapshots live in `specs/images/iroha_monitor_demo/`:
-
-![monitor overview](images/iroha_monitor_demo/iroha_monitor_demo_overview.svg)
-![monitor focused view](images/iroha_monitor_demo/iroha_monitor_demo_pipeline.svg)
-
-Reproduce them with a fixed viewport/seed:
-
-```bash
-scripts/iroha_monitor_demo.sh \
-  --cols 120 --rows 48 \
-  --interval 500 \
-  --seed iroha-monitor-demo
-```
-
-The capture helper fixes `LANG`/`LC_ALL`/`TERM`, forwards
-`IROHA_MONITOR_DEMO_SEED`, mutes audio, and pins the art theme/speed so the
-frames render identically across platforms. It writes `manifest.json` (generator
-hashes + sizes) and `checksums.json` (SHA-256 digests) under
-`specs/images/iroha_monitor_demo/`; CI runs
-`ci/check_iroha_monitor_assets.sh` and `ci/check_iroha_monitor_screenshots.sh`
-to fail when the assets drift from the recorded manifests.
-
-## Troubleshooting
-
-- **No audio output** – the monitor falls back to muted playback and continues.
-- **Headless fallback exits early** – the monitor caps headless runs to a couple
-  dozen frames (about 12 seconds at the default interval) when it cannot switch
-  the terminal into raw mode; pass `--headless-max-frames 0` to keep it running
-  indefinitely.
-- **Oversized status payloads** – the peer’s mood column and the festival log
-  show `body exceeds …` with the configured limit (`128 KiB`).
-- **Slow peers** – the event log records timeout warnings and the selected peer
-  panel surfaces the latest note for quick diagnosis.
-
-Enjoy the festival skyline!  Contributions for additional ASCII motifs or
-metrics panels are welcome—keep them deterministic so clusters render the same
-frame-by-frame regardless of terminal.
+![Monitor overview](images/iroha_monitor_demo/iroha_monitor_demo_overview.svg)
+![Monitor pipeline](images/iroha_monitor_demo/iroha_monitor_demo_pipeline.svg)

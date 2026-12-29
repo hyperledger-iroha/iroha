@@ -1,15 +1,19 @@
 //! HTTP polling utilities for `iroha_monitor`.
 //!
-//! The monitor keeps one task per peer that periodically pulls `/status` and
-//! `/metrics` endpoints concurrently through a reusable async client. Each request has
-//! a body cap and an absolute deadline; dropping the fetcher cancels pending requests.
+//! One task per peer polls status, metrics and consensus concurrently using a
+//! shared client. Every request has a body cap and an absolute deadline.
+//! Dropping the fetcher cancels all pending requests.
 use eyre::Result;
-use norito::{derive::JsonDeserialize, json};
+pub use iroha_torii_shared::status::Status as StatusPayload;
+use norito::json;
+use reqwest::StatusCode;
 use std::time::Duration;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 mod http;
-use http::PollingClient;
+pub(crate) use http::PollingClient;
+mod demo;
+pub(crate) use demo::stub_snapshot;
 pub const STATUS_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 pub const METRICS_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 pub const STATUS_BODY_LIMIT: usize = 128 * 1024;
@@ -32,9 +36,12 @@ impl NoticeLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeKind {
     StatusFetchFailed,
+    StatusUnavailable,
     StatusPayloadTooLarge,
     StatusParseFailed,
     MetricsFetchFailed,
+    MetricsTransportFailed,
+    MetricsUnavailable,
     MetricsPayloadTooLarge,
     MetricsParseFailed,
     SmHelpersAdvertised,
@@ -69,43 +76,48 @@ impl PeerNotice {
         }
     }
 }
-#[derive(Debug, Clone, JsonDeserialize, Default)]
-pub struct CryptoStatusPayload {
-    pub sm_helpers_available: Option<bool>,
-    pub sm_openssl_preview_enabled: Option<bool>,
-}
-#[derive(Debug, Clone, JsonDeserialize, Default)]
-pub struct StatusPayload {
-    pub alias: Option<String>,
-    pub peers: Option<u64>,
-    pub blocks: Option<u64>,
-    pub blocks_non_empty: Option<u64>,
-    pub commit_time_ms: Option<u64>,
-    pub txs_approved: Option<u64>,
-    pub txs_rejected: Option<u64>,
-    pub queue_size: Option<u64>,
-    pub uptime: Option<u64>,
-    pub view_changes: Option<u64>,
-    pub crypto: Option<CryptoStatusPayload>,
-}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetricsSnapshot {
     pub gas_used: Option<u64>,
     pub fee_units: Option<u64>,
     pub fee_scale: Option<u64>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PeerSnapshot {
+    pub details: crate::consensus::Details,
     pub status: Option<StatusPayload>,
     pub metrics: MetricsSnapshot,
     pub latency: Option<Duration>,
     pub notices: Vec<PeerNotice>,
 }
 impl PeerSnapshot {
+    /// A service can be reachable even while its status request times out.
+    pub(crate) fn received_response(&self) -> bool {
+        self.status.is_some()
+            || self.metrics != MetricsSnapshot::default()
+            || self.details.responded
+            || self.notices.iter().any(|n| {
+                !matches!(
+                    n.kind,
+                    NoticeKind::StatusFetchFailed | NoticeKind::MetricsTransportFailed
+                )
+            })
+    }
     pub fn primary_notice(&self) -> Option<&PeerNotice> {
         self.notices
             .iter()
-            .max_by_key(|notice| notice.level.priority())
+            // Report why status is missing before an equally severe scrape error.
+            .max_by_key(|notice| {
+                (
+                    notice.level.priority(),
+                    matches!(
+                        notice.kind,
+                        NoticeKind::StatusUnavailable
+                            | NoticeKind::StatusParseFailed
+                            | NoticeKind::StatusPayloadTooLarge
+                    ),
+                )
+            })
     }
 }
 #[derive(Debug, Clone)]
@@ -118,20 +130,45 @@ pub struct PeerFetcher {
     handles: Vec<JoinHandle<()>>,
 }
 impl PeerFetcher {
-    pub fn new(endpoints: Vec<String>, interval: Duration) -> Result<Self> {
+    pub fn new(
+        endpoints: Vec<String>,
+        interval: Duration,
+        operator: Option<crate::operator::Operator>,
+    ) -> Result<Self> {
         let client = PollingClient::new()?;
+        let operator = operator.map(std::sync::Arc::new);
         let (tx, rx) = mpsc::channel::<PeerUpdate>(endpoints.len().max(1) * 2);
         let mut handles = Vec::with_capacity(endpoints.len());
+        let started = tokio::time::Instant::now();
         for (index, endpoint) in endpoints.into_iter().enumerate() {
             let tx = tx.clone();
             let client = client.clone();
+            let operator = operator.clone();
             handles.push(tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(interval);
+                let endpoint = endpoint.trim_end_matches('/');
+                let stub = parse_stub_descriptor(endpoint);
+                let mut ticker = tokio::time::interval_at(started, interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
-                    ticker.tick().await;
-                    let snapshot = fetch_once(&client, index, &endpoint).await;
-                    if tx.send(snapshot).await.is_err() {
+                    let tick = ticker.tick().await;
+                    let update = if let Some(stub) = stub {
+                        PeerUpdate {
+                            index,
+                            snapshot: stub_snapshot(
+                                stub.peer_index,
+                                stub.total_peers,
+                                tick - started,
+                            ),
+                        }
+                    } else {
+                        let (mut update, details) = tokio::join!(
+                            fetch_once(&client, index, endpoint),
+                            crate::consensus::poll(&client, endpoint, operator.as_deref()),
+                        );
+                        update.snapshot.details = details;
+                        update
+                    };
+                    if tx.send(update).await.is_err() {
                         break;
                     }
                 }
@@ -152,38 +189,33 @@ impl Drop for PeerFetcher {
 }
 async fn fetch_once(client: &PollingClient, index: usize, endpoint: &str) -> PeerUpdate {
     let mut notices = Vec::new();
-    let trimmed = endpoint.trim_end_matches('/');
-    let status_url = format!("{trimmed}/status");
-    let metrics_url = format!("{trimmed}/metrics");
+    let status_url = format!("{endpoint}/status");
+    let metrics_url = format!("{endpoint}/metrics");
     let (status_result, metrics_result) = tokio::join!(
         fetch_status(client, &status_url),
         fetch_metrics(client, &metrics_url),
     );
-    let latency = status_result.as_ref().ok().and_then(|info| info.latency);
-    if let Err(notice) = &status_result {
-        notices.push(notice.clone());
-    }
-    let status = status_result.ok().and_then(|info| info.payload);
-    if let Some(crypto) = status.as_ref().and_then(|payload| payload.crypto.as_ref()) {
-        if crypto
-            .sm_helpers_available
-            .is_some_and(|available| available)
-        {
-            notices.push(PeerNotice::info(
-                NoticeKind::SmHelpersAdvertised,
-                "peer advertises SM helpers",
-            ));
+    let (status, latency) = match status_result {
+        Ok((payload, latency)) => {
+            if payload.crypto.sm_helpers_available {
+                notices.push(PeerNotice::info(
+                    NoticeKind::SmHelpersAdvertised,
+                    "peer advertises SM helpers",
+                ));
+            }
+            if payload.crypto.sm_openssl_preview_enabled {
+                notices.push(PeerNotice::info(
+                    NoticeKind::SmOpensslPreviewEnabled,
+                    "peer enables SM OpenSSL preview",
+                ));
+            }
+            (Some(payload), Some(latency))
         }
-        if crypto
-            .sm_openssl_preview_enabled
-            .is_some_and(|enabled| enabled)
-        {
-            notices.push(PeerNotice::info(
-                NoticeKind::SmOpensslPreviewEnabled,
-                "peer enables SM OpenSSL preview",
-            ));
+        Err(notice) => {
+            notices.push(notice);
+            (None, None)
         }
-    }
+    };
     let metrics = match metrics_result {
         Ok(metrics) => metrics,
         Err(notice) => {
@@ -198,74 +230,87 @@ async fn fetch_once(client: &PollingClient, index: usize, endpoint: &str) -> Pee
             metrics,
             latency,
             notices,
+            details: crate::consensus::Details::default(),
         },
     }
-}
-struct StatusFetch {
-    payload: Option<StatusPayload>,
-    latency: Option<Duration>,
 }
 async fn fetch_status(
     client: &PollingClient,
     url: &str,
-) -> std::result::Result<StatusFetch, PeerNotice> {
-    if let Some(descriptor) = parse_stub_descriptor(url, "/status") {
-        let payload = stub_status_payload(descriptor.peer_index, descriptor.total_peers);
-        return Ok(StatusFetch {
-            payload: Some(payload),
-            latency: Some(Duration::from_millis(5)),
-        });
-    }
+) -> std::result::Result<(StatusPayload, Duration), PeerNotice> {
     let response = client
         .get(url, STATUS_BODY_LIMIT, STATUS_HTTP_TIMEOUT)
         .await
         .map_err(|err| {
-            PeerNotice::critical(
-                NoticeKind::StatusFetchFailed,
-                format!("GET {url} failed: {err}"),
-            )
+            let message = format!("GET {url} failed: {err}");
+            if err.http_status().is_some() {
+                PeerNotice::warning(NoticeKind::StatusUnavailable, message)
+            } else {
+                PeerNotice::critical(NoticeKind::StatusFetchFailed, message)
+            }
         })?;
-    let latency = Some(response.latency);
     if response.truncated {
         return Err(PeerNotice::warning(
             NoticeKind::StatusPayloadTooLarge,
             format!("GET {url} body exceeds {STATUS_BODY_LIMIT} bytes"),
         ));
     }
-    let body = response.body;
-    if body.is_empty() {
-        return Ok(StatusFetch {
-            payload: None,
-            latency,
-        });
-    }
-    let payload: StatusPayload = json::from_slice(&body).map_err(|err| {
+    // The shared Torii type requires a complete document, including the
+    // {secs, nanos} uptime object. An empty HTTP 200 is a decode error too.
+    let payload = json::from_slice(&response.body).map_err(|err| {
         PeerNotice::warning(
             NoticeKind::StatusParseFailed,
             format!("status payload parse failed for {url}: {err}"),
         )
     })?;
-    Ok(StatusFetch {
-        payload: Some(payload),
-        latency,
-    })
+    Ok((payload, response.latency))
 }
 async fn fetch_metrics(
     client: &PollingClient,
     url: &str,
 ) -> std::result::Result<MetricsSnapshot, PeerNotice> {
-    if let Some(descriptor) = parse_stub_descriptor(url, "/metrics") {
-        return Ok(stub_metrics_snapshot(descriptor.peer_index));
-    }
     let response = client
-        .get(url, METRICS_BODY_LIMIT, METRICS_HTTP_TIMEOUT)
+        .get_inspecting(
+            url,
+            METRICS_BODY_LIMIT,
+            METRICS_HTTP_TIMEOUT,
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+        )
         .await
         .map_err(|err| {
-            PeerNotice::warning(
-                NoticeKind::MetricsFetchFailed,
-                format!("GET {url} failed: {err}"),
-            )
+            if err.http_status() == Some(StatusCode::FORBIDDEN) {
+                PeerNotice::info(
+                    NoticeKind::MetricsUnavailable,
+                    "optional /metrics restricted (403)",
+                )
+            } else {
+                PeerNotice::warning(
+                    if err.http_status().is_some() {
+                        NoticeKind::MetricsFetchFailed
+                    } else {
+                        NoticeKind::MetricsTransportFailed
+                    },
+                    format!("GET {url} failed: {err}"),
+                )
+            }
         })?;
+    if response.status == StatusCode::SERVICE_UNAVAILABLE {
+        // Operator telemetry deliberately omits /metrics. Torii distinguishes
+        // that profile restriction from a failed scrape by its envelope code.
+        if !response.truncated
+            && json::from_slice::<iroha_torii_shared::ErrorEnvelope>(&response.body)
+                .is_ok_and(|envelope| envelope.code() == "telemetry_profile_restricted")
+        {
+            return Err(PeerNotice::info(
+                NoticeKind::MetricsUnavailable,
+                "optional /metrics disabled by telemetry profile",
+            ));
+        }
+        return Err(PeerNotice::warning(
+            NoticeKind::MetricsFetchFailed,
+            format!("GET {url} failed: server returned {}", response.status),
+        ));
+    }
     if response.truncated {
         return Err(PeerNotice::warning(
             NoticeKind::MetricsPayloadTooLarge,
@@ -289,7 +334,8 @@ fn parse_prometheus_metrics(text: &str) -> Option<MetricsSnapshot> {
             continue;
         }
         // Validate every sample, but only parse the three displayed counters.
-        let (key, value) = line.split_once(' ')?;
+        let (key, values) = line.split_once(char::is_whitespace)?;
+        let value = values.split_whitespace().next()?;
         let field = match key {
             "block_gas_used" => &mut metrics.gas_used,
             "block_fee_total_units" => &mut metrics.fee_units,
@@ -300,7 +346,7 @@ fn parse_prometheus_metrics(text: &str) -> Option<MetricsSnapshot> {
             *field = Some(parsed);
         }
     }
-    Some(metrics)
+    (metrics != MetricsSnapshot::default()).then_some(metrics)
 }
 pub struct StubCluster {
     urls: Vec<String>,
@@ -322,48 +368,18 @@ struct StubDescriptor {
     peer_index: usize,
     total_peers: usize,
 }
-fn parse_stub_descriptor(url: &str, suffix: &str) -> Option<StubDescriptor> {
-    let without_scheme = url.strip_prefix("stub://")?;
-    let without_suffix = without_scheme.strip_suffix(suffix)?;
-    let mut parts = without_suffix.split('/');
-    if parts.next()? != "peer" {
-        return None;
-    }
-    let peer_index = parts.next()?.parse().ok()?;
-    let total_peers = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    if peer_index == 0 || total_peers == 0 {
-        return None;
-    }
-    Some(StubDescriptor {
-        peer_index,
-        total_peers,
-    })
+fn parse_stub_descriptor(endpoint: &str) -> Option<StubDescriptor> {
+    let (index, count) = endpoint.strip_prefix("stub://peer/")?.split_once('/')?;
+    let peer_index = index.parse().ok()?;
+    let total_peers = count.parse().ok()?;
+    (1..=total_peers)
+        .contains(&peer_index)
+        .then_some(StubDescriptor {
+            peer_index,
+            total_peers,
+        })
 }
-fn stub_status_payload(peer_index: usize, total_peers: usize) -> StatusPayload {
-    StatusPayload {
-        alias: Some("祭りノード".to_owned()),
-        peers: Some(total_peers as u64),
-        blocks: Some(42 + peer_index as u64),
-        blocks_non_empty: Some(40 + peer_index as u64),
-        commit_time_ms: Some(95),
-        txs_approved: Some(320 + peer_index as u64 * 4),
-        txs_rejected: Some(peer_index as u64),
-        queue_size: Some((peer_index as u64) % 3),
-        uptime: Some(1),
-        view_changes: Some(0),
-        crypto: None,
-    }
-}
-fn stub_metrics_snapshot(peer_index: usize) -> MetricsSnapshot {
-    MetricsSnapshot {
-        gas_used: Some(100 + peer_index as u64 * 17),
-        fee_units: Some(50 + peer_index as u64 * 7),
-        fee_scale: Some(0),
-    }
-}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,36 +415,51 @@ mod tests {
         assert_eq!(parse_prometheus_metrics(&format!("{text}malformed")), None);
     }
     #[test]
+    fn metrics_preserve_unknown_values_and_accept_prometheus_whitespace() {
+        for text in ["", "# HELP", "unrelated 4", "block_gas_used NaN"] {
+            assert_eq!(parse_prometheus_metrics(text), None);
+        }
+        let parsed = parse_prometheus_metrics("block_gas_used\t 0 1670000000000\n").unwrap();
+        assert_eq!(parsed.gas_used, Some(0));
+        assert_eq!(parsed.fee_scale, None);
+    }
+    #[test]
     fn stub_descriptor_parses_expected_format() {
-        let descriptor = parse_stub_descriptor("stub://peer/2/5/status", "/status").unwrap();
+        let descriptor = parse_stub_descriptor("stub://peer/2/5").unwrap();
         assert_eq!(descriptor.peer_index, 2);
         assert_eq!(descriptor.total_peers, 5);
-        assert!(parse_stub_descriptor("stub://peer/0/5/status", "/status").is_none());
-        assert!(parse_stub_descriptor("stub://other/1/2/status", "/status").is_none());
-        assert!(parse_stub_descriptor("stub://peer/1/status", "/status").is_none());
+        for invalid in [
+            "stub://peer/0/5",
+            "stub://peer/2/1",
+            "stub://other/1/2",
+            "stub://peer/1",
+        ] {
+            assert!(parse_stub_descriptor(invalid).is_none());
+        }
     }
     #[tokio::test]
-    async fn stub_fetch_status_returns_payload() {
-        let client = PollingClient::new().unwrap();
-        let fetch = fetch_status(&client, "stub://peer/3/4/status")
-            .await
-            .expect("stub status should succeed");
-        let payload = fetch.payload.expect("payload expected");
-        assert_eq!(payload.alias.as_deref(), Some("祭りノード"));
-        assert_eq!(payload.peers, Some(4));
-        assert_eq!(payload.blocks, Some(45));
-        assert!(fetch.latency.is_some());
-    }
-    #[tokio::test]
-    async fn stub_fetch_metrics_returns_synthetic_values() {
-        let client = PollingClient::new().unwrap();
-        let metrics = fetch_metrics(&client, "stub://peer/1/4/metrics")
-            .await
-            .expect("stub metrics should succeed");
-        assert_eq!(metrics.gas_used, Some(117));
-        assert_eq!(metrics.fee_units, Some(57));
+    async fn spawn_lite_peers_share_a_ledger_and_have_distinct_endpoints() {
+        let cluster = spawn_stub_cluster(4).await.unwrap();
+        let mut fetcher =
+            PeerFetcher::new(cluster.urls().to_vec(), Duration::from_secs(60), None).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..4 {
+            let update = tokio::time::timeout(Duration::from_secs(1), fetcher.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(seen.insert(&cluster.urls()[update.index]));
+            let status = update.snapshot.status.unwrap();
+            assert_eq!(status.peers, 3);
+            assert_eq!(status.blocks, 43);
+            assert!(update.snapshot.notices.is_empty());
+        }
     }
 }
 
 #[cfg(test)]
 mod lifecycle_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;

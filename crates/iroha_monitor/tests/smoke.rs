@@ -1,10 +1,11 @@
-//! Smoke tests for the refactored `iroha_monitor` CLI.
+//! CLI tests against complete Torii status documents and real loopback sockets.
 #[path = "attach_render.rs"]
 mod attach_render;
 #[path = "http_limits.rs"]
 mod http_limits;
 #[path = "invalid_credentials.rs"]
 mod invalid_credentials;
+mod support;
 use std::{
     io::{self, BufRead, BufReader},
     path::PathBuf,
@@ -60,7 +61,7 @@ fn serve_stub(app: axum::Router) -> Option<StatusStub> {
 #[test]
 fn status_stub_retains_listener_until_its_owner_drops() {
     let _serial = crate::serial_guard();
-    let stub = spawn_status_metrics_stub().expect("local status stub");
+    let stub = spawn_status_metrics_stub(Duration::ZERO, 90).expect("local status stub");
     let response = stub._runtime.block_on(async {
         reqwest::get(format!("http://{}/status", stub.addr))
             .await
@@ -74,24 +75,14 @@ fn status_stub_retains_listener_until_its_owner_drops() {
 #[test]
 fn spawn_lite_smoke_renders_frames() {
     let _serial = crate::serial_guard();
-    let stdout = run_headless(
-        &[
-            "--spawn-lite",
-            "--peers",
-            "2",
-            "--interval",
-            "200",
-            "--no-theme",
-        ],
-        7,
-    );
+    let stdout = run_headless(&["--spawn-lite", "--peers", "2", "--interval", "200"], 7);
     assert!(
         stdout.contains("[headless]"),
         "expected headless summary in stdout, got: {}",
         stdout.chars().take(200).collect::<String>()
     );
     assert!(
-        stdout.contains("UPLINK ESTABLISHED") || stdout.contains("telemetry online"),
+        stdout.contains("[headless] DEMO") && stdout.contains("telemetry online"),
         "expected startup or recovery activity in stdout, got: {}",
         stdout.chars().take(300).collect::<String>()
     );
@@ -99,6 +90,15 @@ fn spawn_lite_smoke_renders_frames() {
 #[test]
 fn headless_max_frames_triggers_auto_exit() {
     let _serial = crate::serial_guard();
+    // Even a one-frame live capture waits for the first observation.
+    let stub = spawn_status_metrics_stub(Duration::from_millis(75), 90).expect("local status stub");
+    let output = run_headless(&["--attach", &stub.addr.to_string()], 1);
+    assert!(output.starts_with("[headless] LIVE"), "{output}");
+    assert!(
+        output.contains("Fresh 1/1") && output.contains("gas 111"),
+        "{output}"
+    );
+    assert_eq!(output.lines().count(), 1);
     run_headless(
         &[
             "--spawn-lite",
@@ -106,6 +106,7 @@ fn headless_max_frames_triggers_auto_exit() {
             "2",
             "--interval",
             "120",
+            "--intro",
             "--no-audio",
         ],
         3,
@@ -183,8 +184,9 @@ fn run_headless(args: &[&str], frames: usize) -> String {
 #[test]
 fn attach_mode_with_stubs_runs_cleanly() {
     let _serial = crate::serial_guard();
-    let stub1 = spawn_status_metrics_stub().expect("first local telemetry stub");
-    let stub2 = spawn_status_metrics_stub().expect("second local telemetry stub");
+    let stub1 = spawn_status_metrics_stub(Duration::ZERO, 90).expect("first local telemetry stub");
+    let stub2 =
+        spawn_status_metrics_stub(Duration::ZERO, 110).expect("second local telemetry stub");
     let stdout = run_headless(
         &[
             "--attach",
@@ -192,7 +194,6 @@ fn attach_mode_with_stubs_runs_cleanly() {
             &format!("http://{}", stub2.addr),
             "--interval",
             "250",
-            "--no-theme",
         ],
         8,
     );
@@ -202,28 +203,39 @@ fn attach_mode_with_stubs_runs_cleanly() {
         "expected telemetry in {stdout}"
     );
 }
-fn spawn_status_metrics_stub() -> Option<StatusStub> {
-    use axum::{Router, response::IntoResponse, routing::get};
+fn spawn_status_metrics_stub(delay: Duration, commit_time_ms: u64) -> Option<StatusStub> {
+    use axum::{Router, http::header::CONTENT_TYPE, routing::get};
+    use iroha_torii_shared::status::Status;
+    use norito::json;
+
+    let mut payload: Status = json::from_json(support::status_body()).expect("Torii status");
+    // Keep this peer's first online event visible in the headless output. The
+    // complete, unmodified golden document is exercised in the polling tests.
+    payload.commit_time_ms = commit_time_ms;
+    payload.crypto.sm_helpers_available = false;
+    payload.crypto.sm_openssl_preview_enabled = false;
+    if let Some(consensus) = &mut payload.sumeragi {
+        consensus.tx_queue_saturated = false;
+        consensus.lane_governance_sealed_total = 0;
+        consensus.lane_governance_sealed_aliases.clear();
+    }
+    let body = json::to_json(&payload).expect("encode canonical status");
     let app = Router::new()
-            .route(
-                "/status",
-                get(|| async move {
-                    const BODY: &str =
-                        "{\"alias\":\"祭りノード\",\"peers\":2,\"blocks\":4,\"blocks_non_empty\":3,\"commit_time_ms\":90,\"txs_approved\":12,\"txs_rejected\":0,\"queue_size\":0,\"uptime\":1,\"view_changes\":0,\"governance\":{\"proposals\":{\"proposed\":0,\"rejected\":0,\"enacted\":0,\"superseded\":0,\"execution_failed\":0},\"protected_namespace\":{\"total_checks\":0,\"allowed\":0,\"rejected\":0},\"manifest_quorum\":{\"total_checks\":0,\"satisfied\":0,\"rejected\":0},\"recent_manifest_activations\":[]}}";
-                    (
-                        axum::http::StatusCode::OK,
-                        [(axum::http::header::CONTENT_TYPE, "application/json")],
-                        BODY,
-                    )
-                        .into_response()
-                }),
-            )
-            .route(
-                "/metrics",
-                get(|| async move {
-                    let body = "block_gas_used 111\nblock_fee_total_units 222\n";
-                    body.into_response()
-                }),
-            );
+        .route(
+            "/status",
+            get(move || {
+                let body = body.clone();
+                async move {
+                    tokio::time::sleep(delay).await;
+                    ([(CONTENT_TYPE, "application/json")], body)
+                }
+            }),
+        )
+        .route(
+            "/metrics",
+            get(|| async {
+                "block_gas_used 111\nblock_fee_total_units 42\nblock_fee_total_scale 3\n"
+            }),
+        );
     serve_stub(app)
 }

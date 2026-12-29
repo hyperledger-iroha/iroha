@@ -558,6 +558,71 @@ fn fixture_tip(height: u64) -> home::TipObservation {
     }))
 }
 
+/// Inspect layout on a genuine stopped fixture with staged observations. This never
+/// opens streams or sends requests, so a missing runtime does not prevent UI review.
+#[test]
+#[ignore = "writes fixture previews; set MOCHI_PREVIEW_OUT"]
+fn offline_workspace_previews() {
+    let out = PathBuf::from(std::env::var_os("MOCHI_PREVIEW_OUT").expect("MOCHI_PREVIEW_OUT"));
+    std::fs::create_dir_all(&out).unwrap();
+    let (_temporary, workspace, runtime) = attachment_tests::workspace();
+    let mut desktop = Desktop::model(workspace.project_path().into());
+    desktop.replace_workspace(inspect_workspace(workspace.clone()).unwrap());
+    let mut light = Renderer::new(Theme::Light);
+    light.pixels_per_point = 1.0;
+    desktop.brand = brand::Brand::load(&light.context);
+    light.capture(&mut desktop, &out.join("welcome.ppm"));
+    let network = attachment_tests::prepare_selected(&workspace, &runtime);
+    desktop.replace_workspace(inspect_workspace(workspace).unwrap());
+    let selected = desktop.selected.as_mut().unwrap();
+    selected.phase = ManagedPhase::Ready;
+    selected.running = 4;
+    selected.validators = (0..4)
+        .map(|index| ManagedValidatorStatus {
+            index,
+            state: mochi_core::developer::ManagedValidatorState::Running,
+        })
+        .collect();
+    fixture_observations(&mut desktop, &network, "6TEAJqbb8oEPmLncoNiMRbLEK6tw");
+    desktop.quick.kind = accounts::QuickKind::NewToken;
+    desktop.quick.token.name = "Coffee".into();
+    desktop.quick.token.label = "coffee".into();
+    for (theme, name, size) in [
+        (Theme::Light, "light", Vec2::new(1280.0, 840.0)),
+        (Theme::Dark, "dark", Vec2::new(920.0, 620.0)),
+    ] {
+        let mut renderer = Renderer::new(theme);
+        renderer.size = size;
+        renderer.pixels_per_point = 1.0;
+        desktop.brand = brand::Brand::load(&renderer.context);
+        for view in [View::Home, View::Accounts, View::Endpoints, View::Composer] {
+            desktop.view = view;
+            renderer.capture(
+                &mut desktop,
+                &out.join(format!("{name}-{}.ppm", view.label())),
+            );
+        }
+    }
+    // Keep the same observed environment across the source, proof and receipt steps.
+    // Reading saved journals in a fixture frame would disable controls until a poll.
+    desktop.saved_deployments = Some(Ok(Vec::new()));
+    desktop.brand = brand::Brand::load(&light.context);
+    desktop.open_sample_contract();
+    let started = Instant::now();
+    while !desktop.proofs.poll() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "sample did not verify"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    desktop.view = View::Contracts;
+    light.capture(&mut desktop, &out.join("sample.ppm"));
+    desktop.view = View::Proofs;
+    desktop.proofs.settle();
+    light.capture(&mut desktop, &out.join("proof.ppm"));
+}
+
 #[test]
 #[ignore = "starts genuine validators; set MOCHI_PREVIEW_RUNTIME and MOCHI_PREVIEW_OUT"]
 fn design_previews_with_a_real_generation() {
@@ -755,6 +820,7 @@ fn proof_design_previews() {
         report,
         origin: ProofOrigin::Bundled,
         sources: Default::default(),
+        graph_fingerprint: None,
     };
     let proved_here = || LoadedProof::verified(samples::savings(), &samples::fixture("savings.ko"));
     let facts = |unit: usize| 4 + (unit * 7) % 4;
@@ -896,9 +962,14 @@ fn capture_after(renderer: &mut Renderer, desktop: &mut Desktop, frames: usize, 
 /// One View or Call through the call card's own action; returns its shown result.
 fn run_call(desktop: &mut Desktop, entrypoint: &str, arguments: &str, mutate: bool) -> String {
     settle(desktop);
-    desktop.call.entrypoint = entrypoint.into();
-    desktop.call.arguments = arguments.into();
-    desktop.run_contract(mutate);
+    assert!(
+        desktop.select_call(entrypoint, arguments),
+        "verified selector {entrypoint}"
+    );
+    if mutate {
+        desktop.call.reviewing = true;
+    }
+    desktop.run_contract();
     assert!(
         wait_until(desktop, Duration::from_secs(120), |desktop| desktop
             .call
@@ -1026,6 +1097,13 @@ fn live_walkthrough_with_a_real_generation() {
     let funding = funding.expect("the generated developer account is funded");
     settle(&mut desktop);
     light.capture(&mut desktop, &out.join("03-home-live.ppm"));
+    desktop.check_connection(0);
+    settle(&mut desktop);
+    assert!(
+        matches!(desktop.connection, Some((0, Ok(height))) if height > 0),
+        "expected a status response from validator 1, got {:?}",
+        desktop.connection
+    );
 
     // A quick action previews with the validator's fee quote, then commits.
     desktop.view = View::Accounts;
@@ -1067,6 +1145,38 @@ fn live_walkthrough_with_a_real_generation() {
         newest.height, newest.transactions, newest.rejected
     );
     assert_eq!(newest.rejected, 0, "the quoted transaction applied");
+
+    // Check real signed collection projections and the block stream independently
+    // of the in-memory block cache used when opening the review's transaction link.
+    let hash = desktop.submission.as_ref().unwrap().hash.clone();
+    let reader = network.ledger_reader(desktop.peer).unwrap();
+    desktop.runtime.as_ref().unwrap().block_on(async {
+        use mochi_core::state::inspection::{self, Scope};
+        let account = Scope::Account(developer.to_string());
+        let reads = async {
+            let identity = inspection::identity(&reader, &account, None, None)
+                .await
+                .unwrap();
+            assert!(identity.record.is_some() && !identity.balances.is_empty());
+            let history =
+                inspection::history(&reader, &account, None, network.address_discriminant())
+                    .await
+                    .unwrap();
+            let row = history
+                .rows
+                .iter()
+                .find(|row| row.hash == hash)
+                .expect("submitted transaction in account history");
+            let (_, index) = inspection::transaction(&reader, &hash).await.unwrap();
+            assert_eq!(index, row.index);
+        };
+        tokio::time::timeout(Duration::from_secs(60), reads)
+            .await
+            .unwrap();
+    });
+    desktop.inspect_transaction(&hash);
+    light.capture(&mut desktop, &out.join("05-transaction-inspector.ppm"));
+    desktop.inspector = inspect::Inspector::default();
     desktop.view = View::Home;
     settle(&mut desktop);
     fresh_block_tips(&mut desktop);
@@ -1242,15 +1352,14 @@ fn wait_for_balance(desktop: &mut Desktop, developer: &str, definition: &str, va
     );
 }
 
-#[test]
-#[ignore = "starts genuine validators; set MOCHI_PREVIEW_RUNTIME and MOCHI_PREVIEW_OUT"]
-fn live_mint_walkthrough_with_a_real_generation() {
+// Time the real foreground action before any rendering or extra observations.
+// Keep cleanup armed even when Quickstart fails before the desktop adopts a network.
+fn start_preview_localnet(
+    project_name: &str,
+) -> (Desktop, LiveWalkthroughCleanup, Instant, Duration) {
     let runtime = std::env::var_os("MOCHI_PREVIEW_RUNTIME").expect("MOCHI_PREVIEW_RUNTIME");
-    let out = PathBuf::from(std::env::var_os("MOCHI_PREVIEW_OUT").expect("MOCHI_PREVIEW_OUT"))
-        .join("mint");
-    std::fs::create_dir_all(&out).unwrap();
     let temporary = tempfile::tempdir().unwrap();
-    let project = temporary.path().join("mint-shop");
+    let project = temporary.path().join(project_name);
     std::fs::create_dir(&project).unwrap();
     let opening = Instant::now();
     let workspace = DeveloperWorkspace::with_runtime(
@@ -1263,15 +1372,13 @@ fn live_mint_walkthrough_with_a_real_generation() {
         preview_timeout(std::env::var_os("MOCHI_PREVIEW_STARTUP_TIMEOUT_SECS").as_deref()).unwrap(),
     )
     .unwrap();
-    let mut desktop = Desktop::model(project.clone());
+    let mut desktop = Desktop::model(project);
     desktop.localnet_startup_timeout = workspace.localnet_startup_timeout();
     desktop.install_opened(inspect_workspace(workspace.clone()).unwrap());
     eprintln!(
         "MOCHI_DESKTOP phase=workspace elapsed_us={}",
         opening.elapsed().as_micros()
     );
-    let mut light = Renderer::new(Theme::Light);
-    desktop.brand = brand::Brand::load(&light.context);
     let mut cleanup = LiveWalkthroughCleanup {
         temporary: Some(temporary),
         workspace: workspace.clone(),
@@ -1288,15 +1395,15 @@ fn live_mint_walkthrough_with_a_real_generation() {
         ),
         "localnet creation finished"
     );
+    let ready = started.elapsed();
     eprintln!(
         "MOCHI_DESKTOP phase=quickstart_outcome elapsed_us={} ready={}",
-        started.elapsed().as_micros(),
+        ready.as_micros(),
         desktop.ready()
     );
     assert!(desktop.error.is_none(), "{:?}", desktop.error);
     assert!(desktop.ready(), "Quickstart selects the Ready localnet");
-    let network = workspace.network(Some("local")).unwrap();
-    cleanup.network = Some(network.clone());
+    cleanup.network = Some(desktop.selected.as_ref().unwrap().network.clone());
     assert!(
         wait_until(&mut desktop, Duration::from_secs(60), |desktop| {
             desktop.ledger.is_some() || desktop.ledger_error.is_some()
@@ -1308,6 +1415,101 @@ fn live_mint_walkthrough_with_a_real_generation() {
         "MOCHI_DESKTOP phase=ledger_observed elapsed_us={}",
         started.elapsed().as_micros()
     );
+    (desktop, cleanup, started, ready)
+}
+
+#[test]
+#[ignore = "starts four real validators using MOCHI_PREVIEW_RUNTIME"]
+fn time_fresh_desktop_quickstart() {
+    let (mut desktop, mut cleanup, started, ready) = start_preview_localnet("quickstart");
+    let network = cleanup.network.as_ref().unwrap();
+    assert_eq!(desktop.selected.as_ref().unwrap().running, 4);
+    let ledger = desktop.ledger.as_ref().unwrap();
+    assert!(
+        ledger
+            .holdings_of(&network.prepared().context.account_id)
+            .iter()
+            .any(|row| ledger.asset_label(&row.definition) == "XOR" && row.value != "0")
+    );
+    assert!(
+        wait_until(&mut desktop, Duration::from_secs(30), |desktop| {
+            four_matching_tips(&desktop.block_tips.observed)
+        }),
+        "expected four matching post-genesis block tips"
+    );
+    eprintln!(
+        "MOCHI_DESKTOP phase=four_latest_blocks elapsed_us={}",
+        started.elapsed().as_micros()
+    );
+    // The supervisor also emits private diagnostics. Only forward numeric
+    // durations for the fixed phase names from this fresh generation.
+    let log = cleanup.workspace.logs(network, None, 1024 * 1024).unwrap();
+    for component in ["foreground", "worker"] {
+        let prefix = format!("managed_startup component={component} phase=");
+        let mut previous = 0;
+        for line in log.lines().filter_map(|line| line.strip_prefix(&prefix)) {
+            if let Some((phase, micros)) = line.split_once(" elapsed_us=")
+                && phase.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+                && let Ok(elapsed) = micros.parse::<u64>()
+            {
+                eprintln!(
+                    "MOCHI_STAGE component={component} phase={phase} duration_us={}",
+                    elapsed.saturating_sub(previous)
+                );
+                previous = elapsed;
+            }
+        }
+    }
+    assert!(
+        ready <= desktop.localnet_startup_timeout,
+        "desktop reached Ready after {ready:?}"
+    );
+    // Measure a retained start separately. Its exact preparation must survive
+    // Stop and Start, including the original signed genesis and developer.
+    desktop.lifecycle(false);
+    assert!(wait_until(
+        &mut desktop,
+        Duration::from_secs(60),
+        |desktop| !desktop.busy
+    ));
+    assert!(desktop.error.is_none(), "{:?}", desktop.error);
+    let stopped = desktop.selected.as_ref().unwrap();
+    assert_eq!(stopped.phase, ManagedPhase::Stopped);
+    assert_eq!(stopped.running, 0);
+    let restarted = Instant::now();
+    let budget = desktop.localnet_startup_timeout;
+    desktop.lifecycle(true);
+    assert!(wait_until(
+        &mut desktop,
+        budget + Duration::from_secs(90),
+        |desktop| !desktop.busy
+    ));
+    let elapsed = restarted.elapsed();
+    eprintln!(
+        "MOCHI_DESKTOP phase=restart_outcome elapsed_us={} ready={}",
+        elapsed.as_micros(),
+        desktop.ready()
+    );
+    assert!(desktop.error.is_none(), "{:?}", desktop.error);
+    assert!(desktop.ready());
+    let selected = desktop.selected.as_ref().unwrap();
+    assert_eq!(selected.network.prepared(), network.prepared());
+    assert_eq!(selected.running, 4);
+    cleanup.stop().expect("stop all Quickstart validators");
+    assert!(elapsed <= budget, "restart reached Ready after {elapsed:?}");
+    drop(cleanup.temporary.take());
+}
+
+#[test]
+#[ignore = "starts genuine validators; set MOCHI_PREVIEW_RUNTIME and MOCHI_PREVIEW_OUT"]
+fn live_mint_walkthrough_with_a_real_generation() {
+    let out = PathBuf::from(std::env::var_os("MOCHI_PREVIEW_OUT").expect("MOCHI_PREVIEW_OUT"))
+        .join("mint");
+    std::fs::create_dir_all(&out).unwrap();
+    let (mut desktop, mut cleanup, _, _) = start_preview_localnet("mint-shop");
+    let network = cleanup.network.as_ref().unwrap().clone();
+    let mut light = Renderer::new(Theme::Light);
+    desktop.brand = brand::Brand::load(&light.context);
     let developer = network.prepared().context.account_id.clone();
     assert!(
         !desktop.owns_mintable_token(),

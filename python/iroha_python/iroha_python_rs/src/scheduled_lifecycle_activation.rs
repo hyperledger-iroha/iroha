@@ -766,7 +766,7 @@ mod tests {
             owners.restricted_read.unwrap(),
             owners.citizen_referenda.unwrap(),
         ] {
-            let mut wrong = valid.clone();
+            let mut wrong = witness_for_selection(both.clone());
             let index = both
                 .bindings
                 .iter()
@@ -775,7 +775,7 @@ mod tests {
             wrong.selection.bindings[index].interface = owners.lifecycle;
             assert_eq!(lifecycle_binding_owners(&wrong.selection), Some(owners));
             assert!(wrong.selected_identity().is_err());
-            let mut partial = valid.clone();
+            let mut partial = witness_for_selection(both.clone());
             partial.selection.bindings.remove(index);
             assert!(lifecycle_binding_owners(&partial.selection).is_none());
             assert!(partial.selected_identity().is_err());

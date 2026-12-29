@@ -271,6 +271,13 @@ impl ReleaseCatalog {
         // Every projection here declares the same extra storage. Equal predecessor
         // lists therefore share one widened list, including across service profiles.
         let mut widened = BTreeMap::<DefinitionIds, DefinitionIds>::new();
+        // These replacements are independent across the frozen inventory. Group
+        // adjacent families so a cold validator doesn't wake and join the whole
+        // catalog pool once per service profile. Keep only one batch of descriptors.
+        const BATCH: usize = 512;
+        let mut descriptors = Vec::with_capacity(BATCH);
+        let mut published = Vec::new();
+        let mut families = Vec::new();
         for (profile, owners) in native {
             let Some(DefinitionDescriptorV1::ServicesProfile(services)) =
                 self.definitions.get(&profile)
@@ -296,7 +303,7 @@ impl ReleaseCatalog {
             services.services.push(service.clone());
             services.services.sort_by(|a, b| a.name.cmp(&b.name));
             let services = self.publish(DefinitionDescriptorV1::ServicesProfile(services))?;
-            let mut descriptors = Vec::with_capacity(owners.len());
+            let first = published.len() + descriptors.len();
             for id in &owners {
                 let Some(DefinitionDescriptorV1::Implementation(mut implementation)) =
                     self.definitions.get(id).cloned()
@@ -322,11 +329,20 @@ impl ReleaseCatalog {
                     }
                 }
                 descriptors.push(DefinitionDescriptorV1::Implementation(implementation));
+                if descriptors.len() == BATCH {
+                    let batch = std::mem::replace(&mut descriptors, Vec::with_capacity(BATCH));
+                    published.extend(self.publish_projections(batch)?);
+                }
             }
-            let replacements: BTreeMap<_, _> = owners
-                .into_iter()
-                .zip(self.publish_projections(descriptors)?)
-                .collect();
+            families.push((profile, services, bundle, owners, first));
+        }
+        if !descriptors.is_empty() {
+            published.extend(self.publish_projections(descriptors)?);
+        }
+        for (profile, services, bundle, owners, first) in families {
+            let ids = &published[first..first + owners.len()];
+            let replacements: BTreeMap<_, _> =
+                owners.into_iter().zip(ids.iter().copied()).collect();
             // Keep each permission bundle paired with its exact restricted-read
             // successor through either service order. Parliament projects both
             // owners even when the root has not selected delegation. Delegation
@@ -335,8 +351,10 @@ impl ReleaseCatalog {
                 || module == additions::PARLIAMENT_ANONYMOUS.module
                 || module == iroha_data_model::runtime::axt_source_receipts::MODULE
             {
-                for (before, addition) in &self.restricted_read_compositions {
-                    let Some(&after) = replacements.get(before) else {
+                // Look up only the owners of this profile. Both maps sort by the
+                // predecessor ID, so the intersection keeps the same order.
+                for (before, &after) in &replacements {
+                    let Some(addition) = self.restricted_read_compositions.get(before) else {
                         continue;
                     };
                     let mut successor = addition.clone();
