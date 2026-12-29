@@ -1670,6 +1670,7 @@ macro_rules! with_world_overlay_fields {
             kaigi_deposits,
             citizen_referenda,
             citizen_referendum_proposers,
+            economic_records,
             sccp_risk,
             sccp_release_at,
             priced_settlement_bundles,
@@ -4870,6 +4871,8 @@ pub struct WorldData {
     pub(crate) citizen_referenda: Storage<String, CitizenReferendumV1>,
     /// Latest citizen referendum of each proposer.
     pub(crate) citizen_referendum_proposers: Storage<AccountId, String>,
+    /// Governed economic records keyed by family and canonical identity.
+    pub(crate) economic_records: Storage<String, Vec<u8>>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -6058,6 +6061,8 @@ pub struct WorldBlockFields<'world> {
     pub(crate) citizen_referenda: StorageField<'world, String, CitizenReferendumV1>,
     /// Latest citizen referendum of each proposer.
     pub(crate) citizen_referendum_proposers: StorageField<'world, AccountId, String>,
+    /// Governed economic records keyed by family and canonical identity.
+    pub(crate) economic_records: StorageField<'world, String, Vec<u8>>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: StorageField<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -7438,6 +7443,7 @@ impl WorldBlock<'_> {
             kaigi_deposits,
             citizen_referenda,
             citizen_referendum_proposers,
+            economic_records,
             sccp_risk,
             sccp_release_at,
             priced_settlement_bundles,
@@ -8056,6 +8062,8 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) citizen_referenda: WorldMap<'block, 'world, String, CitizenReferendumV1>,
     /// Latest citizen referendum of each proposer.
     pub(crate) citizen_referendum_proposers: WorldMap<'block, 'world, AccountId, String>,
+    /// Governed economic records keyed by family and canonical identity.
+    pub(crate) economic_records: WorldMap<'block, 'world, String, Vec<u8>>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: WorldMap<'block, 'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -10547,6 +10555,8 @@ pub struct WorldView<'world> {
     pub(crate) citizen_referenda: StorageView<'world, String, CitizenReferendumV1>,
     /// Latest citizen referendum of each proposer.
     pub(crate) citizen_referendum_proposers: StorageView<'world, AccountId, String>,
+    /// Governed economic records keyed by family and canonical identity.
+    pub(crate) economic_records: StorageView<'world, String, Vec<u8>>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: StorageView<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -12263,6 +12273,7 @@ impl GovernanceProposalRecord {
             | iroha_data_model::governance::types::ProposalKind::MusubiRegistryGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractLifecycleGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractEmergencyHold(_)
+            | iroha_data_model::governance::types::ProposalKind::EconomicMandate(_)
             | iroha_data_model::governance::types::ProposalKind::GlobalDataTriggerPermissionGovernance(
                 _,
             ) => None,
@@ -12284,6 +12295,7 @@ impl GovernanceProposalRecord {
             | iroha_data_model::governance::types::ProposalKind::MusubiRegistryGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractLifecycleGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractEmergencyHold(_)
+            | iroha_data_model::governance::types::ProposalKind::EconomicMandate(_)
             | iroha_data_model::governance::types::ProposalKind::GlobalDataTriggerPermissionGovernance(
                 _,
             ) => None,
@@ -12305,6 +12317,7 @@ impl GovernanceProposalRecord {
             | iroha_data_model::governance::types::ProposalKind::MusubiRegistryGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractLifecycleGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractEmergencyHold(_)
+            | iroha_data_model::governance::types::ProposalKind::EconomicMandate(_)
             | iroha_data_model::governance::types::ProposalKind::GlobalDataTriggerPermissionGovernance(
                 _,
             ) => None,
@@ -12326,6 +12339,7 @@ impl GovernanceProposalRecord {
             | iroha_data_model::governance::types::ProposalKind::MusubiRegistryGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractLifecycleGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractEmergencyHold(_)
+            | iroha_data_model::governance::types::ProposalKind::EconomicMandate(_)
             | iroha_data_model::governance::types::ProposalKind::GlobalDataTriggerPermissionGovernance(
                 _,
             ) => None,
@@ -12347,6 +12361,7 @@ impl GovernanceProposalRecord {
             | iroha_data_model::governance::types::ProposalKind::MusubiRegistryGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractLifecycleGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractEmergencyHold(_)
+            | iroha_data_model::governance::types::ProposalKind::EconomicMandate(_)
             | iroha_data_model::governance::types::ProposalKind::GlobalDataTriggerPermissionGovernance(
                 _,
             ) => None,
@@ -12368,6 +12383,7 @@ impl GovernanceProposalRecord {
             | iroha_data_model::governance::types::ProposalKind::MusubiRegistryGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractLifecycleGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractEmergencyHold(_)
+            | iroha_data_model::governance::types::ProposalKind::EconomicMandate(_)
             | iroha_data_model::governance::types::ProposalKind::GlobalDataTriggerPermissionGovernance(
                 _,
             ) => None,
@@ -12389,6 +12405,7 @@ impl GovernanceProposalRecord {
             | iroha_data_model::governance::types::ProposalKind::ValidationFeePayoutLifecycle(_)
             | iroha_data_model::governance::types::ProposalKind::ContractLifecycleGovernance(_)
             | iroha_data_model::governance::types::ProposalKind::ContractEmergencyHold(_)
+            | iroha_data_model::governance::types::ProposalKind::EconomicMandate(_)
             | iroha_data_model::governance::types::ProposalKind::GlobalDataTriggerPermissionGovernance(
                 _,
             ) => None,
@@ -23482,6 +23499,8 @@ macro_rules! world_ro_accessors {
             storage citizen_referenda: String => CitizenReferendumV1;
             /// Latest citizen referendum of each proposer.
             storage citizen_referendum_proposers: AccountId => String;
+            /// Governed economic records keyed by family and canonical identity.
+            storage economic_records: String => Vec<u8>;
             /// SCCP per-revision exposure accounting.
             storage sccp_risk: u64 => iroha_data_model::sccp::risk::SccpRiskV1;
             /// Liability-clock release time for each registered burn.
@@ -27513,6 +27532,7 @@ impl WorldTransaction<'_, '_> {
             kaigi_deposits: _,
             citizen_referenda: _,
             citizen_referendum_proposers: _,
+            economic_records: _,
             sccp_risk: _,
             sccp_release_at: _,
             priced_settlement_bundles: _,
@@ -28016,6 +28036,7 @@ impl WorldTransaction<'_, '_> {
             self.kaigi_deposits.apply_in_place();
             self.citizen_referenda.apply_in_place();
             self.citizen_referendum_proposers.apply_in_place();
+            self.economic_records.apply_in_place();
             self.sccp_risk.apply_in_place();
             self.sccp_release_at.apply_in_place();
             self.priced_settlement_bundles.apply_in_place();

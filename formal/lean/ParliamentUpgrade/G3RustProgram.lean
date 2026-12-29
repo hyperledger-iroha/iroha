@@ -8,7 +8,9 @@ three mv maps, and framing of unrelated State fields are primitive contracts. Pu
 models normal returns under exclusive ownership, including all explicit refusal paths.
 The projected state omits block poisoning, other journals, event streams, and process unwind.
 The SCCP branch has a separate projection of its proposal, certificate and effect guards.
-Board recovery and the native SCCP effect are external observations on the same child. -/
+The economic branch projects the qualification, authentication, constitutional clock
+and upgrade activation guards. Board recovery and native SCCP and facility effects
+are external observations on the same child. -/
 
 -- Rust: crates/iroha_data_model/src/governance/anonymous_ballot/governance_certificate.rs::pub fn enact_at_ms(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous.rs::fn execution_is_due(
@@ -33,6 +35,11 @@ Board recovery and the native SCCP effect are external observations on the same 
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn sccp_proposal<
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn authenticate<
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn enact(
+-- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(
+-- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn require_activation(
+-- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn previous_stage(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/economics.rs::pub(super) fn authenticate<
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/economics.rs::pub(super) fn enact(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn of(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn require_result_profile(
 -- Rust: crates/iroha_core/src/state.rs::pub fn apply(mut self: Box<Self>)
@@ -189,6 +196,56 @@ def rustSccpAuthenticate (c : Context) (p : Purpose) (s : SccpChecks) : Bool :=
 even if the effect returned a semantic verdict. -/
 def rustSccpEnact (authority effect storage execution : Bool) : Option Verdict :=
   if storage && execution then some (if authority && effect then .enacted else .failed)
+  else none
+
+def rustEconomicQualified (c : Context) (p : Purpose) (verified : Bool) : Bool :=
+  (match p with | .qualified _ => true | _ => false) && rustProduction c p && verified
+
+inductive EconomicUpgrade
+  | scheduled
+  | activated (atHeight : Nat)
+  | lapsed (atHeight : Nat)
+  | cancelled (atHeight : Nat)
+  deriving DecidableEq
+
+inductive EconomicReadiness | active | expired | closed | pending deriving DecidableEq
+
+def rustEconomicActivation (status : Option EconomicUpgrade) (height : Nat) : EconomicReadiness :=
+  match status with
+  | some (.activated h) => if h ≤ height then .active else .pending
+  | some (.lapsed h) => if h ≤ height then .expired else .pending
+  | some (.cancelled h) => if h ≤ height then .closed else .pending
+  | _ => .pending
+
+inductive EconomicStage | ordinary | first | second | citizens deriving DecidableEq
+
+def rustEconomicPredecessor (terms same : Bool) (current previous : EconomicStage)
+    (interval notice prior created : Nat) : Bool :=
+  terms && same &&
+    match current, previous with
+    | .second, .first => decide (prior + interval ≤ u64Max ∧ prior + interval ≤ created)
+    | .citizens, .second => decide (prior + notice ≤ u64Max ∧ prior + notice ≤ created)
+    | _, _ => false
+
+structure EconomicChecks where
+  dueCertificate : Bool
+  economicKind : Bool
+  qualifiedRecord : Bool
+  bindings : Bool
+  restoredBodies : Bool
+  sameCertificate : Bool
+  checkedCertificate : Bool
+  originalOpening : Bool
+  certificateId : Bool
+
+def rustEconomicAuthenticate (c : Context) (p : Purpose) (s : EconomicChecks) : Bool :=
+  s.dueCertificate && s.economicKind && rustEconomicQualified c p s.qualifiedRecord &&
+    s.bindings && s.restoredBodies && s.sameCertificate && s.checkedCertificate &&
+    s.originalOpening && s.certificateId
+
+def rustEconomicEnact (effect : Admission) (storage execution : Bool) : Option Verdict :=
+  if storage && execution then
+    match effect with | .accept => some .enacted | .reject => some .failed | .defer => none
   else none
 
 -- Context.selected is the committed root's result-service query.

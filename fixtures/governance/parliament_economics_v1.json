@@ -1,0 +1,86 @@
+{
+  "I01": {
+    "given": {"monthly_boxes": 10000, "old_yen": 1000, "new_yen": 400, "new_builds": 0},
+    "expect": {"new_monthly_yen": 4000000, "annual_savings_yen": 72000000, "new_builds": 0}
+  },
+  "I02": {
+    "given": {"loss_yen": [3000000, 7000000], "warranty_yen": 1000000, "shared_layer_yen": 4000000, "pool_percent": 50},
+    "expect": {"installer_pool_lender_yen": [[1000000, 1000000, 1000000], [1000000, 2000000, 4000000]]}
+  },
+  "I03": {
+    "given": {"boardings": 240, "would_travel": [200, 240], "paid_yen": 30000},
+    "expect": {"additional": [40, 0], "per_boarding_yen": 125, "per_additional_yen": [750, null]}
+  },
+  "I04": {
+    "given": {"advanced_yen": 12000000, "collected_yen": 12240000, "price_rise_percent": 20, "bid_available": [true, false]},
+    "expect": {"yen_principal_due": 0, "retired_percent": [85, 0], "unretired_percent": [15, 100], "unspent_yen": [0, 12240000]}
+  },
+  "I05": {
+    "given": {"cost_yen": 200000, "merchant_yen": 40000, "fee_yen": 2000, "collections_yen": 150000},
+    "expect": {"principal_loss_yen": 10000, "contract_shortfall_yen": 12000}
+  },
+  "I06": {
+    "given": {"yards": 75, "per_yard_yen": 120000, "required_yen": 12000000, "public_cap_yen": 3000000, "project_cost_yen": 10000000, "success_percent": [80, 90]},
+    "expect": {"private_yen": 9000000, "public_needed_yen": 3000000, "expected_net_yen": [-400000, 800000]}
+  },
+  "I07": {
+    "given": {"invoice_yen": 1200000, "advance_yen": 1176000, "yen_per_shell": 100},
+    "expect": {"short_yen": 24000, "short_shells": 240}
+  },
+  "I08": {
+    "given": {"issuance_cap_xor": 11000, "minimum_shells": 20000, "match_required_shells": 80000, "first_xor": 6000, "first_hundredths": 200, "second_xor": 5000, "second_hundredths": [160, 150, 160], "matched_shells": [80000, 80000, 79999]},
+    "expect": {"net_offered_shells": [20000, 19500, 20000], "issue_xor": [11000, 0, 0]}
+  },
+  "I09": {
+    "given": {"quote_yen": 8000000, "orders_yen": 5000000, "fund_yen": 1000000, "accepted_xor": 25000, "buyback_required": [false, true]},
+    "expect": {"gap_yen": 2000000, "additional_yen_needed": [0, 2000000], "automatic_retirement_xor": 0}
+  },
+  "I10": {
+    "given": {"term_cap_days": 180, "terms_days": [90, 91, 105, 180, 181], "advance_xor": 3600, "junior_xor": 360, "fee_xor": 108, "order_xor": 5000, "recovery_xor": 3000},
+    "expect": {"term_allowed": [true, true, true, true, false], "success_burn_junior_producer_xor": [3240, 468, 1292], "failure_burn_junior_loss_residual_xor": [3000, 360, 240]}
+  },
+  "I11": {
+    "given": {"bid_xor": 8000, "existing_first_xor": 2400, "price_hundredths": 150, "required_shells": 12000},
+    "expect": {"existing_paid_shells": 3600, "remaining_bid_shells": 8400, "primary_short_shells": 3600, "new_issue_xor": 0}
+  },
+  "I12": {
+    "given": {"citizens": 100, "bank_available": 20, "others_available": 5, "seats": 5, "subscriptions_xor": 100000, "illustrative_bond_xor": 10000},
+    "expect": {"expected_bank_full": 1, "expected_bank_available": 4, "sponsored_places": 10}
+  },
+  "I13": {
+    "given": {"invoice_crowns": 8000, "substituted_crowns": 1000, "shipping_crowns": 6400, "local_shells": 12000, "separate_authorities": [[false, false], [true, false], [false, true], [true, true]]},
+    "expect": {"outside_gap_crowns": 600, "still_due_shells": 12000, "authority_complete": [false, false, false, true]}
+  },
+  "I14": {
+    "given": {"available_shells": 1000, "shells_per_xor": 2, "offered_xor": 800, "owner_offer_xor": 80},
+    "expect": {"total_fill_xor": 500, "owner_fill_xor": 50, "owner_paid_shells": 100, "owner_remaining_xor": 30}
+  },
+  "I15": {
+    "given": {"invoice_xor": 12000, "parts_xor": 10000, "time_adjustment_xor": 200, "accepted_unassigned": [[true, true], [false, true], [true, false]]},
+    "expect": {"remaining_invoice_xor": [1800, 12000, 12000], "new_issue_xor": 0}
+  },
+  "I16": {
+    "given": {"loss_limit_xor": 5000, "prior_xor": 2800, "reserved_xor": 2200, "issued_xor": 10000, "retirements_xor": [3000, 2500, 1000, 1500], "next_exposures_xor": [200, 201, 300], "ordered_requests_xor": [150, 150]},
+    "expect": {"unretired_xor": 2000, "before_close_xor": 0, "after_close_xor": 200, "individually_allowed": [true, false, false], "ordered_reservations_xor": [150, 0], "unreserved_xor": 50}
+  },
+  "I17": {
+    "given": {"balance_xor": 1000, "custody_xor": 400, "contracts_xor": 300, "wind_down_xor": 180, "assent_to_transfer": false},
+    "expect": {"unencumbered_xor": 120, "transferable_xor": 0}
+  },
+  "I18": {
+    "given": {"samples_xor": 900, "test_xor": 300, "owner_xor": 200, "boats": 4, "per_boat_xor": 50, "locked_first_loss_xor": 200, "loss_room_xor": [599, 600], "order_xor": 2400, "additional_cost_xor": 1200, "fee_xor": 40, "supplier_keeps_xor": 300},
+    "expect": {"maximum_uncovered_xor": 600, "approved_issuance_xor": [0, 800], "approved_draws_xor": [500, 300], "firm_dealer_bid_xor": 600, "success_residual_xor": 160, "owner_net_xor": -40, "failure_remaining_supply_xor": 600}
+  },
+  "G01": {
+    "given": {"trailing": 1000, "target": 1150, "coefficient_percent": 100, "ceiling_bp": 400, "band_bp": 100, "inflation_bp": [400, 450, 350, 300, 290], "gap_bp": [0, -200, -600, -1000, -2000], "brake_start_bp": 200, "pause_bp": 1000, "reserve": 25, "required": 100},
+    "expect": {"path_before_clamp": 150, "brake_active": [false, true, true, false, false], "xor_factor_bp": [10000, 10000, 5000, 0, 0], "coverage_factor_bp": 2500}
+  },
+  "G02": {
+    "given": {"budgets_xor": [80, 0, 50, 60], "committed_due_xor": [50, 70, 0, 0]},
+    "expect": {"overshoot_xor": [0, 70, 20, 0], "room_before_new_approvals_xor": [30, 0, 0, 40]}
+  },
+  "G03": {
+    "given": {"requests_xor": [60, 100, 40], "purposes": ["running", "plant", "running"], "backed_capacity_xor": [500, 150, 50, 0]},
+    "expect": {"grants_xor": [[60, 100, 40], [60, 50, 40], [30, 0, 20], [0, 0, 0]]}
+  }
+}

@@ -125,7 +125,17 @@ pub const ADDITIONS: &[Addition] = &[
     PRIVATE_SPONSORSHIP,
     PRIVATE_FEE_CUSTODY,
     CITIZEN_REFERENDA_KEYLESS,
+    PARLIAMENT_ECONOMICS,
 ];
+
+/// Signed, governed facility operations and their authenticated records.
+/// Selecting the service alone grants no spending power.
+pub const PARLIAMENT_ECONOMICS: Addition = Addition {
+    module: "iroha.governance.economics.v1",
+    instructions: &[iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1::WIRE_ID],
+    rebinds: &[],
+    storage: &[StorageAddition::Table("world.economic_records")],
+};
 
 /// Reserve custody before activation or keep it isolated after final retirement.
 /// Rebinding all wires together prevents a partial program family from running.

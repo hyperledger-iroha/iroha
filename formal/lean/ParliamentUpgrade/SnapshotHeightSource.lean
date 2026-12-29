@@ -148,6 +148,8 @@ structure WorldChecks (A : Type) where
   terminal : A → Bool
   production : A → Bool
   supportedKind : A → Bool
+  /-- Mandatory retained-motion, qualification, recusal and predecessor check for economic attempts. -/
+  economicAdmission : Nat → List (Nat × A) → A → Bool
   /-- Selected G3 owner and unrestricted production handlers on this cut. -/
   productionSupport : Bool
   /-- The retry validator observes the exact predecessor in the same immutable map. -/
@@ -208,8 +210,8 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     (w : WorldChecks A) (attempts : List (Nat × A)) : Bool :=
   let accepted := attempts.flatMap (fun pair => w.accepted pair.2)
   tablesAdmitted w attempts &&
-    (attempts.all fun pair => !w.production pair.2 ||
-      (w.supportedKind pair.2 && (w.terminal pair.2 || w.productionSupport))) &&
+    (attempts.all fun pair => w.economicAdmission network attempts pair.2 &&
+      (!w.production pair.2 || (w.supportedKind pair.2 && (w.terminal pair.2 || w.productionSupport)))) &&
     decide (w.due.length ≤ 16) &&
     (attempts.all fun (key, a) => let st := heights a
       key == st.id && validate cut st.facts st.results st.certificate) &&

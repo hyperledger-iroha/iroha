@@ -16,6 +16,8 @@ pub mod anonymous_ballot;
 pub mod citizen_referendum;
 /// Exact frozen economics for the existing public standalone conviction ballot.
 pub mod conviction;
+/// SORA Parliament economic instruments and evidence.
+pub mod economics;
 pub use crate::governance_fingerprint::{PARLIAMENT_EXPECTED_HEAD_ROOT_V1, checked_fingerprint};
 pub use anchor::GovernanceAnchorV1;
 /// Maximum encoded length of a canonical V1 governance selector.

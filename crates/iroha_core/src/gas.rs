@@ -956,6 +956,11 @@ fn meter_instruction_without_proof_attachment(
     >() {
         return parliament_encoded_input_gas(transition.encode().len());
     }
+    if let Some(request) =
+        any.downcast_ref::<dm_isi::producer_finance::ExecuteEconomicOperationV1>()
+    {
+        return parliament_encoded_input_gas(request.encode().len());
+    }
     // A citizen referendum stores its title and question, so it pays for its encoded bytes.
     if let Some(create) =
         any.downcast_ref::<dm_isi::citizen_referendum::CreateCitizenReferendumV1>()

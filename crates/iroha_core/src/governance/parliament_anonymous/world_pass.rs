@@ -30,7 +30,7 @@
 //! refusal the node cannot decide ([`AnonymousPassWorldErrorV1::is_local`]) defers the
 //! block and is never a verdict.
 //!
-//! Listing uses the derived due index, bounded by committed `K`. Runtime and SCCP certificates
+//! Listing uses the derived due index, bounded by committed `K`. Runtime, economic and SCCP certificates
 //! list their exact due G3 work. Application consumes the prepared effect only through the
 //! distinct selected result owner (`world_pass::runtime_upgrade`), which admits the complete
 //! receipt before applying it; a root that selects no such owner refuses as unsupported before
@@ -974,8 +974,22 @@ fn apply_close(
         .sortition_policy
         .minimum_citizenship_bond
         .clone();
+    let economic = match attempt.proposal() {
+        iroha_data_model::governance::types::ProposalKind::EconomicMandate(proposal) => {
+            Some(proposal.clone())
+        }
+        _ => None,
+    };
     let (_, closure) = attempt.close_ballot_board(&mut board, &network_id, at, || {
-        eligible_citizens(&tx.world.citizens, &minimum_bond)
+        let mut candidates = eligible_citizens(&tx.world.citizens, &minimum_bond);
+        if let Some(proposal) = economic {
+            crate::governance::economic_authority::filter_candidates(
+                &*tx.world,
+                &proposal,
+                &mut candidates,
+            );
+        }
+        candidates
     })?;
     let record = board.record();
     rows.admit_item(

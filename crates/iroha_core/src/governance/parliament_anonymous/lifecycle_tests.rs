@@ -1929,3 +1929,81 @@ fn restore_checks_the_anchor_of_every_closure_and_rejection() {
         Err(Error::Restore { field: "anchors" })
     );
 }
+
+#[test]
+fn c3_missing_pulse_restart_and_review_preserve_independent_holds() {
+    use crate::governance::economic_participation::holds::{
+        HoldReviewV1, WaitStatusV1, pending_slots,
+    };
+    use iroha_data_model::governance::economics::RefusalV1;
+
+    let tier = RiskTierV1::Standard;
+    let mut old = Driver::new(tier, 40);
+    let mut bounded = Driver::with(candidate(), attempt(1, tier), test_driver::policy(), 2, 40);
+    let member = old.citizens[0].clone();
+    let mut review = HoldReviewV1::default();
+    for (driver, bound) in [(&mut old, None), (&mut bounded, Some(12))] {
+        driver.qualify();
+        driver.register_initial();
+        let slot = driver.state.awaiting_slots()[0];
+        assert_eq!(pending_slots(&driver.state, &member), [slot]);
+        assert!(pending_slots(&driver.state, &test_driver::operator()).is_empty());
+        let wire = norito::to_bytes(&driver.state).unwrap();
+        driver.state = norito::decode_from_bytes(&wire).unwrap();
+        driver.assert_restores();
+        let other = slot + CADENCE_BLOCKS;
+        assert_eq!(
+            driver.state.draw_generation(
+                &network(),
+                pulse(other),
+                anchor(other, 0, driver.now_ms + 1)
+            ),
+            Err(Error::UnknownGeneration)
+        );
+        assert!(driver.state.retains_citizenship_bond(&member));
+        assert_eq!(pending_slots(&driver.state, &member), [slot]);
+        review.register(&driver.state, &member, bound).unwrap();
+    }
+    let slot = bounded.state.awaiting_slots()[0];
+    let id = bounded.id();
+    let used = bounded.state.randomness_redraws_used().unwrap();
+    assert!(used > 0);
+    assert_eq!(review.retained(), 2);
+    assert_eq!(
+        review.observe(id, slot + 11, None),
+        Ok(WaitStatusV1::Pending)
+    );
+    assert_eq!(
+        review.observe(id, slot + 12, Some(slot + 1)),
+        Err(RefusalV1::Stale)
+    );
+    let mut timely = review.clone();
+    assert_eq!(
+        timely.observe(id, slot + 12, Some(slot)),
+        Ok(WaitStatusV1::Ready)
+    );
+    assert_eq!(timely.observe(id, slot + 13, None), Err(RefusalV1::Closed));
+    assert_eq!(timely.retained(), 2);
+    assert_eq!(
+        review.observe(id, slot + 12, None),
+        Ok(WaitStatusV1::Expired)
+    );
+    assert_eq!(
+        review.observe(old.id(), u64::MAX, None),
+        Ok(WaitStatusV1::Pending)
+    );
+    let mut restored: HoldReviewV1 =
+        norito::decode_from_bytes(&norito::to_bytes(&review).unwrap()).unwrap();
+    assert_eq!(restored.retained(), 1);
+    assert_eq!(restored.redraws_used(id), Some(used));
+    assert_eq!(
+        restored.register(&bounded.state, &member, None),
+        Err(RefusalV1::Duplicate)
+    );
+    assert_eq!(
+        restored.observe(id, slot + 13, Some(slot)),
+        Err(RefusalV1::Closed)
+    );
+    // This review never changes the selected family's exact-slot rule.
+    assert!(bounded.state.retains_citizenship_bond(&member));
+}
