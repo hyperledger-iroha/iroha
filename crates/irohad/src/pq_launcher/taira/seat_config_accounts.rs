@@ -40,7 +40,7 @@ const SURVEY_HEADER: &str = "account-settings v1";
 ///
 /// An old address in any other setting is refused, because nobody has looked at what the node
 /// does with it. So a missing line here stops the command and does not leave an old address.
-const ACCOUNTS: [&str; 41] = [
+const ACCOUNTS: [&str; 39] = [
     "gov.citizenship_escrow_account",
     "gov.bond_escrow_account",
     "gov.slash_receiver_account",
@@ -52,8 +52,6 @@ const ACCOUNTS: [&str; 41] = [
     "gov.sorafs_telemetry.per_provider_submitters.*.[]",
     "oracle.reward_pool",
     "oracle.slash_receiver",
-    "nexus.staking.stake_escrow_account_id",
-    "nexus.staking.slash_sink_account_id",
     "nexus.lane_catalog.[].settlement_buffer.account_id",
     "nexus.dataspace_catalog.[].fee_sponsor_program_id",
     // The parser takes any text here, and the router never finds a match for an old address.

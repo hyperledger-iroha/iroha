@@ -131,7 +131,10 @@ impl Watch {
             }
             if seen.old > 0 {
                 let old = format!("NOTE, {} times: {OLD_BLOCK}", seen.old);
-                line = Some(line.map_or_else(|| old.clone(), |line| format!("{line}. {old}")));
+                line = Some(match line.take() {
+                    Some(report) => format!("{report}. {old}"),
+                    None => old,
+                });
             }
         });
         line

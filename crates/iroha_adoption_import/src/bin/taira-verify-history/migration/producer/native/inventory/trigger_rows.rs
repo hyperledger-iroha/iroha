@@ -157,7 +157,8 @@ fn read(world: &Parts<'_>) -> Result<Set, Refusal> {
     if stores.len() != STORES.len() + 2 {
         return Err(form());
     }
-    let [mut now, mut undo] = [BTreeMap::new(), BTreeMap::new()];
+    let mut now = BTreeMap::new();
+    let mut undo = BTreeMap::new();
     for (store, _) in STORES {
         let [current, former] = former(&stores, store)?;
         for (id, row) in current {
@@ -426,7 +427,7 @@ pub(super) fn compare(
     let ended = reader
         .archived
         .iter()
-        .filter_map(|(_, key, ..)| key.split_once('/'))
+        .filter_map(|row| row.key.split_once('/'))
         .filter(|(_, id)| !going.contains(id))
         .map(|(_, id)| id.to_owned())
         .collect();

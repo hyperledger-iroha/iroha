@@ -34,8 +34,8 @@ use iroha_config::{
     node_config::{NodeConfigOptions, PROFILE_KEY, open_node_config_source},
     parameters::{
         actual::{
-            Governance, LegacyGenesisCryptoV1, Nexus, Oracle, Root as Config,
-            execution_policy_digest_v1, nexus_consensus_policy_digest_with_runtime_policies,
+            Governance, Nexus, Oracle, Root as Config, execution_policy_digest_v1,
+            nexus_consensus_policy_digest_with_runtime_policies,
         },
         user,
     },
@@ -59,8 +59,8 @@ pub(super) use manifests::{Renewal, check_folders};
 const HEADER: &str = "policy-sections v1";
 
 /// What is compared, in the order of the output. The first five are sections of the State root.
-/// The last two are no section, but the seats must agree on them too: with another value a seat
-/// does not start, or computes another execution policy digest than the others.
+/// The last two compare the selected network and local crypto defaults separately.
+/// Crypto admission and monetary policy come from committed State.
 const SECTIONS: [&str; 7] = [
     "state.oracle",
     "state.gov",
@@ -74,8 +74,7 @@ const SECTIONS: [&str; 7] = [
 /// What address literals depend on.
 const NETWORK: [&str; 2] = ["chain", "chain_discriminant"];
 
-/// Everything that decides the five sections. `crypto` holds no key: it selects the retired
-/// staking terms that `[nexus.staking]` of the original network still carries.
+/// The settings needed to compare State policy, network identity and local crypto defaults.
 pub(super) const POLICIES: [&str; 6] = [
     "chain",
     "chain_discriminant",
@@ -182,6 +181,21 @@ identity_private_key = "{streaming_private}"
     .map_err(|_| refused("no placeholder configuration"))
 }
 
+/// Typed account fields are decoded by the reader, before Root::parse enters
+/// its own scope. Select the file's network for that first pass as well.
+pub(super) fn account_scope(table: &toml::Table) -> io::Result<ChainDiscriminantGuard> {
+    let Some(value) = table.get("chain_discriminant") else {
+        return Ok(ChainDiscriminantGuard::enter(
+            iroha_config::parameters::defaults::common::chain_discriminant(),
+        ));
+    };
+    let discriminant = value
+        .as_integer()
+        .and_then(|number| u16::try_from(number).ok())
+        .ok_or_else(|| refused("invalid chain_discriminant"))?;
+    Ok(ChainDiscriminantGuard::enter(discriminant))
+}
+
 /// Read the named top-level settings of a seat's file with the node's own functions, as a node
 /// started with `--sora`. Everything else is a placeholder.
 ///
@@ -203,6 +217,7 @@ pub(super) fn node_view(path: &Path, seat: &toml::Table, names: &[&str]) -> io::
         nexus.remove("storage");
     }
     let invalid = || refused("the node refuses a policy setting; its --check-config says which");
+    let _literals = account_scope(&table)?;
     let source = TomlSource::new(path.to_path_buf(), table);
     let (reader, _) = open_node_config_source(source, NodeConfigOptions { sora: true })
         .map_err(|_| invalid())?
@@ -357,32 +372,24 @@ fn survey(config: &Path, start: Option<&Path>, addresses: Option<&Path>) -> io::
 fn digests(seat: &Config, plain: &Config) -> io::Result<[[u8; 32]; 7]> {
     // Manifest files hold account literals of the seat's network.
     let _literals = ChainDiscriminantGuard::enter(*seat.common.chain_discriminant.value());
-    let execution =
-        |oracle: &Oracle, governance: &Governance, crypto: Option<&LegacyGenesisCryptoV1>| {
-            execution_policy_digest_v1(
-                &ChainId::from(TAIRA_CHAIN_ID_V1),
-                &plain.pipeline,
-                oracle,
-                &plain.fraud_monitoring,
-                governance,
-                &plain.content,
-                &plain.settlement,
-                [0; 32],
-                [0; 32],
-                crypto,
-            )
-        };
-    // The loaded compliance files are a section of their own; here a constant stands for them.
-    let lanes = |nexus: &Nexus| {
-        let compliance = nexus.compliance.enabled.then_some([0; 32]);
-        nexus_consensus_policy_digest_with_runtime_policies(nexus, None, compliance, None)
-            .map_err(|_| refused("the nexus settings have no canonical form"))
+    let execution = |oracle: &Oracle, governance: &Governance| {
+        execution_policy_digest_v1(
+            &ChainId::from(TAIRA_CHAIN_ID_V1),
+            &plain.pipeline,
+            oracle,
+            &plain.fraud_monitoring,
+            governance,
+            &plain.content,
+            &plain.settlement,
+            [0; 32],
+            [0; 32],
+        )
     };
-    // The State section leaves out the retired staking terms, but the policy digest of the peer
-    // handshake holds them. A difference there must be named too.
-    let mut current = seat.nexus.clone();
-    current.legacy_genesis = None;
-    let nexus = [lanes(&current)?, lanes(&seat.nexus)?].concat();
+    // The loaded compliance files are a section of their own; here a constant stands for them.
+    let compliance = seat.nexus.compliance.enabled.then_some([0; 32]);
+    let nexus =
+        nexus_consensus_policy_digest_with_runtime_policies(&seat.nexus, None, compliance, None)
+            .map_err(|_| refused("the nexus settings have no canonical form"))?;
     let manifests = crate::freeze_lane_manifests_for_startup_replay(&seat.nexus)
         .map_err(|_| refused("a governed lane has no valid manifest in the configured folders"))?
         .baseline_consensus_policy_digest();
@@ -392,17 +399,15 @@ fn digests(seat: &Config, plain: &Config) -> io::Result<[[u8; 32]; 7]> {
     let chain: &str = seat.common.chain.as_ref();
     let discriminant = seat.common.chain_discriminant.value().to_le_bytes();
     // The other two settings of `[crypto]` choose an implementation and change no result.
-    let retired = seat.nexus.legacy_genesis.as_ref().map(|old| &old.crypto);
     let crypto = [
-        execution(&plain.oracle, &plain.gov, retired).as_slice(),
         seat.crypto.default_hash.as_bytes(),
         seat.crypto.sm2_distid_default.as_bytes(),
     ]
     .join(&0_u8);
     let sources = [
-        execution(&seat.oracle, &plain.gov, None).to_vec(),
-        execution(&plain.oracle, &seat.gov, None).to_vec(),
-        nexus,
+        execution(&seat.oracle, &plain.gov).to_vec(),
+        execution(&plain.oracle, &seat.gov).to_vec(),
+        nexus.to_vec(),
         manifests.to_vec(),
         compliance.unwrap_or_default(),
         [discriminant.as_slice(), chain.as_bytes()].concat(),

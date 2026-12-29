@@ -163,15 +163,21 @@ pub(in super::super) fn seat_text() -> String {
     let [onboarding, faucet, signer] =
         [ONBOARDING, FAUCET, SIGNER].map(|seed| account(seed)[0].clone());
     let hash = |byte: &str| format!("blake3:{}", byte.repeat(32));
-    let mut text = with_staking_terms(TEMPLATE);
+    let mut text = TEMPLATE.to_owned();
     for (from, to) in [
+        // The native updater retires this exact shipped policy before checking
+        // a seat. Keep the archived input intact and model its staged state.
+        (
+            "[soracloud_runtime.egress]\ndefault_allow = false\nallowed_hosts = []\n\
+             rate_per_minute = 600\nmax_bytes_per_minute = 104857600\n\n",
+            String::new(),
+        ),
         ("1337\",\n]\n", format!("1337\",\n{peers}]\n")),
         ("\" },\n]\n", format!("\" }},\n{proofs}]\n")),
         (
             "\nrole = \"validator\"\n",
             format!(
                 "\nrole = \"validator\"\n[sumeragi.keys]\nallowed_algorithms = [\"bls_normal\"]\n\
-                 [crypto]\nallowed_signing = [\"ed25519\", \"secp256k1\", \"bls_normal\"]\n\
                  [kura]\ninit_mode = \"strict\"\n[snapshot]\nmode = \"read_write\"\n\
                  upgrade_checkpoint = {{ height = 5527, block_hash = \"{}\" }}\n",
                 "ab".repeat(32)
@@ -261,28 +267,10 @@ pub(in super::super) fn seat_text() -> String {
     text
 }
 
-/// The template with the retired staking terms of the original network. The gas custody owns the
-/// stake there.
-fn with_staking_terms(text: &str) -> String {
-    let modes = "restricted_validator_mode = \"admin_managed\"\n";
-    let custody = &account(CUSTODY)[0];
-    replace_once(
-        text,
-        modes,
-        &format!(
-            "{modes}unbonding_delay_ms = 1814400000\n\
-             stake_asset_id = \"6TEAJqbb8oEPmLncoNiMRbLEK6tw\"\n\
-             stake_escrow_account_id = \"{custody}\"\nslash_sink_account_id = \"{custody}\"\n"
-        ),
-    )
-}
-
 /// The shared tables of [`seat_text`] as the policy file of the four seats, in the old form.
 pub(in super::super) fn policy_text() -> String {
     let tables = TEMPLATE.split_once("[nexus.registry]").unwrap().1;
-    with_staking_terms(&format!(
-        "[nexus]\nlane_count = 8\n\n[nexus.registry]{tables}"
-    ))
+    format!("[nexus]\nlane_count = 8\n\n[nexus.registry]{tables}")
 }
 
 #[test]

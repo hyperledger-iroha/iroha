@@ -26,12 +26,12 @@ use iroha_core::{
     state::taira_successor::cold::opens_with_identifier_policy,
 };
 use iroha_data_model::{
-    ChainId,
     bond::BondRecordingCursor,
     identifier::{IdentifierPolicy, IdentifierPolicyId},
     ram_lfe::RamLfeProgramPolicy,
     sumeragi_finality::pq::TAIRA_CHAIN_ID_V1,
 };
+use iroha_model_base::chain::ChainId;
 use iroha_primitives::numeric::Quantity;
 use norito::json::{self, JsonDeserialize, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -535,8 +535,8 @@ impl<'a> Reader<'a> {
         })?;
         let archived = self.found.archived.iter();
         let games: BTreeSet<String> = archived
-            .filter(|(table, ..)| *table == GAMES.table)
-            .map(|(_, key, ..)| key.clone())
+            .filter(|row| row.table == GAMES.table)
+            .map(|row| row.key.clone())
             .collect();
         self.table(&HELD, &|_, _, item| {
             let purpose = item.get("purpose")?.get("kind")?.as_str()?;

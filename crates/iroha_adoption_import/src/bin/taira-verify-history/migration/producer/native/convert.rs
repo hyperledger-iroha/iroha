@@ -808,7 +808,7 @@ type Settings = Box<iroha_config::parameters::actual::Root>;
 
 #[cfg(feature = "cut-run")]
 fn settings(path: &Path, node_directory: Option<&Path>) -> Result<Settings> {
-    super::node_settings::read(path, node_directory).map(Box::new)
+    crate::migration::node_settings::read(path, node_directory).map(Box::new)
 }
 
 /// Seat settings and missing policy folders that value 3 does not capture.

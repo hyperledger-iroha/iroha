@@ -12,7 +12,7 @@
 //! No message repeats a value. A refusal of the node names only settings that the file has.
 
 use super::{
-    super::policy_sections::check_folders,
+    super::policy_sections::{account_scope, check_folders},
     accounts::{DISCRIMINANT, setting_names},
     *,
 };
@@ -362,6 +362,7 @@ pub(super) fn check_finished(path: &Path, finished: &toml::Table) -> io::Result<
     let refusal = |report: &dyn std::fmt::Debug| {
         io::Error::other(node_refusal(&format!("{report:?}"), &names))
     };
+    let _literals = account_scope(&table)?;
     let source = TomlSource::new(path.to_path_buf(), table);
     let (reader, _) = open_node_config_source(source, NodeConfigOptions { sora: true })
         .map_err(|report| refusal(&report))?

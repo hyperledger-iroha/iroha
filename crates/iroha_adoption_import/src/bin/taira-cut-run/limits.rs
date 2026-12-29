@@ -5,7 +5,7 @@
 
 use super::{Path, Result, same_folder};
 use iroha_config::parameters::{
-    actual::{SnapshotResourcePolicy, Sumeragi},
+    actual::{NodeRole, SnapshotResourcePolicy, Sumeragi},
     defaults,
 };
 use iroha_config_base::toml::TomlSource;
@@ -142,12 +142,18 @@ impl RecordPlaces {
         })
     }
 
-    /// Require that the node's own reader finds the same records, the same log and the same key.
+    /// Require a validator with the same records, log and key before taking the signing locks.
     ///
     /// `vote` begins with this value and reads the file again minutes later, with the key. The
     /// second copies of the final blocks and the look at the live record use the first reading.
     /// The signing uses the second one.
     pub(super) fn require_same(&self, sumeragi: &Sumeragi, key: &PublicKey) -> Result<()> {
+        if sumeragi.role != NodeRole::Validator {
+            return Err(
+                "SEAT_CONFIG names an observer. Only a validator can vote. Nothing was signed"
+                    .into(),
+            );
+        }
         let name = if !same_folder(&self.records, &sumeragi.records_dir) {
             "sumeragi.records_dir"
         } else if !same_folder(&self.log, &sumeragi.installation_log) {

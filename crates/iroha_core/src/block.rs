@@ -3177,7 +3177,7 @@ mod chained {
     }
 
     impl BlockBuilder<Chained> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "iroha-core-tests"))]
         /// Derive the clock from the exact retained transaction inputs.
         pub(crate) fn with_network_input_time_floor(mut self, minimum: Duration) -> Option<Self> {
             let inputs = self

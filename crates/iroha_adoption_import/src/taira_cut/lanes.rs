@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 use super::{CutError, refuse};
 
 /// Epoch that certifies the blocks of the lane.
-#[derive(Clone, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema,
+)]
 #[norito_schema(name = "iroha_adoption_import::TairaLaneEpochV1")]
 pub struct LaneEpoch {
     /// Number of the epoch.
@@ -21,7 +23,9 @@ pub struct LaneEpoch {
 
 /// One decided lane block. A lane without blocks has height 0 and the starting values of
 /// the State.
-#[derive(Clone, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema,
+)]
 #[norito_schema(name = "iroha_adoption_import::TairaLanePointV1")]
 pub struct LanePoint {
     /// Height on the lane.
@@ -33,7 +37,9 @@ pub struct LanePoint {
 }
 
 /// Whether the incarnation still accepts blocks.
-#[derive(Clone, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema,
+)]
 #[norito_schema(name = "iroha_adoption_import::TairaLaneStateV1")]
 pub enum LaneState {
     /// It continues after the cut.
@@ -43,7 +49,9 @@ pub enum LaneState {
 }
 
 /// Transactions that the lane certified and that no State ever executed.
-#[derive(Clone, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema,
+)]
 #[norito_schema(name = "iroha_adoption_import::TairaLaneUnexecutedV1")]
 pub struct Unexecuted {
     /// How many there are.
@@ -53,7 +61,9 @@ pub struct Unexecuted {
 }
 
 /// One incarnation of one lane.
-#[derive(Clone, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema,
+)]
 #[norito_schema(name = "iroha_adoption_import::TairaContinuingLaneV1")]
 pub struct Lane {
     /// Number of the lane.

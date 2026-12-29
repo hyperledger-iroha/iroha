@@ -16,8 +16,8 @@ use iroha_core::state::taira_successor::node_folders::{self, COMPLIANCE_FOLDER};
 use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
 use iroha_data_model::sumeragi_finality::pq::TAIRA_CHAIN_ID_V1;
 
-/// Everything that decides the five cells. `crypto` holds no key: it selects the retired
-/// staking terms that `[nexus.staking]` of the original network still carries.
+/// Match the launcher comparison, including the local crypto generation defaults.
+/// Committed State supplies the signing and staking policies.
 const POLICIES: [&str; 6] = [
     "chain",
     "chain_discriminant",
