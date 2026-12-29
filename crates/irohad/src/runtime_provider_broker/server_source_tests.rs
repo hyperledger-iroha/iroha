@@ -2107,7 +2107,7 @@ fn source_protocol_rejects_oversize_metadata_frame_count_and_total_without_alloc
         revision: Some(5),
         policy_digest: Some([0xB1; 32]),
         bootle_lantern_issuance_bindings: None,
-        stream_token_signer_public_key: None,
+        stream_token_hardware_binding: None,
         stream_token_gateway_admission_qualification: None,
         stream_token_gateway_admission_max_pending: None,
         stream_token_gateway_admission_max_tracked_tokens: None,

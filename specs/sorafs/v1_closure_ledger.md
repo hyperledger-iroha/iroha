@@ -33,30 +33,217 @@ envelope containing the nine ordered prerequisite IDs, and emit
 `recognized_summary_count=17`. Documentation, canary builders, dry runs, and
 synthetic fixtures cannot override a blocked aggregate.
 
+## 2026-09-08 hardware and replay checkpoint
+
+The 137-file hardware stream-token candidate and its reviewed fixture/CLI
+addenda are applied. The full retained retry-16 Manifest library passes
+**954 tests, zero failures and zero ignored**, including the custody-renewal
+regression. Retry 17 emitted the byte-identical Manifest artifact, so that
+result is reused with its original source provenance. The immutable binary
+SHA-256 is `03f076cc5a4b84b98d802e224ecc9305d1e11fbcc972f37399f4b900256a9405`.
+`target/evidence/sorafs-v1/hardware-stream-token-native-retry16/sorafs_manifest-tests-01-result.json`
+(SHA-256 `9524e5e60a00c6dc6496e5236481f555885e989312560db0877679d94759c943`)
+records the actual 954-name inventory and the one unrelated Kura configuration
+change from that build capture, identical before and after test execution.
+
+Six serial selections from retained retry-17 artifacts pass **595 tests, zero
+failures and two ignored**: full orchestrator 222/0/2, full CAR 316/0/0, ten CLI
+binary commitment/ordering tests, 13 hardware-config tests, 27 storage-client
+archive tests and seven CLI fetch integration tests. All nine new metrics
+regressions and the original failing replay test pass. The CLI integration
+run pins both its retained test executable and the actual ordinary CLI child.
+`target/evidence/sorafs-v1/hardware-stream-token-native-retry17/scoped-native-tests-01-result.json`
+(SHA-256 `7a2197f5cf65aefa89413ad9171bc548fb344ac54a39c7fb99f69096803c055d`)
+records unchanged binaries and zero drift across the complete captured source
+scope. All three failures from the earlier retained retry-14 selection now
+have passing reruns. Its original **1,520/3/2** result is retained.
+
+Retries 16, 17, 18 and 19 ended with compilation errors outside the emitted
+artifacts; these counts do not establish a successful combined build. Retry 18
+exited 101 with two denied trivial casts in the Torii hardware-dependency test.
+The reviewed closure return-type correction is applied without changing its
+assertions, and the affected Torii selection passes on retry 19 below. Retry 19
+exited 101 because the daemon's inline 32-byte ambiguous-operation identity triggers
+`variant_size_differences`. A separately reviewed targeted lint expectation keeps
+that failure fence allocation-free; its native compilation remains pending.
+Daemon/broker, native-host and software-purpose rejection selections still require
+compiled artifacts and execution. Subsequent semantic changes require new affected
+native results.
+
+Metrics append/replay uses one canonical frame per record, rejects incomplete
+tails without returning a valid prefix, and requires explicit cumulative
+record, full-frame-byte and Norito-accounted allocation limits. The writer
+preflights the same full-frame ceiling. The Metadata tree-allocation correction
+and its dependent accounting documentation are applied. Retry 18 passes all
+**11 Metadata tests and 20 composed incentives tests**, with zero failures or
+ignored tests. These include the three retained Metadata tests, eight new
+allocation/wire regressions, and all prior incentives assertions. The exact
+registered names were selected from the actual binaries; both original and
+retained binaries remained unchanged, with zero captured source drift before
+and after execution. The aggregate evidence is
+`target/evidence/sorafs-v1/hardware-stream-token-native-retry18/scoped-native-tests-01-result.json`
+(SHA-256 `7800788f942152221136d230d82766c5f85d3e99614d65ec7dc0900c814b67b9`).
+The individual Metadata and incentives results have SHA-256
+`4e58fad77aa8acb76cf3408d412e119a2ea75b3a5e336567233d6c1f0ea8b6e0`
+and `c032bc55bfc67f5c004cf66784f8be487eb2fa128cb31ccf08b00b8fe1bf60ae`.
+Allocation accounting is modeled cumulative admission, not an exact process-heap
+or RSS bound.
+
+The reviewed 11-file prepared-token window change is also applied. It derives
+issuance and expiry from the prepared body, binds both through the sole seven-field
+broker request, and checks the same window at the existing ceremony fences.
+The combined retry-19 capture includes this change and the Torii cast correction.
+Its full Manifest library executes **959 tests: 957 pass and two fail**. The five
+new Manifest leaves have these exact outcomes under
+`signer::stream_token::receipt_tests::`:
+
+- PASS: `authentic_window_chronology_cannot_be_extended_or_backdated_by_resigned_request_claims`.
+- PASS: `prepared_window_checks_both_millisecond_overflows_and_exact_chronology_boundaries`.
+- PASS: `resigned_issue_or_expiry_claims_cannot_replace_the_independently_prepared_body`.
+- FAIL: `prepared_window_request_preimage_and_token_identity_match_independent_oracles_in_ten_layouts`.
+- FAIL: `current_request_schema_rejects_each_missing_window_field_without_a_legacy_decoder`.
+
+Both failures share a hand-built request oracle. The actual Norito derive owner
+writes fixed byte-array struct fields as raw bytes inside each field frame; the
+standalone array codec prefixes every element. Three incorrectly standalone-encoded
+32-byte oracle leaves explain the exact 193-versus-289-byte payload mismatch and
+the positive decode's `LengthMismatch`. The private fixture correction replaces
+only those three leaves and their explanatory comment. Every test body/assertion,
+including all ten-layout comparisons and missing-field rejection, remains intact;
+production encoding and the request digest are unchanged. Corrected native reruns
+are required. The two new daemon window tests and one broker window test remain
+unexecuted because no daemon test artifact emitted.
+
+The focused retry-19 Torii hardware-token selection passes **33 tests, zero failures
+or ignored**, including the changed dependency fixture and actual local Core-finality
+reader regression. Both original and retained binaries remain unchanged and the
+complete captured source scope has zero drift before and after execution. Evidence:
+`target/evidence/sorafs-v1/hardware-stream-token-native-retry19/scoped-native-tests-01-result.json`
+(SHA-256 `7b2dc19bf7fa47fe119cc7865650f581618d54dfaa10e65f8238b0f3af8ca021`).
+Its individual Manifest result is
+`2f387b2e01a464b9430845e129c2ca1336363d92d84f41649d85f095d35606e5`
+and Torii result is
+`d2d000a3915b92d080fd0b96da4f78285dff15ceb04714df021912e9d5369d0c`.
+The complete native logs retain both original failures. This is **990 passes and
+two failures**, with the overall retry-19 build still failed, not a green aggregate.
+
+The serving-time custody candidate remains unpublished: review found synchronous
+broker work entering a Tokio runtime from an async request worker. Issuance,
+admission and lease cleanup need bounded blocking-worker execution and fresh native
+validation before that work can close. The separately reviewed private absolute
+broker deadline candidate also requires daemon execution; it does not close the
+async caller or cancellation-safe cleanup requirements.
+
+Genuine hardware, native custody-control/operation authority, current signer
+revocation in range admission, sustainable private-receipt retention, and the
+coherent hardware promotion-profile replacement remain open. Software signer
+labels and simulated provider receipts do not close G02. The four-voter,
+multi-provider, independently administered regional gateways, 24-hour soak,
+security review and all 17 production lanes remain unqualified by these tests.
+
 ## 2026-09-08 merge and security follow-up
 
-The active repository merge changes shared Norito and SoraFS sources. The
-retained Core **406-pass** and Node **74-pass/4-fail** results below qualify their
-recorded premerge snapshots only. A fresh combined source manifest and native
-capture are required before applying those results to the merged candidate.
+The earlier captured Core/Node candidate passes **406 Core SoraFS tests**, the
+full Node library's **1,468 tests**, and **both opt-in real local Kubo tests**,
+with zero failures. The Kubo cases run separately from the default Node suite. Coordinated
+common retry 7 exits zero with no source drift; the earlier compilation and
+Kubo failures below remain recorded. These focused component results do not
+qualify the full workspace, genuine hardware custody, or reference deployment.
 
-The four Node failures have source corrections under review: quarantine decoding
+The four previous Node failures now have passing native regressions: quarantine decoding
 now derives a schema-specific cumulative allocation bound from the actual frame;
 outbox fixtures use the production private checkpoint writer; and PoP layout
 tests reuse one encrypted enrollment while independently testing fresh encryption
 against canonical plaintext and AAD. Cryptographic entropy hedging remains
 intact. Quarantine tests cover every input alignment, exact and one-byte-short
 allocation budgets, stricter caller limits, and the maximum valid envelope.
-The general Norito ceiling still applies; the maximum-input cases require native
-execution before this correction is qualified.
+The general Norito ceiling still applies. The maximum valid 32 MiB envelope,
+all input alignments, exact owned-allocation boundary, stricter outer limits,
+and compressed/oversized rejection cases pass in the focused and full suites.
 
-Merge review also found that the incoming custom boxed completion decoder omits
-the owned-box allocation charge. Its prior-byte-preservation wrapper must be
-removed in favor of the standard Norito `Box<StoredCompletionDeliveryV1>` codec,
-with populated checkpoint/restart and allocation-boundary tests. This is an open
-first-release correction; the previous private checkpoint layout has no
-compatibility requirement. The merge owner retains source ownership until its
-checks finish. No new native or deployment qualification is claimed here.
+Merge review also found that the custom boxed completion decoder omitted the
+owned-box allocation charge. Its prior-byte-preservation wrapper and custom
+codec are removed in favor of the standard Norito
+`Box<StoredCompletionDeliveryV1>` codec. Three replacement regressions cover
+populated signed checkpoint/restart state across layouts, the exact owned-box
+allocation charge, and rejection of the inner-only layout under the current
+schema. All three native regressions and the focused 26-test source-contract
+suite pass. The previous private checkpoint layout has no compatibility requirement.
+The merge is resolved and source ownership released. Its orphaned checkpoint
+lease implementation was also removed, with useful tests retained under the
+shared writer guard.
+
+The **89-test Node focus** passes in 30.790 seconds, the **1,465-test full Node
+suite** in 317.713 seconds, and the **406-test Core selection** in 66.838 seconds.
+Their runners require the exact compiled pre-build source hashes, retained test
+inventory, and immutable captured binary hashes. All 161 Node and 42 Core scoped
+source hashes remain unchanged; the Node runner also records no broad Rust-source
+drift. Durable results are `target/evidence/sorafs-v1/node-security-04-result.json`
+(SHA-256 `9dcdb6968eeab5a96e3b93660fddc26e1b91518f15339d858f04917ea8f1f3f4`)
+and `core-security-04-result.json`
+(`1200e548a2fd1ffe94d3cb6bb358b2d325a29872404fe64238f7068c22c8f6f1`).
+`core-retry-5-scoped-artifacts.json` links both immutable binaries to the
+successful coordinated build. All old required assertions are retained except
+the prohibited prior-byte compatibility test, replaced by the three stronger
+canonical completion regressions above.
+
+The first real isolated Kubo 0.42.0 run fails **both tests** in 41.379 seconds, before
+publication. The daemon is ready, but the shared IPFS URL producer creates an
+explicit trailing `?` for empty queries; strict canonical request admission
+rejects it before signing or transport. An independent isolated HTTP probe gets
+200 from the same pinned daemon/configuration. The two-file correction is ready:
+create a query serializer only for nonempty parameters, and prove query-free
+version/swarm requests pass descriptor/authentication admission while an explicit
+trailing `?` still fails. The correction passes the rebuilt **90-test focus**
+in 18.302 seconds and **1,465-test full Node suite** in 226.337 seconds, with
+two opt-in tests ignored. Common retry 6 exits zero without source drift. The
+Node05 source manifest retains all 161 files and 1,467 test names, with only the
+two reviewed files changed; sources and immutable binary remain unchanged
+during tests. `node-security-05-result.json` has SHA-256
+`102859de0704834a37eff61c786a741ad345469f694c414ff2c02e9449a65b18`.
+The first failed run
+and source diagnosis remain in `node-security-04-kubo-result.json` and
+`node-security-04-kubo-readiness-diagnosis.json` under the same evidence directory.
+
+The subsequent real Kubo run passes the signed-head publication/restart/tamper
+lane and fails the IPNS lane, **one pass and one failure** in 65.985 seconds.
+`node-security-05-kubo-result.json` has SHA-256
+`30bcf6f774f27e0328bad8dca9173ace73da5d2e35736c537912fbe5bb45b105`.
+Readiness and actual publication now work. The IPNS fixture still expects a
+missing head pin to abort reconciliation, while both steady-state implementations
+authenticate the checkpoint/public head and deterministically restore derived
+objects before readiness. A test-only correction is prepared: acknowledge real
+pin loss, require automatic exact pin/byte recovery with unchanged checkpoint
+and public IPNS head, and retain every subsequent tamper/movement rejection.
+That correction is now applied with the two PoR challenge/report publishers'
+switch to canonical encoding. Five PoR regressions cover all caller layouts,
+exact durable deduplication and restart, dispatch, rejection of rebound alternate
+frames, and unchanged semantic/retention enforcement; three are new registered
+tests. The Node06 source candidate covers 162 files and requires 1,470 test names.
+Its rebuilt **95-test focus** passes in 16.328 seconds, the **1,468-test full suite**
+in 214.797 seconds, and **both opt-in real Kubo tests** in 65.502 seconds. All
+required tests remain registered; scoped and broader source hashes and the
+immutable Node/Kubo binaries remain unchanged. `node-security-06-result.json`
+has SHA-256 `631be77638582a17e20d7b3e93312f9db3afed31e79bc07ff615b4591e9f2d7d`;
+`node-security-06-kubo-result.json` has SHA-256
+`f7988c420ce7d81208fb7f4b9bf65fd8f9e009cbe5eb0167c617ed9d4c4de71b`.
+`core-retry-7-node-artifact.json` binds the captured binary to the successful
+common build. These tests
+use real isolated Kubo transport with simulated signer/state providers; they
+provide neither genuine hardware nor regional deployment qualification.
+
+The merged source-contract capture passes **410 tests and fails two** in
+56.36 seconds, with all 161 scoped source hashes unchanged. The failures retain
+unfinished curated MCP capabilities, directory pagination, hardware signer
+consumers/adapters, authenticated CLI registration/completion, and authenticated
+release-report prerequisites as open work. Evidence is
+`target/evidence/sorafs-v1/node-security-04-source-contracts-result.json`.
+The final Core/Node source manifests require all 406 prior Core regressions and
+1,462 retained or replacement Node tests; the merged Node binary registers 1,467,
+including five additional envelope/network/writer-ownership negatives. All run
+in the full suite except the two explicitly opt-in Kubo cases. These earlier Core/Node results do not cover the subsequent hardware-token
+changes; their application and native status are recorded in the hardware and
+replay checkpoint above.
 
 ## 2026-09-07 post-reboot checkpoint
 
@@ -1278,7 +1465,7 @@ to committed state. They must not be accepted as production truth.
 | Adversarial/security | Fuzz/model/property suites plus dependency, SBOM, provenance, and vulnerability scans. | No unresolved blocker and no critical/high finding. | open |
 | Distributed/load/soak | Four voting validators with DA/RBC, multiple providers, two regional gateways, partitions/restarts/rotations; at least 1,000 concurrent streams; 24-hour soak. | Payload-free reports bound to the final deployment and active policy/digest anchors. | evidence-pending |
 | Disaster recovery | Backup restore, signer/root rotation, gateway/DAG failover, rollback/yank rehearsal. | Reviewed recovery receipts with rollback still available. | evidence-pending |
-| Source-marker and competing-authority audit | `scripts/tests/check_sorafs_rollout_gate_contract_test.py`, `scripts/tests/check_sorafs_public_interface_hard_cut_test.py`, plus semantic review of production handlers, state stores, launchers, adapters, public APIs, and shipped binary names. | Two complete current-tree rollout-contract runs are green at 384/384, including the full rerun after repairing the sole intervening PoP documentation mismatch. The marker-focused ten-test subset and seven-test public-interface hard-cut suite are also green. A semantic scan of 227 active SoraFS, daemon-provider, and Torii Rust sources found no deferred implementation body; replay the exact guards on the pinned release commit. | local-complete |
+| Source-marker and competing-authority audit | Current rollout/provider-ingest source-contract suites and public-interface hard-cut guard, plus semantic review of handlers, state stores, launchers, adapters, APIs and shipped binaries. | The 2026-09-08 merged capture passes 410 tests and fails two active-work guards. Curated MCP, pagination, hardware consumers/adapters, authenticated CLI registration/completion and release-report prerequisites remain open. Re-run the full audit after those implementations and against the final candidate; the dated 384-test results below are historical. | open |
 
 ### 2026-08-02 source-marker and competing-authority audit
 
