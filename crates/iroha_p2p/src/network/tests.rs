@@ -1596,6 +1596,32 @@ fn lazy_direct_reply_identity_never_authenticates_a_substituted_binding() {
 }
 
 #[test]
+fn direct_binding_uses_the_minting_peer_and_relay_binding_keeps_its_target() {
+    let source = random_peer_id();
+    let target = random_peer_id();
+    let tenure = test_reply_tenure(&Arc::new(()), source.clone(), 31, 9);
+    let direct = NetworkReplyRoute::new(source.clone(), Arc::clone(&tenure), 0);
+    let relayed = NetworkReplyRoute::new(target.clone(), tenure, 1);
+    assert!(direct.delivery_binding.relayed_target.is_none());
+    assert_eq!(
+        relayed.delivery_binding.relayed_target.as_ref(),
+        Some(&target)
+    );
+    for (route, replacement) in [(&direct, target), (&relayed, source)] {
+        let mut altered = route.clone();
+        altered.semantic_target = replacement;
+        assert_eq!(
+            altered.validate_delivery_binding(),
+            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
+        );
+        assert!(!altered.is_active());
+        assert!(!altered.is_reply_writable());
+        assert!(route.validate_delivery_binding().is_ok());
+    }
+    assert_ne!(fresh_route_hash(&direct), fresh_route_hash(&relayed));
+}
+
+#[test]
 fn reply_route_reuses_only_the_authenticated_source_across_deliveries() {
     let owner = Arc::new(());
     let source = random_peer_id();

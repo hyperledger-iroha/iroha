@@ -134,7 +134,9 @@ pub use self::{
 pub(crate) fn supports_production_effect(kind: &ProposalKind) -> bool {
     matches!(
         kind,
-        ProposalKind::RuntimeUpgrade(_) | ProposalKind::SccpRouteGovernance(_)
+        ProposalKind::RuntimeUpgrade(_)
+            | ProposalKind::SccpRouteGovernance(_)
+            | ProposalKind::EconomicMandate(_)
     )
 }
 

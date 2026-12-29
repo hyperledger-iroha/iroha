@@ -68,6 +68,9 @@ pub use catalog::{
 };
 pub use retirement::source_ownership;
 
+/// Governed ABI V1 host for two signed AXT spends sharing one source proof.
+pub const AXT_PAIR_MODULE: &str = ivm::syscalls::AXT_PAIR_HOST_PROFILE;
+
 /// Selection to sign in an original child foundation recipe. This grants no
 /// authority to install the recipe on an already running root.
 ///
@@ -140,6 +143,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::SORAFS_AUTHORITY.module
         || through == catalog::additions::RESTRICTED_DATASPACE_READ.module
         || through == catalog::additions::PARLIAMENT_ANONYMOUS.module
+        || through == catalog::additions::PARLIAMENT_ECONOMICS.module
         || through == catalog::additions::RUNTIME_LIFECYCLE.module
         || through == catalog::additions::DEFERRED_CONSENT.module
         || through == catalog::additions::NATIVE_ESCROW_CAPTURE.module
@@ -370,7 +374,7 @@ pub(crate) fn uninstalled_world_members(
 }
 
 /// Candidate modules for [`draft_addition`]: the additions of this release in activation order,
-/// then keyed State, its AXT source receipt service, committed parameters and permissions.
+/// then keyed State, AXT source receipts, the paired spend host, parameters and permissions.
 /// Drafting still refuses a candidate whose execution custody is incomplete.
 ///
 /// # Errors
@@ -387,6 +391,7 @@ pub fn draftable_modules() -> Result<Vec<&'static str>, CatalogError> {
         .chain([
             iroha_data_model::runtime::keyed_state::PROFILE_NAME,
             iroha_data_model::runtime::axt_source_receipts::MODULE,
+            AXT_PAIR_MODULE,
             catalog::parameters::MODULE,
             content_publish_permission::MODULE,
             soracloud_service_permission::MODULE,

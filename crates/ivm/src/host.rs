@@ -1333,6 +1333,7 @@ pub const fn registered_host_syscall_gas_formula(number: u32) -> Option<HostSysc
             | syscalls::SYSCALL_SYSVAR_ENTRYPOINT
             | syscalls::SYSCALL_NORMALIZE_NORITO_BYTES
             | syscalls::SYSCALL_DECODE_ARGUMENT_RECORD
+            | syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR
             | syscalls::SYSCALL_STATE_MAP_KEY_AT
     ) {
         return Some(HostSyscallGasFormula::ByteLinear);
@@ -1543,6 +1544,11 @@ pub fn host_syscall_metering_spec(
         HostSyscallGasParameters::LedgerQueryV1 => gas::LEDGER_QUERY_GAS_BASE_SINGULAR,
         HostSyscallGasParameters::Conservative => gas::CONSERVATIVE_SYSCALL_GAS_BASE,
         HostSyscallGasParameters::HostByte => match formula {
+            HostSyscallGasFormula::ByteLinear
+                if number == syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR =>
+            {
+                gas::HOST_BYTE_GAS_BASE
+            }
             HostSyscallGasFormula::ByteLinear => oracle_linear.unwrap_or(0),
             HostSyscallGasFormula::ReserveAvailable => {
                 oracle_reserve.unwrap_or(gas::HOST_BYTE_GAS_BASE)
@@ -1804,6 +1810,7 @@ pub(crate) fn common_syscall_gas_quote(
         )
     };
     let quote = match number {
+        syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR => DefaultHost::axt_gas(blob_len(10)?),
         syscalls::SYSCALL_DEBUG_PRINT | syscalls::SYSCALL_EXIT | syscalls::SYSCALL_ABORT => {
             DEBUG_GAS
         }
@@ -4668,7 +4675,8 @@ impl IVMHost for DefaultHost {
             syscalls::SYSCALL_AXT_TOUCH => self.handle_axt_touch(vm),
             syscalls::SYSCALL_AXT_COMMIT => self.handle_axt_commit(vm),
             syscalls::SYSCALL_VERIFY_DS_PROOF => self.handle_axt_verify_ds_proof(vm),
-            syscalls::SYSCALL_AXT_STAGE_ANCHORED_SPEND => {
+            syscalls::SYSCALL_AXT_STAGE_ANCHORED_SPEND
+            | syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR => {
                 Err(VMError::Trap(VmTrap::PermissionDenied))
             }
             _ => Err(Self::unsupported_syscall_error(number)),

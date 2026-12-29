@@ -29,6 +29,7 @@ pub(crate) struct PollError {
 enum PollErrorKind {
     Transport,
     Status(StatusCode),
+    StateBusy { retry_delay: Option<Duration> },
     Deadline,
 }
 
@@ -37,6 +38,7 @@ impl PollError {
     pub(crate) fn http_status(&self) -> Option<StatusCode> {
         match self.kind {
             PollErrorKind::Status(code) => Some(code),
+            PollErrorKind::StateBusy { .. } => Some(StatusCode::SERVICE_UNAVAILABLE),
             PollErrorKind::Transport | PollErrorKind::Deadline => None,
         }
     }
@@ -48,11 +50,40 @@ impl PollError {
         }
     }
 
-    fn status(status: StatusCode) -> Self {
-        Self {
-            kind: PollErrorKind::Status(status),
-            source: None,
+    pub(super) fn busy_retry_delay(&self) -> Option<Duration> {
+        match self.kind {
+            PollErrorKind::StateBusy { retry_delay } => retry_delay,
+            _ => None,
         }
+    }
+
+    fn status(status: StatusCode, headers: &reqwest::header::HeaderMap) -> Self {
+        use iroha_torii_shared::status::StatusFailureReason;
+
+        // Match the SDK's exact, single reject code. Torii's HTTP boundary
+        // supplies Retry-After in whole seconds. Never guess other formats.
+        let mut codes = headers.get_all("x-iroha-reject-code").iter();
+        let kind = if status == StatusCode::SERVICE_UNAVAILABLE
+            && codes
+                .next()
+                .is_some_and(|code| code == StatusFailureReason::StateBusy.code())
+            && codes.next().is_none()
+        {
+            let mut delays = headers.get_all(reqwest::header::RETRY_AFTER).iter();
+            let retry_delay = match (delays.next(), delays.next()) {
+                (None, _) => Some(Duration::from_millis(50)),
+                (Some(value), None) if value.as_bytes().iter().all(u8::is_ascii_digit) => value
+                    .to_str()
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .map(Duration::from_secs),
+                _ => None,
+            };
+            PollErrorKind::StateBusy { retry_delay }
+        } else {
+            PollErrorKind::Status(status)
+        };
+        Self { kind, source: None }
     }
 
     fn deadline() -> Self {
@@ -71,6 +102,9 @@ impl fmt::Display for PollError {
         match self.kind {
             PollErrorKind::Transport => f.write_str("HTTP transport failed"),
             PollErrorKind::Status(status) => write!(f, "server returned {status}"),
+            PollErrorKind::StateBusy { .. } => {
+                f.write_str("503 Service Unavailable (status_state_busy)")
+            }
             PollErrorKind::Deadline => f.write_str("request deadline elapsed"),
         }
     }
@@ -162,7 +196,7 @@ impl PollingClient {
         } else if Some(status) == inspect {
             limit.min(4096)
         } else {
-            return Err(PollError::status(status));
+            return Err(PollError::status(status, response.headers()));
         };
         let declared_length = response.content_length();
         if declared_length.is_some_and(|length| length > limit as u64) {

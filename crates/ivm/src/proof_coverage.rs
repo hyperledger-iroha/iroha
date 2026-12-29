@@ -1,7 +1,8 @@
 //! ABI V1 whole-invocation semantic and proof-coverage inventory.
 //!
 //! This module is a coverage guard, not a proof system. It lists every admitted
-//! opcode, every `abi_syscall_list()` entry, every [`crate::VmTrapKind`],
+//! opcode, every syscall admitted by any [`crate::IvmProfileId::IMPLEMENTED`]
+//! profile, every [`crate::VmTrapKind`],
 //! every [`crate::VMError`] variant and every numeric/pointer ABI fault,
 //! maps each to the relation obligations a complete native invocation proof
 //! must discharge, and records which unregistered proof components currently
@@ -409,7 +410,7 @@ pub struct InventorySummary {
     pub opcodes_component_only: usize,
     /// Admitted opcodes covered by the complete relation.
     pub opcodes_complete: usize,
-    /// ABI V1 syscalls.
+    /// Distinct syscall numbers across implemented ABI V1 profiles.
     pub syscalls: usize,
     /// ABI V1 syscalls whose result, trap and statement bindings are complete.
     pub syscalls_complete: usize,

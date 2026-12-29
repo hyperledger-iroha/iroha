@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -460,12 +461,19 @@ class Qualification(unittest.TestCase):
         self.assertIn("fixed_context_preflight_matches_canonical_publication",
                       gate.SCENARIOS["iroha_core"])
 
+    def test_oracle_gas_inventory_covers_the_core_module(self):
+        source = gate.ROOT / "crates/iroha_core/src/smartcontracts/ivm/host/oracle_gas_tests.rs"
+        cases = re.findall(r"^#\[test\]\s+fn (\w+)\(", source.read_text(encoding="utf-8"), re.M)
+        module = "smartcontracts::ivm::host::tests::oracle_gas_tests::"
+        self.assertEqual(gate.ORACLE_GAS_TESTS, {module + case for case in cases})
+
     def test_oracle_gas_requires_each_exact_core_case(self):
         module = "smartcontracts::ivm::host::tests::oracle_gas_tests::"
         required = {module + case for case in (
             "oracle_batch_preflights_the_aggregate_price_before_queueing",
             "oracle_bounded_quotes_match_core_preparation",
             "oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv",
+            "oracle_mixed_queue_matches_lean_at_both_funding_boundaries",
             "oracle_native_reservations_cover_metered_queues_and_refund_the_difference",
             "oracle_ordered_queue_matches_the_lean_threshold_and_net_charge",
             "oracle_reserve_minimum_agrees_with_production_preparation",
@@ -666,6 +674,18 @@ class Qualification(unittest.TestCase):
                 gate.suite(suite, Path("binary"), {}, Path(temp))
             runner.assert_not_called()
 
+    def test_individual_filters_always_have_an_exact_required_test(self):
+        # Only module and prefix filters intentionally select an open set.
+        for target, selectors in gate.SCENARIOS.items():
+            for selector in selectors:
+                if selector.endswith(("::", "_")):
+                    continue
+                with self.subTest(target=target, selector=selector):
+                    self.assertTrue(any(
+                        name == selector or name.endswith("::" + selector)
+                        for name in gate.REQUIRED_TESTS[target]
+                    ), selector)
+
     def test_qualification_requires_named_cases_before_execution(self):
         for name, case in (
             *((target, name) for target, names in gate.HOST_BEHAVIOR_TESTS.items() for name in names),
@@ -703,6 +723,17 @@ class Qualification(unittest.TestCase):
             ("ivm_group_03", "host_syscall_coverage::state_get_metering_reserves_available_gas_and_retains_its_exact_formula"),
             ("ivm_group_06", "numeric_syscalls::every_shipping_numeric_syscall_executes_with_a_semantic_assertion"),
             ("iroha_core", "smartcontracts::ivm::host::pointer_abi_tests::authorized_view_binding_rejects_effect_syscalls_before_input_decode"),
+            ("iroha_core", "smartcontracts::ivm::host::pointer_abi_tests::axt_stage_anchored_spend_preserves_exact_signed_wire_in_call_order"),
+            ("iroha_core", "smartcontracts::ivm::host::pointer_abi_tests::axt_touch_rejects_manifest_prefix_violation_with_context"),
+            ("iroha_core", "smartcontracts::ivm::host::setup_snapshot_tests::create_nfts_recipient_prefix_reproduces_the_complete_account_snapshot"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::from_state_hydrates_zk_snapshots"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::local_refusal_subscription_metadata_readings_defer"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::local_refusal_subscription_usage_arguments_defer"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::nested_call_funding_refuses_without_effects_then_retries"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::nested_view_rollback_preserves_reads_but_discards_writes"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::subscription_json_distinguishes_document_limit_from_local_refusal"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::subscription_json_failure_discards_only_the_staged_queue"),
+            ("iroha_core", "smartcontracts::ivm::host::tests::subscription_plan_metadata_rejects_negative_usage_unit_price"),
             ("iroha_core", "smartcontracts::ivm::host::tests::fixed_context_preflight_matches_canonical_publication"),
             ("iroha_core", "smartcontracts::ivm::host::tests::native_event_preparation_does_not_traverse_guest_values_before_gas_reservation"),
             ("iroha_core", "smartcontracts::ivm::host::tests::oracle_balance_query_matches_the_measured_budget_and_refund"),

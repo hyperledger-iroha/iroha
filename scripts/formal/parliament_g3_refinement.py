@@ -23,6 +23,8 @@ OUTPUT = ROOT / "formal/lean/ParliamentUpgrade/G3RustProgram.lean"
 DISPATCH = "crates/iroha_core/src/governance/parliament_anonymous/world_pass.rs"
 PASS = "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs"
 SCCP = "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs"
+ECONOMICS = "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/economics.rs"
+AUTHORITY = "crates/iroha_core/src/governance/economic_authority.rs"
 TABLES = "crates/iroha_core/src/state/parliament_anonymous_tables.rs"
 ATTEMPT = "crates/iroha_core/src/governance/parliament_anonymous.rs"
 CERT = "crates/iroha_data_model/src/governance/anonymous_ballot/governance_certificate.rs"
@@ -33,10 +35,10 @@ STORAGE = "crates/mv/src/storage.rs"
 DEFERRED = "crates/mv/src/storage/deferred_transaction.rs"
 
 MODULES = {
-    "crates/iroha_core/src/governance/mod.rs": ("pub mod parliament_anonymous;",),
+    "crates/iroha_core/src/governance/mod.rs": ("pub mod parliament_anonymous;", "pub mod economic_authority;"),
     ATTEMPT: ("pub(crate) mod world_pass;",),
     DISPATCH: ("mod runtime_upgrade;",),
-    PASS: ("mod sccp;",),
+    PASS: ("mod sccp;", "mod economics;"),
     "crates/iroha_core/src/runtime.rs": ("pub(crate) mod change_set;",),
     "crates/iroha_core/src/runtime/change_set.rs": ("pub(crate) mod anonymous;",),
     STATE: ("pub(crate) mod governance_start;", "pub(crate) mod parliament_anonymous_tables;", """use mv::{
@@ -130,6 +132,11 @@ ITEMS = {
     "sccp_proposal": (TABLES, None, "pub(crate) fn sccp_proposal<"),
     "authenticate": (SCCP, None, "pub(super) fn authenticate<"),
     "sccp_enact": (SCCP, "impl Authenticated<'_>", "pub(super) fn enact("),
+    "economic_qualified": (AUTHORITY, None, "pub(crate) fn qualified("),
+    "economic_activation": (AUTHORITY, None, "fn require_activation("),
+    "economic_predecessor": (AUTHORITY, None, "fn previous_stage("),
+    "economic_authenticate": (ECONOMICS, None, "pub(super) fn authenticate<"),
+    "economic_enact": (ECONOMICS, "impl Authenticated<'_>", "pub(super) fn enact("),
     "selected": (PASS, "SelectedResultOwner", "fn of("),
     "unavailable": (PASS, None, "fn require_result_profile("),
     "world": ("crates/iroha_core/src/state.rs", "impl WorldTransaction<'_, '_>", "#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Self>)"),
@@ -153,7 +160,9 @@ three mv maps, and framing of unrelated State fields are primitive contracts. Pu
 models normal returns under exclusive ownership, including all explicit refusal paths.
 The projected state omits block poisoning, other journals, event streams, and process unwind.
 The SCCP branch has a separate projection of its proposal, certificate and effect guards.
-Board recovery and the native SCCP effect are external observations on the same child. -/
+The economic branch projects the qualification, authentication, constitutional clock
+and upgrade activation guards. Board recovery and native SCCP and facility effects
+are external observations on the same child. -/
 
 """
 TYPES = """
@@ -592,6 +601,7 @@ more("prep_stmt", """if let iroha_data_model::governance::anonymous_ballot::Parl
 more("prep_stmt", """enum Effect<'a> {
     Runtime(&'a iroha_data_model::governance::types::RuntimeUpgradeProposal),
     Sccp(sccp::Authenticated<'a>),
+    Economic(economics::Authenticated<'a>),
     }
     let (head, effect) = match attempt.proposal() {
     ProposalKind::RuntimeUpgrade(proposal) => (
@@ -603,6 +613,11 @@ more("prep_stmt", """enum Effect<'a> {
         (crate::smartcontracts::isi::world::isi::parliament_expected_head_v1(
             attempt.proposal(), &tx,), Effect::Sccp(effect),)
     }
+    ProposalKind::EconomicMandate(_) => {
+        let effect = economics::authenticate(&tx, &attempt, id, at)?;
+        (crate::smartcontracts::isi::world::isi::parliament_expected_head_v1(
+            attempt.proposal(), &tx,), Effect::Economic(effect),)
+    }
     _ => return Err(PassError::World($msg:literal)),
     };""", "  guard h.runtimeKind\n")
 more("prep_stmt", """let observed = head.map_err(|error|
@@ -613,6 +628,7 @@ more("prep_stmt", """if observed != attempt.expected_head() {$($different:tt)*}
     else {let result = match effect {
     Effect::Runtime(proposal) => { crate::runtime::change_set::anonymous::enact(&mut tx, proposal) }
     Effect::Sccp(approved) => approved.enact(&mut tx)?,
+    Effect::Economic(approved) => approved.enact(&mut tx)?,
     };
     match result {
     Ok(()) => attempt.$ok:ident(id, at)?,
@@ -758,6 +774,109 @@ rule("sccp_enact", """pub(super) fn enact(self, tx: &mut StateTransaction<'_, '_
 even if the effect returned a semantic verdict. -/
 def rustSccpEnact (authority effect storage execution : Bool) : Option Verdict :=
   if storage && execution then some (if authority && effect then .enacted else .failed)
+  else none
+
+""")
+rule("economic_qualified", """pub(crate) fn qualified(purpose: &ParliamentBallotPurposeV1) -> bool {
+    matches!(purpose, ParliamentBallotPurposeV1::Qualified(_))
+        && purpose.require_production().is_ok()
+        && qualification::qualified_record().is_some()
+}""", """def rustEconomicQualified (c : Context) (p : Purpose) (verified : Bool) : Bool :=
+  (match p with | .qualified _ => true | _ => false) && rustProduction c p && verified
+
+""")
+rule("economic_activation", """fn require_activation(status: Option<ChangeSetStatusV1>, height: u64) -> Result<(), RefusalV1> {
+    match status {
+        Some(ChangeSetStatusV1::Activated(h)) if h <= height => Ok(()),
+        Some(ChangeSetStatusV1::Lapsed(h)) if h <= height => Err(RefusalV1::Expired),
+        Some(ChangeSetStatusV1::Cancelled(h)) if h <= height => Err(RefusalV1::Closed),
+        _ => Err(RefusalV1::Pending),
+    }
+}""", """inductive EconomicUpgrade
+  | scheduled
+  | activated (atHeight : Nat)
+  | lapsed (atHeight : Nat)
+  | cancelled (atHeight : Nat)
+  deriving DecidableEq
+
+inductive EconomicReadiness | active | expired | closed | pending deriving DecidableEq
+
+def rustEconomicActivation (status : Option EconomicUpgrade) (height : Nat) : EconomicReadiness :=
+  match status with
+  | some (.activated h) => if h ≤ height then .active else .pending
+  | some (.lapsed h) => if h ≤ height then .expired else .pending
+  | some (.cancelled h) => if h ≤ height then .closed else .pending
+  | _ => .pending
+
+""")
+rule("economic_predecessor", """fn previous_stage(
+    current: &EconomicProposalV1, previous: &EconomicProposalV1,
+    previous_ms: u64, created_ms: u64,
+) -> Result<(), RefusalV1> {
+    let terms = current.motion.constitution.as_ref().ok_or(RefusalV1::Evidence)?;
+    if previous.motion != current.motion { return Err(RefusalV1::Stale); }
+    let gap = match (current.stage, previous.stage) {
+        (EconomicStageV1::SecondAssembly(_), EconomicStageV1::FirstAssembly) => terms.interval_ms,
+        (EconomicStageV1::CitizenAssent(_), EconomicStageV1::SecondAssembly(_)) => terms.notice_ms,
+        _ => return Err(RefusalV1::Unauthorized),
+    };
+    if created_ms < previous_ms.checked_add(gap).ok_or(RefusalV1::Overflow)? {
+        return Err(RefusalV1::Pending);
+    }
+    Ok(())
+}""", """inductive EconomicStage | ordinary | first | second | citizens deriving DecidableEq
+
+def rustEconomicPredecessor (terms same : Bool) (current previous : EconomicStage)
+    (interval notice prior created : Nat) : Bool :=
+  terms && same &&
+    match current, previous with
+    | .second, .first => decide (prior + interval ≤ u64Max ∧ prior + interval ≤ created)
+    | .citizens, .second => decide (prior + notice ≤ u64Max ∧ prior + notice ≤ created)
+    | _, _ => false
+
+""")
+rule("economic_authenticate", """pub(super) fn authenticate<'a>(
+    tx: &StateTransaction<'_, '_>, attempt: &'a Attempt, id: GovernanceAttemptId,
+    at: GovernanceAnchorV1,) -> Result<Authenticated<'a>, PassError> {
+    let certificate = attempt.certificate_for_execution(id, at)?;
+    if !matches!(attempt.proposal(), ProposalKind::EconomicMandate(_))
+        || !economic_authority::qualified(attempt.purpose())
+    {return Err(PassError::World($purpose:literal,));}
+    attempt.validate_bindings()?;
+    attempt.validate_restored_bodies(tx.network_id())?;
+    if certificate != &attempt.build_certificate() {
+        return Err(PassError::World($changed:literal,));
+    }
+    certificate.validate_checked_v1().map_err(Error::from)?;
+    sccp::policy_opening(tx, attempt, certificate)?;
+    let certificate_id = checked_anonymous_governance_certificate_id_v1(certificate).map_err(Error::from)?;
+    Ok(Authenticated {attempt,certificate: *certificate_id.as_bytes(),height: at.height,})
+}""", """structure EconomicChecks where
+  dueCertificate : Bool
+  economicKind : Bool
+  qualifiedRecord : Bool
+  bindings : Bool
+  restoredBodies : Bool
+  sameCertificate : Bool
+  checkedCertificate : Bool
+  originalOpening : Bool
+  certificateId : Bool
+
+def rustEconomicAuthenticate (c : Context) (p : Purpose) (s : EconomicChecks) : Bool :=
+  s.dueCertificate && s.economicKind && rustEconomicQualified c p s.qualifiedRecord &&
+    s.bindings && s.restoredBodies && s.sameCertificate && s.checkedCertificate &&
+    s.originalOpening && s.certificateId
+
+""")
+rule("economic_enact", """pub(super) fn enact(self, tx: &mut StateTransaction<'_, '_>,)
+    -> Result<Result<(), ExecutionAttemptError<InstructionError>>, PassError> {
+    let result = economic_authority::enact(tx, self.attempt, self.certificate, self.height);
+    tx.require_storage_admission().map_err(PassError::Storage)?;
+    tx.ensure_execution_ready().map_err(PassError::Execution)?;
+    Ok(result)
+}""", """def rustEconomicEnact (effect : Admission) (storage execution : Bool) : Option Verdict :=
+  if storage && execution then
+    match effect with | .accept => some .enacted | .reject => some .failed | .defer => none
   else none
 
 """)

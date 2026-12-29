@@ -3665,6 +3665,94 @@ fn signed_axt_spend_source_emits_the_typed_v1_staging_syscall() {
         "source producer must emit the final typed B5 syscall"
     );
 }
+
+#[test]
+fn governed_axt_pair_stages_owned_argument_once_only_on_the_selected_profile() {
+    use crate::session::{CompileRequest, CompilerSession};
+
+    let descriptor = crate::axt::AxtDescriptor {
+        dsids: vec![iroha_model_base::topology::DataSpaceId::new(119)],
+        touches: Vec::new(),
+    };
+    let source = format!(
+        r#"seiyaku Pair {{
+            permission Redeem;
+            kotoage fn redeem(bytes raw) authorize(Redeem) {{
+                let descriptor = AxtDescriptor::parse("{}");
+                axt::begin(descriptor: descriptor);
+                axt::stage_anchored_pair(pair: raw);
+                axt::commit();
+            }}
+        }}"#,
+        canonical_norito_hex(&descriptor)
+    );
+    let request = CompileRequest {
+        source: &source,
+        source_name: Some("pair.ko"),
+    };
+    let session = |host_policy| {
+        CompilerSession::new(CompilerOptions {
+            host_policy,
+            ..CompilerOptions::default()
+        })
+    };
+    let named = session(SyscallPolicy::AbiV1AxtPair);
+    named.check(request).unwrap();
+    let output = named.build(request).unwrap();
+    let calls = emitted_syscalls_for(&output.artifact, named.host_policy());
+    let begin = calls
+        .iter()
+        .position(|&s| s == syscalls::SYSCALL_AXT_BEGIN)
+        .unwrap();
+    assert_eq!(
+        &calls[begin + 1..begin + 3],
+        &[
+            syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR,
+            syscalls::SYSCALL_AXT_COMMIT
+        ],
+        "the host consumes the original Blob without a second metered publication or a copy"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|&&s| s == syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR)
+            .count(),
+        1
+    );
+    for policy in [SyscallPolicy::AbiV1, SyscallPolicy::AbiV1RuntimeLifecycle] {
+        let other = session(policy);
+        assert_ne!(named.policy_fingerprint(), other.policy_fingerprint());
+        let error = other.check(request).unwrap_err();
+        assert_eq!(error, other.build(request).unwrap_err());
+        assert!(error.render_human().contains("AXT pair host profile"));
+        assert!(
+            ivm_artifact_admission::verify_contract_artifact_for_policy(&output.artifact, policy,)
+                .is_err()
+        );
+    }
+    for invalid in [
+        source.replace("bytes raw", "int raw"),
+        source.replace("pair: raw", "spend: raw"),
+        source.replace("kotoage fn", "view fn"),
+    ] {
+        assert!(
+            named
+                .check(CompileRequest {
+                    source: &invalid,
+                    ..request
+                })
+                .is_err(),
+            "{invalid}"
+        );
+    }
+    let harness = Compiler::new_with_options(CompilerOptions {
+        host_policy: named.host_policy(),
+        mode: CompilerMode::Test,
+        ..CompilerOptions::default()
+    });
+    assert!(harness.compile_source(&source).is_err());
+}
+
 #[test]
 fn opaque_pointer_abi_types_are_not_source_types() {
     for type_name in ["Domain", "Blob", "NoritoBytes", "Opaque"] {
@@ -7980,13 +8068,15 @@ fn every_builtin_codegen_matches_its_registry_operation_syscalls() {
         .compile_source(&source)
         .map(|bytes| emitted_syscalls_for(&bytes, host_policy))
     };
-    // Runtime obligation calls compile only under the runtime-lifecycle host profile.
+    // Governed operations compile only under their own host profiles.
     let host_policy = |builtin: Builtin| {
         if matches!(
             builtin,
             Builtin::RegisterRuntimeObligation | Builtin::CompleteRuntimeObligation
         ) {
             crate::SyscallPolicy::AbiV1RuntimeLifecycle
+        } else if builtin == Builtin::StageAnchoredPair {
+            crate::SyscallPolicy::AbiV1AxtPair
         } else {
             CompilerOptions::default().host_policy
         }
@@ -7999,6 +8089,7 @@ fn every_builtin_codegen_matches_its_registry_operation_syscalls() {
     };
     let baseline = baseline_for(CompilerOptions::default().host_policy);
     let lifecycle_baseline = baseline_for(crate::SyscallPolicy::AbiV1RuntimeLifecycle);
+    let pair_baseline = baseline_for(crate::SyscallPolicy::AbiV1AxtPair);
     // Pointer publication, normalization and encoding, heap allocation,
     // checked `int` narrowing and its trap are compiler-owned plumbing unless
     // the builtin declares them as its operation.
@@ -8068,6 +8159,8 @@ fn every_builtin_codegen_matches_its_registry_operation_syscalls() {
         let policy = host_policy(builtin);
         let baseline = if policy == crate::SyscallPolicy::AbiV1RuntimeLifecycle {
             &lifecycle_baseline
+        } else if policy == crate::SyscallPolicy::AbiV1AxtPair {
+            &pair_baseline
         } else {
             &baseline
         };
@@ -8781,6 +8874,7 @@ fn generic_carrier_rejects_contract_and_test_compilation_before_emission() {
 fn target_profile_follows_the_host_policy() {
     for (host_policy, expected) in [
         (SyscallPolicy::AbiV1, IvmProfileId::C10_ABI_V1),
+        (SyscallPolicy::AbiV1AxtPair, IvmProfileId::C10_AXT_PAIR),
         (
             SyscallPolicy::AbiV1RuntimeLifecycle,
             IvmProfileId::C10_RUNTIME_LIFECYCLE,

@@ -1,6 +1,6 @@
 # Pointer‑ABI Types (IDs and Policies)
 
-The table lists pointer types for the ordinary and runtime lifecycle ABI V1
+The table lists pointer types for the ordinary, runtime lifecycle and AXT pair ABI V1
 [host profiles](../../../specs/runtime/ivm_host_profiles.md). The restricted
 generic carrier profile admits only `NoritoBytes` (0x0009). Unlisted IDs,
 including 0x000C, are invalid.
@@ -34,7 +34,15 @@ including 0x000C, are invalid.
 Notes
 - ABI v1 now includes the Soracloud and AXT pointer types shown above; further additions require a deliberate ABI surface change rather than an in-place runtime upgrade.
 - TLV structure is enforced regardless of policy; type IDs gate which categories are accepted for host syscalls.
-- `DataSpaceId`, `AxtDescriptor`, `ProofBlob`, and `AxtAnchoredSpendV1` form the AXT pointer surface. B5 stages one canonical issuer-signed anchored spend. A handle is an internal field of that signed data-model value and has no standalone TLV type or reusable-handle syscall. Kotodama's `AxtAnchoredSpendV1::parse(bytes)` takes a complete type `0x0013` TLV containing the canonical Norito spend. Core authenticates the finalized receipt, exact transfer occurrence, proof and current caller and issuer permissions before publishing any use.
+- AXT uses `DataSpaceId`, `AxtDescriptor` and `ProofBlob`. For one signed spend
+  (`0xB5`), Kotodama's `AxtAnchoredSpendV1::parse(bytes)` takes a complete
+  type `0x0013` TLV containing the canonical Norito spend. A handle is a field
+  of that value and has no standalone TLV type or reusable-handle syscall.
+- On `iroha.ivm.axt_pair.v1`, `0xB6` takes a `Blob` (`0x0006`) whose payload
+  is the canonical Norito `AxtAnchoredSpendPairV1` frame directly. There is no
+  inner TLV or new pointer ID. Core checks the finalized receipt, exact transfer
+  occurrence, proof and current caller and issuer permissions for every spend
+  before publishing any use.
 - `SoracloudRequest` and `SoracloudResponse` carry Norito envelopes for the Soracloud runtime host ABI. They are only meaningful on the dedicated Soracloud syscall block and remain part of ABI v1.
 - `Int`, `Decimal`, and `Quantity` are distinct canonical numeric pointer
   domains. `Quantity` is the nonnegative nominal ledger domain used for source

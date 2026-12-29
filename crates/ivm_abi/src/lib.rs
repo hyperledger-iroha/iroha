@@ -46,6 +46,8 @@ pub enum SyscallPolicy {
     /// Candidate for authenticated block time and the latest Soracles event.
     /// Explicit artifact verification is available. Execution roots cannot select it yet.
     AbiV1Oracle,
+    /// Governed ABI V1 contract profile for staging two anchored spends with one proof.
+    AbiV1AxtPair,
 }
 
 #[cfg(test)]

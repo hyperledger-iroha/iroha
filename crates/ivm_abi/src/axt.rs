@@ -1089,6 +1089,22 @@ impl HostAxtState {
         self.spends.push(spend);
         Ok(())
     }
+    /// Append two expanded signed records in call order as a single staging operation.
+    ///
+    /// # Errors
+    /// Applies the ordinary per-spend checks to both members. A failed second
+    /// member, including a local allocation refusal, never leaves a partial pair.
+    pub fn record_spend_pair(&mut self, pair: [AxtAnchoredSpendV1; 2]) -> Result<(), VMError> {
+        let original = self.spends.len();
+        for spend in pair {
+            if let Err(error) = self.record_spend(spend) {
+                self.spends.truncate(original);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// Staged signed spends in exact VM call order.
     #[must_use]
     pub fn spends(&self) -> &[AxtAnchoredSpendV1] {
@@ -2459,6 +2475,17 @@ mod tests {
         let mut state = HostAxtState::new(descriptor, binding);
         let mut wrong_binding = spends[0].clone();
         wrong_binding.draft.handle.axt_binding = AxtBinding::new([0xFF; 32]);
+        assert!(matches!(
+            state.record_spend_pair([spends[0].clone(), wrong_binding.clone()]),
+            Err(VMError::Trap(VmTrap::PermissionDenied))
+        ));
+        assert!(state.spends().is_empty());
+        let mut combined = state.clone();
+        combined
+            .record_spend_pair([spends[0].clone(), spends[1].clone()])
+            .unwrap();
+        assert_eq!(combined.spends(), spends);
+        combined.validate_commit().unwrap();
         assert!(matches!(
             state.record_spend(wrong_binding),
             Err(VMError::Trap(VmTrap::PermissionDenied))

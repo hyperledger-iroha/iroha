@@ -400,7 +400,7 @@ pub(in crate::state) fn inspect_fields(
         private_settlement_roots, private_settlement_nullifiers, private_settlement_outputs,
         private_settlement_staged_locks, private_settlement_receipts, private_settlement_aborts,
         sccp_risk, sccp_release_at, private_swap_pools, kaigi_calls, kaigi_roster_pages,
-        kaigi_seats, kaigi_deposits, citizen_referenda, citizen_referendum_proposers,
+        kaigi_seats, kaigi_deposits, citizen_referenda, citizen_referendum_proposers, economic_records,
         priced_settlement_bundles,
         private_swap_head_locks, private_swap_transitions, privacy_pgc_accounts,
         privacy_pgc_pool_invariants, privacy_nullifiers, privacy_commitments, privacy_roots,

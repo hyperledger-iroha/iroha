@@ -300,11 +300,62 @@ impl Execute for CreateAnonymousParliamentAttemptV1 {
                 "runtime proposals require their original signed runtime creator",
             ));
         }
+        if matches!(&self.proposal, ProposalKind::EconomicMandate(_)) {
+            return Err(refused(
+                "economic proposals require the selected producer finance creator",
+            ));
+        }
         create_attempt(self, state)
     }
 }
 
 mod runtime_upgrade;
+
+/// The governed producer finance instruction verified the caller and parent operation.
+/// The frozen generic creator cannot introduce a new economic proposal.
+pub(crate) fn create_economic_attempt(
+    operation: &iroha_data_model::governance::economics::OperationV1,
+    authority: &AccountId,
+    state: &mut StateTransaction<'_, '_>,
+) -> Result<(), Error> {
+    use iroha_data_model::governance::{
+        anonymous_ballot::{AnonymousBallotCodecErrorV1, framing::decode_enc_bounded},
+        economics::{ActionV1, MAX_OPERATION_BYTES, authority::EconomicProposalV1},
+    };
+    let ActionV1::CreateEconomicAttempt {
+        proposal,
+        attempt_sequence,
+    } = &operation.action
+    else {
+        return Err(refused("expected an economic proposal"));
+    };
+    let proposal: EconomicProposalV1 =
+        decode_enc_bounded(proposal, "economic proposal", MAX_OPERATION_BYTES).map_err(
+            |error| match error {
+                AnonymousBallotCodecErrorV1::DecodeUnavailable(original) => {
+                    attempt_refusal(state, ExecutionAttemptError::Deferred(original.into()))
+                }
+                other => refused(other),
+            },
+        )?;
+    if proposal.motion.facility != operation.facility
+        || iroha_crypto::Hash::new(&proposal.motion.mandate).as_ref() != &operation.mandate
+    {
+        return Err(refused(
+            "economic proposal does not match the signed operation",
+        ));
+    }
+    if proposal.motion.recusals.binary_search(authority).is_err() {
+        return Err(refused("the economic proposer must be recused"));
+    }
+    create_attempt(
+        CreateAnonymousParliamentAttemptV1 {
+            proposal: ProposalKind::EconomicMandate(Box::new(proposal)),
+            attempt_sequence: *attempt_sequence,
+        },
+        state,
+    )
+}
 
 /// Store only metadata derived by this module's public instruction owners.
 fn create_attempt(
@@ -408,6 +459,13 @@ fn create_attempt(
         )
         .map_err(refused)?;
     }
+    if matches!(&request.proposal, ProposalKind::EconomicMandate(_))
+        && !crate::governance::economic_authority::qualified(&purpose)
+    {
+        return Err(refused(
+            "economic mandates require a qualified binding ballot",
+        ));
+    }
     // The admission cap: one casting position per nonterminal attempt (design §9).
     let limit = casting_window_limit(&*state.world).map_err(|error| match error {
         crate::governance::parliament_anonymous::world_pass::AnonymousPassWorldErrorV1::Execution(original) => attempt_refusal(state, ExecutionAttemptError::Deferred(original)),
@@ -432,6 +490,17 @@ fn create_attempt(
     }
     .map_err(|error| attempt_refusal(state, error))?;
     let created_at_ms = block_time_ms(state)?;
+    if let ProposalKind::EconomicMandate(proposal) = &request.proposal {
+        crate::governance::economic_authority::admit(
+            state,
+            proposal,
+            &purpose,
+            expected_head,
+            created_at_ms,
+            &mut policy,
+        )
+        .map_err(|error| attempt_refusal(state, error))?;
+    }
     // The attempt stores the proposal; its reducer derives the digest and the effect hash
     // and checks the snapshot and the head against it.
     let snapshot =
@@ -507,6 +576,18 @@ impl Execute for SubmitAnonymousParliamentTransitionV1 {
                     "SCCP risk and lifecycle deadlines are core-derived",
                 ));
             }
+            if state
+                .world
+                .parliament_anonymous_attempts
+                .get(&id)
+                .is_some_and(|attempt| {
+                    matches!(attempt.proposal(), ProposalKind::EconomicMandate(_))
+                })
+            {
+                return Err(refused(
+                    "economic risk and lifecycle deadlines are core-derived",
+                ));
+            }
             require_parliament_manager(authority, state)?;
         }
         let now_ms = block_time_ms(state)?;
@@ -520,10 +601,18 @@ impl Execute for SubmitAnonymousParliamentTransitionV1 {
             .ok_or_else(|| refused("unknown anonymous Parliament attempt"))?;
         let snapshot = |state: &StateTransaction<'_, '_>,
                         attempt: &AnonymousParliamentAttemptStateV1| {
-            eligible_citizens(
+            let mut candidates = eligible_citizens(
                 &state.world.citizens,
                 &attempt.policy().sortition_policy.minimum_citizenship_bond,
-            )
+            );
+            if let ProposalKind::EconomicMandate(proposal) = attempt.proposal() {
+                crate::governance::economic_authority::filter_candidates(
+                    &*state.world,
+                    proposal,
+                    &mut candidates,
+                );
+            }
+            candidates
         };
         let result = match self.transition {
             Transition::EscalateRisk(payload) => attempt.escalate_risk(id, payload.target),
@@ -558,13 +647,27 @@ impl Execute for SubmitAnonymousParliamentTransitionV1 {
                 authority,
                 now_ms,
             ),
-            Transition::EndorsePublicFinding(payload) => attempt.endorse_public_finding(
-                id,
-                payload.body_instance_id,
-                payload.result_root,
-                authority,
-                now_ms,
-            ),
+            Transition::EndorsePublicFinding(payload) => {
+                if let ProposalKind::EconomicMandate(proposal) = attempt.proposal()
+                    && !crate::governance::economic_authority::finding_matches(
+                        &attempt,
+                        proposal,
+                        payload.body_instance_id,
+                        payload.result_root,
+                    )
+                {
+                    return Err(refused(
+                        "economic finding does not match its required public record",
+                    ));
+                }
+                attempt.endorse_public_finding(
+                    id,
+                    payload.body_instance_id,
+                    payload.result_root,
+                    authority,
+                    now_ms,
+                )
+            }
         };
         result.map_err(|error| anonymous_refusal(&error, state))?;
         store_attempt(&mut state.world, id, attempt);

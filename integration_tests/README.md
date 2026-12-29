@@ -208,8 +208,9 @@ dependencies. The job limit applies to Cargo. The scenarios still run one at a t
 The runner also requires
 `child_runtime_admin::four_validators_activate_amx_and_axt_source_receipts_then_restart`.
 Four validators preserve a paid child's certified prefix while its administrators
-approve the keyed kernel, the commitment cutover, AXT receipts and native AMX
-capture in four separate actions. The test verifies each activated selection,
+approve the keyed kernel, the commitment cutover, AXT receipts, native AMX
+capture and the paired AXT contract host in five separate actions. The test
+verifies each activated selection, the host ABI and metering schedule,
 a paid transfer and its finalized transcript, then rechecks the history and
 approvals after one validator restarts. Core's `axt_governed_` tests exercise
 the other service order, proof verification, atomic redemption and replay refusal.

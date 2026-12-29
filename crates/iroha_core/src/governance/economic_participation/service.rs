@@ -1,0 +1,387 @@
+//! Private service-administration ledger. One-time civic payee accounts are
+//! distinct from seat credentials. Only cohort totals are public.
+
+use super::*;
+use ServiceActionV1 as Action;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::governance::economic_participation::Arm")]
+enum Arm {
+    Advance,
+    Ordinary,
+    Alternate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::governance::economic_participation::Invitation")]
+struct Invitation {
+    arm: Arm,
+    invited: bool,
+    paid: u64,
+    available: bool,
+    declined: bool,
+    attended: bool,
+    left: bool,
+    completed: bool,
+    unanswered: bool,
+    reimbursed: bool,
+}
+
+impl Invitation {
+    fn new(arm: Arm) -> Self {
+        Self {
+            arm,
+            invited: arm != Arm::Alternate,
+            paid: 0,
+            available: false,
+            declined: false,
+            attended: false,
+            left: false,
+            completed: false,
+            unanswered: false,
+            reimbursed: false,
+        }
+    }
+
+    fn current(&self) -> bool {
+        self.invited && !self.declined && !self.left
+    }
+
+    fn tally(&self, group: &mut CohortV1) -> Result<()> {
+        // Bound by MAX_CIVIC_ACCOUNTS before every call.
+        group.invited += 1;
+        group.available += u16::from(self.available);
+        group.declined += u16::from(self.declined);
+        group.attended += u16::from(self.attended);
+        group.departed += u16::from(self.left);
+        group.completed += u16::from(self.completed);
+        group.unanswered += u16::from(self.unanswered);
+        group.paid = group.paid.checked_add(self.paid).ok_or(Error::Overflow)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::governance::economic_participation::Trial")]
+pub(super) struct Trial {
+    funder: Option<AccountId>,
+    pub(super) cash: u64,
+    refunded: bool,
+    enrolled: BTreeSet<AccountId>,
+    invitations: BTreeMap<AccountId, Invitation>,
+    alternates: Vec<AccountId>,
+    sealed: bool,
+    before: u16,
+    after: u16,
+    archived: Option<ParticipationReportV1>,
+}
+
+impl Trial {
+    pub(super) fn includes_group(&self, state: &CivicStateV1, group: Id) -> bool {
+        self.enrolled.iter().any(|a| {
+            state
+                .accreditation
+                .get(a)
+                .is_none_or(|row| row.holder.group == group)
+        })
+    }
+
+    pub(super) fn draw(&mut self, t: &ParticipationTermsV1, key: Id) -> Result<()> {
+        // Insufficient volunteers cannot hold the bond campaign hostage.
+        let count = usize::from(t.invitations);
+        if self.funder.is_none() || self.enrolled.len() < count {
+            return Ok(());
+        }
+        let mut ranked = backing::rank(&self.enrolled, key, 1)?;
+        self.alternates = ranked.split_off(count);
+        self.alternates.truncate(usize::from(t.alternates));
+        let mixed = backing::rank(&ranked.into_iter().collect(), key, 2)?;
+        for (index, account) in mixed.into_iter().enumerate() {
+            let arm = if index < count / 2 {
+                Arm::Advance
+            } else {
+                Arm::Ordinary
+            };
+            self.invitations.insert(account, Invitation::new(arm));
+        }
+        for alternate in &self.alternates {
+            self.invitations
+                .insert(alternate.clone(), Invitation::new(Arm::Alternate));
+        }
+        Ok(())
+    }
+
+    fn totals(&self) -> Result<ParticipationReportV1> {
+        if let Some(report) = self.archived {
+            return Ok(report);
+        }
+        if self.invitations.len() > MAX_CIVIC_ACCOUNTS {
+            return Err(Error::Capacity);
+        }
+        let mut report = ParticipationReportV1 {
+            before_seal: self.before,
+            after_seal: self.after,
+            ..Default::default()
+        };
+        for invite in self.invitations.values() {
+            match invite.arm {
+                Arm::Advance => invite.tally(&mut report.prepaid)?,
+                Arm::Ordinary => invite.tally(&mut report.ordinary)?,
+                Arm::Alternate => {
+                    report.alternate_paid = report
+                        .alternate_paid
+                        .checked_add(invite.paid)
+                        .ok_or(Error::Overflow)?
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn substitute(&mut self, t: &ParticipationTermsV1) -> Result<()> {
+        if self.sealed && t.panel == PanelRuleV1::Binding {
+            return Ok(());
+        }
+        if let Some(next) = self.alternates.iter().find_map(|id| {
+            self.invitations
+                .get(id)
+                .filter(|row| !row.invited)
+                .map(|_| id.clone())
+        }) {
+            self.invitations
+                .get_mut(&next)
+                .ok_or(Error::Evidence)?
+                .invited = true;
+            let counter = if self.sealed {
+                &mut self.after
+            } else {
+                &mut self.before
+            };
+            *counter = counter.checked_add(1).ok_or(Error::Overflow)?;
+        }
+        Ok(())
+    }
+
+    fn purge(&mut self) -> Result<()> {
+        if self.archived.is_some() {
+            return Err(Error::Duplicate);
+        }
+        self.archived = Some(self.totals()?);
+        self.enrolled.clear();
+        self.invitations.clear();
+        self.alternates.clear();
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, state: &CivicStateV1) -> Result<()> {
+        let Some(t) = &state.policy.experiment else {
+            return if self == &Self::default() {
+                Ok(())
+            } else {
+                Err(Error::Evidence)
+            };
+        };
+        if self.enrolled.len() > MAX_CIVIC_ACCOUNTS
+            || self.invitations.len() > self.enrolled.len()
+            || self.alternates.len() > usize::from(t.alternates)
+            || (self.after != 0 && (!self.sealed || t.panel == PanelRuleV1::Binding))
+            || self
+                .enrolled
+                .iter()
+                .any(|id| !state.accreditation.contains_key(id))
+            || self.archived.is_some() && (!self.enrolled.is_empty() || state.height < t.erase_from)
+            || self.refunded && (self.cash != 0 || state.height <= t.service_end)
+        {
+            return Err(Error::Evidence);
+        }
+        let cost = t.costs.total()?;
+        for (id, row) in &self.invitations {
+            if !self.enrolled.contains(id)
+                || row.paid > cost
+                || row.reimbursed && !row.attended
+                || row.attended && !row.available
+                || row.available && (!row.invited || row.declined)
+                || row.completed && (!row.attended || row.left)
+                || row.unanswered && !row.left
+                || row.left && !row.available
+            {
+                return Err(Error::Evidence);
+            }
+        }
+        let report = self.totals()?;
+        let paid = report
+            .prepaid
+            .paid
+            .checked_add(report.ordinary.paid)
+            .and_then(|n| n.checked_add(report.alternate_paid))
+            .ok_or(Error::Overflow)?;
+        let total = if self.funder.is_some() {
+            t.prefunding()?
+        } else {
+            0
+        };
+        if paid > total || !self.refunded && total - paid != self.cash {
+            return Err(Error::Evidence);
+        }
+        Ok(())
+    }
+}
+
+impl CivicStateV1 {
+    /// Release only sufficiently large aggregate cohorts after the experiment.
+    /// The denominator includes people who never responded.
+    ///
+    /// # Errors
+    /// Reports pending or undersized groups and any corrupt accounting.
+    pub fn participation_report(&self) -> Result<ParticipationReportV1> {
+        let t = self.policy.experiment.as_ref().ok_or(Error::Closed)?;
+        if self.height <= t.service_end {
+            return Err(Error::Pending);
+        }
+        let report = self.trial.totals()?;
+        if report.prepaid.invited < t.cohort_floor || report.ordinary.invited < t.cohort_floor {
+            return Err(Error::Capacity);
+        }
+        Ok(report)
+    }
+
+    pub(super) fn service(
+        &mut self,
+        signer: &AccountId,
+        step: Action,
+    ) -> Result<Option<CivicTransferV1>> {
+        let t = self.policy.experiment.as_ref().ok_or(Error::Closed)?;
+        let escrow = &self.policy.escrow;
+        let now = self.height;
+        if now > t.service_end && !matches!(step, Action::Purge | Action::Refund) {
+            return Err(Error::Expired);
+        }
+        let trial = &mut self.trial;
+        match step {
+            Action::Fund => {
+                if now > t.cutoff {
+                    return Err(Error::Expired);
+                }
+                if trial.funder.is_some() {
+                    return Err(Error::Duplicate);
+                }
+                trial.funder = Some(signer.clone());
+                trial.cash = t.prefunding()?;
+                return Ok(Some(transfer(signer, escrow, trial.cash)));
+            }
+            Action::Enroll => {
+                self.require_applicant(signer, t)?;
+                if !self.trial.enrolled.insert(signer.clone()) {
+                    return Err(Error::Duplicate);
+                }
+            }
+            Action::Seal => {
+                if now < t.seal_from {
+                    return Err(Error::Pending);
+                }
+                if trial.sealed {
+                    return Err(Error::Duplicate);
+                }
+                if trial
+                    .invitations
+                    .values()
+                    .filter(|row| row.current() && row.available)
+                    .count()
+                    != usize::from(t.invitations)
+                {
+                    return Err(Error::Capacity);
+                }
+                // Permissionless at the committed time with a complete roster.
+                trial.sealed = true;
+            }
+            Action::Refund => {
+                require(signer, trial.funder.as_ref().ok_or(Error::Unauthorized)?)?;
+                if now <= t.service_end {
+                    return Err(Error::Pending);
+                }
+                if trial.refunded {
+                    return Err(Error::Duplicate);
+                }
+                trial.refunded = true;
+                let remaining = std::mem::take(&mut trial.cash);
+                if remaining != 0 {
+                    return Ok(Some(transfer(escrow, signer, remaining)));
+                }
+            }
+            Action::Purge => {
+                if now < t.erase_from {
+                    return Err(Error::Pending);
+                }
+                trial.purge()?;
+            }
+            _ => {
+                let who = match &step {
+                    Action::Attend(member) | Action::Complete(member) => {
+                        require(signer, &self.policy.auditor.account)?;
+                        member
+                    }
+                    _ => signer,
+                };
+                let row = trial
+                    .invitations
+                    .get_mut(who)
+                    .filter(|a| a.invited)
+                    .ok_or(Error::Unauthorized)?;
+                let payment = match step {
+                    Action::ReceiveAdvance
+                        if row.arm == Arm::Advance
+                            && row.paid == 0
+                            && !row.available
+                            && row.current() =>
+                    {
+                        t.advance
+                    }
+                    Action::Decline | Action::Available if row.current() && !row.available => {
+                        if row.arm == Arm::Advance && row.paid != t.advance {
+                            return Err(Error::Pending);
+                        }
+                        if matches!(step, Action::Decline) {
+                            row.declined = true;
+                            trial.substitute(t)?;
+                        } else {
+                            row.available = true;
+                        }
+                        return Ok(None);
+                    }
+                    Action::Attend(_)
+                        if trial.sealed && row.current() && row.available && !row.attended =>
+                    {
+                        row.attended = true;
+                        return Ok(None);
+                    }
+                    Action::Complete(_) if row.current() && row.attended && !row.completed => {
+                        row.completed = true;
+                        return Ok(None);
+                    }
+                    Action::Leave(unanswered)
+                        if row.current() && row.available && !row.completed =>
+                    {
+                        row.left = true;
+                        row.unanswered = unanswered;
+                        trial.substitute(t)?;
+                        return Ok(None);
+                    }
+                    Action::Reimburse if row.attended && !row.reimbursed => {
+                        row.reimbursed = true;
+                        t.costs
+                            .total()?
+                            .checked_sub(row.paid)
+                            .ok_or(Error::Evidence)?
+                    }
+                    _ => return Err(Error::Closed),
+                };
+                row.paid = row.paid.checked_add(payment).ok_or(Error::Overflow)?;
+                trial.cash = trial.cash.checked_sub(payment).ok_or(Error::Limit)?;
+                if payment != 0 {
+                    return Ok(Some(transfer(escrow, signer, payment)));
+                }
+            }
+        }
+        Ok(None)
+    }
+}

@@ -8299,9 +8299,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             }
             // TODO: Publish and activate a governed replacement before
             // changing the failure semantics of a selected host definition.
-            ivm::SyscallPolicy::AbiV1 | ivm::SyscallPolicy::AbiV1RuntimeLifecycle => {
-                Ok(Json::new(value))
-            }
+            ivm::SyscallPolicy::AbiV1
+            | ivm::SyscallPolicy::AbiV1AxtPair
+            | ivm::SyscallPolicy::AbiV1RuntimeLifecycle => Ok(Json::new(value)),
             ivm::SyscallPolicy::AbiV1GenericCarrier => {
                 Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
             }
@@ -10305,14 +10305,89 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             );
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
+        let first = state_view.spends().is_empty();
+        self.reserve_anchored_spends(first, 1, tlv.payload.len().saturating_add(128))?;
+        Arc::make_mut(self.axt_state.as_mut().expect("active envelope checked"))
+            .record_spend(spend)?;
+        if first {
+            self.axt_spend_authorization =
+                self.current_entrypoint_authorization.clone().map(Arc::new);
+        }
+        Ok(gas)
+    }
+
+    /// Only the selected pair host can reach this operation. Charge the
+    /// canonical input once, then account for both full retained records.
+    fn handle_axt_stage_anchored_pair(
+        &mut self,
+        vm: &dyn ivm::host::SyscallContext,
+    ) -> Result<u64, ivm::VMError> {
+        use iroha_data_model::{
+            nexus::{AxtAnchoredSpendPairErrorV1, AxtAnchoredSpendPairV1},
+            transaction::executable::MAX_CONTRACT_ARGUMENT_RECORD_BYTES,
+        };
+        self.clear_axt_reject();
+        let denied = || ivm::VMError::Trap(VmTrap::PermissionDenied);
+        let first = self
+            .axt_state
+            .as_ref()
+            .ok_or_else(denied)?
+            .spends()
+            .is_empty();
+        if self.current_entrypoint_authorization.is_none() {
+            return Err(denied());
+        }
+        let tlv = Self::expect_tlv(vm, vm.public_register(10)?, PointerType::Blob)?;
+        if tlv.payload.len() > MAX_CONTRACT_ARGUMENT_RECORD_BYTES {
+            return Err(ivm::VMError::Trap(VmTrap::NoritoInvalid));
+        }
+        let gas = Self::axt_gas(tlv.payload.len());
+        ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
+        let pair: AxtAnchoredSpendPairV1 = decode_canonical_norito(tlv.payload)?;
+        let spends = pair.into_spends().map_err(|error| match error {
+            AxtAnchoredSpendPairErrorV1::Allocation => {
+                ivm::VMError::Deferred(ivm::error::VmDeferral::ExecutionDeferred(
+                    ivm::error::ExecutionDeferral::AllocationUnavailable,
+                ))
+            }
+            _ => denied(),
+        })?;
+        let mut output_bytes = 0usize;
+        {
+            let _canonical =
+                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            for spend in &spends {
+                let size = norito::core::encoded_frame_len_bounded(
+                    spend,
+                    crate::state::MAX_AXT_SPEND_FRAME_BYTES_V1,
+                )
+                .map_err(decode_refusal::norito_failure(VmTrap::NoritoInvalid))?;
+                output_bytes = output_bytes.saturating_add(size).saturating_add(128);
+            }
+        }
+        self.reserve_anchored_spends(first, spends.len(), output_bytes)?;
+        Arc::make_mut(self.axt_state.as_mut().expect("active envelope checked"))
+            .record_spend_pair(spends)?;
+        if first {
+            self.axt_spend_authorization =
+                self.current_entrypoint_authorization.clone().map(Arc::new);
+        }
+        Ok(gas)
+    }
+
+    fn reserve_anchored_spends(
+        &mut self,
+        first: bool,
+        count: usize,
+        mut output_bytes: usize,
+    ) -> Result<(), ivm::VMError> {
         // A nested call may leave an open envelope in its caller. Bind all
         // spends to the first staging invocation, including its parent chain.
-        let first = state_view.spends().is_empty();
+
         let leaf = self.current_entrypoint_authorization.as_ref();
         if !first && self.axt_spend_authorization.as_deref() != leaf {
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
-        let mut output_bytes = tlv.payload.len().saturating_add(128);
         if first && let Some(leaf) = leaf {
             let Some(context) = self.current_contract_runtime_context.as_ref() else {
                 return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
@@ -10329,16 +10404,10 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             )?;
             crate::executor::add_clone_bytes(&mut output_bytes, leaf.queued_clone_bytes()?)?;
         }
-        if !self.try_reserve_output(1, output_bytes) {
+        if !self.try_reserve_output(count, output_bytes) {
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
-        Arc::make_mut(self.axt_state.as_mut().expect("active envelope checked"))
-            .record_spend(spend)?;
-        if first {
-            self.axt_spend_authorization =
-                self.current_entrypoint_authorization.clone().map(Arc::new);
-        }
-        Ok(gas)
+        Ok(())
     }
     fn handle_axt_commit(
         &mut self,
@@ -11020,6 +11089,11 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
             }
             ivm::syscalls::SYSCALL_TRANSFER_V1_BATCH_BEGIN
             | ivm::syscalls::SYSCALL_TRANSFER_V1_BATCH_END => Some(ivm::gas::G_FASTPQ_BATCH),
+            ivm::syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR => {
+                let payload_len =
+                    vm.quote_tlv_payload_len_at(vm.public_register(10)?, PointerType::Blob)?;
+                Some(Self::axt_gas(payload_len))
+            }
             ivm::syscalls::SYSCALL_AXT_BEGIN => {
                 let payload_len = vm.quote_tlv_payload_len_at(
                     vm.public_register(10)?,
@@ -12753,6 +12827,9 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                 ivm::syscalls::SYSCALL_VERIFY_DS_PROOF => self.handle_axt_verify_ds_proof(vm),
                 ivm::syscalls::SYSCALL_AXT_STAGE_ANCHORED_SPEND => {
                     self.handle_axt_stage_anchored_spend(vm)
+                }
+                ivm::syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR => {
+                    self.handle_axt_stage_anchored_pair(vm)
                 }
                 // All other allowed stateful operations must be routed via ISIs
                 // before this host can execute them directly.

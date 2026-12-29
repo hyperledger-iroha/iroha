@@ -1,6 +1,6 @@
 //! Shared navigation, fleet observations, diagnosis and the selected peer's gas history.
 use super::{
-    AppState, Args, MONITOR_THEME as T, Page, PeerHealth, PeerSlot, PeerUpdate, ascii,
+    AppState, Args, MONITOR_THEME as T, MusicStatus, Page, PeerHealth, PeerSlot, PeerUpdate, ascii,
     fetch::{MetricsSnapshot, stub_snapshot},
     panel_block,
     peer::timestamp,
@@ -74,6 +74,40 @@ fn summary(app: &AppState) -> String {
     )
 }
 
+fn append_lanes(
+    output: &mut String,
+    lanes: &[super::consensus::Lane],
+    global: Option<&super::consensus::Round>,
+) {
+    use std::fmt::Write as _;
+    let _ = write!(output, " Sumeragi lanes {}", lanes.len());
+    for lane in lanes {
+        let _ = write!(
+            output,
+            " [data space {} lane {} {} from global {}",
+            lane.dataspace,
+            lane.lane,
+            lane.state(global),
+            lane.active_from
+        );
+        if let Some(height) = lane.closing {
+            let _ = write!(output, " closing at global {height}");
+        }
+        if let Some(round) = &lane.instance {
+            let _ = write!(
+                output,
+                " round {} view {} certified {} applied {}",
+                round.height, round.view, round.committed_height, round.applied_height
+            );
+        }
+        let _ = write!(output, " merged {}", lane.merged);
+        if lane.merged > 0 {
+            let _ = write!(output, " at global {}", lane.merged_at);
+        }
+        let _ = write!(output, " rescued {}]", lane.rescued);
+    }
+}
+
 pub(super) fn format_headless_line(app: &AppState) -> String {
     use std::fmt::Write as _;
     let mut output = format!(
@@ -82,6 +116,30 @@ pub(super) fn format_headless_line(app: &AppState) -> String {
         timestamp(app.utc()),
         summary(app)
     );
+    // Headless runs have no user selection. Compare the highest fresh round
+    // even when the first endpoint is offline or denies access.
+    if !app.mixed_instances()
+        && let Some(round) = app
+            .fresh_rounds()
+            .max_by_key(|r| (r.height, r.view, r.leader.is_some()))
+    {
+        let conflict = app.fresh_rounds().any(|other| {
+            other.height == round.height
+                && other.view == round.view
+                && other.leader.is_some()
+                && other.leader != round.leader
+        });
+        let comparison = if conflict {
+            "conflicting leaders".into()
+        } else {
+            super::consensus::quorum(round, app.fresh_rounds(), app.committee_size)
+        };
+        let _ = write!(
+            output,
+            "   Round {} view {} · {comparison}",
+            round.height, round.view
+        );
+    }
     for peer in &app.peers {
         let status = peer.latest.as_ref().and_then(|s| s.status.as_ref());
         let gas = peer.latest.as_ref().and_then(|s| s.metrics.gas_used);
@@ -107,12 +165,30 @@ pub(super) fn format_headless_line(app: &AppState) -> String {
                 fee_amount(&sample.metrics),
                 value(peer.assessment.commit_p95_ms)
             );
-            if let Some(round) = &sample.details.global {
+            let details = &sample.details;
+            if let Some(round) = &details.global {
                 let _ = write!(
                     output,
                     " committed {} applied {} round {} view {}",
                     round.committed_height, round.applied_height, round.height, round.view
                 );
+            }
+            if peer.health != PeerHealth::Offline {
+                match (&details.global_error, &details.lanes_error) {
+                    (Some(global), Some(lanes)) if global == lanes => {
+                        let _ = write!(output, " round and lanes unavailable ({global})");
+                    }
+                    (global, lanes) => {
+                        if let Some(reason) = global {
+                            let _ = write!(output, " round unavailable ({reason})");
+                        }
+                        if let Some(reason) = lanes {
+                            let _ = write!(output, " lanes unavailable ({reason})");
+                        } else if let Some(lanes) = &details.lanes {
+                            append_lanes(&mut output, lanes, details.global.as_ref());
+                        }
+                    }
+                }
             }
         }
         if peer.health != PeerHealth::Healthy
@@ -219,24 +295,22 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
     let help = if app.search_editing {
         format!(" {}   Enter apply · Esc cancel", app.search_status())
     } else {
-        let filter = if app.filter_issues_only {
-            "issues"
-        } else {
-            "all"
+        let music = match app.music {
+            MusicStatus::On => "m music on",
+            MusicStatus::Off => "m music off",
+            MusicStatus::Unavailable => "m retry music",
         };
-        let mut text = if size.width < 68 {
-            " q quit  ↑↓ peer  f issues  / search  x clear".to_string()
-        } else {
-            format!(
-                " q quit  ↑↓ peer  s sort:{}  f:{}  / search  x clear  PgUp/Dn scroll",
-                app.sort.label(),
-                filter
-            )
+        let sort = app.sort.label();
+        let filter = app.filter_label();
+        let controls = match size.width {
+            _ if !app.search_query.is_empty() => format!("x clear  {}", app.search_status()),
+            ..=40 => "/ search".to_owned(),
+            41..=48 => "↑↓ peer  / search".to_owned(),
+            49..=77 => "↑↓ peer  f issues  / find".to_owned(),
+            78..=91 => format!("↑↓ peer  s {sort}  f {filter}  / find  x clear  PgUp/Dn"),
+            _ => format!("↑↓ peer  s sort:{sort}  f:{filter}  / search  x clear  PgUp/Dn scroll"),
         };
-        if !app.search_query.is_empty() {
-            text = format!(" {}  {text}", app.search_status());
-        }
-        text
+        format!(" q quit  {music}  {controls}")
     };
     frame.render_widget(
         Paragraph::new(help).style(Style::default().fg(if app.search_editing {

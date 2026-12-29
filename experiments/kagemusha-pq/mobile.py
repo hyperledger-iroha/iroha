@@ -234,14 +234,17 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
           setup_study=False, rank_two_study=False, line_study=False, power_study=False,
           power_sizing=False, monetary_study=False, monetary_sizing=False,
           point_study=False, point_sizing=False, column_study=False, column_sizing=False,
-          gap_study=False, gap_sizing=False, quotient_study=False, quotient_sizing=False):
+          gap_study=False, gap_sizing=False, quotient_study=False, quotient_sizing=False,
+          twin_study=False, twin_sizing=False, route_study=False):
     if sum((path_study, opening_study, direct_study, tensor_study,
             hiding_study, joint_study, fold_study, mask_study, packed_study, cycle_study,
             padded_study, functional_study, sealed_study, affine_study, setup_study,
             rank_two_study, line_study, power_study, power_sizing, monetary_study, monetary_sizing,
             point_study, point_sizing, column_study, column_sizing, gap_study, gap_sizing,
-            quotient_study, quotient_sizing)) > 1:
+            quotient_study, quotient_sizing, twin_study, twin_sizing, route_study)) > 1:
         raise ValueError("Select only one isolated study")
+    twin_sizing = twin_sizing or route_study
+    quotient_sizing = quotient_sizing or twin_study or twin_sizing
     gap_study = gap_study or quotient_study
     gap_sizing = gap_sizing or quotient_sizing
     point_study = point_study or column_study or gap_study
@@ -476,6 +479,24 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
                     write_new(folder / "gap/boundary.rs", source(quotient / "boundary.rs"))
                 else:
                     apply_study_patch(wallet, quotient / "study.patch", env)
+            if twin_study or twin_sizing:
+                twin = overlay / "twin"
+                if twin.is_symlink() or not twin.is_dir():
+                    raise ValueError("Expected a regular twin overlay directory")
+                apply_study_patch(wallet, twin / "wallet.patch", env)
+                for name in ("alignment.rs", "process.rs", "gap/public_reader.rs", "gap/residue.rs"):
+                    write_new(folder / name, source(twin / Path(name).name))
+                if twin_sizing:
+                    apply_study_patch(wallet, twin / "sizing.patch", env)
+                    write_new(folder / "successor.rs", source(twin / "successor.rs"))
+                    if route_study:
+                        routing = overlay / "route"
+                        if routing.is_symlink() or not routing.is_dir():
+                            raise ValueError("Expected a regular routing overlay directory")
+                        apply_study_patch(wallet, routing / "sizing.patch", env)
+                        for name in ("address.rs", "contract.rs", "route.rs", "layout.rs",
+                                     "gap/routing_wire.rs"):
+                            write_new(folder / name, source(routing / Path(name).name))
         if column_study or column_sizing:
             columns = overlay / "columns"
             if columns.is_symlink() or not columns.is_dir():
@@ -536,6 +557,12 @@ def main(argv=None):
                        help="Commit privately to both parents' ten checked targets in each child")
     study.add_argument("--affine-study", action="store_true",
                        help="Verify transposed PLONK and tensor openings in both parent slots")
+    study.add_argument("--route-study", action="store_true",
+                       help="Test a fixed circuit for two parent reductions and public wiring alongside FRI")
+    study.add_argument("--twin-study", action="store_true",
+                       help="Reconstruct both tensor queries from a bounded tape alongside FRI")
+    study.add_argument("--twin-sizing", action="store_true",
+                       help="Reduce the linked Receive with both parent transcripts private")
     study.add_argument("--quotient-study", action="store_true",
                        help="Check the shifted divisions and derive both joint reads alongside FRI")
     study.add_argument("--quotient-sizing", action="store_true",
@@ -584,7 +611,9 @@ def main(argv=None):
                        point_study=args.point_study, point_sizing=args.point_sizing,
                        column_study=args.column_study, column_sizing=args.column_sizing,
                        gap_study=args.gap_study, gap_sizing=args.gap_sizing,
-                       quotient_study=args.quotient_study, quotient_sizing=args.quotient_sizing)
+                       quotient_study=args.quotient_study, quotient_sizing=args.quotient_sizing,
+                       twin_study=args.twin_study, twin_sizing=args.twin_sizing,
+                       route_study=args.route_study)
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f"Verified {PACKAGE} sha256={SHA256}")

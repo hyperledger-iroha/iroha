@@ -23,6 +23,7 @@ const LOCAL_CASES: [&str; 4] = [
     "ready_local_package",
 ];
 const REMOTE_CASE: &str = "disposable_loopback_attachment";
+const REMOTE_WORKLOAD: &str = "disposable_loopback_parent4_child4_http";
 const REMOTE_CASES: [&str; 4] = [
     REMOTE_CASE,
     "ready_private_source",
@@ -444,7 +445,7 @@ pub(crate) fn collect_remote(
             schema: "iroha.devex.latency-run.v1".into(),
             campaign: campaign.clone(),
             ordinal,
-            workload: "disposable_loopback_parent4_child4_tls".into(),
+            workload: REMOTE_WORKLOAD.into(),
             host_os_observed: std::env::consts::OS.into(),
             host_arch_observed: std::env::consts::ARCH.into(),
             driver_sha256: Some(initial_driver.clone()),
@@ -518,7 +519,7 @@ fn validate_sample(record: &Sample) -> Result<(), Box<dyn Error>> {
         || !(1..=RUNS).contains(&record.ordinal)
         || (!local && !REMOTE_CASES.contains(&record.case.as_str()))
         || (local && record.workload != "installed_global_ready4_local_package")
-        || (!local && record.workload != "disposable_loopback_parent4_child4_tls")
+        || (!local && record.workload != REMOTE_WORKLOAD)
         || record.elapsed_ns == 0
         || !matches!(
             record.host_os_observed.as_str(),
@@ -594,7 +595,7 @@ fn aggregate(records: &[Sample], runs: &[RunRecord]) -> Result<Value, Box<dyn Er
             return Err("duplicate case and attempt ordinal".into());
         }
     }
-    let remote = workload == "disposable_loopback_parent4_child4_tls";
+    let remote = workload == REMOTE_WORKLOAD;
     let cases: &[&str] = if remote { &REMOTE_CASES } else { &LOCAL_CASES };
     if records
         .iter()
@@ -1043,6 +1044,8 @@ mod tests {
         remote.case = REMOTE_CASE.into();
         remote.workload = "disposable_loopback_parent4_child4_tls".into();
         remote.driver_sha256 = Some("d".repeat(64));
+        assert!(aggregate(std::slice::from_ref(&remote)).is_err());
+        remote.workload = "disposable_loopback_parent4_child4_http".into();
         let mut mixed = records();
         mixed.push(remote.clone());
         assert!(aggregate(&mixed).is_err());
@@ -1143,7 +1146,7 @@ mod tests {
                 .position(|case| *case == record.case)
                 .unwrap()]
             .into();
-            record.workload = "disposable_loopback_parent4_child4_tls".into();
+            record.workload = REMOTE_WORKLOAD.into();
             record.driver_sha256 = Some("d".repeat(64));
         }
         let mut runs = run_records(&records);

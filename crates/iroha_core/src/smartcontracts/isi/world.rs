@@ -8568,6 +8568,21 @@ pub mod isi {
                         |record| parliament_present_head_v1(subject_id, 1, record),
                     )
             }
+            ProposalKind::EconomicMandate(payload) => {
+                crate::smartcontracts::isi::producer_finance::head(
+                    &*state_transaction.world,
+                    payload.motion.facility,
+                )
+                .map_err(|reason| {
+                    InstructionExecutionError::InvariantViolation(
+                        format!("economic facility head unavailable: {reason:?}").into(),
+                    )
+                })?
+                .map_or_else(
+                    || Ok(parliament_absent_head_v1(subject_id)),
+                    |(sequence, root)| parliament_present_head_root_v1(subject_id, sequence, root),
+                )
+            }
             ProposalKind::SccpRouteGovernance(payload) => {
                 // The head is scoped to the proposal's subjects (`specs/sccp.md` §4.14.3).
                 let (version, heads) = crate::smartcontracts::isi::sccp::governance::subject_heads(
@@ -8733,6 +8748,9 @@ pub mod isi {
                 payload,
                 &payload.proposal_operator,
             ),
+            ProposalKind::EconomicMandate(_) => Err(InstructionExecutionError::InvariantViolation(
+                "economic mandates require the qualified anonymous Parliament owner".into(),
+            )),
             ProposalKind::SccpRouteGovernance(payload) => {
                 if payload.proposal.network_id != state_transaction.network_id {
                     return Err(InstructionExecutionError::InvariantViolation(

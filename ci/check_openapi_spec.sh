@@ -21,7 +21,13 @@ fi
 source "${PROCESS_POLICY}"
 
 umask 077
-OPENAPI_RUN_ROOT="$(mktemp -d /private/tmp/iroha-openapi-check.XXXXXX)"
+# The Linux job selects /tmp. The shared policy authenticates the base and
+# the private directories before any sealed source or Cargo work.
+if [[ "${IROHA_RELEASE_TEMP_BASE:-}" == /tmp ]]; then
+  OPENAPI_RUN_ROOT="$(mktemp -d /tmp/iroha-openapi-check.XXXXXX)"
+else
+  OPENAPI_RUN_ROOT="$(mktemp -d /private/tmp/iroha-openapi-check.XXXXXX)"
+fi
 chmod 700 "${OPENAPI_RUN_ROOT}"
 
 REPLAY_CARGO_TARGET_DIR_FIRST="${OPENAPI_RUN_ROOT}/target-first"

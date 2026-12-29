@@ -35,7 +35,9 @@ check_dispatch_sites() {
 check_dispatch_mir() {
   local mir="${FASTPQ_DISPATCH_MIR:-}" origin_mir="${FASTPQ_DISPATCH_ORIGIN_MIR:-}"
   local fee_mir="${FASTPQ_DISPATCH_FEE_MIR:-}"
-  local native=(--check) iterator=(--check) provider=(--check)
+  local native=(--check) iterator=(--check) provider=(--check) digest=(--check)
+  local atomic=(--check)
+  local memcmp=(--check)
   local name mod
   lean "$here/../lean/tools/FastpqDispatchMirReplay.lean" > "$build/dispatch.txt"
   cmp "$build/dispatch.txt" "$here/../lean/tools/FastpqDispatchMir.txt"
@@ -53,7 +55,16 @@ check_dispatch_mir() {
       DispatchFee DispatchConstructor DispatchFootprint DispatchFeeMir DispatchMeter DispatchOrigin \
       DispatchOriginWords DispatchOriginLayout DispatchSelect DispatchJournal DispatchDecision DispatchProvenance \
       DispatchGuardWords DispatchProviderWords DispatchOptions DispatchSlice DispatchFlags DispatchSlot \
-      DispatchGuardFrame DispatchGuards; do
+      DispatchGuardFrame DispatchDigestWords DispatchIdentity DispatchCompare DispatchDigest DispatchGuards \
+      DispatchMemoWords DispatchMemo DispatchExpectWords DispatchWarm \
+      DispatchAtomicWords DispatchWriterWords DispatchAtomic DispatchWriter DispatchPublishLink \
+      DispatchPublication DispatchAcquire DispatchCache DispatchLookup \
+      DispatchLanes DispatchMemcmpWords DispatchMemcmpCore DispatchMemcmpLink \
+      DispatchMemcmpBranches DispatchMemcmpCPU DispatchMemcmp DispatchMemcmpLayout \
+      DispatchMemcmpProcess DispatchMemcmpStub DispatchMemcmpCall DispatchMemcmpOption \
+      DispatchMemcmpImage DispatchMemcmpFrame DispatchMemcmpSelection DispatchNetwork \
+      DispatchOrder DispatchFreeze DispatchReceipt DispatchValidation DispatchAdmission \
+      DispatchRetention DispatchQuarantine; do
     mod="Fastpq$name"
     lean --root="$here/../lean/tools" -o "$build/$mod.olean" "$here/../lean/tools/$mod.lean"
     leanchecker -v "$mod"
@@ -97,6 +108,21 @@ check_dispatch_mir() {
     provider+=(--deps "$FASTPQ_DISPATCH_PROVIDER_DEPS")
   fi
   "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_provider.py" "${provider[@]}"
+  if [[ -n "${FASTPQ_DISPATCH_RLIB:-}" && -n "${FASTPQ_DISPATCH_PROVIDER_DEPS:-}" ]]; then
+    digest+=(--rlib "$FASTPQ_DISPATCH_RLIB" --deps "$FASTPQ_DISPATCH_PROVIDER_DEPS")
+  fi
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_digest.py" "${digest[@]}"
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_memo.py" "${digest[@]}"
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_expect.py" "${digest[@]}"
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_writer.py" "${provider[@]}"
+  if [[ -n "${FASTPQ_DISPATCH_STDLIB:-}" ]]; then
+    atomic+=(--stdlib "$FASTPQ_DISPATCH_STDLIB")
+  fi
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_atomic.py" "${atomic[@]}"
+  if [[ "${FASTPQ_DISPATCH_MEMCMP_LIVE:-}" == 1 ]]; then
+    memcmp+=(--live --llvm)
+  fi
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_memcmp.py" "${memcmp[@]}"
 }
 # The joint imports need the same stack as the separate ArkLib build.
 if [[ $(uname -s) == Darwin && $(ulimit -s) != unlimited ]] && (( $(ulimit -s) < 65520 )); then
@@ -446,13 +472,13 @@ if [[ -z "$work" ]]; then
     leanchecker "$m"
     echo "Checked $m"
   done
-  check_dispatch_mir
   lean --root="$src/tools" -o "$build/FastpqSignedAmount.olean" "$src/tools/FastpqSignedAmount.lean"
   leanchecker FastpqSignedAmount
   lean --root="$src/tools" -o "$build/FastpqExecutorEntry.olean" "$src/tools/FastpqExecutorEntry.lean"
   leanchecker FastpqExecutorEntry
   lean --root="$src/tools" -o "$build/FastpqExecutorMemo.olean" "$src/tools/FastpqExecutorMemo.lean"
   leanchecker FastpqExecutorMemo
+  check_dispatch_mir
   exit 0
 fi
 
@@ -589,17 +615,23 @@ for name in TransferAuthority TransferBridge DirectTransfer LedgerPayment PlanPa
   lean --root="$stage/tools" -o "$build/$m.olean" "$stage/tools/$m.lean"
   leanchecker "$m"
 done
-check_dispatch_mir
 lean --root="$src/tools" -o "$build/FastpqSignedAmount.olean" "$src/tools/FastpqSignedAmount.lean"
 leanchecker FastpqSignedAmount
 lean --root="$src/tools" -o "$build/FastpqExecutorEntry.olean" "$src/tools/FastpqExecutorEntry.lean"
 leanchecker FastpqExecutorEntry
 lean --root="$src/tools" -o "$build/FastpqExecutorMemo.olean" "$src/tools/FastpqExecutorMemo.lean"
 leanchecker FastpqExecutorMemo
+check_dispatch_mir
 lean -o "$build/PlanBounds.olean" PlanBounds.lean
 leanchecker -v PlanBounds
 lean -o "$build/PlanStorage.olean" PlanStorage.lean
 leanchecker -v PlanStorage
+lean -o "$build/PlanPublication.olean" PlanPublication.lean
+leanchecker -v PlanPublication
+lean CheckPublication.lean
+lean -o "$build/PlanComparison.olean" PlanComparison.lean
+leanchecker -v PlanComparison
+lean CheckComparison.lean
 roots=()
 for name in executed witness subset play_le classical quantum produced authenticated tape_witness tape_event retained archived archive_witness archive_event materialized materialized_witness materialized_event captured captured_witness captured_event; do
   roots+=("Fastpq.Security.PlanBounds.$name")

@@ -624,6 +624,83 @@ fn koto_build_named_runtime_profile_smoke() {
 }
 
 #[test]
+fn koto_build_named_axt_pair_profile_smoke() {
+    use std::fmt::Write as _;
+
+    let directory = build_dir("named_axt_pair_profile");
+    let descriptor = ivm_abi::axt::AxtDescriptor {
+        dsids: vec![iroha_model_base::topology::DataSpaceId::new(119)],
+        touches: Vec::new(),
+    };
+    let mut literal = String::from("0x");
+    for byte in ivm_abi::codec::encode_canonical_norito(&descriptor).unwrap() {
+        write!(literal, "{byte:02x}").unwrap();
+    }
+    fs::write(
+        directory.join("pair.ko"),
+        format!(
+            r#"seiyaku Pair {{
+                permission Redeem;
+                kotoage fn redeem(bytes raw) authorize(Redeem) {{
+                    let descriptor = AxtDescriptor::parse("{literal}");
+                    axt::begin(descriptor: descriptor);
+                    axt::stage_anchored_pair(pair: raw);
+                    axt::commit();
+                }}
+            }}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        directory.join("pair.test.ko"),
+        r#"module PairTests {
+            koto_test { target: "pair.ko" }
+            #[test] fn smoke() { test::assert(true); }
+        }"#,
+    )
+    .unwrap();
+    let profile = ivm::syscalls::AXT_PAIR_HOST_PROFILE;
+    for args in [
+        &[
+            "check",
+            "--host-profile",
+            profile,
+            "pair.ko",
+            "pair.test.ko",
+        ][..],
+        &[
+            "build",
+            "--host-profile",
+            profile,
+            "--out",
+            "pair.to",
+            "pair.ko",
+        ],
+    ] {
+        let result = koto(&directory, args);
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let bytes = fs::read(directory.join("pair.to")).unwrap();
+    let admitted = ivm::verify_contract_artifact_with_declared_profile(&bytes).unwrap();
+    assert_eq!(admitted.profile, ivm::IvmProfileId::C10_AXT_PAIR);
+    assert_eq!(admitted.manifest.abi_hash, Some(admitted.abi_hash));
+    for other in [
+        ivm::IvmProfileId::C10_ABI_V1,
+        ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE,
+    ] {
+        assert!(ivm::verify_contract_artifact_for_profile(&bytes, other).is_err());
+    }
+    assert_eq!(
+        koto(&directory, &["build", "pair.ko"]).status.code(),
+        Some(8)
+    );
+}
+
+#[test]
 fn trace_flag_and_subcommand_share_the_selected_c10_execution() {
     let source = build_dir("trace_switch").join("trace.ko");
     fs::write(&source, "seiyaku TraceForms { #[test] fn smoke() { test::assert(true); } #[test] fn second() { test::assert(true); } }").unwrap();
@@ -683,7 +760,11 @@ fn tests_and_traces_execute_the_selected_profile() {
     }"#,
     )
     .unwrap();
-    for name in ["iroha.ivm.c10.v1", "iroha.ivm.runtime_lifecycle.v1"] {
+    for name in [
+        "iroha.ivm.c10.v1",
+        ivm::syscalls::RUNTIME_LIFECYCLE_HOST_PROFILE,
+        ivm::syscalls::AXT_PAIR_HOST_PROFILE,
+    ] {
         let result = Command::new(env!("CARGO_BIN_EXE_koto"))
             .args(["test", "trace", "--format", "json", "--host-profile", name])
             .arg(&source)
