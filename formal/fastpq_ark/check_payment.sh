@@ -10,12 +10,94 @@ case ${1:-} in
   *) work=$(cd "$1" && pwd); model="$work/combined" ;;
 esac
 ledger=$(cd "${FASTPQ_LEDGER_PROJECT:-$src}" && pwd)
-for file in Iroha/Isi/Asset/NumericTransfer.lean tools/Fastpq{TransferAuthority,TransferBridge,LedgerPayment,PlanPayment}.lean; do
+for file in Iroha/Isi/Asset/NumericTransfer.lean tools/Fastpq{TransferAuthority,TransferBridge,DirectTransfer,LedgerPayment,PlanPayment,DispatchMir,TransferDispatch,InitialPermission,InitialGate}.lean; do
   if [[ ! -f "$ledger/$file" ]]; then
     echo "Missing $ledger/$file. Set FASTPQ_LEDGER_PROJECT to the extracted ledger project." >&2
     exit 2
   fi
 done
+# The independent placement theorem uses a single address per symbol.
+# Check the exact table it quantifies over, including unexecuted branches.
+check_dispatch_sites() {
+  lean --root="$here/../lean/tools" -o "$build/FastpqDispatchSites.olean" \
+    "$here/../lean/tools/FastpqDispatchSites.lean"
+  leanchecker -v FastpqDispatchSites
+  lean --root="$here/../lean/tools" -o "$build/FastpqDispatchImage.olean" \
+    "$here/../lean/tools/FastpqDispatchImage.lean"
+  leanchecker -v FastpqDispatchImage
+  lean "$here/../lean/tools/FastpqDispatchSitesReplay.lean" > "$build/dispatch-sites.txt"
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_sites.py" \
+    --lean "$build/dispatch-sites.txt"
+}
+
+# Compare the adapter, gate, fee and lifecycle models in both projects. The optional
+# compiler artifacts allow a fresh comparison with Core MIR and Mach-O.
+check_dispatch_mir() {
+  local mir="${FASTPQ_DISPATCH_MIR:-}" origin_mir="${FASTPQ_DISPATCH_ORIGIN_MIR:-}"
+  local fee_mir="${FASTPQ_DISPATCH_FEE_MIR:-}"
+  local native=(--check) iterator=(--check) provider=(--check)
+  local name mod
+  lean "$here/../lean/tools/FastpqDispatchMirReplay.lean" > "$build/dispatch.txt"
+  cmp "$build/dispatch.txt" "$here/../lean/tools/FastpqDispatchMir.txt"
+  lean "$here/../lean/tools/FastpqInitialGateReplay.lean" > "$build/gate.txt"
+  cmp "$build/gate.txt" "$here/../lean/tools/FastpqInitialGate.txt"
+  lean --root="$here/../lean/tools" -o "$build/FastpqDispatchNative.olean" \
+    "$here/../lean/tools/FastpqDispatchNative.lean"
+  leanchecker FastpqDispatchNative
+  lean --root="$here/../lean/tools" -o "$build/FastpqDispatchLink.olean" \
+    "$here/../lean/tools/FastpqDispatchLink.lean"
+  leanchecker FastpqDispatchLink
+  for name in DispatchBorrow DispatchCopy DispatchCaller DispatchCapture DispatchPages \
+      DispatchUnwind DispatchTransit DispatchPacket DispatchResult DispatchPanic DispatchOutcome DispatchScope \
+      DispatchHandoff DispatchResume DispatchLifecycle DispatchIterator \
+      DispatchFee DispatchConstructor DispatchFootprint DispatchFeeMir DispatchMeter DispatchOrigin \
+      DispatchOriginWords DispatchOriginLayout DispatchSelect DispatchJournal DispatchDecision DispatchProvenance \
+      DispatchGuardWords DispatchProviderWords DispatchOptions DispatchSlice DispatchFlags DispatchSlot \
+      DispatchGuardFrame DispatchGuards; do
+    mod="Fastpq$name"
+    lean --root="$here/../lean/tools" -o "$build/$mod.olean" "$here/../lean/tools/$mod.lean"
+    leanchecker -v "$mod"
+  done
+  lean "$here/../lean/tools/FastpqDispatchScopeReplay.lean" > "$build/scope.txt"
+  lean "$here/../lean/tools/FastpqDispatchFeeMirReplay.lean" > "$build/fee.txt"
+  lean "$here/../lean/tools/FastpqDispatchOriginReplay.lean" > "$build/origin.txt"
+  if [[ -z "$fee_mir" && -n "${FASTPQ_FUNDED_FIXTURES:-}" && -f "$FASTPQ_FUNDED_FIXTURES/dispatch-fee.mir" ]]; then
+    fee_mir="$FASTPQ_FUNDED_FIXTURES/dispatch-fee.mir"
+  fi
+  if [[ -n "$fee_mir" ]]; then
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_fee_mir.py" \
+      --mir "$fee_mir" --lean "$build/fee.txt"
+  fi
+  if [[ -z "$origin_mir" && -n "${FASTPQ_FUNDED_FIXTURES:-}" && -f "$FASTPQ_FUNDED_FIXTURES/dispatch-origin.mir" ]]; then
+    origin_mir="$FASTPQ_FUNDED_FIXTURES/dispatch-origin.mir"
+  fi
+  if [[ -n "$origin_mir" ]]; then
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_origin.py" \
+      --mir "$origin_mir" --lean "$build/origin.txt"
+  fi
+  if [[ -z "$mir" && -n "${FASTPQ_FUNDED_FIXTURES:-}" && -f "$FASTPQ_FUNDED_FIXTURES/transfer-dispatch.mir" ]]; then
+    mir="$FASTPQ_FUNDED_FIXTURES/transfer-dispatch.mir"
+  fi
+  if [[ -n "$mir" ]]; then
+    "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_transfer_dispatch_mir.py" \
+      --mir "$mir" --lean "$build/dispatch.txt" --gate "$build/gate.txt" --scope "$build/scope.txt"
+  fi
+  check_dispatch_sites
+  if [[ -n "${FASTPQ_DISPATCH_RLIB:-}" ]]; then
+    native+=(--rlib "$FASTPQ_DISPATCH_RLIB")
+  fi
+  if [[ -n "${FASTPQ_DISPATCH_ITERATOR_RLIB:-}" ]]; then
+    iterator+=(--rlib "$FASTPQ_DISPATCH_ITERATOR_RLIB" --core-rlib "${FASTPQ_DISPATCH_RLIB:?Set the companion Core archive}")
+  fi
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_native.py" "${native[@]}"
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_caller.py" "${native[@]}"
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_unwind.py" "${native[@]}"
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_iterator.py" "${iterator[@]}"
+  if [[ -n "${FASTPQ_DISPATCH_PROVIDER_DEPS:-}" ]]; then
+    provider+=(--deps "$FASTPQ_DISPATCH_PROVIDER_DEPS")
+  fi
+  "${PYTHON:-python3.12}" -B "$here/../../scripts/formal/fastpq_dispatch_provider.py" "${provider[@]}"
+}
 # The joint imports need the same stack as the separate ArkLib build.
 if [[ $(uname -s) == Darwin && $(ulimit -s) != unlimited ]] && (( $(ulimit -s) < 65520 )); then
   ulimit -s 65520
@@ -75,7 +157,8 @@ modules=(HashWriter BlakeCore Digest SignatureInput PaymentInput PrefixRelease
          WritePermits PermitMir WriteOrder WriteProjection CaptureLedger RemovalOrder
          CaptureEffects CaptureTrace CaptureGroup CaptureScope CaptureStamp
          CaptureBatch CaptureArchive CaptureProducer CaptureRuntime CaptureLoading
-         BundleWindows BundleTrace BundleLimits BundleHandoff BundleProcess BundleProcessLoop
+         BundleWindows BundleTrace BundleLimits BundleHandoff BundleProcess
+         BundleRootBytes BundleRootStore BundleRootVector BundleRootCall BundleRootImage BundleProcessLoop
          PermitRows PermitRowsGrant PermitQuantity PermitKey
          PermitNativeLink PermitNative PermitNativeLoad PermitExecution
          CapturePermit PermitBatch PermitDomain
@@ -149,6 +232,7 @@ lean "$src/tools/FastpqInvTests.lean"
 lean "$src/tools/FastpqKeyTests.lean"
 lean "$src/tools/FastpqPlatformProcessTests.lean"
 lean "$src/tools/FastpqBundleWindowTests.lean"
+lean "$src/tools/FastpqBundleRootTests.lean"
 lean --run "$src/tools/FastpqDecodedExamples.lean"
 lean "$src/tools/FastpqHeapExamples.lean"
 lean "$src/tools/FastpqResidualReplay.lean"
@@ -167,7 +251,8 @@ if [[ -n "${FASTPQ_REVEAL_FIXTURES:-}" ]]; then
 fi
 cmp "$src/tools/FastpqPermitMir.lean" "$here/../lean/tools/FastpqPermitMir.lean"
 for name in PermitKey BundleWindows BundleTrace BundleLimits BundleHandoff \
-    BundleProcess BundleProcessLoop PermitNativeLink PermitNativeLoad SignatureInput ShaBlock ShaArm ShaSoft \
+    BundleProcess BundleRootBytes BundleRootStore BundleRootVector BundleRootCall BundleRootImage \
+    BundleProcessLoop PermitNativeLink PermitNativeLoad SignatureInput ShaBlock ShaArm ShaSoft \
     ShaEngine ShaContext ShaGraviola ScalarWords ScalarLink ScalarMachine \
     WideStack WideLink WideLimbs WideEstimate WideCode WideTrace WideMachine \
     AffineArgs AffineFrame AffineLink AffineNeg AffineMachine \
@@ -217,7 +302,7 @@ for name in PermitKey BundleWindows BundleTrace BundleLimits BundleHandoff \
     PlatformUnified PlatformMapped PlatformFaults \
     CallerInput CallerWrites CallerMemory CallerEntry CallerCopy \
     CallerMapped CallerDecision CallerVerify SignatureRoute \
-    SignatureRouteTests GroupReplay GroupFieldTests InvTests KeyTests PlatformProcessTests BundleWindowTests; do
+    SignatureRouteTests GroupReplay GroupFieldTests InvTests KeyTests PlatformProcessTests BundleWindowTests BundleRootTests; do
   cmp "$src/tools/Fastpq$name.lean" "$here/../lean/tools/Fastpq$name.lean"
 done
 permit_mir=(--check)
@@ -355,12 +440,13 @@ fi
 if [[ -z "$work" ]]; then
   (cd "$ledger" && unset LEAN_PATH && lake build Iroha.Isi.Asset.NumericTransfer)
   export LEAN_PATH="$ledger/.lake/build/lib/lean:$LEAN_PATH"
-  for name in TransferAuthority TransferBridge LedgerPayment PlanPayment; do
+  for name in TransferAuthority TransferBridge DirectTransfer LedgerPayment PlanPayment DispatchMir TransferDispatch InitialPermission InitialGate; do
     m="Fastpq$name"
     lean --root="$ledger/tools" -o "$build/$m.olean" "$ledger/tools/$m.lean"
     leanchecker "$m"
     echo "Checked $m"
   done
+  check_dispatch_mir
   lean --root="$src/tools" -o "$build/FastpqSignedAmount.olean" "$src/tools/FastpqSignedAmount.lean"
   leanchecker FastpqSignedAmount
   lean --root="$src/tools" -o "$build/FastpqExecutorEntry.olean" "$src/tools/FastpqExecutorEntry.lean"
@@ -486,7 +572,7 @@ mkdir -p "$stage/tools"
 cp -R "$ledger/Iroha" "$stage/"
 cp "$here/lean-toolchain" "$stage/"
 printf '%s\n' 'name = "ledger"' 'version = "0.1.0"' '[[lean_lib]]' 'name = "Iroha"' > "$stage/lakefile.toml"
-for name in TransferAuthority TransferBridge LedgerPayment PlanPayment; do
+for name in TransferAuthority TransferBridge DirectTransfer LedgerPayment PlanPayment DispatchMir TransferDispatch InitialPermission InitialGate; do
   cp "$ledger/tools/Fastpq$name.lean" "$stage/tools/"
 done
 (
@@ -498,11 +584,12 @@ done
   LEAN_NUM_THREADS=1 lake env leanchecker --fresh -v Iroha.Isi.Asset.NumericTransfer
 )
 export LEAN_PATH="$stage/.lake/build/lib/lean:$LEAN_PATH"
-for name in TransferAuthority TransferBridge LedgerPayment PlanPayment; do
+for name in TransferAuthority TransferBridge DirectTransfer LedgerPayment PlanPayment DispatchMir TransferDispatch InitialPermission InitialGate; do
   m="Fastpq$name"
   lean --root="$stage/tools" -o "$build/$m.olean" "$stage/tools/$m.lean"
   leanchecker "$m"
 done
+check_dispatch_mir
 lean --root="$src/tools" -o "$build/FastpqSignedAmount.olean" "$src/tools/FastpqSignedAmount.lean"
 leanchecker FastpqSignedAmount
 lean --root="$src/tools" -o "$build/FastpqExecutorEntry.olean" "$src/tools/FastpqExecutorEntry.lean"
@@ -511,6 +598,8 @@ lean --root="$src/tools" -o "$build/FastpqExecutorMemo.olean" "$src/tools/Fastpq
 leanchecker FastpqExecutorMemo
 lean -o "$build/PlanBounds.olean" PlanBounds.lean
 leanchecker -v PlanBounds
+lean -o "$build/PlanStorage.olean" PlanStorage.lean
+leanchecker -v PlanStorage
 roots=()
 for name in executed witness subset play_le classical quantum produced authenticated tape_witness tape_event retained archived archive_witness archive_event materialized materialized_witness materialized_event captured captured_witness captured_event; do
   roots+=("Fastpq.Security.PlanBounds.$name")

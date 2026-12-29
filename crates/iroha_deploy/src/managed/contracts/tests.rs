@@ -98,6 +98,39 @@ fn private_call_cap_uses_native_child_currency_and_never_parent_fee_asset() {
         target.fee_asset().unwrap(),
         crate::sora_network::localnet_xor_asset_definition_id()
     );
+    let selected = &retained.prepared.context;
+    let config = selected.load_client_config().unwrap();
+    let _profile = ChainDiscriminantGuard::enter(config.account_chain_discriminant);
+    let address = ContractAddress::derive(
+        &config.network_id,
+        &config.account,
+        1,
+        DataSpaceId::new(selected.dataspace_id),
+    )
+    .unwrap();
+    let slot = call_slot(store.root(), selected, &address);
+    assert_eq!(
+        store.pending_contract_call(selected, &address).unwrap(),
+        None
+    );
+    assert!(!slot.exists(), "inspection must not create a call slot");
+    let directory = PrivateDirectory::open(store.root())
+        .unwrap()
+        .ensure_child("calls")
+        .unwrap()
+        .ensure_child(&selected.name)
+        .unwrap()
+        .ensure_child(slot.file_name().unwrap())
+        .unwrap();
+    drop(directory.open_lock("call.lock").unwrap());
+    assert_eq!(
+        store.pending_contract_call(selected, &address).unwrap(),
+        None
+    );
+    directory
+        .write_atomic("active-journal", b"../foreign", PublishMode::CreateNew)
+        .unwrap();
+    assert!(store.pending_contract_call(selected, &address).is_err());
 }
 
 #[test]

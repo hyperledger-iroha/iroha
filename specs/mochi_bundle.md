@@ -44,7 +44,7 @@ The existing Torii ingress serves these APIs; no static checkpoint publication o
 bootstrap edge route is required.
 Debug/development bundles may omit profiles or use explicit fixture installation input.
 The same xtask selection owner gates the CLI-only `kagami-bundle` release path, which
-installs the identical original preset beside Kagami and the daemon and records its
+installs the identical original preset beside `iroha`, Kagami and the daemon and records its
 public provenance in that bundle's manifest. Neither packager accepts a release override.
 
 `--stage` copies the completed package into a fresh or already owner-private
@@ -117,14 +117,7 @@ It supplies no TOML, starts the localnet through `contract deploy hello.ko`,
 also deploys `.to` and a local Musubi package, and verifies artifact readback and
 a live contract result on each of the four peers. It checks repeated starts and
 deployments, then stops and restarts all four validators. The exact deployment
-receipts and journals must survive. On the same generation, it publishes a library
-through `kagami package publish`, resumes only that original operation within a
-bounded deadline, and requires complete publication plus the exact three original
-healthy providers and signed attestation set in every validator's native registry
-view. It removes the fixture's source, then deploys a separate contract with an
-exact registry dependency and checks the result on all four peers. The managed
-build cache must be absent before this dependent build; publication uses its own
-cache. Native resource limits remain unchanged. The same smoke then creates a second genuine named
+receipts and journals must survive. The same smoke then creates a second genuine named
 context, with only one network running at a time. It checks context list/show/use, explicit
 `contract deploy --context` without changing workspace selection, and original-journal recovery
 after restarting the intended network. Both deployments are read and executed on all four
@@ -132,7 +125,17 @@ validators; cleanup covers both named environments. The two-context exercise res
 the secondary launch, the explicit restart of local, and journal recovery. It
 keeps a separate 600-second aggregate allowance for the remaining context work.
 
-After that workflow passes, separate fresh stores exercise `.to` and local-package
+After authenticated cleanup, publication starts a fresh store with
+`kagami localnet up local --with-storage`. It publishes a library through
+`kagami package publish`, resumes only that original operation within a bounded
+deadline, and requires complete publication plus the exact three original
+healthy providers and signed attestation set in every validator's native registry
+view. It removes the fixture's source, then deploys a separate contract with an
+exact registry dependency and checks the result on all four peers. The managed
+build cache must be absent before this dependent build. Publication uses its own
+cache. Native resource limits remain unchanged.
+
+After publication, separate fresh stores exercise `.to` and local-package
 inputs as the first deployment command. Each must start four validators, execute
 the contract on every peer and return the original receipt on repetition, without
 supplied runtime configuration or build tools on `PATH`.
@@ -216,21 +219,30 @@ boundary, not a measured performance result.
 
 The `cargo xtask` alias enables the required `dev-tools` feature. Native release
 qualification is dispatched through `.github/workflows/devex_native.yml` using
-five explicitly supplied existing runner labels. Its resource and host checks,
-native custody tests and installed-runtime smoke are execution gates. Each target
-also builds the standalone `kagami-bundle` and runs installed deployment,
-restart, fresh bytecode/package and eight-validator private attachment flows against
-its own `bin` directory. The Mochi
-archive is also extracted into a fresh runner temporary directory; the same installed
-flows and subsequent private/attachment checks use only that extracted application's
-runtime paths. These installed flows keep build tools off `PATH` and supply no runtime
-TOML. The same native job runs Mochi's existing headless live walkthrough against
-the extracted runtime with real quickstart, fee quotes, deployment, calls, views and
-state listings. It requires authenticated zero-peer shutdown; failed cleanup retains
-private diagnostics on the runner. Only its public PPM screens are uploaded, never
-the managed workspace or custody. This exercises the desktop state machine, not
-native window interaction. Defining the workflow does not establish that those
-platform jobs passed. An installation
+five explicitly supplied existing runner labels. It requires the native host
+and resource floor, rejects translated macOS and Windows processes, and checks
+the source before and after the job. Each target builds the standalone
+`kagami-bundle` and exercises installed deployment, restart, fresh bytecode and
+package inputs, storage publication and eight-validator private attachment
+against its own `bin` directory.
+
+`scripts/devex_native.py` checks both release inventories and ties the installed
+network preset to the checkout and workflow commit. It requires the matching
+Mochi smoke result and archive and manifest digests from the build matrix.
+It extracts only the inventoried regular files and manifest into a fresh runner
+directory, then verifies sizes, hashes and executable permissions before invoking
+Mochi. The same installed flows and the private lifecycle and listener checks
+use the extracted runtime. Installed commands keep build tools off `PATH` and
+supply no runtime TOML. Each selected ignored test must produce exactly one
+passing libtest case with the expected name.
+
+The native job runs the live contract walkthrough, live mint walkthrough and
+design previews against that runtime with the default 30-second startup limit.
+All three must confirm authenticated shutdown with zero running validators.
+The design previews include staged observations alongside real Quickstart.
+Only public PPM screens from these tests are uploaded. The runner keeps private
+diagnostics on failure. These headless checks leave native window interaction
+and actual five-host execution as separate evidence requirements. An installation
 built with a development profile may omit remote authority. Release packaging requires
 the committed Taira preset; a successful local smoke still does not qualify remote attachment.
 The workflow also runs the eight-validator attachment regression with a disposable
@@ -263,7 +275,7 @@ sample TOML, invoke Cargo, search PATH for a daemon or own a second supervisor.
 
 ## Snapshot automation
 
-`manifest.json` records the generation timestamp, target triple, Cargo profile,
+`manifest.json` records the generation timestamp, target OS and architecture, Cargo profile,
 and the complete file inventory. Pipelines can diff the manifest to detect when
 new artefacts appear, upload the JSON alongside release assets, or audit the
 hashes before promoting a bundle to operators.

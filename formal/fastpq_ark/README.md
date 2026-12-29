@@ -178,7 +178,135 @@ and [PlanPayment](../lean/tools/FastpqPlanPayment.lean). The general
 result takes a successful producer run for the signed bytes, initial
 world and entry census. Both routes must fit 64 bits.
 Acceptance binds the recorded plan, final world, two assigned paths and
-four leaf digests to the selected payment. `PlanBounds.Indexed` quantifies
+four leaf digests to the selected payment.
+[TransferDispatch.bound](../lean/tools/FastpqTransferDispatch.lean)
+reads the singleton transfer and absent attachments from the signed
+payload. On the registered Initial path, the signer remains the debit
+authority. The program, recorded plan and final world agree for every
+choice of the modeled swap snapshots. `PlanBounds.executed` includes
+this result for every satisfying witness of the submitted statement.
+The host selects the executor and handler. The proof covers the
+registered native path. [DispatchMir](../lean/tools/FastpqDispatchMir.lean)
+executes the two direct adapters. A successful transfer establishes
+the fallible account and permission lookup in
+[InitialPermission](../lean/tools/FastpqInitialPermission.lean).
+[InitialGate](../lean/tools/FastpqInitialGate.lean) proves when the call
+returns from the handler, including when the handler returns an error.
+Permission errors and denial cannot reach that call.
+
+`PlanBounds.executed` combines the arm64 dispatch results.
+[DispatchNative.verified](../lean/tools/FastpqDispatchNative.lean)
+shows that the two adapters select the same transfer program as the
+MIR for the four input references. Its run produces the recorded
+post-state. Normal return requires the saved stack words to remain intact.
+[DispatchMeter.verified](../lean/tools/FastpqDispatchMeter.lean)
+derives those references from the meter's singleton input.
+The first iterator call yields the signed transfer. A second call on
+the advanced cursor skips capture. Both lifecycle branches deliver
+the same arguments for any origin tag.
+
+[DispatchScope.verified](../lean/tools/FastpqDispatchScope.lean) relates
+the 31 lifecycle MIR blocks to the source operation. Without a journal
+the callback runs directly. Otherwise the scope restores the previous
+origin in any journal remaining after the callback, including on a
+validation error or caught panic. Panic refusal follows restoration.
+It marks any existing seal as violated and overrides an output limit
+while preserving earlier allocation failures and refusals. Cleanup
+skips moved values and the scope resumes with the same panic payload.
+
+[DispatchFeeMir](../lean/tools/FastpqDispatchFeeMir.lean) tracks the
+signed transaction through the fee input, the validator and the Initial
+meter. The authority and first instruction come from that same transaction.
+Set `FASTPQ_DISPATCH_FEE_MIR` to the full Core dump or `dispatch-fee.mir`
+to compare 35 rows of assignments and calls across nine compiler items.
+[DispatchConstructor](../lean/tools/FastpqDispatchConstructor.lean)
+models the arm64 constructor, both cell initializers and the transaction
+accessor. [DispatchFee](../lean/tools/FastpqDispatchFee.lean) follows
+the fee input in X3 to the transaction pointer at SP+816, which the
+origin call loads into X1. Reference validity, allocation and the effects
+of intervening calls still require a proof.
+
+[DispatchFootprint](../lean/tools/FastpqDispatchFootprint.lean)
+checks the constructor's writes at byte granularity, including both
+initializers and all three copies. [PlanStorage](PlanStorage.lean)
+applies the result to the payment in `PlanBounds.captured_witness`.
+The world pointer, journal tag and origin must lie outside the
+288-byte stack region and 80-byte output buffer. Given this separation,
+the journal representation at entry suffices for the selector.
+The runner replays this corollary separately after `PlanBounds`.
+
+[DispatchOrigin.verified](../lean/tools/FastpqDispatchOrigin.lean)
+uses the pointer, index and direct-body flag at the metered origin call.
+It proves that a copy at a different address cannot acquire the original
+instruction's direct origin. The proof requires typed state and identity
+reads. Set `FASTPQ_DISPATCH_ORIGIN_MIR` to the Core dump or the five-item
+`dispatch-origin.mir` selection for the 52-block comparison.
+
+[DispatchOriginWords](../lean/tools/FastpqDispatchOriginWords.lean)
+records the arm64 selector and journal instructions.
+[DispatchOriginLayout](../lean/tools/FastpqDispatchOriginLayout.lean)
+specifies the active fields of each 12-byte origin.
+[DispatchDecision](../lean/tools/FastpqDispatchDecision.lean) checks
+the eight branch decisions and both early returns.
+[DispatchSelect](../lean/tools/FastpqDispatchSelect.lean) preserves the
+enclosing callback index in the derived origin and checks both outcomes
+of the conversion to `u32`. Overflow returns the derived origin.
+[DispatchProvenance](../lean/tools/FastpqDispatchProvenance.lean)
+follows the selected value from the buffer passed in X8 through the
+meter's eight-byte and four-byte loads to the lifecycle argument.
+
+[DispatchJournal](../lean/tools/FastpqDispatchJournal.lean) derives
+tag 255 for an absent journal from the getter's test of the journal's
+first word. A seal alone keeps lifecycle tracking enabled while the
+callback runs directly. When a journal is present the scope installs
+the selected origin, then restores the saved one in any journal
+remaining after the callback. The proofs assume that predicate calls
+return the typed results. They also require valid state and journal
+layouts, the Core calling convention, private spill slots and normal
+helper returns.
+
+The arm64 [catch path](../lean/tools/FastpqDispatchTransit.lean) follows
+five copies of the 48-byte callback argument into the thunk.
+[DispatchResult](../lean/tools/FastpqDispatchResult.lean) and
+[DispatchOutcome](../lean/tools/FastpqDispatchOutcome.lean) follow
+eight copies of the 120-byte return storage back to the meter when
+the first word differs from the panic marker `2^64 - 2`.
+[DispatchResume.connected](../lean/tools/FastpqDispatchResume.lean)
+joins both normal returns to the policy call and its X8 result pointer.
+The direct branch writes straight into the meter's buffer and reaches
+the common epilogue through two signed jumps. Both paths restore the
+meter's frame pointer, stack pointer and return address.
+[DispatchPanic](../lean/tools/FastpqDispatchPanic.lean) starts at the
+`__rust_try` landing pad. If cleanup returns two payload words, the
+catch path publishes the marker and the lifecycle code saves both
+words before refusal. This proof assumes host exception delivery,
+the cleanup and `memcpy` contracts, the inner result layout, valid
+borrows and private stack storage preserved across intervening calls.
+Native panic refusal, payload ownership and resumption remain open.
+
+[DispatchSites](../lean/tools/FastpqDispatchSites.lean) collects the
+56 direct calls in the retained windows, including 20 `memcpy` sites.
+[DispatchLink](../lean/tools/FastpqDispatchLink.lean) checks both
+branch decoders. [DispatchImage.verified](../lean/tools/FastpqDispatchImage.lean)
+joins these calls and the four `PAGE21`/`PAGEOFF12` relocations for
+`do_call` and `do_catch` in one text image. It proves the exact range,
+alignment and overlap conditions. Direct calls can share a word only
+when their targets agree. The four callback words exclude direct calls.
+With symbol addresses and prior text fixed, the installed image is
+unique and preserves all other words.
+
+The runner compares 67 instruction windows, their 910 words and each
+direct call's owner, byte offset and target with the arm64 records.
+The unwind records also include two indirect `BLR` sites. Symbol binding,
+veneers and the final executable mappings remain open. To compare the
+MIR edges, set `FASTPQ_DISPATCH_MIR` to the full Core dump or the
+retained selection. To re-extract the objects, set
+`FASTPQ_DISPATCH_RLIB` to the pinned `iroha_core` archive and
+`FASTPQ_DISPATCH_ITERATOR_RLIB` to the pinned `iroha_data_model` archive.
+The [meter replay commands](../lean/README.md#metered-instruction-dispatch)
+also run the caller, iterator and unwind comparisons separately.
+
+`PlanBounds.Indexed` quantifies
 over successful reservations for those keys. The indexed AVL walk must
 reproduce the statement's entire path map and lookup count while retaining
 the original backing and a valid free list. For a loaded AIR the classical
@@ -195,10 +323,20 @@ general event for every oracle table. `retained` preserves the mapped
 iterator image at each modeled instruction under the import, placement,
 caller and reservation conditions above. Given a full caller reservation
 and separate input storage, [BundleProcessLoop.joined](../lean/tools/FastpqBundleProcessLoop.lean)
-places the provider and scratch regions outside the caller. Every segment
-uses the current process for the iterator, borrowed frame, limits and
-verifier wrapper. The result preserves the ordered roots and work total.
-`captured_witness` includes this conclusion for the same charged payment.
+places the provider and scratch regions outside the caller. Both binding
+orders recover the frame and policy from the iterator returns and current
+memory. The caller reads its instructions and the verifier wrapper from
+that image. The checked byte copies preserve the relation and nine limits.
+
+For each accepted frame, [BundleRootBytes.accepted](../lean/tools/FastpqBundleRootBytes.lean)
+recovers its 32-byte commitment from offset 41. The caller and getter
+supply these bytes to the external push stub. Given allocated storage and
+the modeled behavior of a push within capacity,
+[BundleRootVector.finished](../lean/tools/FastpqBundleRootVector.lean)
+recovers the concatenation of the frame commitments from the output
+buffer. `captured_witness` includes the ordered roots and work total for
+the same charged payment. The native allocation, external push provider
+and intervening caller code still require verification.
 
 `PlanBounds.archived` starts with a successful parse of the submitted
 tape and a separate store of archive bytes keyed by entry hash.
@@ -383,7 +521,7 @@ for the storage, sparse tree and imported-call boundaries.
 The standalone run uses the Lean 4.30 ledger sources. The joint run
 applies [ledger436.patch](ledger436.patch) to a temporary copy for
 Lean 4.36. It replays the registered transfer and all its imports together
-in a fresh kernel before it checks the four ledger tools.
+in a fresh kernel before it checks the nine ledger tools.
 Set `FASTPQ_LEDGER_PROJECT`
 to the extracted ledger project when using the source package. Set
 `FASTPQ_FUNDED_FIXTURES` to its checks directory to replay paths, tree

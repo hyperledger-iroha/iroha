@@ -19,8 +19,8 @@ use iroha_crypto::soranet::replay::ReplayInsertStatus;
 use iroha_data_model::soranet::{
     Digest32,
     kaigi_route::{
-        KaigiHubCloseV1, KaigiHubFrameV1 as Frame, KaigiHubOpenV1, KaigiRouteCloseV1 as Close, KaigiRouteError,
-        KaigiRouteRecordKindV1 as Kind, KaigiRouteTicketV1,
+        KaigiHubCloseV1, KaigiHubFrameV1 as Frame, KaigiHubOpenV1, KaigiRouteCloseV1 as Close,
+        KaigiRouteError, KaigiRouteRecordKindV1 as Kind, KaigiRouteTicketV1,
     },
 };
 use std::{io, ops::ControlFlow, pin::pin, sync::Arc};
@@ -453,13 +453,17 @@ async fn write(
                 Err(_) => return,
             },
             Some(Next::Close(code)) => {
-                let Ok(proof) = KaigiHubCloseV1::sign(&opening, challenge, code, hub.identity.key())
-                    .and_then(|proof| proof.encode_wire())
+                let Ok(proof) =
+                    KaigiHubCloseV1::sign(&opening, challenge, code, hub.identity.key())
+                        .and_then(|proof| proof.encode_wire())
                 else {
                     // A failed signer cannot issue an authenticated reason.
                     return;
                 };
-                (Message::Binary(record::message(Kind::HubClose, &proof)), true)
+                (
+                    Message::Binary(record::message(Kind::HubClose, &proof)),
+                    true,
+                )
             }
         };
         let sent = timeout(limits.stall_timeout, sink.send(message)).await;

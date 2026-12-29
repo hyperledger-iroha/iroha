@@ -452,13 +452,20 @@ fn low_post_and_broadcast_transfer_the_original_payload_to_a_recipient() {
     let mut direct = connect_link_test_peer(&mut network, &peer, 47_015, RelayRole::Disabled);
     let data = vec![7_u8; 4096];
     let original = data.as_ptr();
+    let peer_id = peer.id().clone();
+    let key = peer_id.public_key().try_to_bytes().unwrap().1.as_ptr();
     network.post_low(Post {
         data,
-        peer_id: peer.id().clone(),
+        peer_id,
         priority: Priority::Low,
     });
     let frame = direct.try_recv_any().expect("direct post");
     assert_eq!(frame.payload.as_ptr(), original);
+    let RelayTarget::Direct(target) = &frame.target else {
+        panic!("direct post must preserve its target");
+    };
+    assert_eq!(target, peer.id());
+    assert_eq!(target.public_key().try_to_bytes().unwrap().1.as_ptr(), key);
     assert!(!frame.is_relay_signed());
 
     let hub = test_peer(socket_addr!(127.0.0.1:47_016));
@@ -475,6 +482,34 @@ fn low_post_and_broadcast_transfer_the_original_payload_to_a_recipient() {
     assert_eq!(first.payload, second.payload);
     assert_eq!(first.origin_signature, second.origin_signature);
     second.verify_origin_signature().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn low_direct_post_preserves_target_and_tenure_on_backpressure() {
+    let_deferred_test_network!(network, DummyMsg);
+    let target = random_peer_id();
+    let (handle, _receivers) = test_wire_peer_handle::<DummyMsg>(1);
+    insert_dummy_ref_peer(
+        &mut network,
+        target.clone(),
+        socket_addr!(127.0.0.1:47_018),
+        47_018,
+        handle,
+    );
+    network.disconnect_on_post_overflow = false;
+    for _ in 0..3 {
+        network.post_low(Post {
+            data: DummyMsg,
+            peer_id: target.clone(),
+            priority: Priority::Low,
+        });
+    }
+    let pending = network.deferred_send_queue.by_peer.get(&target).unwrap();
+    assert_eq!(pending.len(), 2);
+    for entry in pending {
+        assert_eq!(entry.bound_connection_id, Some(47_018));
+        assert!(matches!(&entry.frame.target, RelayTarget::Direct(peer) if peer == &target));
+    }
 }
 
 #[test]

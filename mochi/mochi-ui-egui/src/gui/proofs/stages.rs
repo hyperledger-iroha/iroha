@@ -245,6 +245,8 @@ impl ProofsView {
         };
         let (sealed, seal) = if self.run.is_some() {
             (Progress::Waiting, "Waiting for the proof".to_owned())
+        } else if let Some(warning) = volume.source_state.warning() {
+            (Progress::Broken, warning.to_owned())
         } else if report.is_sealed() {
             let label = if volume.vouched() {
                 "Sealed"
@@ -258,7 +260,10 @@ impl ProofsView {
                 format!("{} still open", grouped(totals.open())),
             )
         } else {
-            (Progress::Waiting, "No checker listed".to_owned())
+            (
+                Progress::Broken,
+                report.seal_blocker().unwrap_or_default().to_owned(),
+            )
         };
         [
             Stage::new(0, Progress::Done, write),

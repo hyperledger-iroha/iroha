@@ -1,0 +1,6 @@
+--- a/src/recursive/whole/gap.rs
++++ b/src/recursive/whole/gap.rs
+@@ -11,2 +11,3 @@
+ use std::io::{Read, Write};
++mod quotient;
+ mod reader;

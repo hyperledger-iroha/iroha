@@ -23,8 +23,8 @@ use iroha_crypto::{
 use iroha_data_model::soranet::{
     Digest32,
     kaigi_route::{
-        KaigiCircuitBindingV1, KaigiRoutePathV1, KaigiHubOpenV1, KaigiRouteCloseV1 as Close, KaigiRouteGrantBodyV1,
-        KaigiRouteGrantV1, KaigiRouteOpenV1, KaigiRouteRecordKindV1 as Kind,
+        KaigiCircuitBindingV1, KaigiHubOpenV1, KaigiRouteCloseV1 as Close, KaigiRouteGrantBodyV1,
+        KaigiRouteGrantV1, KaigiRouteOpenV1, KaigiRoutePathV1, KaigiRouteRecordKindV1 as Kind,
         KaigiRouteRevocationBodyV1, KaigiRouteRevocationV1, KaigiRouteTicketBodyV1,
         KaigiRouteTicketV1, route_public_key,
     },
@@ -596,4 +596,99 @@ impl HubPeer {
         assert!(self.read().await.is_none());
         Close::from_u8(body[0]).expect("close code")
     }
+}
+
+/// Exercise the byte-stream boundary of an authenticated strict lane. QUIC scheduling and the
+/// codec have their own fixtures. Here one ticket pays exactly two full padded records.
+#[tokio::test]
+async fn strict_kaigi_exit_charges_both_directions_and_rejects_reuse_on_a_stream() {
+    use crate::runtime::{ExitStreamResources, RelayRuntime};
+    use iroha_data_model::soranet::kaigi_route::{KaigiHubFrameV1, KaigiRouteClassV1};
+
+    let mut world = World::start(|_| ()).await;
+    world.stop().await;
+    let ticket = world.ticket(|body| body.max_bytes = 4 * 1024);
+    let mut config = RelayConfig::load(world.path().join("relay.json")).unwrap();
+    config.exit_routing.kaigi_stream = Some(world.route.clone());
+    let runtime = RelayRuntime::new(config).unwrap();
+    let transcript_hash = [0xb7; 32];
+    let resources = runtime.circuit_context().monitor_resources(transcript_hash);
+    let exit = ExitStreamResources {
+        kaigi: resources.kaigi,
+        privacy: resources.privacy,
+        privacy_events: resources.privacy_events,
+        privacy_mode: resources.mode.into(),
+        mode: resources.mode,
+        compliance: resources.compliance,
+    };
+    let bytes =
+        |kind: Kind, body: &[u8]| [kind.header(body.len()).unwrap().as_slice(), body].concat();
+    for path in [KaigiRoutePathV1::StrictExit(4), KaigiRoutePathV1::Stream(4)] {
+        let binding = KaigiCircuitBindingV1 {
+            transcript_hash,
+            path,
+        };
+        let open = prove(&world.grant, &ticket, &binding)
+            .encode_wire()
+            .unwrap();
+        let (mut member, relay) = tokio::io::duplex(8192);
+        let (mut recv, mut send) = tokio::io::split(relay);
+        let remote = SocketAddr::from((Ipv4Addr::LOCALHOST, 1234));
+        let service =
+            RelayRuntime::process_exit_stream(&exit, &mut send, &mut recv, remote, Some(path));
+        let drive = async {
+            let mut first = vec![crate::exit::ExitStreamTag::KaigiStream.as_u8(), 0];
+            first.extend_from_slice(&CHANNEL);
+            first.extend(bytes(Kind::Open, &open));
+            member.write_all(&first).await.unwrap();
+            if matches!(path, KaigiRoutePathV1::StrictExit(_)) {
+                let mut peer = world.hub.accept().await;
+                assert_eq!(peer.admit().await.ticket, ticket);
+                let mut accepted = [0; 37];
+                member.read_exact(&mut accepted).await.unwrap();
+                assert_eq!(
+                    accepted.as_slice(),
+                    bytes(Kind::Accepted, &ticket.body.session_id)
+                );
+                let frame = KaigiHubFrameV1::Send {
+                    class: KaigiRouteClassV1::Media,
+                    to: Some(2),
+                    payload: vec![0x12; 36],
+                }
+                .encode_wire()
+                .unwrap();
+                assert_eq!(frame.len(), 1024);
+                let record = bytes(Kind::Frame, &frame);
+                member.write_all(&record).await.unwrap();
+                assert_eq!(peer.read().await, Some((Kind::Frame, frame.clone())));
+                let reply = KaigiHubFrameV1::Deliver {
+                    class: KaigiRouteClassV1::Media,
+                    from: 2,
+                    payload: vec![0x34; 36],
+                }
+                .encode_wire()
+                .unwrap();
+                peer.write(Kind::Frame, &reply).await;
+                let mut received = vec![0; record.len()];
+                member.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, bytes(Kind::Frame, &reply));
+                member.write_all(&record).await.unwrap();
+                assert_eq!(peer.closed().await, Close::Budget);
+            }
+            let code = match path {
+                KaigiRoutePathV1::StrictExit(_) => Close::Budget,
+                KaigiRoutePathV1::Stream(_) => Close::Refused,
+            };
+            let mut end = [0; 6];
+            member.read_exact(&mut end).await.unwrap();
+            assert_eq!(end.as_slice(), bytes(Kind::Close, &[code as u8]));
+        };
+        let (served, ()) = soon(async { tokio::join!(service, drive) }).await;
+        served.expect("orderly refusal or close");
+    }
+    assert_eq!(world.hub.dials(), 1);
+    let counts = runtime.metrics().kaigi().snapshot();
+    assert_eq!((counts.to_hub_bytes, counts.to_member_bytes), (1024, 1024));
+    assert_eq!(counts.closed[Close::Budget as usize], 1);
+    assert_eq!(counts.refused[Close::Refused as usize], 1);
 }

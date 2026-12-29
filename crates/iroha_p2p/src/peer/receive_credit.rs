@@ -297,7 +297,7 @@ impl Pool {
             .try_reserve(CONTROL_BYTES, false)
             .ok_or(Error::Format)?;
         Ok(BoundSource {
-            peer: peer.clone(),
+            peer: Arc::new(peer.clone()),
             pool: Arc::clone(self),
             credits,
             partition,
@@ -310,7 +310,7 @@ impl Pool {
 /// One control-cell lease per connection tenure; not cloneable.
 #[derive(Debug)]
 pub(super) struct BoundSource {
-    peer: PeerId,
+    peer: Arc<PeerId>,
     pool: Arc<Pool>,
     credits: AuthenticatedSourceCredits,
     partition: Arc<SourcePartition>,
@@ -351,6 +351,7 @@ impl BoundSource {
             }
         };
         let make = |credit, count, class_bytes, source, scratch, dispatch| Reservation {
+            authenticated_via: Arc::clone(&self.peer),
             class,
             plaintext: size,
             scope: GrantScope::Run,
@@ -446,6 +447,7 @@ impl BoundSource {
             None => return None,
         };
         Some(Reservation {
+            authenticated_via: Arc::clone(&self.peer),
             class,
             plaintext,
             scope: GrantScope::Class,
@@ -534,6 +536,9 @@ enum GrantScope {
 
 /// Single-use exact byte/count ownership; cannot be cloned or reconstructed.
 struct Reservation {
+    // Share the authenticated transport identity independently of the
+    // semantic peer that a trusted relay may rewrite at delivery.
+    authenticated_via: Arc<PeerId>,
     class: Class,
     plaintext: usize,
     scope: GrantScope,
@@ -555,6 +560,7 @@ impl Reservation {
         drop(self.scratch);
         message::PeerMessage::from_receive_grant(
             peer,
+            self.authenticated_via,
             payload,
             self.plaintext,
             connection,

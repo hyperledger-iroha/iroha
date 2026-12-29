@@ -342,7 +342,7 @@ impl Desktop {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Spin up four validators with a funded developer account and live endpoints. No configuration files.",
+                                "Start a local network to create tokens, deploy contracts and connect your app.",
                             )
                             .size(15.0)
                             .color(palette.muted),
@@ -379,7 +379,7 @@ impl Desktop {
                         if ui
                             .add_enabled(
                                 ready,
-                                egui::Button::new(format!("{}  Private dataspace…", icon::PRIVATE))
+                                egui::Button::new(format!("{}  Private data space…", icon::PRIVATE))
                                     .min_size(Vec2::new(0.0, 40.0)),
                             )
                             .clicked()
@@ -408,7 +408,7 @@ impl Desktop {
                 widgets::card_title(
                     ui,
                     icon::PRIVATE,
-                    &format!("Setting up private dataspace {name}…"),
+                    &format!("Setting up private data space {name}…"),
                 );
                 if let Some(status) = &self.attachment_progress {
                     ui.horizontal(|ui| {
@@ -427,12 +427,12 @@ impl Desktop {
             (
                 icon::BLOCKS,
                 "Four validators",
-                "A real Sumeragi network on your machine, not a simulator.",
+                "Run Sumeragi locally with no configuration files.",
             ),
             (
                 icon::COINS,
                 "Funded account",
-                "A generated developer signer with XOR to send, ready to create and mint tokens.",
+                "Send XOR or mint your first token with a local account.",
             ),
             (
                 icon::ENDPOINTS,
@@ -442,7 +442,7 @@ impl Desktop {
             (
                 icon::CONTRACTS,
                 "Contracts",
-                "Deploy Kotodama with an exact fee review.",
+                "Prove Kotodama code and review fees before deploying.",
             ),
         ];
         let columns = if ui.available_width() > 900.0 { 4 } else { 2 };
@@ -452,6 +452,16 @@ impl Desktop {
                 ui.label(RichText::new(*title).strong().color(palette.text));
                 widgets::hint(ui, body);
             });
+        });
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Try MochiShop offline"))
+                .clicked()
+            {
+                self.open_sample_contract();
+            }
+            widgets::hint(ui, "Prove a sample contract without starting a network.");
         });
         if !self.names.is_empty() {
             ui.add_space(16.0);
@@ -506,15 +516,84 @@ impl Desktop {
         });
     }
 
+    /// Each path leads to an explicit action. Opening a tutorial never signs or submits.
+    fn first_steps(&mut self, ui: &mut Ui) {
+        let palette = widgets::palette(ui);
+        let mut chosen = None;
+        let steps = [
+            (
+                View::Accounts,
+                icon::COINS,
+                "Create a token",
+                "Review the lease and mint a supply.",
+            ),
+            (
+                View::Contracts,
+                icon::CONTRACTS,
+                "Try a contract",
+                "Prove the sample, deploy it and call a view.",
+            ),
+            (
+                View::Endpoints,
+                icon::ENDPOINTS,
+                "Connect your app",
+                "Copy the Torii URL and test the connection.",
+            ),
+        ];
+        let compact = ui.available_width() < 640.0;
+        widgets::card_grid(
+            ui,
+            &steps,
+            if compact { 1 } else { 3 },
+            |ui, &(view, glyph, title, detail)| {
+                widgets::card(ui, |ui| {
+                    let button = widgets::tonal_button(
+                        &format!("{glyph}  {title}"),
+                        palette.sakura,
+                        palette.sakura_soft,
+                    )
+                    .min_size(Vec2::new(
+                        if compact { 175.0 } else { ui.available_width() },
+                        34.0,
+                    ));
+                    let draw = |ui: &mut Ui| {
+                        if ui.add_enabled(!self.busy, button).clicked() {
+                            chosen = Some(view);
+                        }
+                        widgets::hint(ui, detail);
+                    };
+                    if compact {
+                        ui.horizontal(draw);
+                    } else {
+                        draw(ui);
+                    }
+                });
+            },
+        );
+        match chosen {
+            Some(View::Accounts) => {
+                self.invalidate_review();
+                self.quick.kind = QuickKind::NewToken;
+                self.view = View::Accounts;
+            }
+            Some(View::Contracts) => self.open_sample_contract(),
+            Some(View::Endpoints) => {
+                self.endpoint_peer = self.peer;
+                self.view = View::Endpoints;
+            }
+            _ => {}
+        }
+    }
+
     fn overview(&mut self, ui: &mut Ui) {
         let palette = widgets::palette(ui);
         let Some(selected) = &self.selected else {
             return;
         };
-        let prepared = selected.network.prepared();
         let phase = selected.phase;
-        let context = &prepared.context;
-        ui.horizontal(|ui| {
+        let context = &selected.network.prepared().context;
+        let account = context.account_id.clone();
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(&context.name)
                     .size(26.0)
@@ -522,17 +601,57 @@ impl Desktop {
                     .color(palette.text),
             );
             widgets::phase_pill(ui, phase);
-            ui.label(
-                RichText::new(&context.chain_id)
-                    .monospace()
-                    .color(palette.muted),
+            widgets::hint(
+                ui,
+                "Shared with Kagami. Closing Mochi leaves validators running.",
             );
         });
-        widgets::hint(
-            ui,
-            "Kagami and Mochi share this network. It stays available when you close the desktop.",
-        );
-        ui.add_space(10.0);
+        let ready = phase == ManagedPhase::Ready;
+        if ready {
+            egui::CollapsingHeader::new(RichText::new("Get started").strong().size(16.0))
+                .default_open(true)
+                .show_unindented(ui, |ui| self.first_steps(ui));
+            ui.add_space(2.0);
+        } else {
+            widgets::hint(
+                ui,
+                if phase == ManagedPhase::Starting {
+                    "Waiting for all four validators to start."
+                } else {
+                    "Choose Start to work with this environment. Your keys and ledger are retained."
+                },
+            );
+        }
+        self.home_ledger(ui, &account, ready);
+        ui.add_space(12.0);
+        self.validators(ui);
+        ui.add_space(12.0);
+        self.chain_pulse(ui, 32);
+        let attachment = self.selected.as_ref().map(|selected| &selected.attachment);
+        if let Some(Ok(Some(status))) = attachment {
+            ui.add_space(12.0);
+            widgets::card(ui, |ui| {
+                widgets::card_title(ui, icon::PRIVATE, "Parent attachment");
+                super::attachment_details(ui, status);
+            });
+        } else if let Some(Err(error)) = attachment {
+            ui.add_space(12.0);
+            widgets::banner(
+                ui,
+                widgets::Tone::Warning,
+                &format!("Parent status unavailable: {error}"),
+                false,
+            );
+        }
+    }
+
+    fn validators(&mut self, ui: &mut Ui) {
+        let palette = widgets::palette(ui);
+        let Some(selected) = &self.selected else {
+            return;
+        };
+        let prepared = selected.network.prepared();
+        let phase = selected.phase;
         // Blocks are compared only while every validator is supervised as ready.
         let tips = (phase == ManagedPhase::Ready).then_some(&self.block_tips.observed);
         let sync = tips.map_or_else(Vec::new, |tips| tip_sync(tips, self.block_tips.settled));
@@ -604,7 +723,6 @@ impl Desktop {
                 });
             });
         });
-        let account = context.account_id.clone();
         if let Some(index) = observe {
             self.observe_peer(index);
         }
@@ -615,38 +733,53 @@ impl Desktop {
                 self.endpoint_peer = peer;
             }
         }
-        ui.add_space(12.0);
-        self.chain_pulse(ui, 32);
-        ui.add_space(12.0);
-        let ready = phase == ManagedPhase::Ready;
+    }
+
+    fn home_ledger(&mut self, ui: &mut Ui, account: &str, ready: bool) {
+        let palette = widgets::palette(ui);
+        let mut retry = false;
+        let mut inspect_account = false;
+        let mut inspect_asset = None;
+        let mut quick = None;
         let mut opened = None;
         ui.columns(2, |columns| {
             widgets::card(&mut columns[0], |ui| {
                 widgets::card_title(ui, icon::KEY, "Developer account");
                 ui.horizontal(|ui| {
-                    widgets::short_mono(ui, &account, 12);
-                    widgets::copy_button(ui, &account, "developer account");
+                    widgets::short_mono(ui, account, 10);
+                    widgets::copy_button(ui, account, "developer account");
+                    inspect_account = ui.small_button("Inspect").clicked();
                 });
                 ui.add_space(4.0);
                 ui.label(widgets::eyebrow(palette, "Balances"));
+                if let Some(error) = &self.ledger_error {
+                    widgets::banner(ui, widgets::Tone::Warning, &format!("Could not update balances. {}", super::bounded_text(error)), false);
+                    retry = ui.add_enabled(ready && !self.busy, egui::Button::new("Retry balances")).clicked();
+                }
+                if self.ledger.is_some() && (!ready || self.ledger_error.is_some() || self.ledger_stale || matches!(self.observation, Some((super::ObservationKind::Ledger, _)))) {
+                    widgets::hint(ui, "Last known balances");
+                }
                 match &self.ledger {
                     Some(ledger) => {
-                        let holdings = ledger.holdings_of(&account);
-                        if holdings.is_empty() {
+                        let holdings = ledger.holdings_of(account);
+                        if !ledger.holdings_complete() {
+                            widgets::hint(ui, "Partial balances. Inspect this account for more holdings.");
+                        } else if holdings.is_empty() {
                             widgets::hint(ui, "No balances yet.");
+                        }
+                        if holdings.len() > 4 && ui.link("See all balances").clicked() {
+                            inspect_account = true;
                         }
                         for holding in holdings.iter().take(4) {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&holding.value).size(18.0).strong().color(palette.text));
-                                ui.label(
-                                    RichText::new(ledger.asset_label(&holding.definition))
-                                        .strong()
-                                        .color(palette.sakura),
-                                )
-                                .on_hover_text(&holding.asset);
+                                if ui.link(ledger.asset_label(&holding.definition)).on_hover_text(&holding.asset).clicked() {
+                                    inspect_asset = Some(holding.asset.clone());
+                                }
                             });
                         }
                     }
+                    None if self.ledger_error.is_some() => {}
                     None => {
                         widgets::hint(
                             ui,
@@ -657,6 +790,20 @@ impl Desktop {
                             },
                         );
                     }
+                }
+                if ready {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(format!("{}  Send", icon::SEND)).clicked() {
+                            quick = Some(QuickKind::Transfer);
+                        }
+                        if self.owns_mintable_token() && ui.button(format!("{}  Mint", icon::MINT)).clicked() {
+                            quick = Some(QuickKind::Mint);
+                        }
+                        if ui.button(format!("{}  New account", icon::NEW)).clicked() {
+                            quick = Some(QuickKind::NewAccount);
+                        }
+                    });
                 }
             });
             widgets::card(&mut columns[1], |ui| {
@@ -673,88 +820,24 @@ impl Desktop {
                 opened = latest_blocks(ui, &self.blocks_feed, now);
             });
         });
+        if retry {
+            self.refresh_ledger();
+        }
+        if inspect_account {
+            self.inspect_account(account);
+        }
+        if let Some(asset) = inspect_asset {
+            self.inspect_asset(&asset);
+        }
         // A latest block opens in the Blocks view's drill-down.
         if let Some(height) = opened {
             self.view = View::Blocks;
             self.open_block(height);
         }
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new("Quick actions")
-                .size(17.0)
-                .strong()
-                .color(palette.text),
-        );
-        ui.add_space(2.0);
-        let actions = [
-            (
-                icon::MINT,
-                "Mint tokens",
-                View::Accounts,
-                Some(QuickKind::Mint),
-            ),
-            (
-                icon::ACCOUNTS,
-                "New account",
-                View::Accounts,
-                Some(QuickKind::NewAccount),
-            ),
-            (
-                icon::SEND,
-                "Send tokens",
-                View::Accounts,
-                Some(QuickKind::Transfer),
-            ),
-            (icon::CONTRACTS, "Deploy contract", View::Contracts, None),
-            (icon::STATE, "Query state", View::State, None),
-            (icon::ENDPOINTS, "Endpoints", View::Endpoints, None),
-        ];
-        let mut chosen = None;
-        ui.horizontal_wrapped(|ui| {
-            for (glyph, label, view, quick) in actions {
-                if ui
-                    .add(
-                        widgets::tonal_button(
-                            &format!("{glyph}  {label}"),
-                            palette.text,
-                            palette.surface,
-                        )
-                        .stroke(egui::Stroke::new(1.0, palette.border))
-                        .min_size(Vec2::new(150.0, 44.0)),
-                    )
-                    .clicked()
-                {
-                    chosen = Some((view, quick));
-                }
-            }
-        });
-        if let Some((view, quick)) = chosen {
-            self.view = view;
-            if let Some(kind) = quick {
-                // Only a token's owner mints it: without one of their own, start by creating one.
-                self.quick.kind = if kind == QuickKind::Mint && !self.owns_mintable_token() {
-                    QuickKind::NewToken
-                } else {
-                    kind
-                };
-                self.preview = None;
-            }
-        }
-        let attachment = self.selected.as_ref().map(|selected| &selected.attachment);
-        if let Some(Ok(Some(status))) = attachment {
-            ui.add_space(12.0);
-            widgets::card(ui, |ui| {
-                widgets::card_title(ui, icon::PRIVATE, "Parent attachment");
-                super::attachment_details(ui, status);
-            });
-        } else if let Some(Err(error)) = attachment {
-            ui.add_space(12.0);
-            widgets::banner(
-                ui,
-                widgets::Tone::Warning,
-                &format!("Parent status unavailable: {error}"),
-                false,
-            );
+        if let Some(kind) = quick {
+            self.invalidate_review();
+            self.quick.kind = kind;
+            self.view = View::Accounts;
         }
     }
 }
@@ -910,6 +993,65 @@ mod tests {
     }
 
     #[test]
+    fn first_steps_route_without_dispatch_at_minimum_width() {
+        use super::super::tests::click_label;
+        let mut desktop = Desktop::model("unused".into());
+        desktop.peer = 2;
+        for (icon, title, view) in [
+            (icon::COINS, "Create a token", View::Accounts),
+            (icon::ENDPOINTS, "Connect your app", View::Endpoints),
+        ] {
+            desktop.view = View::Home;
+            let context = egui::Context::default();
+            click_label(&context, &format!("{icon}  {title}"), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.set_max_width(660.0);
+                    desktop.first_steps(ui);
+                });
+            });
+            assert_eq!(desktop.view, view);
+            assert!(!desktop.busy && desktop.review.is_none() && desktop.preview.is_none());
+        }
+        assert_eq!(desktop.quick.kind, QuickKind::NewToken);
+        assert_eq!(desktop.endpoint_peer, 2);
+    }
+
+    #[test]
+    fn balance_shortcuts_select_a_form_without_submitting() {
+        let mut desktop = Desktop::model("unused".into());
+        for (icon, title, kind) in [
+            (icon::SEND, "Send", QuickKind::Transfer),
+            (icon::NEW, "New account", QuickKind::NewAccount),
+        ] {
+            desktop.view = View::Home;
+            super::super::tests::click_label(
+                &egui::Context::default(),
+                &format!("{icon}  {title}"),
+                |ui| {
+                    egui::CentralPanel::default()
+                        .show(ui, |ui| desktop.home_ledger(ui, "account", true));
+                },
+            );
+            assert_eq!(desktop.view, View::Accounts);
+            assert_eq!(desktop.quick.kind, kind);
+            assert!(!desktop.busy && desktop.preview.is_none() && desktop.submission.is_none());
+        }
+    }
+
+    #[test]
+    fn home_gives_failed_reads_an_explicit_retry_instead_of_waiting_forever() {
+        use super::super::tests::{render_frame, text_position};
+        let mut desktop = Desktop::model("unused".into());
+        desktop.ledger_error = Some("Timed out".into());
+        let output = render_frame(&egui::Context::default(), Vec::new(), &mut |ui| {
+            egui::CentralPanel::default().show(ui, |ui| desktop.home_ledger(ui, "account", true));
+        });
+        assert!(text_position(&output, "Retry balances").is_some());
+        assert!(text_position(&output, "Loading balances…").is_none());
+        assert!(text_position(&output, "No balances yet.").is_none());
+    }
+
+    #[test]
     fn quickstart_picks_the_first_unused_localnet_name() {
         assert_eq!(quickstart_name(&[]), "local");
         assert_eq!(
@@ -941,6 +1083,7 @@ mod tests {
         let label = format!("{}  Quickstart", icon::QUICKSTART);
         assert!(super::super::tests::text_position(&output, &label).is_some());
         assert!(super::super::tests::text_position(&output, "Your Iroha playground").is_some());
+        assert!(super::super::tests::text_position(&output, "Try MochiShop offline").is_some());
         super::super::tests::click_label(&context, &label, draw);
         assert!(!desktop.busy, "no workspace: Quickstart is disabled");
     }

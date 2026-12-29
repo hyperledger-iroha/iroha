@@ -22,6 +22,11 @@ bytes, truncation and overflow still go through the canonical varint
 parser. The field ceiling still precedes cumulative allocation in the
 original layer order. A nested slice decoder gets its own payload frame. Its guard
 restores the prior flags and payload on success, refusal and unwind.
+Exposing the field-length check for bounded rereads leaves its limit
+comparison unchanged. The reservation path still charges storage after
+that comparison. The ballot module also re-exports the historical Taira
+authorization and plan identifiers within the crate. They bind a specific
+bootstrap receipt and do not change a vote or registration frame.
 These paths add no heap owner. See the
 [slice scope tests](../../../crates/norito/src/core/slice_field_scope_tests.rs).
 

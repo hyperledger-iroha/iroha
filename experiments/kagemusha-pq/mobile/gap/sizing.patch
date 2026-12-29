@@ -1,0 +1,789 @@
+--- a/src/recursive/whole/gap.rs
++++ b/src/recursive/whole/gap.rs
+@@ -9,6 +9,8 @@
+ };
+ use plonky2::field::types::Field64;
+ use std::io::{Read, Write};
++#[cfg(test)]
++mod circuit;
+ mod reader;
+
+ const BITS: usize = 20;
+--- a/src/recursive/whole/measure.rs
++++ b/src/recursive/whole/measure.rs
+@@ -1,5 +1,6 @@
+ //! Test-only two-slot subcircuit. Recompute both weighted query targets on
+-//! the real parent tapes from the same test thread. This never supplies a
++//! the real parent tapes from the same test thread and constrain the 18
++//! public mask minors in each slot. This never supplies a
+ //! verdict for the linear reads, a wallet transaction or either parent.
+ //! TODO: add a private opening verifier bound to all the query coefficients.
+ use super::*;
+@@ -20,7 +21,8 @@
+     rounds: [[X; D]; R],
+     wires: [X; W],
+ }
+-struct Capture {
++pub(in crate::recursive) struct Capture {
++    gap: gap::Record,
+     messages: point::Messages,
+     public: Vec<F>,
+     tape: Tape,
+@@ -240,6 +242,39 @@
+ pub(super) use project::align;
+ #[path = "stride.rs"]
+ mod stride;
++// G_i[0..2] come from the previous fold. G_i[2..4] are the next
++// two compiled roots. Constrain precisely the 18 minors checked by
++// point::reduce. The host still checks full rank independently.
++// Neither a transcript word nor a free witness supplies a minor.
++fn guarded_weights(b: &mut B, roots: &[X; project::BUCKETS], z: &[X; 20]) -> [X; 2] {
++    let start = b.num_gates();
++    let one = b.one_extension();
++    let mut guard = one;
++    let mut pair = [roots[0], roots[1]];
++    for i in 1..project::BUCKETS / 2 {
++        let [a, d] = pair;
++        let [c, e] = [roots[2 * i], roots[2 * i + 1]];
++        let main = b.mul_extension(a, e);
++        let cross = b.mul_extension(d, c);
++        let det = b.sub_extension(main, cross);
++        guard = b.mul_extension(guard, det);
++        let left = b.sub_extension(d, a);
++        let right = b.sub_extension(e, c);
++        pair = [
++            b.mul_add_extension(z[i], left, a),
++            b.mul_add_extension(z[i], right, c),
++        ];
++    }
++    let inv = b.inverse_extension(guard);
++    let unit = b.mul_extension(inv, guard);
++    b.connect_extension(unit, one);
++    eprintln!(
++        "projection_minors={} guard_and_fold_gates={} additional_messages=0",
++        project::BUCKETS / 2 - 1,
++        b.num_gates() - start,
++    );
++    pair
++}
+ fn two_slots(g: &Plan, captures: [&Capture; 2]) -> Result<()> {
+     let program = project::check(g, captures)?;
+     let mut b = super::super::builder(2);
+@@ -251,7 +286,8 @@
+         ensure!(q.target == c.target);
+         let v = point::reduce(&c.public, &c.tape, &q, &c.messages)?;
+         let (point, value) = terminal(&mut b, &vars, out);
+-        let projected = program.render(&mut b, &r, &beta, &gamma, &point);
++        let roots = program.render(&mut b, &r, &beta, &gamma, &point);
++        let projected = guarded_weights(&mut b, &roots, &point);
+         for (x, w) in projected.into_iter().zip(vars.weights) {
+             b.connect_extension(x, w);
+         }
+@@ -287,6 +323,15 @@
+         {
+             expected.extend(x.0);
+         }
++        c.gap.constrain(
++            &mut b,
++            &mut pw,
++            &mut expected,
++            &vars.public,
++            &vars.digest,
++            &point,
++            value,
++        )?;
+     }
+     let gates = b.num_gates();
+     eprintln!(
+@@ -307,46 +352,69 @@
+     );
+     Ok(())
+ }
++impl Capture {
++    pub(super) fn new(
++        p: &[F],
++        tape: &Tape,
++        target: E,
++        messages: &point::Messages,
++        gap: gap::Record,
++    ) -> Result<Self> {
++        Ok(Self {
++            gap,
++            public: p.to_vec(),
++            tape: tape.clone(),
++            target,
++            messages: messages.clone(),
++        })
++    }
++}
++
++#[derive(Default)]
++struct History {
++    checked: bool,
++    verified: Vec<(Vec<u8>, Capture)>,
++}
+ thread_local! {
+-    static CAPTURES: RefCell<(bool,Vec<Capture>)>=const{RefCell::new((false,Vec::new()))};
+-}
+-// The wallet test runs all operations on one thread. Each captured parent
+-// was proved and verified by the wallet before appearing as a parent.
+-pub(super) fn observe(
++    static CAPTURES:RefCell<History>=RefCell::new(History::default());
++}
++// The test uses a single wallet thread. Enter only after the child proof
++// has passed the original verifier. A failed call drops its pending capture.
++pub(in crate::recursive) fn observe(
+     g: &Plan,
+-    p: &[F],
+-    tape: &Tape,
+-    target: E,
++    current: Capture,
++    proved: &super::super::Proof,
+     parents: [Option<&super::super::Proof>; 2],
+-    messages: &point::Messages,
+ ) -> Result<()> {
++    ensure!(current.public == proved.public_inputs);
+     CAPTURES.with(|state| {
+         let mut state = state.borrow_mut();
+-        if state.0 {
++        if state.checked {
+             return Ok(());
+         }
+         if let [Some(a), Some(b)] = parents {
+             let find = |proof: &super::super::Proof| {
+-                state
+-                    .1
++                let bytes = proof.to_bytes();
++                let mut seen = state
++                    .verified
+                     .iter()
+-                    .find(|x| x.public == proof.public_inputs)
+-                    .ok_or_else(|| anyhow::anyhow!("missing genuine parent capture"))
++                    .filter(|(key, x)| *key == bytes && x.public == proof.public_inputs);
++                let (_, value) = seen
++                    .next()
++                    .ok_or_else(|| anyhow::anyhow!("no verified parent capture"))?;
++                ensure!(seen.next().is_none(), "duplicate parent capture");
++                Ok(value)
+             };
+             let left = find(a)?;
+             let right = find(b)?;
+             ensure!(left.public != right.public);
+             two_slots(g, [left, right])?;
+-            state.1.clear();
+-            state.0 = true;
++            state.verified.clear();
++            state.checked = true;
++            eprintln!("gap_parents verified_child=true exact_proofs=2 distinct_statements=true");
+         } else {
+-            ensure!(state.1.len() < 32);
+-            state.1.push(Capture {
+-                public: p.to_vec(),
+-                tape: tape.clone(),
+-                target,
+-                messages: messages.clone(),
+-            });
++            ensure!(state.verified.len() < 32);
++            state.verified.push((proved.to_bytes(), current));
+         }
+         Ok(())
+     })
+--- a/src/recursive/whole/project.rs
++++ b/src/recursive/whole/project.rs
+@@ -1,12 +1,62 @@
+-//! Compile the two public projection weights directly from the frozen
++//! Compile the public projection and all mask minors from the frozen
+ //! copy classes. This file is used only by the paired sizing experiment.
+ //! Each occupied cell carries the sum of gamma[j] over all occurrences
+ //! of that source in the row. Fold the row bits with the gate challenges
+-//! and the low 19 address bits with the terminal point. Leave the high
+-//! bit free. The pad terms are a separate, row-independent contraction.
++//! and each address prefix with the terminal point. The pad terms are
++//! a separate, row-independent contraction.
+ use super::*;
+ use std::collections::HashMap;
++#[path = "monomial.rs"]
++mod monomial;
+ const J: usize = 19;
++// The final fold uses the last two bucket roots, without a graph axis.
++const AXES: usize = J - 1;
++pub(super) const BUCKETS: usize = 2 * J;
++
++// At depth i let G_i be the public table after folding the low i bits.
++// Keep G_1[0..2] then G_i[2..4] for i=1..18. Their address intervals
++// [0,4), [4,8), [8,16), ... are disjoint and cover the entire table.
++// No cell is repeated to compute a later minor.
++fn split_address(a: usize) -> (usize, usize) {
++    let i = a.max(4).ilog2() as usize - 1;
++    let bucket = 2 * (i - 1) + (a >> i);
++    (a & ((1 << i) - 1), bucket)
++}
++fn depth(bucket: usize) -> usize {
++    (bucket / 2).max(1)
++}
++
++// Host oracle: use every cell of the public table. This deliberately
++// has no dependence on the bucket index calculation or stride template.
++fn check_dense(q: &Query, v: &point::Claim, roots: &[E; BUCKETS]) -> Result<()> {
++    ensure!(q.weights.len() == M);
++    let mut g: Vec<_> = point::source_map()?
++        .into_iter()
++        .map(|a| if a == M { E::ZERO } else { q.weights[a] })
++        .collect();
++    ensure!(g.len() == 1 << (J + 1));
++    let mut pair = [roots[0], roots[1]];
++    for i in 1..=J {
++        let r = v.point[i - 1];
++        for k in 0..g.len() / 2 {
++            g[k] = (E::ONE - r) * g[2 * k] + r * g[2 * k + 1];
++        }
++        g.truncate(g.len() / 2);
++        ensure!(g[..2] == pair, "dense low projection at depth {i}");
++        if i == J {
++            ensure!(pair == v.weights, "compiled terminal projections");
++            break;
++        }
++        let [c, d] = [roots[2 * i], roots[2 * i + 1]];
++        ensure!(g[2..4] == [c, d], "dense high projection at depth {i}");
++        let [a, b] = pair;
++        ensure!(a * d != b * c, "singular compiled minor at depth {i}");
++        let t = v.point[i];
++        pair = [a + t * (b - a), c + t * (d - c)];
++    }
++    Ok(())
++}
++
+ const COEFF: usize = 1 + 2 * W + 2 * MASKS;
+ const M: usize = 983704;
+
+@@ -96,7 +146,7 @@
+ pub(super) struct Program {
+     base: [usize; 3],
+     code: Vec<Op>,
+-    roots: [[Id; 2]; 2],
++    roots: [[Id; BUCKETS]; 2],
+ }
+ impl Program {
+     fn push(&mut self, op: Op) -> Id {
+@@ -106,7 +156,7 @@
+     }
+     // Canonicalize repeated subtrees. IDs and emitted node order are
+     // determined solely by sorted keys, independent of hash iteration.
+-    fn fold(&mut self, mut cells: Vec<(u64, Id)>, axes: &[usize]) -> [Id; 2] {
++    fn fold(&mut self, mut cells: Vec<(u64, Id)>, axes: &[usize]) -> [Id; BUCKETS] {
+         cells.sort_unstable();
+         let mut memo = HashMap::new();
+         let mut n = 0;
+@@ -149,7 +199,7 @@
+             }
+             cells.truncate(n);
+         }
+-        let mut out = [0; 2];
++        let mut out = [0; BUCKETS];
+         for (k, id) in cells {
+             assert_eq!(out[k as usize], 0);
+             out[k as usize] = id;
+@@ -162,27 +212,29 @@
+         let mut p = Self {
+             base,
+             code: Vec::new(),
+-            roots: [[0; 2]; 2],
++            roots: [[0; BUCKETS]; 2],
+         };
+         let mut axes = Vec::new();
+         // Start with low address bits, then interleave row and address coordinates.
+         let mut used = 0;
+-        for j in 0..J {
++        for j in 0..AXES {
+             axes.push(j);
+             if j >= lead && used < R {
+-                axes.push(J + used);
++                axes.push(AXES + used);
+                 used += 1;
+             }
+         }
+-        axes.extend((J + used)..J + R);
+-        ensure!(axes.len() == R + J);
++        axes.extend((AXES + used)..AXES + R);
++        ensure!(axes.len() == R + AXES);
+         let mut addr = vec![0; M];
+         let mut tail = Vec::new();
+         for (k, v) in point::source_map()?.into_iter().enumerate() {
+             if v < M - 2 * MASKS {
+                 addr[v] = k;
+             } else if v < M {
+-                tail.push((k as u64, (1 + W + v - (M - 2 * MASKS)) as Id));
++                let (low, bucket) = split_address(k);
++                let key = low as u64 | ((bucket as u64) << AXES);
++                tail.push((key, (1 + W + v - (M - 2 * MASKS)) as Id));
+             }
+         }
+         let pack = |a: usize| -> u64 {
+@@ -191,12 +243,15 @@
+                 .map(|(i, &j)| (((a >> j) & 1) as u64) << i)
+                 .sum()
+         };
+-        let pack_addr = |k: usize| pack(k & ((1 << J) - 1)) | (((k >> J) as u64) << (J + R));
++        let pack_addr = |k: usize| {
++            let (low, bucket) = split_address(k);
++            pack(low) | ((bucket as u64) << (AXES + R))
++        };
+         let code: Vec<_> = addr.into_iter().map(pack_addr).collect();
+         let mut cells = Vec::with_capacity(200_000);
+         let (mut matches, mut corrections) = (0, 0);
+         for (i, row) in g.rows.iter().enumerate() {
+-            let high = pack(i << J);
++            let high = pack(i << AXES);
+             let block = base.iter().position(|&a| (a..a + TRIPLES).contains(&i));
+             for (j, &id) in row.src.iter().enumerate() {
+                 if let Some(phase) = block
+@@ -218,7 +273,7 @@
+         let leaves = cells.len();
+         eprintln!("stride_matches={matches} corrections={corrections} residual={leaves}");
+         let left = p.fold(cells, &axes);
+-        let right = p.fold(tail, &(0..J).collect::<Vec<_>>());
++        let right = p.fold(tail, &(0..AXES).collect::<Vec<_>>());
+         p.roots = [left, right];
+         let adds = p.code.iter().filter(|v| matches!(v, Op::Sum(..))).count();
+         eprintln!(
+@@ -228,7 +283,7 @@
+         );
+         Ok(p)
+     }
+-    fn evaluate(&self, c: &Capture, v: &point::Claim) -> Result<()> {
++    fn evaluate(&self, c: &Capture, q: &Query, v: &point::Claim) -> Result<()> {
+         let (mut fs, _, beta) = start(&c.public, &c.tape.digest)?;
+         let mut r = [E::ZERO; R];
+         for (a, m) in r.iter_mut().zip(&c.tape.rounds) {
+@@ -251,11 +306,16 @@
+         }
+         values.extend(gamma.map(|x| -x));
+         ensure!(values.len() == COEFF);
+-        let mut scale = [E::ONE; 2];
+-        let axis: [E; R + J] = from_fn(|i| {
+-            let x = if i < J { v.point[i] } else { r[i - J] };
++        let mut scale = [E::ONE; AXES + 1];
++        let mut rows = E::ONE;
++        let axis: [E; R + AXES] = from_fn(|i| {
++            let x = if i < AXES { v.point[i] } else { r[i - AXES] };
+             let d = E::ONE - x;
+-            scale[usize::from(i >= J)] *= d;
++            if i < AXES {
++                scale[i + 1] = scale[i] * d;
++            } else {
++                rows *= d;
++            }
+             x * d.inverse()
+         });
+         for &op in &self.code {
+@@ -267,19 +327,16 @@
+             values.push(x);
+         }
+         let common = stride::native(self.base, &r, &v.point, &gamma, true);
+-        ensure!(
+-            from_fn::<_, 2, _>(|j| scale[0]
+-                * (scale[1] * values[self.roots[0][j] as usize]
+-                    + values[self.roots[1][j] as usize])
+-                + common[j])
+-                == v.weights,
+-            "compiled projections"
+-        );
+-        Ok(())
++        let roots = from_fn(|j| {
++            scale[depth(j)]
++                * (rows * values[self.roots[0][j] as usize] + values[self.roots[1][j] as usize])
++                + common[j]
++        });
++        check_dense(q, v, &roots)
+     }
+     // Normalize each non-Boolean coordinate by 1-x. A sparse line is now
+-    // a + (x/(1-x))*b. A missing high branch is free. Restore both products
+-    // outside the graph. The tail is independent of the row variables.
++    // a + (x/(1-x))*b. An absent high branch is free. Restore the low-i
++    // address scale at each root with higher address bits fixed. The tail is independent of the row variables.
+     pub(super) fn render(
+         &self,
+         b: &mut B,
+@@ -287,18 +344,22 @@
+         beta: &[X; R],
+         gamma: &[X; W],
+         z: &[X; 20],
+-    ) -> [X; 2] {
++    ) -> [X; BUCKETS] {
+         let start = b.num_gates();
+         let common = stride::circuit(b, self.base, r, z, gamma, true);
+         let stride = b.num_gates() - start;
+         let one = b.one_extension();
+         let zero = b.zero_extension();
+-        let mut scale = [one; 2];
+-        let axes: [X; R + J] = from_fn(|i| {
+-            let x = if i < J { z[i] } else { r[i - J] };
++        let mut scale = [one; AXES + 1];
++        let mut rows = one;
++        let axes: [X; R + AXES] = from_fn(|i| {
++            let x = if i < AXES { z[i] } else { r[i - AXES] };
+             let d = b.sub_extension(one, x);
+-            let group = usize::from(i >= J);
+-            scale[group] = b.mul_extension(scale[group], d);
++            if i < AXES {
++                scale[i + 1] = b.mul_extension(scale[i], d);
++            } else {
++                rows = b.mul_extension(rows, d);
++            }
+             let inv = b.inverse_extension(d);
+             let check = b.mul_extension(d, inv);
+             b.connect_extension(check, one);
+@@ -324,19 +385,12 @@
+         }
+         values.extend(gamma.map(|g| b.sub_extension(zero, g)));
+         assert_eq!(values.len(), COEFF);
+-        for &op in &self.code {
+-            let get = |id: Id| values[id as usize];
+-            let x = match op {
+-                Op::Sum(a, d) => b.add_extension(get(a), get(d)),
+-                Op::Line(a, d, j) => b.mul_add_extension(axes[j as usize], get(d), get(a)),
+-            };
+-            values.push(x);
+-        }
++        let [bodies, tails] = monomial::render(b, self, values, axes);
+         let roots = from_fn(|j| {
+-            let body = values[self.roots[0][j] as usize];
+-            let tail = values[self.roots[1][j] as usize];
+-            let v = b.mul_add_extension(scale[1], body, tail);
+-            b.mul_add_extension(scale[0], v, common[j])
++            let body = bodies[j];
++            let tail = tails[j];
++            let v = b.mul_add_extension(rows, body, tail);
++            b.mul_add_extension(scale[depth(j)], v, common[j])
+         });
+         eprintln!(
+             "projection_single_slot positions={} gates={} stride_gates={stride} complete=true projection_inputs_charged=true",
+@@ -350,7 +404,7 @@
+     // These are public circuit indices. No witness, challenge or digest
+     // influences the choice of the elimination order.
+     let mut best = None;
+-    for lead in [0, 3, 4, 5, 6, 7, 8, 10, 13, 19] {
++    for lead in [0, 3, 4, 5, 6, 7, 8, 10, 13, 18] {
+         let p = Program::compile(g, lead)?;
+         if best
+             .as_ref()
+@@ -360,11 +414,53 @@
+         }
+     }
+     let program = best.expect("nonempty order list");
++    // Public gate census, independent of parent inputs and challenges.
++    let mut unary = [0usize; AXES + R];
++    let mut binary = [0usize; AXES + R];
++    let mut uses = vec![0usize; COEFF + program.code.len()];
++    for op in &program.code {
++        let (a, b) = match *op {
++            Op::Sum(a, b) => (a, b),
++            Op::Line(a, b, j) => {
++                let hist = if a == 0 { &mut unary } else { &mut binary };
++                hist[j as usize] += 1;
++                (a, b)
++            }
++        };
++        uses[a as usize] += 1;
++        uses[b as usize] += 1;
++    }
++    for &id in program.roots.iter().flatten() {
++        uses[id as usize] += 1;
++    }
++    let mut single = [0usize; 4];
++    for (offset, &op) in program.code.iter().enumerate() {
++        if let Op::Line(a, _, _) = op {
++            let index = 2 * usize::from(a != 0) + usize::from(uses[COEFF + offset] == 1);
++            single[index] += 1;
++        }
++    }
++    eprintln!("projection_census unary={unary:?} binary={binary:?} fanout_groups={single:?}");
+     for c in captures {
+         let q = g.query(&c.public, &c.tape)?;
+         let v = point::reduce(&c.public, &c.tape, &q, &c.messages)?;
+-        program.evaluate(c, &v)?;
+-    }
+-    eprintln!("projection_checked=2 full_public_evaluations=true");
++        program.evaluate(c, &q, &v)?;
++    }
++    eprintln!("projection_checked=2 full_public_evaluations=true dense_roots_per_slot={BUCKETS}");
+     Ok(program)
+ }
++
++#[test]
++fn bucket_layout_is_an_exact_partition() {
++    let mut address = 0;
++    for root in 0..BUCKETS {
++        let d = depth(root);
++        let branch = if root < 4 { root } else { 2 + root % 2 };
++        for low in 0..1 << d {
++            assert_eq!(address, (branch << d) + low);
++            assert_eq!(split_address(address), (low, root));
++            address += 1;
++        }
++    }
++    assert_eq!(address, 1 << 20);
++}
+--- a/src/recursive/whole/stride.rs
++++ b/src/recursive/whole/stride.rs
+@@ -1,7 +1,7 @@
+ //! Public projection contribution of the regular Poseidon thirds alone.
+ //! Input order is First, Middle, Last. The caller binds every omitted
+ //! occurrence and applies signed corrections for any template exceptions.
+-use super::{B, E, X};
++use super::{B, E, X, project::BUCKETS};
+ use plonky2::field::types::Field;
+
+ pub(super) const COPIES: usize = 7471;
+@@ -92,33 +92,58 @@
+     out
+ }
+
+-type Products<T> = [[[T; 2]; 2]; 12];
+-
+-/// Sum over t=k+2. The address is 128*t+slot and row is base+t-2.
+-/// At bit i the state indexes the addition carry into i and the borrow
+-/// into i for (low twelve bits of t) minus a public threshold.
++// The template starts at t=2 and ends partway through the final
++// bucket [3·2^11, 4·2^11). No lower threshold is needed.
++const LAST: usize = 11;
++const STOP: usize = COPIES + 2 - (3 << LAST);
++const _: () = assert!(STOP > 0 && STOP < (1 << LAST) && BUCKETS == 2 * (7 + LAST + 1));
++type Products<T> = [[[T; 2]; 2]; LAST];
++
++/// Sum over t=k+2. At depth p, fix t = j·2^p + s with j=2 or 3,
++/// 0 <= s < 2^p. The address 128·t+slot gets its own root at
++/// depth 7+p. The state contracts only s and the matching low p row
++/// bits, grouped by the carry from offset+s and the borrow from s-STOP.
++/// All roots share the same prefix states. Only the last root is clipped.
+ fn paired<A: Arithmetic>(
+     a: &mut A,
+     base: usize,
+-    h: usize,
+     products: &Products<A::T>,
++    row: &[[A::T; 2]; 12],
+     top: &[A::T; 8],
+-) -> A::T {
+-    assert!(base <= (1 << 15) - COPIES && h < 2);
++) -> [A::T; BUCKETS] {
++    assert!(base <= (1 << 15) - COPIES);
+     // Arithmetic modulo 2^15 also covers base=0 or 1. On valid k the
+     // unwrapped row base+k is in range by the assertion above.
+     let offset = (base + (1 << 15) - 2) & ((1 << 15) - 1);
+-    let limit = if h == 0 { 2 } else { COPIES + 2 - (1 << 12) };
+     let zero = a.zero();
++    let one = a.one();
+     let mut state = [[zero; 2]; 2];
+-    state[0][0] = a.one();
+-    for (i, weights) in products.iter().enumerate() {
++    state[0][0] = one;
++    let mut out = [zero; BUCKETS];
++    for p in 0..=LAST {
++        for (carry, [above, below]) in state.into_iter().enumerate() {
++            let all = a.madd(above, one, below);
++            for j in [2, 3] {
++                let mass = if p == LAST && j == 3 { below } else { all };
++                let hi = (offset >> p) + j + carry;
++                let mut suffix = top[(hi >> (12 - p)) & 7];
++                // Descend to share identical upper suffix products.
++                for k in (p..12).rev() {
++                    suffix = a.mul(suffix, row[k][(hi >> (k - p)) & 1]);
++                }
++                let y = &mut out[2 * (7 + p) + j - 2];
++                *y = a.madd(mass, suffix, *y);
++            }
++        }
++        let Some(weights) = products.get(p) else {
++            break;
++        };
+         let mut next = [[zero; 2]; 2];
+         for (carry, array) in state.into_iter().enumerate() {
+             for (bit, factors) in weights.iter().enumerate() {
+-                let sum = bit + ((offset >> i) & 1) + carry;
++                let sum = bit + ((offset >> p) & 1) + carry;
+                 for (borrow, v) in array.into_iter().enumerate() {
+-                    let under = usize::from(bit < ((limit >> i) & 1) + borrow);
++                    let under = usize::from(bit < ((STOP >> p) & 1) + borrow);
+                     let dst = &mut next[sum >> 1][under];
+                     *dst = a.madd(v, factors[sum & 1], *dst);
+                 }
+@@ -126,13 +151,7 @@
+         }
+         state = next;
+     }
+-    // h=0 selects low>=2 (no borrow). h=1 selects low<3377 (borrow).
+-    let mut value = zero;
+-    for (carry, array) in state.into_iter().enumerate() {
+-        let row_hi = ((offset >> 12) + h + carry) & 7;
+-        value = a.madd(array[h], top[row_hi], value);
+-    }
+-    value
++    out
+ }
+
+ fn contract<A: Arithmetic>(
+@@ -142,16 +161,16 @@
+     z: &[A::T; 20],
+     gamma: &[A::T; 53],
+     include_last: bool,
+-) -> [A::T; 2] {
++) -> [A::T; BUCKETS] {
+     let slot_weights = chi::<_, 128>(a, &z[..7]);
+     let top = chi::<_, 8>(a, &r[12..]);
+     let one = a.one();
++    let row = std::array::from_fn(|i| [a.sub(one, r[i]), r[i]]);
+     let products: Products<A::T> = std::array::from_fn(|i| {
+         let w = [a.sub(one, z[i + 7]), z[i + 7]];
+-        let u = [a.sub(one, r[i]), r[i]];
+-        w.map(|x| u.map(|y| a.mul(x, y)))
++        w.map(|x| row[i].map(|y| a.mul(x, y)))
+     });
+-    let mut out = [a.zero(); 2];
++    let mut out = [a.zero(); BUCKETS];
+     for (phase, base) in bases.into_iter().enumerate() {
+         let mut lanes = a.zero();
+         for (wire, &g) in gamma.iter().enumerate() {
+@@ -159,26 +178,26 @@
+                 lanes = a.madd(g, slot_weights[s], lanes);
+             }
+         }
+-        for (h, y) in out.iter_mut().enumerate() {
+-            let factor = paired(a, base, h, &products, &top);
++        let factors = paired(a, base, &products, &row, &top);
++        for (y, factor) in out.iter_mut().zip(factors).skip(14) {
+             *y = a.madd(lanes, factor, *y);
+         }
+     }
+     out
+ }
+
+-/// Evaluate the two template contributions with native arithmetic.
++/// Evaluate all template contributions with native arithmetic.
+ pub(super) fn native(
+     bases: [usize; 3],
+     r: &[E; 15],
+     z: &[E; 20],
+     gamma: &[E; 53],
+     include_last: bool,
+-) -> [E; 2] {
++) -> [E; BUCKETS] {
+     contract(&mut Native, bases, r, z, gamma, include_last)
+ }
+
+-/// Build the very same two terms from actual transcript targets.
++/// Build the same bucket terms from actual transcript targets.
+ pub(super) fn circuit(
+     b: &mut B,
+     bases: [usize; 3],
+@@ -186,6 +205,49 @@
+     z: &[X; 20],
+     gamma: &[X; 53],
+     include_last: bool,
+-) -> [X; 2] {
++) -> [X; BUCKETS] {
+     contract(&mut Circuit(b), bases, r, z, gamma, include_last)
+ }
++
++#[test]
++fn clipped_bucket_terms_match_literal_rows() {
++    use std::array::from_fn;
++    fn basis(point: &[E], address: usize) -> E {
++        point
++            .iter()
++            .enumerate()
++            .map(|(i, &x)| {
++                if (address >> i) & 1 == 1 {
++                    x
++                } else {
++                    E::ONE - x
++                }
++            })
++            .product()
++    }
++    let r = from_fn(|i| E::from_canonical_usize(i + 3));
++    let z = from_fn(|i| E::from_canonical_usize(i + 23));
++    let gamma = from_fn(|i| E::from_canonical_usize(i + 5));
++    // Cover both negative offsets and the last legal absolute row.
++    let bases = [0, 1, (1 << 15) - COPIES];
++    for include_last in [false, true] {
++        let got = native(bases, &r, &z, &gamma, include_last);
++        let mut expected = [E::ZERO; BUCKETS];
++        for (phase, start) in bases.into_iter().enumerate() {
++            let lanes: E = gamma
++                .iter()
++                .enumerate()
++                .filter_map(|(wire, &g)| {
++                    slot(phase, wire, include_last).map(|s| g * basis(&z[..7], s))
++                })
++                .sum();
++            for k in 0..COPIES {
++                let t = k + 2;
++                let p = t.ilog2() as usize - 1;
++                let root = 2 * (p + 7) + ((t >> p) & 1);
++                expected[root] += lanes * basis(&r, start + k) * basis(&z[7..7 + p], t);
++            }
++        }
++        assert_eq!(got, expected);
++    }
++}
+--- a/src/recursive/whole.rs
++++ b/src/recursive/whole.rs
+@@ -528,7 +528,7 @@
+         &self,
+         data: &Data,
+         pw: &PartialWitness<F>,
+-        #[cfg(test)] parents: [Option<&super::Proof>; 2],
++        #[cfg(test)] pending: &mut Option<measure::Capture>,
+     ) -> Result<Vec<F>> {
+         let start = Instant::now();
+         ensure!(
+@@ -556,7 +556,11 @@
+         let (_messages, _claim) = point::audit(&public, &tape, &q, &secret)?;
+         let _gap = gap::audit(&public, &tape, &secret, &_claim)?;
+         #[cfg(test)]
+-        measure::observe(self, &public, &tape, q.target, parents, &_messages)?;
++        {
++            *pending = Some(measure::Capture::new(
++                &public, &tape, q.target, &_messages, _gap,
++            )?);
++        }
+         #[cfg(test)]
+         {
+             // Exercise the full public adjoint on each genuine transition.
+@@ -684,3 +688,5 @@
+
+ #[cfg(test)]
+ mod measure;
++#[cfg(test)]
++pub(super) use measure::observe;
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -299,11 +299,13 @@
+         pw.set_verifier_data_target(&t.key, &self.data.verifier_only)?;
+         pw.set_proof_with_pis_target(&t.own, previous.unwrap_or(&self.base))?;
+         pw.set_proof_with_pis_target(&t.peer, incoming.unwrap_or(&self.base))?;
++        #[cfg(test)]
++        let mut pending = None;
+         let public = self.whole.audit(
+             &self.data,
+             &pw,
+             #[cfg(test)]
+-            [previous, incoming],
++            &mut pending,
+         )?;
+         let proof = self.data.prove(pw)?;
+         ensure!(
+@@ -311,6 +313,13 @@
+             "monetary witness disagrees with proof"
+         );
+         self.verify(&proof)?;
++        #[cfg(test)]
++        whole::observe(
++            &self.whole,
++            pending.ok_or_else(|| anyhow::anyhow!("unrecorded proof"))?,
++            &proof,
++            [previous, incoming],
++        )?;
+         Ok(proof)
+     }
+ }

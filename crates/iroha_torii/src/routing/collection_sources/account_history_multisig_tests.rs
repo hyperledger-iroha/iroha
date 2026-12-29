@@ -415,7 +415,9 @@ async fn account_history_sparse_pages_advance_by_public_blocks_without_losing_mo
                     current_visibility,
                     8,
                 )
-                .expect("bounded sparse movement page");
+                .expect("bounded sparse movement page")
+                .finish(&prepared)
+                .expect("encode movement continuation");
                 if page.items.is_empty() && page.next_cursor.is_some() {
                     empty_pages += 1;
                 }

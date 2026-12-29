@@ -81,7 +81,7 @@ mod model {
         crate :: DeriveJsonSerialize,
         crate :: DeriveJsonDeserialize,
     )]
-    #[norito(deny_unknown_fields)]
+    #[norito(deny_unknown_fields, decode_fields)]
     pub struct BlockResult {
         /// One full typed output per executed network input or internal invocation.
         pub outputs: Vec<ExecutionOutputV1>,

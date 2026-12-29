@@ -384,7 +384,13 @@ fn both_hybrid_contributions_and_one_use_proofs_are_authenticated() {
                 1 => changed.update.ml_kem[0] ^= 1,
                 2 => changed.update.ml_kem.clear(),
                 3 => changed.update.answer = !is_answer,
-                _ => changed.proof = Signature::from_bytes(&[0; 64]),
+                // A well-formed proof from the other direction reaches authentication.
+                // Empty or all-zero signatures would fail during Norito decoding.
+                _ => {
+                    changed.proof = SignedUpdate::decode(if is_answer { &offer } else { &answer })
+                        .unwrap()
+                        .proof;
+                }
             }
             encode(&changed).unwrap()
         };

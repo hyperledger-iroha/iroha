@@ -8,7 +8,7 @@
 use iroha_allocation::{AllocationBudget, AllocationRefusal, AllocationReservation, ChargedBuffer};
 use iroha_data_model::{
     block::{PreparedSignatureBlockError, PreparedSignedBlockSignaturesDecode, SharedSignedBlock},
-    sumeragi_finality::{CheckedWire, OriginalGenesisRead},
+    sumeragi_finality::OriginalGenesisRead,
 };
 
 use super::{
@@ -266,11 +266,11 @@ fn check_bound(wire: &[u8], height: u64) -> Attempt<()> {
     Ok(())
 }
 
-// CheckedWire accepts only a complete, charged SignedBlockWire. Its canonical field
-// comparison runs with inherited decoder limits. A shared shell alone would leave the
-// four certificate leaves, signatures, DA and evidence destinations unaccounted for.
-// TODO(S6): extend the model's prepared decoder to the remaining nested transaction,
-// result and diagnostics allocations. Its admitted children do not fund those graphs.
+// The immutable prepared reader requires one complete charged SignedBlockWire
+// and the original shell. It funds the entrypoint, output and AXT envelope
+// tables, signatures, certificate leaves, DA and native evidence destinations.
+// TODO(S6): cover nested transaction bodies, receipt graphs, maps and diagnostics
+// in the model decoder as well. The table backing does not fund these children.
 #[inline(never)]
 fn decode(
     wire: &[u8],
@@ -292,8 +292,7 @@ fn decode(
         .append(wire)
         .map_err(|_| ExecutionAttemptError::Deferred(retained_query_authority::invariant()))?;
     let mut decoder = PreparedSignedBlockSignaturesDecode::new(budget).map_err(failure)?;
-    let checked = CheckedWire::decode_prepared(&mut decoder, &input).map_err(failure)?;
-    let block = checked.into_block();
+    let block = decoder.decode_shared_wire(&input, shell).map_err(failure)?;
     let identity = block
         .canonical_wire_identity()
         .map_err(|error| read_decode_error(height, error))?;
@@ -304,7 +303,7 @@ fn decode(
         }
         .into());
     }
-    Ok(shell.initialize(block))
+    Ok(block)
 }
 
 fn artifact_error(
@@ -416,6 +415,52 @@ mod tests {
         pool.set_limit_bytes(limit);
         start().authenticate_successor(&successor, &pool).unwrap();
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn native_amx_parent_retries_at_the_measured_peak_with_both_restored_cuts_live() {
+        use crate::state::deserialize::global_amx_tests::restore_pair;
+        let config = TestChainConfig::new(World::new(), 1_000);
+        let chain_id = config.chain_id.clone();
+        let key = config.genesis_key.clone();
+        let mut chain = CertifiedTestChain::start(config).unwrap();
+        let tx = chain.sign(
+            &key,
+            [
+                iroha_data_model::isi::Log::new(iroha_logger::Level::INFO, "cold parent".into())
+                    .into(),
+            ],
+            1_499,
+        );
+        assert_eq!(chain.commit_at(1_500, vec![tx]), vec![true]);
+        let genesis = chain.committed(1).block().encode_wire().unwrap();
+        let successor = chain.committed(2).block().encode_wire().unwrap();
+        let pool = AllocationBudget::new(64 << 20);
+        let cell = restore_pair(&pool);
+        let baseline = pool.reserved_bytes();
+        let restore_peak = pool.peak_reserved_bytes();
+        let canonical = norito::json::to_json(&cell).unwrap();
+        let read = || {
+            AmxParentPrefix::start(&chain_id, chain.network_id(), &genesis, &pool)?
+                .authenticate_successor(&successor, &pool)
+        };
+        read().unwrap();
+        let peak = pool.peak_reserved_bytes();
+        assert!(baseline > 0 && peak > restore_peak);
+        assert_eq!(pool.reserved_bytes(), baseline);
+        pool.set_limit_bytes(peak - 1);
+        let err = read().unwrap_err();
+        assert!(matches!(err, ExecutionAttemptError::Deferred(_)), "{err:?}");
+        assert_eq!(pool.reserved_bytes(), baseline);
+        assert_eq!(norito::json::to_json(&cell).unwrap(), canonical);
+        pool.set_limit_bytes(peak);
+        read().unwrap();
+        assert_eq!(pool.peak_reserved_bytes(), peak);
+        assert_eq!(pool.reserved_bytes(), baseline);
+        assert_eq!(norito::json::to_json(&cell).unwrap(), canonical);
+        eprintln!(
+            "AMX parent pool retained={baseline} restore_peak={restore_peak} combined_peak={peak}"
+        );
     }
 
     #[test]

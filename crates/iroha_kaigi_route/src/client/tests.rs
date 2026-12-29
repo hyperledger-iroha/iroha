@@ -131,6 +131,110 @@ async fn closed(route: &KaigiRoute) -> Close {
 }
 
 #[tokio::test]
+async fn strict_core_carries_padded_frames_and_authenticated_revocation_on_one_lane() {
+    let setup = Setup::with(Behaviour::Strict).await;
+    let mut listener = setup.hub.join(&setup.issuer, |_| {}).await;
+    let target = setup.relay.target().with_strict_constant_rate().unwrap();
+    assert!(
+        setup
+            .relay
+            .target()
+            .with_strict_constant_rate()
+            .unwrap()
+            .with_strict_constant_rate()
+            .is_err()
+    );
+    assert!(
+        setup
+            .relay
+            .target()
+            .with_strict_constant_rate()
+            .unwrap()
+            .with_address("192.0.2.1:443".parse().unwrap())
+            .resolve()
+            .await
+            .is_err()
+    );
+    let holder = random_key();
+    let route = setup
+        .dial(&target, setup.ticket(&holder, |_| {}), holder)
+        .await
+        .unwrap();
+    assert_eq!(
+        listener.link.next_frame().await,
+        Frame::PeerJoined {
+            label: route.label()
+        }
+    );
+    let payload = vec![0x55; 3_780];
+    route
+        .send(Class::Media, Some(listener.label), payload.clone())
+        .await
+        .unwrap();
+    listener
+        .deliver(Class::Media, route.label(), &payload)
+        .await;
+    listener
+        .payload(Class::Control, Some(route.label()), &payload)
+        .await;
+    assert_eq!(
+        event(&route).await,
+        RouteEvent::Payload {
+            class: Class::Control,
+            from: listener.label,
+            payload,
+        }
+    );
+    listener
+        .revoke(&setup.issuer.revocation(1, 0, &[route.ticket().session_id]))
+        .await;
+    for _ in 0..2 {
+        assert!(matches!(
+            soon(route.recv()).await,
+            Err(RouteError::HubClosed(Close::Revoked))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_strict_offer_rejects_a_signed_best_effort_answer() {
+    let setup = Setup::with(|_| Behaviour::Downgrade).await;
+    let target = setup.relay.target().with_strict_constant_rate().unwrap();
+    let result = super::RelayCircuit::open(&target, RouteLimits::default()).await;
+    assert!(
+        matches!(result, Err(RouteError::Circuit(message)) if message.contains("signed relay transport profile"))
+    );
+}
+
+#[tokio::test]
+async fn the_ordinary_datagram_channel_accepts_only_padding() {
+    let setup = Setup::with(|_| Behaviour::InvalidPadding).await;
+    let result = setup.join(|_| {}).await;
+    assert!(matches!(
+        result,
+        Err(RouteError::Closed(Close::Unavailable))
+    ));
+}
+
+#[tokio::test]
+async fn a_corrupted_terminal_record_is_never_a_hub_decision() {
+    let setup = Setup::with(Behaviour::CorruptClose).await;
+    let mut listener = setup.hub.join(&setup.issuer, |_| {}).await;
+    let (route, _) = setup.join(|_| {}).await.unwrap();
+    listener
+        .revoke(&setup.issuer.revocation(1, 0, &[route.ticket().session_id]))
+        .await;
+    assert!(matches!(
+        soon(route.recv()).await,
+        Err(RouteError::Protocol(_))
+    ));
+    assert!(matches!(
+        soon(route.recv()).await,
+        Err(RouteError::Closed(Close::Unavailable))
+    ));
+}
+
+#[tokio::test]
 async fn members_exchange_payloads_through_their_relay() {
     let setup = Setup::new().await;
     let (first, _) = setup.join(|_| {}).await.expect("first member");

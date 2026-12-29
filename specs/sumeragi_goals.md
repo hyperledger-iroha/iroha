@@ -33,9 +33,11 @@ identities, scenario inventory and unfiltered test outcomes with the run.
 Both implementations have local regression coverage. The [F40 driver checks](../crates/iroha_core/src/sumeragi/driver/tests/f40_file_pressure.rs)
 cover fixed byte quotas and the production entry limit. The [four-process test](../integration_tests/tests/sumeragi/portable_recovery.rs)
 covers foreign checkpoint delivery, independent signing histories, successor replay,
-local snapshot creation and a full restart. The full-capacity partition soak with
-ordinary proposal traffic remains a release qualification goal. Neither check
-authorizes changing a live network's selected definitions.
+local snapshot creation and a full restart. The [separate-daemon F40 soak](../integration_tests/tests/sumeragi/full_capacity.rs)
+passed locally with 16,360 signed proposals produced by a deterministic offline
+prefix. The shipping daemons held the partition, recovered without resubmission,
+pruned the files and signed after cold restart. These checks do not authorize
+changing a live network's selected definitions.
 
 ## Decisions (2026-09-25)
 

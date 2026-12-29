@@ -100,14 +100,14 @@ struct Observed {
     rows: String,
     ok: bool,
     reason: String,
-    admission: Option<IvmAdmissionError>,
+    rejection: Option<TransactionRejectionReason>,
     events: usize,
     gas: u64,
     applied: Vec<(String, Vec<u8>)>,
-    root: Hash,
+    root: iroha_data_model::sumeragi_finality::KeyedStateRoot,
 }
 
-/// Network admission and overlay preparation project the header failure onto the
+/// Contract invocation and overlay preparation project the header failure onto the
 /// wire error. The 48-byte format reaches the ABI hash check.
 fn expected_admission(format: Format) -> IvmAdmissionError {
     match format {
@@ -358,6 +358,17 @@ fn outputs<'a>(block: &'a StateBlock<'_>) -> &'a RetainedExecutionOutputs {
 fn execute_once(state: &State, source: &SignedBlock) -> Observed {
     let (mut block, _recording) = recorded_network_block(state, source);
     block.reserve_ordinary_execution_outputs(source).unwrap();
+    let keyed = crate::runtime::keyed_state::selected(block.world.runtime_selection.get());
+    if keyed {
+        // The normal output seal stages the paid input set before projecting keyed State,
+        // including rejected entrypoints. This fixture stops before sealing the block.
+        block
+            .stage_prepaid_ordinary_carrier_membership(
+                source,
+                source.header().height().try_into().unwrap(),
+            )
+            .unwrap();
+    }
     block
         .produce_ordinary_execution_outputs(source, |producer| {
             producer.execute_network_sources(None)?;
@@ -377,13 +388,8 @@ fn execute_once(state: &State, source: &SignedBlock) -> Observed {
     Observed {
         ok: failed.is_none(),
         reason: failed.map_or_else(String::new, |row| format!("{:?}", row.result())),
-        admission: match failed {
-            Some(ExecutionOutputV1::Network(row)) => match row.result.as_ref() {
-                Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                    error,
-                ))) => Some(error.clone()),
-                _ => None,
-            },
+        rejection: match failed {
+            Some(ExecutionOutputV1::Network(row)) => row.result.as_ref().err().cloned(),
             _ => None,
         },
         events: rows
@@ -392,10 +398,17 @@ fn execute_once(state: &State, source: &SignedBlock) -> Observed {
             .sum(),
         gas: block.gas_used_in_block,
         applied,
-        root: WorldStateAccumulator::capture(&block.world)
-            .unwrap()
-            .baseline_root()
-            .unwrap(),
+        // The snapshot chain commits keyed State, including rows outside World.
+        // The other fixtures seed baseline World rows directly before execution.
+        root: if keyed {
+            block.world_state_transition().unwrap().world_state_root
+        } else {
+            WorldStateAccumulator::capture(&block.world)
+                .unwrap()
+                .baseline_root()
+                .unwrap()
+                .into()
+        },
         rows: format!("{rows:?}"),
     }
 }
@@ -477,10 +490,25 @@ fn every_dispatch_refuses_a_retained_original_and_leaves_its_state() {
             let cold = execute_once(&state, &source);
             let case = format!("{format:?} {caller:?}: {}", cold.reason);
             assert!(!cold.ok, "{case}");
-            if matches!(caller, Caller::Network | Caller::ByValue) {
-                assert_eq!(cold.admission, Some(expected_admission(format)), "{case}");
-            } else {
-                assert!(cold.reason.contains(&format.refusal()), "{case}");
+            match caller {
+                Caller::Network => assert_eq!(
+                    cold.rejection,
+                    Some(TransactionRejectionReason::Validation(
+                        ValidationFail::IvmAdmission(expected_admission(format)),
+                    )),
+                    "{case}"
+                ),
+                // Inline bytecode must pass transaction metadata limits before dispatch.
+                Caller::ByValue => assert_eq!(
+                    cold.rejection,
+                    Some(TransactionRejectionReason::LimitCheck(
+                        iroha_data_model::transaction::error::TransactionLimitError {
+                            reason: format!("Failed to parse IVM metadata: {}", format.refusal()),
+                        }
+                    )),
+                    "{case}"
+                ),
+                _ => assert!(cold.reason.contains(&format.refusal()), "{case}"),
             }
             assert_eq!((cold.events, &cold.applied), (0, &rows), "{case}");
             // Nothing prepared remains that a repeated or later run could use.
@@ -540,27 +568,44 @@ fn views_overlays_and_access_planning_find_no_program_in_a_retained_original() {
 
 #[test]
 fn a_node_restored_from_a_snapshot_refuses_a_retained_original_alike() {
+    use std::mem::swap;
+
     use crate::sumeragi::test_chain::CertifiedTestChain;
 
     for format in Format::ALL {
-        let (original, invocation, rows) = retained(format);
+        let (mut original, invocation, rows) = retained(format);
         // Seed the carried contract before genesis so the authenticated keyed history
         // includes its retired bytes, binding and the state of its earlier run.
         let mut component = state(65_536);
         let world = &mut component.world;
         crate::runtime::keyed_state::install_for_test(world);
         let address = &invocation.contract_address;
-        let carried = original.world.0;
         for id in [ALICE_ID.clone(), address.subject_id()] {
-            let account = carried.accounts.view().get(&id).unwrap().clone();
+            let account = original.world.accounts.view().get(&id).unwrap().clone();
             world.accounts.insert(id, account);
         }
-        world.contract_code = carried.contract_code;
-        world.contract_manifests = carried.contract_manifests;
-        world.contract_instances = carried.contract_instances;
-        world.contract_subject_bindings = carried.contract_subject_bindings;
-        world.contract_subject_addresses = carried.contract_subject_addresses;
-        world.smart_contract_state = carried.smart_contract_state;
+        let source = &mut original.world;
+        swap(&mut world.contract_code, &mut source.contract_code);
+        swap(
+            &mut world.contract_manifests,
+            &mut source.contract_manifests,
+        );
+        swap(
+            &mut world.contract_instances,
+            &mut source.contract_instances,
+        );
+        swap(
+            &mut world.contract_subject_bindings,
+            &mut source.contract_subject_bindings,
+        );
+        swap(
+            &mut world.contract_subject_addresses,
+            &mut source.contract_subject_addresses,
+        );
+        swap(
+            &mut world.smart_contract_state,
+            &mut source.smart_contract_state,
+        );
         let policy = *world.parameters.view().get().pipeline_policy();
         let mut chain =
             CertifiedTestChain::start(output_fixture_config(component, policy)).unwrap();
@@ -569,7 +614,12 @@ fn a_node_restored_from_a_snapshot_refuses_a_retained_original_alike() {
         let source = chain.proposal(None, vec![tx]);
         let expected = execute_once(chain.state(), &source);
         assert!(!expected.ok);
-        assert_eq!(expected.admission, Some(expected_admission(format)));
+        assert_eq!(
+            expected.rejection,
+            Some(TransactionRejectionReason::Validation(
+                ValidationFail::IvmAdmission(expected_admission(format)),
+            ))
+        );
         assert_eq!((expected.events, &expected.applied), (0, &rows));
         assert_eq!(execute_once(&restored, &source), expected);
     }

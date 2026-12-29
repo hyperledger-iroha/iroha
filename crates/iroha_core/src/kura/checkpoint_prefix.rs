@@ -8,10 +8,15 @@ use iroha_data_model::sumeragi_finality::{
 };
 use iroha_model_base::chain::ChainId;
 
+mod recheck;
+pub(super) use recheck::InstalledPrefix;
+pub(crate) use recheck::ProofWindow;
+
 pub(super) const DIRECTORY: &str = "checkpoint_prefix";
 const MANIFEST: &str = "manifest.norito";
 const INTENT: &str = "bootstrap.norito";
 const MAX_MANIFEST: usize = 8192;
+const FILES_DOMAIN: &[u8] = b"iroha-checkpoint-prefix-files-v1";
 const STAGED: [&str; 4] = [
     "bootstrap.data",
     "bootstrap.indices",
@@ -63,7 +68,7 @@ fn frame_name(height: u64) -> String {
 }
 fn digest(previous: Hash, height: u64, bytes: &[u8]) -> Hash {
     Hash::new_from_chunks(&[
-        b"iroha-checkpoint-prefix-files-v1",
+        FILES_DOMAIN,
         previous.as_ref(),
         &height.to_le_bytes(),
         bytes,
@@ -134,8 +139,13 @@ impl Source {
         let mut bytes = zeroed(length)?;
         iroha_fs::read_exact_at(self.file.file(), &mut bytes, 0)
             .map_err(|error| io(&self.path, error))?;
+        self.finish_read(length as u64)?;
+        Ok(bytes)
+    }
+
+    fn finish_read(&self, length: u64) -> Result<()> {
         let mut extra = [0];
-        if iroha_fs::read_at(self.file.file(), &mut extra, length as u64)
+        if iroha_fs::read_at(self.file.file(), &mut extra, length)
             .map_err(|error| io(&self.path, error))?
             != 0
         {
@@ -144,8 +154,7 @@ impl Source {
                 "checkpoint source grew during original read",
             ));
         }
-        self.revalidate().map_err(|error| io(&self.path, error))?;
-        Ok(bytes)
+        self.revalidate().map_err(|error| io(&self.path, error))
     }
 }
 
@@ -154,7 +163,12 @@ fn read(path: &Path, maximum: usize) -> Result<(Source, Vec<u8>)> {
     let bytes = file.read(maximum)?;
     Ok((file, bytes))
 }
-fn manifest(directory: &Path) -> Result<Option<(Source, Manifest)>> {
+struct ManifestInput {
+    digest: Hash,
+    payload_len: u64,
+}
+
+fn manifest(directory: &Path) -> Result<Option<(Source, Manifest, ManifestInput)>> {
     let path = directory.join(MANIFEST);
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -174,7 +188,13 @@ fn manifest(directory: &Path) -> Result<Option<(Source, Manifest)>> {
     {
         return Err(invalid(&path, "invalid portable checkpoint manifest"));
     }
-    Ok(Some((source, manifest)))
+    let input = ManifestInput {
+        digest: Hash::new(&bytes),
+        payload_len: norito::core::Header::read(bytes.as_slice())
+            .map_err(Error::NoritoFrame)?
+            .length,
+    };
+    Ok(Some((source, manifest, input)))
 }
 
 fn verify_files(
@@ -184,14 +204,15 @@ fn verify_files(
     genesis: &SignedBlock,
     hashes: &[HashOf<BlockHeader>],
     observe: &mut dyn FnMut(&PortableCertifiedBlockV1) -> proof::Attempt<()>,
-) -> proof::Attempt<VerifiedPortableCheckpointV1> {
+) -> proof::Attempt<(VerifiedPortableCheckpointV1, u64)> {
     if hashes.len() as u64 != manifest.height || genesis.hash() != manifest.genesis {
         return fail(
             directory,
             "portable prefix differs from its exact genesis or journal extent",
         );
     }
-    let mut files_digest = Hash::new(b"iroha-checkpoint-prefix-files-v1");
+    let mut files_digest = Hash::new(FILES_DOMAIN);
+    let mut largest_field = 0;
     let verified = proof::verify(
         genesis,
         &manifest.chain,
@@ -206,6 +227,11 @@ fn verify_files(
             source
                 .revalidate()
                 .map_err(|error| proof::storage_error(io(&path, error)))?;
+            // Remember the exact canonical root field after full validation.
+            // A future stream recheck has no nested graph to decode.
+            let header = norito::core::Header::read(bytes.as_slice())
+                .map_err(|error| proof::storage_error(Error::NoritoFrame(error)))?;
+            largest_field = largest_field.max(header.length);
             files_digest = digest(files_digest, height, &bytes);
             Ok(frame)
         },
@@ -217,7 +243,7 @@ fn verify_files(
     manifest_source
         .revalidate()
         .map_err(|error| proof::storage_error(io(manifest_source.path(), error)))?;
-    Ok(verified)
+    Ok((verified, largest_field))
 }
 
 fn root_for_store(store: &BlockStore) -> Result<&Path> {
@@ -299,7 +325,7 @@ pub(super) fn is_published(root: &Path) -> Result<bool> {
 /// Recover only the exact fully verified fresh-store intent while holding the root process lock.
 pub(super) fn recover(root: &Path, may_publish: bool) -> Result<()> {
     let directory = root.join(DIRECTORY);
-    let Some((manifest_source, manifest)) = manifest(&directory)? else {
+    let Some((manifest_source, manifest, _)) = manifest(&directory)? else {
         if directory.join(INTENT).exists() {
             return Err(invalid(&directory, "checkpoint intent lost its manifest"));
         }
@@ -703,7 +729,7 @@ impl BlockStore {
             return Ok(None);
         }
         let directory = root_for_store(self)?.join(DIRECTORY);
-        let Some((manifest_source, manifest)) = manifest(&directory)? else {
+        let Some((manifest_source, manifest, input)) = manifest(&directory)? else {
             return Ok(None);
         };
         let count = usize::try_from(manifest.height)?;
@@ -760,7 +786,7 @@ impl BlockStore {
                 "portable checkpoint successor wire changed",
             ));
         }
-        let verified = verify_files(
+        let (verified, largest_field) = verify_files(
             &directory,
             &manifest_source,
             &manifest,
@@ -774,7 +800,19 @@ impl BlockStore {
                 .revalidate()
                 .map_err(|error| io(source.path(), error))?;
         }
-        self.checkpoint_prefix = Some(verified.clone());
+        // Publish only after every original, including the journal and manifest,
+        // has survived the complete signed proof walk. This process-local seal
+        // never crosses restart or comes from the on-disk manifest alone.
+        self.checkpoint_prefix = Some(
+            InstalledPrefix::verified(
+                verified.clone(),
+                &manifest,
+                input.digest,
+                largest_field.max(input.payload_len),
+                &hashes[..count],
+            )
+            .map_err(|error| io(manifest_source.path(), error))?,
+        );
         Ok(Some(verified))
     }
 
@@ -788,7 +826,7 @@ impl BlockStore {
             return Ok(());
         }
         let directory = root_for_store(self)?.join(DIRECTORY);
-        let Some((source, manifest)) = manifest(&directory)? else {
+        let Some((source, manifest, _)) = manifest(&directory)? else {
             return Ok(());
         };
         let count = usize::try_from(manifest.height)?;
@@ -810,7 +848,7 @@ impl BlockStore {
         }
         let genesis = decode_framed_signed_block(&bytes[..usize::try_from(manifest.genesis_len)?])
             .map_err(Error::CodecAttempt)?;
-        let verified = verify_files(
+        let (verified, _) = verify_files(
             &directory,
             &source,
             &manifest,
@@ -825,14 +863,14 @@ impl BlockStore {
         hash_source
             .revalidate()
             .map_err(|error| io(hash_source.path(), error))?;
-        self.checkpoint_prefix = Some(verified);
+        self.checkpoint_prefix = Some(InstalledPrefix::recovering(verified));
         Ok(())
     }
 
     /// Fast opening still authenticates every omitted parent before exposing its journal.
     pub(super) fn verify_fast_checkpoint_prefix(&mut self, durable_count: usize) -> Result<()> {
         let directory = root_for_store(self)?.join(DIRECTORY);
-        let Some((_, manifest)) = manifest(&directory)? else {
+        let Some((_, manifest, _)) = manifest(&directory)? else {
             return Ok(());
         };
         let count = usize::try_from(manifest.height)?
@@ -880,7 +918,8 @@ impl Kura {
             return Ok(None);
         }
         let directory = self.store_root.join(DIRECTORY);
-        let Some((source, manifest)) = manifest(&directory).map_err(proof::storage_error)? else {
+        let Some((source, manifest, _)) = manifest(&directory).map_err(proof::storage_error)?
+        else {
             return fail(&directory, "retained portable proof lost its manifest");
         };
         if manifest.height + 1 != last
@@ -1029,7 +1068,7 @@ impl Kura {
             }
         };
         check_budget(required)?;
-        let mut files_digest = Hash::new(b"iroha-checkpoint-prefix-files-v1");
+        let mut files_digest = Hash::new(FILES_DOMAIN);
         let verified = proof::verify(
             genesis,
             chain_id,
@@ -1168,7 +1207,7 @@ impl Kura {
             .map_err(proof::storage_error)?;
         let mut store = self.block_store.lock();
         let directory = self.store_root.join(DIRECTORY);
-        let Some((manifest_source, manifest)) =
+        let Some((manifest_source, manifest, _)) =
             manifest(&directory).map_err(proof::storage_error)?
         else {
             return Ok(None);
@@ -1233,7 +1272,7 @@ impl Kura {
         }
         let genesis = decode_framed_signed_block(&bytes)
             .map_err(|error| proof::storage_error(Error::CodecAttempt(error)))?;
-        let verified = verify_files(
+        let (verified, _) = verify_files(
             &directory,
             &manifest_source,
             &manifest,

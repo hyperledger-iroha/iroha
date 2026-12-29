@@ -113,6 +113,124 @@ fn assert_archived(error: crate::Error) {
     );
 }
 
+/// A height filter must stop before reading the predecessor, even when the
+/// account has no matching rows. A second source read can exhaust admission.
+#[tokio::test]
+async fn exact_account_queries_never_read_the_previous_block() {
+    let (store, history) = AdoptedTairaStore::with_history();
+    let sender = history.sender.to_string();
+    for target in [
+        CollectionTarget::AccountTransactions(sender.clone()),
+        CollectionTarget::AccountHistory(sender),
+        CollectionTarget::Transactions,
+        CollectionTarget::ContractActivity,
+    ] {
+        store.kura().reset_canonical_query_reads_for_test();
+        let result = page(
+            store.state(),
+            &target,
+            ListQuery::new().filter(
+                field("block_height")
+                    .gte(6_u64)
+                    .and(field("block_height").lte(6_u64)),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.kura().canonical_query_reads_for_test().0,
+            1,
+            "{target:?}"
+        );
+        assert!(result.next_cursor.is_none());
+        if matches!(
+            target,
+            CollectionTarget::AccountTransactions(_) | CollectionTarget::Transactions
+        ) {
+            assert_eq!(heights(&result.items), [6]);
+            assert_eq!(
+                result.items[0]["block_hash"].as_str().unwrap(),
+                store.block(6).hash().to_string()
+            );
+        } else {
+            assert!(result.items.is_empty());
+        }
+    }
+}
+
+/// Limit the actual source decoder to one complete carrier. A movement page
+/// with zero matches must advance just as a nonempty transaction page does.
+#[tokio::test]
+async fn account_history_resumes_after_the_last_fully_decoded_carrier() {
+    use crate::history_producer::HistoryProducerOwner as Owner;
+    for movements in [false, true] {
+        let (store, history) = AdoptedTairaStore::with_history();
+        let sender = history.sender.to_string();
+        let target = if movements {
+            CollectionTarget::AccountHistory(sender)
+        } else {
+            CollectionTarget::AccountTransactions(sender)
+        };
+        let read = |owner: &Owner, query| {
+            owner.physical_scope(|| {
+                futures::FutureExt::now_or_never(page(store.state(), &target, query)).unwrap()
+            })
+        };
+        let measured = Owner::for_test();
+        let exact = read(
+            &measured,
+            ListQuery::new().filter(field("block_height").gte(6_u64)),
+        )
+        .unwrap();
+        let spent =
+            usize::try_from(measured.allocation_context().consumed_allocated_bytes()).unwrap();
+        let query = ListQuery::new().filter(field("block_height").gte(5_u64));
+        let request = Owner::for_test();
+        // Leave exactly enough source capacity for block 6. Even the small
+        // JSON cursor key must come out of the separate output allowance.
+        let burn = request.allocation_limit_for_test() - HISTORY_CONTINUATION_RESERVE - spent;
+        request
+            .scope(|| norito::core::reserve_decode_allocation(burn))
+            .unwrap();
+        let first = read(&request, query.clone()).unwrap();
+        assert_eq!(first.items, exact.items);
+        assert!(
+            request.allocation_context().consumed_allocated_bytes()
+                <= (request.allocation_limit_for_test() - HISTORY_CONTINUATION_RESERVE + 32) as u64
+        );
+        let cursor = first
+            .next_cursor
+            .clone()
+            .expect("must preserve the unexamined carrier");
+        let limits = collection_limits();
+        let next = query.cursor(cursor);
+        let prepared = collections::prepare(target.spec(), target.scope(), &next, &limits).unwrap();
+        match target {
+            CollectionTarget::AccountHistory(_) => {
+                assert_eq!(prepared.resume_before_block(), Some(6))
+            }
+            _ => assert_eq!(prepared.resume_position(), Some((6, 0))),
+        }
+        store.kura().reset_canonical_query_reads_for_test();
+        let tail = page(store.state(), &target, next).await.unwrap();
+        assert_eq!(store.kura().canonical_query_reads_for_test().0, 1);
+        let expected = page(store.state(), &target, query.clone()).await.unwrap();
+        assert!(tail.next_cursor.is_none());
+        assert_eq!(heights(&tail.items), [5]);
+        assert_eq!([first.items.clone(), tail.items].concat(), expected.items);
+        row_page_response_owned(first, limits.bytes, &request).unwrap();
+
+        let starved = Owner::for_test();
+        let source = starved
+            .source_allocation_context(starved.allocation_limit_for_test() - 1)
+            .unwrap();
+        assert!(
+            source.with(|| read(&starved, ListQuery::new())).is_err(),
+            "no cursor and no apparent success when even the first read failed"
+        );
+    }
+}
+
 #[tokio::test]
 async fn history_pages_end_normally_at_the_first_block_after_the_cut() {
     let (store, history) = AdoptedTairaStore::with_history();
