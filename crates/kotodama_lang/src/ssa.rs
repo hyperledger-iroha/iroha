@@ -523,7 +523,7 @@ impl Function {
         Ok(true)
     }
     fn eliminate_dead_values(&mut self) -> Result<bool, String> {
-        let mut definitions = BTreeMap::new();
+        let mut definitions = ValueTable::for_function(self);
         let mut live_phis = self
             .blocks
             .iter()
@@ -554,27 +554,25 @@ impl Function {
                 }
             }
             for (instruction_index, instruction) in block.instructions.iter().enumerate() {
-                let mut instruction_definitions = Vec::new();
+                let mut has_definition = false;
+                let mut duplicate = None;
+                let site = LiveDefinition::Instruction {
+                    block: block_index,
+                    index: instruction_index,
+                };
                 visit_instr_defs(instruction.as_ir(), |value| {
-                    instruction_definitions.push(Value::decode(value));
-                });
-                for definition in &instruction_definitions {
-                    if definitions
-                        .insert(
-                            *definition,
-                            LiveDefinition::Instruction {
-                                block: block_index,
-                                index: instruction_index,
-                            },
-                        )
-                        .is_some()
-                    {
-                        return Err(format!(
-                            "SSA value {definition:?} is defined more than once during dead-value elimination"
-                        ));
+                    has_definition = true;
+                    let definition = Value::decode(value);
+                    if duplicate.is_none() && definitions.insert(definition, site).is_some() {
+                        duplicate = Some(definition);
                     }
+                });
+                if let Some(definition) = duplicate {
+                    return Err(format!(
+                        "SSA value {definition:?} is defined more than once during dead-value elimination"
+                    ));
                 }
-                if instruction_definitions.is_empty() || !is_ssa_dce_safe(instruction.as_ir()) {
+                if !has_definition || !is_ssa_dce_safe(instruction.as_ir()) {
                     live_instructions[block_index][instruction_index] = true;
                     visit_instr_uses(instruction.as_ir(), |value| {
                         pending.push(Value::decode(value));
@@ -586,12 +584,10 @@ impl Function {
             });
         }
 
-        let mut live_values = BTreeSet::new();
+        // The live bit on each defining instruction or Phi already
+        // records whether its operands have been queued.
         while let Some(value) = pending.pop() {
-            if !live_values.insert(value) {
-                continue;
-            }
-            let definition = definitions.get(&value).copied().ok_or_else(|| {
+            let definition = definitions.get(value).ok_or_else(|| {
                 format!("SSA value {value:?} has no definition during dead-value elimination")
             })?;
             match definition {
@@ -734,30 +730,35 @@ impl Function {
         Ok(changed)
     }
     fn into_ir(self) -> Result<ir::Function, String> {
-        let mut values = BTreeSet::new();
+        let mut value_temps = ValueTable::for_function(&self);
+        let mut record = |encoded: Temp| {
+            value_temps.insert(Value::decode(encoded), Temp(0));
+        };
         for block in &self.blocks {
             for phi in &block.phis {
-                values.insert(phi.destination);
-                values.extend(phi.inputs.iter().map(|input| input.value));
+                record(phi.destination.encoded());
+                for input in &phi.inputs {
+                    record(input.value.encoded());
+                }
             }
             for instruction in &block.instructions {
-                visit_instr_uses(instruction.as_ir(), |encoded| {
-                    values.insert(Value::decode(encoded));
-                });
-                visit_instr_defs(instruction.as_ir(), |encoded| {
-                    values.insert(Value::decode(encoded));
-                });
+                visit_instr_uses(instruction.as_ir(), &mut record);
+                visit_instr_defs(instruction.as_ir(), &mut record);
             }
-            visit_terminator_uses(block.terminator.as_ir(), |encoded| {
-                values.insert(Value::decode(encoded));
-            });
+            visit_terminator_uses(block.terminator.as_ir(), &mut record);
         }
-        let value_temps = values
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| (value, Temp(index)))
-            .collect::<BTreeMap<_, _>>();
-        let mut next_temp = value_temps.len();
+        // All sparse IDs follow the dense prefix. Number present values in
+        // ascending order regardless of definition or use order.
+        let mut next_temp = 0;
+        for slot in value_temps
+            .dense
+            .iter_mut()
+            .flatten()
+            .chain(value_temps.sparse.values_mut())
+        {
+            *slot = Temp(next_temp);
+            next_temp += 1;
+        }
         let mut edge_copies = BTreeMap::<(usize, usize), Vec<(Temp, Temp)>>::new();
         for block in &self.blocks {
             for phi in &block.phis {
@@ -774,7 +775,7 @@ impl Function {
             .blocks
             .into_iter()
             .map(|block| {
-                let mut instructions = Vec::new();
+                let mut instructions = Vec::with_capacity(block.instructions.len());
                 let mut source = None;
                 for instruction in block.instructions {
                     if source != instruction.1 {
@@ -798,11 +799,15 @@ impl Function {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let mut label_to_index = blocks
-            .iter()
-            .enumerate()
-            .map(|(index, block)| (block.label, index))
-            .collect::<HashMap<_, _>>();
+        let mut label_to_index = if edge_copies.is_empty() {
+            HashMap::<Label, usize>::new()
+        } else {
+            blocks
+                .iter()
+                .enumerate()
+                .map(|(index, block)| (block.label, index))
+                .collect()
+        };
         let mut next_label = blocks
             .iter()
             .map(|block| block.label.0)
@@ -885,7 +890,7 @@ impl Function {
                 .iter()
                 .map(|block| (block.label, block.terminator.as_ir())),
         )?;
-        let mut definitions = HashMap::<Value, DefinitionSite>::new();
+        let mut definitions = ValueTable::for_function(self);
         for (block_index, block) in self.blocks.iter().enumerate() {
             let mut phi_variables = HashSet::with_capacity(block.phis.len());
             let expected_predecessors = cfg.predecessor_labels(block_index);
@@ -1008,7 +1013,7 @@ fn merge_sccp_value(left: SccpValue, right: SccpValue) -> SccpValue {
     }
 }
 struct SccpAnalysis {
-    values: BTreeMap<Value, SccpValue>,
+    values: ValueTable<SccpValue>,
     executable_blocks: BTreeSet<usize>,
     executable_edges: BTreeSet<(usize, usize)>,
 }
@@ -1022,34 +1027,39 @@ impl SccpAnalysis {
                 .map(|block| (block.label, block.terminator.as_ir())),
         )?;
         let mut analysis = Self {
-            values: BTreeMap::new(),
+            values: ValueTable::for_function(function),
             executable_blocks: BTreeSet::from([cfg.entry]),
             executable_edges: BTreeSet::new(),
         };
         let mut value_users = BTreeMap::<Value, BTreeSet<usize>>::new();
-        for (block_index, block) in function.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                for input in &phi.inputs {
-                    value_users
-                        .entry(input.value)
-                        .or_default()
-                        .insert(block_index);
+        // A verified one-block CFG has no incoming edges or Phis and
+        // every definition precedes its uses. One forward pass reaches
+        // the fixed point without indexing users to reschedule the block.
+        if function.blocks.len() > 1 {
+            for (block_index, block) in function.blocks.iter().enumerate() {
+                for phi in &block.phis {
+                    for input in &phi.inputs {
+                        value_users
+                            .entry(input.value)
+                            .or_default()
+                            .insert(block_index);
+                    }
                 }
-            }
-            for instruction in &block.instructions {
-                visit_instr_uses(instruction.as_ir(), |encoded| {
+                for instruction in &block.instructions {
+                    visit_instr_uses(instruction.as_ir(), |encoded| {
+                        value_users
+                            .entry(Value::decode(encoded))
+                            .or_default()
+                            .insert(block_index);
+                    });
+                }
+                visit_terminator_uses(block.terminator.as_ir(), |encoded| {
                     value_users
                         .entry(Value::decode(encoded))
                         .or_default()
                         .insert(block_index);
                 });
             }
-            visit_terminator_uses(block.terminator.as_ir(), |encoded| {
-                value_users
-                    .entry(Value::decode(encoded))
-                    .or_default()
-                    .insert(block_index);
-            });
         }
         let mut pending = BTreeSet::from([cfg.entry]);
         loop {
@@ -1082,11 +1092,8 @@ impl SccpAnalysis {
                 }
                 for instruction in &block.instructions {
                     let evaluated = evaluate_ssa_instruction(instruction.as_ir(), &analysis);
-                    let mut definitions = Vec::new();
                     visit_instr_defs(instruction.as_ir(), |encoded| {
-                        definitions.push(Value::decode(encoded));
-                    });
-                    for definition in definitions {
+                        let definition = Value::decode(encoded);
                         let state = evaluated
                             .filter(|(destination, _)| *destination == definition)
                             .map_or(SccpValue::Overdefined, |(_, state)| state);
@@ -1100,7 +1107,7 @@ impl SccpAnalysis {
                                     .copied(),
                             );
                         }
-                    }
+                    });
                 }
                 let targets = match block.terminator.as_ir() {
                     ir::Terminator::Jump(target) => vec![*target],
@@ -1167,10 +1174,7 @@ impl SccpAnalysis {
         }
     }
     fn value(&self, value: Value) -> SccpValue {
-        self.values
-            .get(&value)
-            .copied()
-            .unwrap_or(SccpValue::Unknown)
+        self.values.get(value).unwrap_or(SccpValue::Unknown)
     }
     fn merge_definition(&mut self, destination: Value, state: SccpValue) -> bool {
         let previous = self.value(destination);
@@ -1854,15 +1858,61 @@ fn ensure_entry_preheader(function: &mut ir::Function) -> Result<(), String> {
     function.entry = label;
     Ok(())
 }
-fn value_temp(values: &BTreeMap<Value, Temp>, value: Value) -> Result<Temp, String> {
+/// Shared by de-SSA and the private-call inliner, which assigns fresh values.
+trait ValueTemps {
+    fn lookup(&self, value: Value) -> Option<Temp>;
+}
+impl ValueTemps for BTreeMap<Value, Temp> {
+    fn lookup(&self, value: Value) -> Option<Temp> {
+        self.get(&value).copied()
+    }
+}
+/// SSA construction numbers values consecutively. Bound the dense prefix
+/// by code size, never by an ID. Rewrites may leave holes and multi-result
+/// instructions can produce more values than there are instructions.
+struct ValueTable<T> {
+    dense: Vec<Option<T>>,
+    sparse: BTreeMap<Value, T>,
+}
+impl<T: Copy> ValueTable<T> {
+    fn for_function(function: &Function) -> Self {
+        let dense_len = function
+            .blocks
+            .iter()
+            .map(|block| block.instructions.len() + block.phis.len())
+            .sum::<usize>()
+            .min(MAX_SSA_INSTRUCTIONS_PER_FUNCTION);
+        Self {
+            dense: vec![None; dense_len],
+            sparse: BTreeMap::new(),
+        }
+    }
+    fn insert(&mut self, value: Value, item: T) -> Option<T> {
+        match self.dense.get_mut(value.0) {
+            Some(slot) => slot.replace(item),
+            None => self.sparse.insert(value, item),
+        }
+    }
+    fn get(&self, value: Value) -> Option<T> {
+        match self.dense.get(value.0) {
+            Some(slot) => *slot,
+            None => self.sparse.get(&value).copied(),
+        }
+    }
+}
+impl ValueTemps for ValueTable<Temp> {
+    fn lookup(&self, value: Value) -> Option<Temp> {
+        self.get(value)
+    }
+}
+fn value_temp(values: &impl ValueTemps, value: Value) -> Result<Temp, String> {
     values
-        .get(&value)
-        .copied()
+        .lookup(value)
         .ok_or_else(|| format!("missing lowering temporary for SSA value {value:?}"))
 }
 fn rewrite_instruction_values(
     instruction: &mut ir::Instr,
-    values: &BTreeMap<Value, Temp>,
+    values: &impl ValueTemps,
 ) -> Result<(), String> {
     let mut expected_uses = 0usize;
     let mut expected_definitions = 0usize;
@@ -1898,7 +1948,7 @@ fn rewrite_instruction_values(
 }
 fn rewrite_terminator_values(
     terminator: &mut ir::Terminator,
-    values: &BTreeMap<Value, Temp>,
+    values: &impl ValueTemps,
 ) -> Result<(), String> {
     let mut expected = 0usize;
     visit_terminator_uses(terminator, |_| expected += 1);
@@ -2026,7 +2076,7 @@ enum UsePosition {
     Edge,
 }
 fn insert_definition(
-    definitions: &mut HashMap<Value, DefinitionSite>,
+    definitions: &mut ValueTable<DefinitionSite>,
     value: Value,
     block: usize,
     position: DefinitionPosition,
@@ -2040,13 +2090,13 @@ fn insert_definition(
     Ok(())
 }
 fn verify_use(
-    definitions: &HashMap<Value, DefinitionSite>,
+    definitions: &ValueTable<DefinitionSite>,
     cfg: &Cfg,
     value: Value,
     use_block: usize,
     use_position: UsePosition,
 ) -> Result<(), String> {
-    let Some(definition) = definitions.get(&value).copied() else {
+    let Some(definition) = definitions.get(value) else {
         return Err(format!("SSA value {value:?} is used without a definition"));
     };
     if definition.block != use_block {
@@ -2305,6 +2355,11 @@ impl Cfg {
     }
 }
 fn place_phi_variables(blocks: &[ir::BasicBlock], cfg: &Cfg) -> Vec<BTreeSet<usize>> {
+    let mut result = vec![BTreeSet::new(); blocks.len()];
+    // Only frontier blocks can receive a Phi. Renaming still checks every use.
+    if cfg.dominance_frontier.iter().all(BTreeSet::is_empty) {
+        return result;
+    }
     let live_in = lowering_liveness(blocks, cfg);
     let mut definition_blocks = BTreeMap::<usize, BTreeSet<usize>>::new();
     for (block_index, block) in blocks.iter().enumerate() {
@@ -2317,7 +2372,6 @@ fn place_phi_variables(blocks: &[ir::BasicBlock], cfg: &Cfg) -> Vec<BTreeSet<usi
             });
         }
     }
-    let mut result = vec![BTreeSet::new(); blocks.len()];
     for (variable, definitions) in definition_blocks {
         let mut work = definitions.clone();
         while let Some(block) = work.pop_first() {
@@ -3409,12 +3463,8 @@ impl Renamer {
                 raw.label
             ));
         }
-        for successor in self.cfg.successors[block_index].clone() {
-            let variables = self.phi_variables[successor]
-                .iter()
-                .copied()
-                .collect::<Vec<_>>();
-            for variable in variables {
+        for &successor in &self.cfg.successors[block_index] {
+            for &variable in &self.phi_variables[successor] {
                 let value = self.current_value(Temp(variable), raw.label)?;
                 self.phi_inputs[successor]
                     .entry(variable)
@@ -4361,6 +4411,54 @@ mod tests {
         );
     }
     #[test]
+    fn de_ssa_compacts_dense_holes_and_sparse_ids_in_numeric_order() {
+        let ids = [usize::MAX, 2, 0, 4];
+        let program = Program {
+            functions: vec![SsaFunction {
+                name: "sparse".to_owned(),
+                params: Vec::new(),
+                entry: Label(0),
+                location: SourceLocation { line: 1, column: 1 },
+                blocks: vec![SsaBlock {
+                    label: Label(0),
+                    phis: Vec::new(),
+                    instructions: ids
+                        .map(|id| {
+                            ValueInstruction::new(Instr::Const {
+                                dest: Value(id).encoded(),
+                                value: 1,
+                            })
+                        })
+                        .into(),
+                    terminator: ValueTerminator::new(Terminator::ReturnN(ids.map(Temp).into())),
+                }],
+            }],
+        };
+        let lowered = program.into_ir().expect("lower sparse SSA IDs");
+        let block = &lowered.functions[0].blocks[0];
+        let expected = [Temp(3), Temp(1), Temp(0), Temp(2)];
+        assert_eq!(
+            block.instrs,
+            expected.map(|dest| Instr::Const { dest, value: 1 })
+        );
+        assert_eq!(block.terminator, Terminator::ReturnN(expected.into()));
+    }
+    #[test]
+    fn de_ssa_and_inlining_report_the_same_missing_values() {
+        let inlining = BTreeMap::from([(Value(0), Temp(0))]);
+        let lowering = super::ValueTable {
+            dense: vec![Some(Temp(0)), None],
+            sparse: BTreeMap::new(),
+        };
+        for value in [Value(1), Value(usize::MAX)] {
+            let expected = Err(format!(
+                "missing lowering temporary for SSA value {value:?}"
+            ));
+            assert_eq!(super::value_temp(&inlining, value), expected);
+            assert_eq!(super::value_temp(&lowering, value), expected);
+        }
+    }
+    #[test]
     fn deterministic_de_ssa_preserves_checked_effectful_operations_and_origin() {
         let raw = IrProgram {
             functions: vec![function(vec![BasicBlock {
@@ -4401,6 +4499,73 @@ mod tests {
         })
         .expect("reconstruct deterministic SSA");
         assert_eq!(format!("{second:#?}"), first_ssa);
+    }
+    #[test]
+    fn straight_line_optimization_tracks_sparse_chains_and_multiple_results() {
+        let high = Temp(usize::MAX);
+        let call = |dests| Instr::CallMulti {
+            callee: "pair".to_owned(),
+            args: vec![Temp(2)],
+            dests,
+        };
+        let mut body = SsaFunction {
+            name: "test".to_owned(),
+            params: Vec::new(),
+            entry: Label(0),
+            location: SourceLocation { line: 1, column: 1 },
+            blocks: vec![SsaBlock {
+                label: Label(0),
+                phis: Vec::new(),
+                instructions: [
+                    Instr::Const {
+                        dest: high,
+                        value: 10,
+                    },
+                    Instr::Binary {
+                        dest: Temp(1),
+                        op: BinaryOp::Add,
+                        left: high,
+                        right: high,
+                    },
+                    Instr::Copy {
+                        dest: Temp(2),
+                        src: Temp(1),
+                    },
+                    call(vec![Temp(0), Temp(6)]),
+                ]
+                .map(ValueInstruction::new)
+                .into(),
+                terminator: ValueTerminator::new(Terminator::Return2(Temp(6), Temp(0))),
+            }],
+        };
+        body.verify().expect("valid straight-line SSA");
+        let analysis = super::SccpAnalysis::analyze(&body).expect("analyze straight-line SSA");
+        assert_eq!(analysis.value(Value(2)), super::SccpValue::Integer(20));
+        for id in [0, 6] {
+            assert_eq!(analysis.value(Value(id)), super::SccpValue::Overdefined);
+        }
+        body.optimize().expect("optimize sparse SSA");
+        assert_eq!(
+            body.blocks[0].instructions,
+            [
+                Instr::Const {
+                    dest: Temp(2),
+                    value: 20
+                },
+                call(vec![Temp(0), Temp(6)]),
+            ]
+            .map(ValueInstruction::new)
+        );
+        for id in [0, usize::MAX] {
+            body.blocks[0].instructions[1] = ValueInstruction::new(call(vec![Temp(id), Temp(id)]));
+            for error in [
+                body.verify().expect_err("reject duplicate result"),
+                body.eliminate_dead_values()
+                    .expect_err("reject duplicate during marking"),
+            ] {
+                assert!(error.contains("defined more than once"), "{error}");
+            }
+        }
     }
     #[test]
     fn sccp_materializes_a_constant_phi_from_two_executable_edges() {

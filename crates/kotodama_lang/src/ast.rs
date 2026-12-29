@@ -1207,12 +1207,17 @@ impl CloneValue {
     }
 }
 
-fn take_clone_children(values: &mut Vec<CloneValue>, count: usize) -> Vec<CloneValue> {
+// Children occupy the suffix in source order. Drain it in place so each
+// provenance wrapper can reuse the traversal buffer without a temporary Vec.
+fn take_clone_children(
+    values: &mut Vec<CloneValue>,
+    count: usize,
+) -> std::vec::Drain<'_, CloneValue> {
     let start = values
         .len()
         .checked_sub(count)
         .expect("AST clone traversal visited every child before its parent");
-    values.split_off(start)
+    values.drain(start..)
 }
 
 // Type capacities contain expressions and typed lets contain annotations. Both
@@ -1262,7 +1267,7 @@ fn build_type_clone(builder: CloneType<'_>, values: &mut Vec<CloneValue>) {
         CloneType::Generic(_, count) | CloneType::Tuple(count) => count,
         CloneType::Source(..) | CloneType::Resolved(..) | CloneType::ConstExpression => 1,
     };
-    let mut children = take_clone_children(values, count).into_iter();
+    let mut children = take_clone_children(values, count);
     let ty = match builder {
         CloneType::Source(node, source) => TypeExpr::Source {
             node,
@@ -1286,6 +1291,7 @@ fn build_type_clone(builder: CloneType<'_>, values: &mut Vec<CloneValue>) {
         }
     };
     debug_assert!(children.next().is_none());
+    drop(children);
     values.push(CloneValue::Type(ty));
 }
 
@@ -1737,7 +1743,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                     CloneExpr::Quantified { binders, .. } => 1 + binders.len(),
                     CloneExpr::SpecCall { argument_count, .. } => *argument_count,
                 };
-                let mut children = take_clone_children(&mut values, child_count).into_iter();
+                let mut children = take_clone_children(&mut values, child_count);
                 let expression = match builder {
                     CloneExpr::Source(node, source) => Expr::Source {
                         node,
@@ -1879,6 +1885,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                     },
                 };
                 debug_assert!(children.next().is_none());
+                drop(children);
                 values.push(CloneValue::Expr(expression));
             }
             CloneTask::BuildStatement(builder) => {
@@ -1913,7 +1920,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                         invariant_count, ..
                     } => 2 + invariant_count,
                 };
-                let mut children = take_clone_children(&mut values, child_count).into_iter();
+                let mut children = take_clone_children(&mut values, child_count);
                 let statement = match builder {
                     CloneStatement::Source(node, source) => Statement::Source {
                         node,
@@ -2002,6 +2009,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                     CloneStatement::Prove => Statement::Prove(children.next().unwrap().into_expr()),
                 };
                 debug_assert!(children.next().is_none());
+                drop(children);
                 values.push(CloneValue::Statement(statement));
             }
             CloneTask::BuildBlock {
@@ -2009,8 +2017,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                 has_tail,
             } => {
                 let mut children =
-                    take_clone_children(&mut values, statement_count + usize::from(has_tail))
-                        .into_iter();
+                    take_clone_children(&mut values, statement_count + usize::from(has_tail));
                 let statements = children
                     .by_ref()
                     .take(statement_count)
@@ -2018,6 +2025,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                     .collect();
                 let tail = has_tail.then(|| Box::new(children.next().unwrap().into_expr()));
                 debug_assert!(children.next().is_none());
+                drop(children);
                 values.push(CloneValue::Block(Block { statements, tail }));
             }
         }

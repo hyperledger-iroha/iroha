@@ -19,7 +19,7 @@ use iroha_adoption_import::{decode_retired_literal, rekey_controller_id, retired
 use iroha_core::sns::alias_auto_renew_storage_key;
 use iroha_crypto::{Algorithm, Hash, KeyPair, blake3_256, numeric::XorQuantity, sha256};
 use iroha_data_model::{
-    account::AccountController,
+    account::{AccountController, recovery::AccountRecoveryRequest, rekey::AccountAlias},
     alias_setup::{AliasAutoRenewStateV1, AliasTargetV1, ResolvedDataSpaceV1},
     asset::{
         AssetDefinitionId,
@@ -35,6 +35,7 @@ use iroha_data_model::{
         InstructionBox, asset_fi::TransferToLinkedFiV1,
         retail_daily_limit::RetailMonetaryMovementV1,
     },
+    nexus::AxtAssetIncarnationV1,
     sccp::escrow::sccp_taira_xor_asset_definition_id,
     sns::{
         ACCOUNT_ALIAS_SUFFIX_ID, ControllerType, NameRecordV1, NameSelectorV1, NameStatus,
@@ -42,7 +43,7 @@ use iroha_data_model::{
     },
     sorafs::{
         capacity::ProviderId,
-        pin_registry::StorageClass,
+        pin_registry::{PinResourceUsage, StorageClass},
         provider_admission::history::AdmissionHistoryRecordV1,
         reserve::{
             ReserveAppealRecordV1, ReserveAppealStatusV1, ReserveAuthorityPolicyV1,
@@ -92,6 +93,16 @@ struct Event {
     target_block_height: u64,
     event_index: u32,
     event: SorafsReserveLedgerEvent,
+}
+
+/// The private quota record stored by `iroha_core::da::quota`.
+#[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::da::quota::DaIngestQuotaUsageV1")]
+struct Quota {
+    version: u8,
+    window: u64,
+    count: u64,
+    bytes: u64,
 }
 
 /// How one of the two releases writes the two accounts of these rows.
@@ -226,7 +237,9 @@ fn name(form: &Form) -> (String, Vec<u8>) {
     );
     let row = form.bare::<NameRecordV1>(&[
         selector.encode(),
-        hash.encode(),
+        // Derived struct fields of type [u8; 32] carry 32 raw bytes. A standalone
+        // array encoding would also prefix the length of each byte.
+        hash.to_vec(),
         form.account(OWNER),
         4_u64.encode(),
         list(&[controller]),
@@ -300,7 +313,7 @@ fn claim(form: &Form) -> (String, Vec<u8>) {
     let row = join(&[
         1_u64.encode(),
         account,
-        request.encode(),
+        request.to_vec(),
         Hash::new("tx").encode(),
     ]);
     (format!("{CLAIMS}{}", hex::encode(digest.as_ref())), row)
@@ -323,7 +336,7 @@ fn holders(form: &Form) -> [(String, Vec<u8>); HOLDERS] {
     let reference: [u8; 32] = blake3_256(form.accounts[OTHER].0.as_bytes());
     let policy = form.framed::<AssetUidPolicyV1>(&[
         coin.encode(),
-        uid.encode(),
+        uid.to_vec(),
         1_u64.encode(),
         list(&form.ordered().map(|who| form.account(who))),
         none(),
@@ -332,7 +345,7 @@ fn holders(form: &Form) -> [(String, Vec<u8>); HOLDERS] {
         none(),
     ]);
     let binding = |who: usize| {
-        let row = [coin.encode(), form.account(who), uid.encode()];
+        let row = [coin.encode(), form.account(who), uid.to_vec()];
         let path = format!("asset_uid_binding_v1/{asset}/{}", form.digest(who));
         (path, form.framed::<AssetUidBindingV1>(&row))
     };
@@ -348,7 +361,7 @@ fn holders(form: &Form) -> [(String, Vec<u8>); HOLDERS] {
         wire.encode(),
         form.account(OWNER),
         form.account(OTHER),
-        reference.encode(),
+        reference.to_vec(),
         1_u64.encode(),
         true.encode(),
     ];
@@ -356,7 +369,7 @@ fn holders(form: &Form) -> [(String, Vec<u8>); HOLDERS] {
         wire.encode(),
         form.account(OWNER),
         form.account(OTHER),
-        reference.encode(),
+        reference.to_vec(),
         1_u64.encode(),
         1_u64.encode(),
         1_u64.encode(),
@@ -381,7 +394,9 @@ fn holders(form: &Form) -> [(String, Vec<u8>); HOLDERS] {
     };
     let call = Hash::new("call");
     let receipt = form.framed::<AssetFiTransferReceiptV1>(&[
-        Hash::new("incarnation").encode(),
+        AxtAssetIncarnationV1::try_from_bytes(Hash::new("incarnation").into())
+            .unwrap()
+            .encode(),
         Hash::new("network").encode(),
         call.encode(),
         paid.encode(),
@@ -391,7 +406,7 @@ fn holders(form: &Form) -> [(String, Vec<u8>); HOLDERS] {
         join(&office(&wire)),
         join(&attestation),
         join(&link),
-        uid.encode(),
+        uid.to_vec(),
         1_u64.encode(),
         Hash::new("rules").encode(),
         5_u64.encode(),
@@ -464,7 +479,7 @@ fn reserves(form: &Form) -> Vec<(String, Vec<u8>)> {
         [5; 32]
     };
     let nothing = || XorQuantity::try_from_micro(0).unwrap().encode();
-    let record = join(&[rules, digest.encode(), form.account(OWNER), 5_u64.encode()]);
+    let record = join(&[rules, digest.to_vec(), form.account(OWNER), 5_u64.encode()]);
     let head = join(&[3_u64.encode(), 5_u64.encode(), 0_u32.encode()]);
     let terms = join(&[
         provider.encode(),
@@ -476,7 +491,7 @@ fn reserves(form: &Form) -> Vec<(String, Vec<u8>)> {
     ]);
     let account = form.framed::<ReserveProviderAccountV1>(&[
         terms,
-        digest.encode(),
+        digest.to_vec(),
         1_u64.encode(),
         nothing(),
         nothing(),
@@ -491,13 +506,13 @@ fn reserves(form: &Form) -> Vec<(String, Vec<u8>)> {
         1_u64.encode(),
     ]);
     let movement = form.framed::<ReserveMovementRecordV1>(&[
-        [8_u8; 32].encode(),
+        vec![8_u8; 32],
         provider.encode(),
         ReserveMovementKindV1::TopUp.encode(),
         nothing(),
         form.account(OWNER),
         1_u64.encode(),
-        digest.encode(),
+        digest.to_vec(),
         ReserveMovementStatusV1::Approved.encode(),
         1_u64.encode(),
         some(form.account(OTHER)),
@@ -505,7 +520,7 @@ fn reserves(form: &Form) -> Vec<(String, Vec<u8>)> {
         none(),
     ]);
     let appeal = form.framed::<ReserveAppealRecordV1>(&[
-        [9_u8; 32].encode(),
+        vec![9_u8; 32],
         provider.encode(),
         form.account(OWNER),
         ReserveLifecycleStage::Active.encode(),
@@ -525,7 +540,7 @@ fn reserves(form: &Form) -> Vec<(String, Vec<u8>)> {
             SorafsReserveLedgerEventKind::PolicyActivated.encode(),
             none(),
             none(),
-            rules.encode(),
+            rules.to_vec(),
             0_u64.encode(),
             none(),
             form.account(OTHER),
@@ -568,7 +583,7 @@ fn movement(form: &Form, purpose: RetailMonetaryPurposeV1, account: Vec<u8>) -> 
         purpose.encode(),
         account,
         Quantity::from(3_u32).encode(),
-        [1_u8; 32].encode(),
+        vec![1_u8; 32],
     ]);
     (path, row)
 }
@@ -593,7 +608,7 @@ fn retail(form: &Form) -> [(String, Vec<u8>); 3] {
     let start = form.framed::<RetailDailyActivationV1>(&[
         coin.encode(),
         space.encode(),
-        digest.encode(),
+        digest.to_vec(),
         1_u64.encode(),
         2_u64.encode(),
     ]);
@@ -607,7 +622,7 @@ fn retail(form: &Form) -> [(String, Vec<u8>); 3] {
 
 fn admission(form: &Form) -> (String, Vec<u8>) {
     let row = form.framed::<AdmissionHistoryRecordV1>(&[
-        [2_u8; 32].encode(),
+        vec![2_u8; 32],
         none(),
         1_u64.encode(),
         none(),
@@ -623,8 +638,19 @@ fn admission(form: &Form) -> (String, Vec<u8>) {
 
 /// Every row in the storage that names an account, and one that names none.
 fn storage(form: &Form) -> Vec<(String, Vec<u8>)> {
-    // The number of pins and of uploads. The path has the digest of the framed account.
-    let count = || norito::encode_canonical(&3_u64).unwrap();
+    // Only the paths change. Keep each counter's complete compact record in both images.
+    let pins = norito::encode_canonical(&PinResourceUsage {
+        manifest_count: 3,
+        content_bytes: 1024,
+    })
+    .unwrap();
+    let uploads = norito::encode_canonical(&Quota {
+        version: 1,
+        window: 1,
+        count: 3,
+        bytes: 1024,
+    })
+    .unwrap();
     let mut rows = vec![
         name(form),
         suffix(form),
@@ -633,13 +659,13 @@ fn storage(form: &Form) -> Vec<(String, Vec<u8>)> {
         admission(form),
         (
             format!("sorafs_pin_accounting_v1/authority/{}", form.frame(OWNER)),
-            count(),
+            pins.clone(),
         ),
         (
             format!("da_ingest_quota_v1/authority/{}", form.frame(OTHER)),
-            count(),
+            uploads,
         ),
-        ("sorafs_pin_accounting_v1/global".to_owned(), count()),
+        ("sorafs_pin_accounting_v1/global".to_owned(), pins),
         // The council signed these bytes. They are no journal of repairs.
         ("sorafs/repair/certificate".to_owned(), vec![4, 5]),
     ];
@@ -693,7 +719,12 @@ fn declaration(form: &Form) -> String {
 fn tables(form: &Form) -> [(&'static str, String, String); 14] {
     let (owner, other) = (form.text(OWNER), form.text(OTHER));
     let coin = sccp_taira_xor_asset_definition_id();
-    let alias = r#"{"label":"boss","domain":["bank"],"dataspace":0}"#;
+    let label = AccountAlias::new(
+        "boss".parse().unwrap(),
+        Some("bank".parse().unwrap()),
+        DataSpaceId::new(0),
+    );
+    let alias = json::to_json(&label).unwrap();
     let provider = "04".repeat(32);
     let program = format!(r#"{{"sponsor":"{owner}","name":"wallet"}}"#);
     let [first, second] = form.ordered().map(|who| form.text(who));
@@ -704,12 +735,23 @@ fn tables(form: &Form) -> [(&'static str, String, String); 14] {
         guardian(&other),
         guardian(&owner)
     );
-    // The new controller is a public key. It is no account, and its text stays.
-    let request = format!(
-        r#"{{"alias":{alias},"active_account_id_at_proposal":"{owner}","proposed_by":"{other}",
-        "proposed_controller":{{"kind":"Single","payload":"key"}},"approvals":{both},
-        "cancellation_approvals":[],"status":{{"status":"pending","value":null}}}}"#
+    // The controller, generation and execution deadline stay the same. Only the
+    // accounts and the order of the approvals depend on the release.
+    let proposed = KeyPair::from_seed(vec![22; 32], Algorithm::Ed25519);
+    let recovery = AccountRecoveryRequest::new(
+        label,
+        std::num::NonZeroU64::MIN,
+        form.accounts[OWNER].1.clone(),
+        AccountController::single(proposed.public_key().clone()),
+        form.accounts[OTHER].1.clone(),
+        10,
     );
+    let mut request = json::to_value(&recovery).unwrap();
+    let fields = request.as_object_mut().unwrap();
+    *fields.get_mut("active_account_id_at_proposal").unwrap() = json::Value::String(owner.clone());
+    *fields.get_mut("proposed_by").unwrap() = json::Value::String(other.clone());
+    *fields.get_mut("approvals").unwrap() = json::from_str(&both).unwrap();
+    let request = json::to_json(&request).unwrap();
     let capacity = format!(
         r#"{{"provider_id":["{provider}"],"declaration":"{}",
         "metadata":{{"sorafs.owner_account_id":"{owner}","sorafs.storage_class":"hot"}}}}"#,
@@ -746,8 +788,8 @@ fn tables(form: &Form) -> [(&'static str, String, String); 14] {
     let held = with_key(&vault, r#""balance":"19.5""#);
     let note = format!(r#"{{"note":"{words}"}}"#);
     [
-        ("account_recovery_policies", alias.to_owned(), guardians),
-        ("account_recovery_requests", alias.to_owned(), request),
+        ("account_recovery_policies", alias.clone(), guardians),
+        ("account_recovery_requests", alias, request),
         ("asset_metadata", format!("{coin}#{owner}"), note),
         ("capacity_declarations", provider.clone(), capacity),
         ("fee_sponsor_budget_counters", counter, spent),

@@ -5,6 +5,30 @@ use crate::{session, source::SourceId};
 
 const MIXED_DEPTH: u32 = 32_768;
 
+#[test]
+fn clone_children_preserve_pending_siblings_and_the_traversal_buffer() {
+    let mut values = vec![
+        CloneValue::Type(TypeExpr::Path("pending".into())),
+        CloneValue::Expr(Expr::String("first".into())),
+        CloneValue::Expr(Expr::String("second".into())),
+    ];
+    let storage = values.as_ptr();
+    let suffix = values[1..].as_ptr();
+    assert!(take_clone_children(&mut values, 0).next().is_none());
+    let children = take_clone_children(&mut values, 2);
+    assert_eq!(children.as_slice().as_ptr(), suffix);
+    let expressions = children.map(CloneValue::into_expr).collect::<Vec<_>>();
+    assert_eq!(
+        expressions,
+        [Expr::String("first".into()), Expr::String("second".into())]
+    );
+    assert_eq!(values.as_ptr(), storage);
+    assert_eq!(
+        values.pop().unwrap().into_type(),
+        TypeExpr::Path("pending".into())
+    );
+}
+
 fn source(index: u32) -> SourceRange {
     SourceRange::new(SourceId(7), TextRange::new(index * 2, index * 2 + 1))
 }

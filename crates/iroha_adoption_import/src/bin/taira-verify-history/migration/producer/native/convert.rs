@@ -331,7 +331,7 @@ pub(crate) struct ArchivedRow {
     /// `name=value` for a person, or nothing. A row of a contract has `contract=ADDRESS`.
     pub(crate) detail: String,
     /// The same row as [`inventory::Rows::archived`] names it.
-    pub(crate) place: inventory::ArchivedRow,
+    pub(in crate::migration) place: inventory::ArchivedRow,
 }
 
 /// The rows of [`Converted::archived_rows`] and its last line, from the old State alone.
@@ -343,15 +343,13 @@ pub(crate) struct ArchivedRow {
 /// Refuses as [`returned_stakes`] does, and refuses a State with a row that stops the
 /// conversion.
 pub(crate) fn archived_rows(source: &str, height: u64) -> Result<(Vec<ArchivedRow>, String)> {
-    settled(source, height, |state, world, returned| {
+    settled(source, height, |_, world, returned| {
         let addresses = reconstruct::source_accounts(&world)
             .map_err(|code| format!("open_rows_refused={code}"))?
             .addresses;
         let rows = reconstruct::archived::collect(&reconstruct::archived::Old {
-            state: &state,
             world: &world,
             addresses: &addresses,
-            height,
             settled: &returned,
         })
         .map_err(|causes| {

@@ -339,6 +339,51 @@ mod tests {
     }
 
     #[test]
+    fn outline_emits_shared_boundary_insertions_and_trailing_trivia_in_order() {
+        let mut outline = SyntaxOutlineBuilder::default();
+        let root = outline.start(SyntaxKind::Root, 0);
+        let block = outline.start(SyntaxKind::Block, 0);
+        outline.finish(block, 1);
+        outline.finish(root, 1);
+        let tokens = [
+            GreenToken::source(SyntaxKind::Ident, TextRange::new(0, 1)),
+            GreenToken::source(SyntaxKind::Whitespace, TextRange::new(1, 2)),
+            GreenToken::source(SyntaxKind::Eof, TextRange::empty(2)),
+        ];
+        let missing = [
+            MissingSyntax {
+                offset: 1,
+                expected: SyntaxKind::RBrace,
+                owner: Some(root),
+            },
+            MissingSyntax {
+                offset: 1,
+                expected: SyntaxKind::Semicolon,
+                owner: Some(block),
+            },
+        ];
+        let outline = outline.into_outline();
+        let tree = build_tree_from_outline(SourceId(1), &tokens, &outline, &missing);
+        let GreenElement::Node(child) = &tree.root().children[0] else {
+            panic!("expected the nested block");
+        };
+        assert_eq!(child.kind, SyntaxKind::Block);
+        assert_eq!(child.children.len(), 2);
+        assert_eq!(
+            tree.into_tokens(),
+            [
+                tokens[0],
+                GreenToken::missing(1, SyntaxKind::Semicolon),
+                GreenToken::missing(1, SyntaxKind::RBrace),
+                tokens[1],
+                tokens[2],
+            ]
+        );
+        let tree = build_tree_from_outline(SourceId(1), &tokens, &outline, &[]);
+        assert_eq!(tree.into_tokens(), tokens);
+    }
+
+    #[test]
     fn missing_token_owner_sweep_matches_the_exhaustive_search() {
         // Deterministic linear congruential generator: small ranges collide
         // often, which exercises every tie-breaking rule.
@@ -510,8 +555,6 @@ impl SyntaxOutlineBuilder {
         self.outline
     }
 }
-/// Build one lossless tree from the structural decisions recorded by the
-/// canonical AST parser and the original trivia-bearing lexer tape.
 /// The outline node that owns each missing token.
 ///
 /// A recorded owner is kept when its range contains the missing offset.
@@ -578,13 +621,15 @@ fn missing_token_owners(
     }
     owners.into_iter().map(|owner| owner.unwrap_or(0)).collect()
 }
+/// Build one lossless tree from the structural decisions recorded by the
+/// canonical AST parser and the original trivia-bearing lexer tape.
 pub(crate) fn build_tree_from_outline(
     source: SourceId,
     tokens: &[GreenToken],
     outline: &SyntaxOutline,
     missing: &[MissingSyntax],
 ) -> SyntaxTree {
-    let Some(root) = outline.nodes.first() else {
+    if outline.nodes.is_empty() {
         return SyntaxTree::new(
             source,
             GreenNode::new(
@@ -593,27 +638,36 @@ pub(crate) fn build_tree_from_outline(
                 tokens.iter().copied().map(GreenElement::Token).collect(),
             ),
         );
-    };
-    let mut depths = vec![0_usize; outline.nodes.len()];
-    for (id, node) in outline.nodes.iter().enumerate() {
-        depths[id] = node
-            .parent
-            .and_then(|parent| depths.get(parent).copied())
-            .unwrap_or_default()
-            .saturating_add(usize::from(node.parent.is_some()));
     }
-    let owners = missing_token_owners(outline, &depths, missing);
-    let mut direct_missing = vec![Vec::<(u32, SyntaxKind)>::new(); outline.nodes.len()];
-    for (missing, owner) in missing.iter().zip(owners) {
-        direct_missing[owner].push((missing.offset, missing.expected));
+    let mut direct_missing = Vec::<Vec<(u32, SyntaxKind)>>::new();
+    if !missing.is_empty() {
+        let mut depths = vec![0_usize; outline.nodes.len()];
+        for (id, node) in outline.nodes.iter().enumerate() {
+            depths[id] = node
+                .parent
+                .and_then(|parent| depths.get(parent).copied())
+                .unwrap_or_default()
+                .saturating_add(usize::from(node.parent.is_some()));
+        }
+        let owners = missing_token_owners(outline, &depths, missing);
+        direct_missing.resize_with(outline.nodes.len(), Vec::new);
+        for (missing, owner) in missing.iter().zip(owners) {
+            direct_missing[owner].push((missing.offset, missing.expected));
+        }
+        for insertions in &mut direct_missing {
+            insertions.sort_unstable_by_key(|(offset, _)| *offset);
+        }
     }
-    for insertions in &mut direct_missing {
-        insertions.sort_unstable_by_key(|(offset, _)| *offset);
-    }
+
+    // Assemble children as each outline frame closes, keeping only the active
+    // path. This preserves the token order without buffering and replaying a
+    // second event stream for the whole source.
+    #[derive(Default)]
     struct Frame {
         node: usize,
         child: usize,
         missing: usize,
+        children: Vec<GreenElement>,
     }
     struct DirectEmissionBoundary {
         offset: u32,
@@ -621,7 +675,7 @@ pub(crate) fn build_tree_from_outline(
         include_eof: bool,
     }
     fn emit_direct(
-        events: &mut Vec<Event>,
+        children: &mut Vec<GreenElement>,
         tokens: &[GreenToken],
         token: &mut usize,
         missing: &[(u32, SyntaxKind)],
@@ -641,47 +695,36 @@ pub(crate) fn build_tree_from_outline(
                 (Some(token_value), Some((offset, expected)))
                     if *offset <= token_value.range.start =>
                 {
-                    events.push(Event::Missing {
-                        expected: *expected,
-                        offset: *offset,
-                    });
+                    children.push(GreenElement::Token(GreenToken::missing(*offset, *expected)));
                     *missing_index = missing_index.saturating_add(1);
                 }
-                (Some(_), _) => {
-                    events.push(Event::Token(*token));
+                (Some(token_value), _) => {
+                    children.push(GreenElement::Token(*token_value));
                     *token = token.saturating_add(1);
                 }
                 (None, Some((offset, expected))) => {
-                    events.push(Event::Missing {
-                        expected: *expected,
-                        offset: *offset,
-                    });
+                    children.push(GreenElement::Token(GreenToken::missing(*offset, *expected)));
                     *missing_index = missing_index.saturating_add(1);
                 }
                 (None, None) => break,
             }
         }
     }
-    let mut events = Vec::with_capacity(tokens.len().saturating_add(outline.nodes.len() * 2));
-    events.push(Event::Start {
-        kind: root.kind,
-        offset: root.range.start,
-    });
-    let mut frames = vec![Frame {
-        node: 0,
-        child: 0,
-        missing: 0,
-    }];
+    let mut frame = Frame::default();
+    let mut parents = Vec::new();
     let mut token = 0_usize;
-    while let Some(frame) = frames.last_mut() {
+    loop {
         let node = &outline.nodes[frame.node];
+        let insertions = direct_missing
+            .get(frame.node)
+            .map_or(&[][..], Vec::as_slice);
         if let Some(child_id) = node.children.get(frame.child).copied() {
             let child = &outline.nodes[child_id];
             emit_direct(
-                &mut events,
+                &mut frame.children,
                 tokens,
                 &mut token,
-                &direct_missing[frame.node],
+                insertions,
                 &mut frame.missing,
                 DirectEmissionBoundary {
                     offset: child.range.start,
@@ -689,94 +732,43 @@ pub(crate) fn build_tree_from_outline(
                     include_eof: false,
                 },
             );
-            frame.child = frame.child.saturating_add(1);
-            events.push(Event::Start {
-                kind: child.kind,
-                offset: child.range.start,
-            });
-            frames.push(Frame {
+            frame.child += 1;
+            parents.push(frame);
+            frame = Frame {
                 node: child_id,
-                child: 0,
-                missing: 0,
-            });
+                ..Frame::default()
+            };
             continue;
         }
-        let include_eof = frame.node == 0;
         emit_direct(
-            &mut events,
+            &mut frame.children,
             tokens,
             &mut token,
-            &direct_missing[frame.node],
+            insertions,
             &mut frame.missing,
             DirectEmissionBoundary {
                 offset: node.range.end,
                 include_missing: true,
-                include_eof,
+                include_eof: frame.node == 0,
             },
         );
-        events.push(Event::Finish {
-            offset: node.range.end,
-        });
-        frames.pop();
-    }
-    while token < tokens.len() {
-        events.insert(events.len().saturating_sub(1), Event::Token(token));
-        token = token.saturating_add(1);
-    }
-    build_tree(source, tokens, events)
-}
-#[derive(Debug)]
-pub(crate) enum Event {
-    Start { kind: SyntaxKind, offset: u32 },
-    Token(usize),
-    Missing { expected: SyntaxKind, offset: u32 },
-    Finish { offset: u32 },
-}
-struct NodeBuilder {
-    kind: SyntaxKind,
-    offset: u32,
-    children: Vec<GreenElement>,
-}
-pub(crate) fn build_tree(
-    source: SourceId,
-    tokens: &[GreenToken],
-    events: Vec<Event>,
-) -> SyntaxTree {
-    let mut stack = Vec::<NodeBuilder>::new();
-    let mut root = None;
-    for event in events {
-        match event {
-            Event::Start { kind, offset } => stack.push(NodeBuilder {
-                kind,
-                offset,
-                children: Vec::new(),
-            }),
-            Event::Token(index) => {
-                if let (Some(parent), Some(token)) = (stack.last_mut(), tokens.get(index)) {
-                    parent.children.push(GreenElement::Token(*token));
-                }
-            }
-            Event::Missing { expected, offset } => {
-                if let Some(parent) = stack.last_mut() {
-                    parent
-                        .children
-                        .push(GreenElement::Token(GreenToken::missing(offset, expected)));
-                }
-            }
-            Event::Finish { offset } => {
-                let Some(builder) = stack.pop() else {
-                    continue;
-                };
-                let fallback = builder.offset.min(offset);
-                let node = GreenNode::new(builder.kind, fallback, builder.children);
-                if let Some(parent) = stack.last_mut() {
-                    parent.children.push(GreenElement::Node(Box::new(node)));
-                } else {
-                    root = Some(node);
-                }
-            }
+        if frame.node == 0 {
+            // An incomplete recovery outline may end before the lexer tape.
+            frame
+                .children
+                .extend(tokens[token..].iter().copied().map(GreenElement::Token));
         }
+        let completed = GreenNode::new(
+            node.kind,
+            node.range.start.min(node.range.end),
+            frame.children,
+        );
+        let Some(mut parent) = parents.pop() else {
+            return SyntaxTree::new(source, completed);
+        };
+        parent
+            .children
+            .push(GreenElement::Node(Box::new(completed)));
+        frame = parent;
     }
-    let root = root.unwrap_or_else(|| GreenNode::new(SyntaxKind::Root, 0, Vec::new()));
-    SyntaxTree::new(source, root)
 }

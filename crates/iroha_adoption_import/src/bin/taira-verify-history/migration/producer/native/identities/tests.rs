@@ -595,6 +595,17 @@ fn controllers_survive_native_storage_order_for_single_and_weighted_keys() {
     }
 }
 
+/// The address handoff requires an owner-only output parent regardless of the test runner's umask.
+fn address_folder() -> tempfile::TempDir {
+    let folder = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    folder
+}
+
 #[test]
 fn the_address_table_names_every_account_once_with_its_class() {
     use super::super::address_table;
@@ -621,8 +632,8 @@ fn the_address_table_names_every_account_once_with_its_class() {
     ]);
     let bytes = json::to_json(&row(&[("world", w)])).unwrap().into_bytes();
     let pin = hex::encode(Sha256::digest(&bytes));
-    let source = tempfile::tempdir().unwrap();
-    let target = tempfile::tempdir().unwrap();
+    let source = address_folder();
+    let target = address_folder();
     let snapshot = source.path().canonicalize().unwrap().join("state.json");
     let output = target.path().canonicalize().unwrap().join("table");
     std::fs::write(&snapshot, bytes).unwrap();
@@ -662,8 +673,8 @@ fn the_address_table_takes_listed_accounts_and_keeps_every_state_row() {
     let (w, _) = fixture();
     let bytes = json::to_json(&row(&[("world", w)])).unwrap().into_bytes();
     let pin = hex::encode(Sha256::digest(&bytes));
-    let source = tempfile::tempdir().unwrap();
-    let target = tempfile::tempdir().unwrap();
+    let source = address_folder();
+    let target = address_folder();
     let source = source.path().canonicalize().unwrap();
     let target = target.path().canonicalize().unwrap();
     let snapshot = source.join("state.json");

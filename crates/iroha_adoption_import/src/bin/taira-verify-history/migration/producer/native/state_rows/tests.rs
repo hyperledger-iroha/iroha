@@ -572,6 +572,8 @@ fn a_reserve_event_follows_the_active_policy_and_keeps_an_earlier_one() {
 }
 
 /// A canonical row of type `T` from its encoded members, with original accounts in them.
+/// Direct fixed byte-array fields are dense. Encoding an array as a standalone value
+/// frames each element instead, which is only correct inside a generic container.
 fn members<T: norito::NoritoSerialize>(fields: &[Vec<u8>]) -> Vec<u8> {
     frame_bare_with_header_flags::<T>(&sorafs::join(fields), COMPACT_LEN).unwrap()
 }
@@ -595,7 +597,7 @@ fn an_appeal_of_a_provider_moves_with_both_of_its_accounts() {
     let addresses = table(&[&provider, &judge]);
     let row = |decided: Vec<u8>| {
         members::<ReserveAppealRecordV1>(&[
-            [7_u8; 32].encode(),
+            [7_u8; 32].to_vec(),
             ProviderId::new([4; 32]).encode(),
             provider.encode(),
             ReserveLifecycleStage::Active.encode(),
@@ -672,7 +674,7 @@ fn the_reserves_of_a_provider_follow_the_new_digest_of_their_rules() {
     // The original digest is a fact of the original network. The conversion cannot make it.
     let digest = [5_u8; 32];
     let state = members::<ReserveStateV1>(&[
-        sorafs::join(&[rules, digest.encode(), office.encode(), 5_u64.encode()]),
+        sorafs::join(&[rules, digest.to_vec(), office.encode(), 5_u64.encode()]),
         sorafs::join(&[3_u64.encode(), 5_u64.encode(), 0_u32.encode()]),
     ]);
     let account = |digest: [u8; 32]| {
@@ -685,7 +687,7 @@ fn the_reserves_of_a_provider_follow_the_new_digest_of_their_rules() {
                 ReserveDuration::Monthly.encode(),
                 4_u64.encode(),
             ]),
-            digest.encode(),
+            digest.to_vec(),
             1_u64.encode(),
             xor(0),
             xor(0),
@@ -701,13 +703,13 @@ fn the_reserves_of_a_provider_follow_the_new_digest_of_their_rules() {
         ])
     };
     let movement = members::<ReserveMovementRecordV1>(&[
-        [8_u8; 32].encode(),
+        [8_u8; 32].to_vec(),
         provider.encode(),
         ReserveMovementKindV1::TopUp.encode(),
         xor(3),
         custody.encode(),
         1_u64.encode(),
-        digest.encode(),
+        digest.to_vec(),
         ReserveMovementStatusV1::Approved.encode(),
         1_u64.encode(),
         some(office.encode()),
@@ -749,7 +751,7 @@ fn the_reserves_of_a_provider_follow_the_new_digest_of_their_rules() {
         // Only these two fields changed.
         terms[1] = custody.encode();
         fields[0] = sorafs::join(&terms);
-        fields[1] = before.encode();
+        fields[1] = before.to_vec();
         assert_eq!(
             members::<ReserveProviderAccountV1>(&fields),
             account(before)
@@ -773,7 +775,7 @@ fn an_admission_moves_its_signer_and_nothing_that_the_council_signed() {
     let addresses = table(&[&owner]);
     let row = |before: Vec<u8>, owner: Vec<u8>| {
         members::<AdmissionHistoryRecordV1>(&[
-            [2_u8; 32].encode(),
+            [2_u8; 32].to_vec(),
             none(),
             1_u64.encode(),
             before,

@@ -203,13 +203,7 @@ pub(crate) fn lower_lexed_recovering_with_omissions(
         diagnostics,
         omitted_diagnostics,
     } = lexed;
-    lower_green_tokens(
-        source,
-        budget,
-        tokens.iter(),
-        diagnostics,
-        omitted_diagnostics,
-    )
+    lower_green_tokens(source, budget, &tokens, diagnostics, omitted_diagnostics)
 }
 /// Append the canonical diagnostic-cap marker after all recovery diagnostics
 /// that must survive truncation have been selected.
@@ -227,10 +221,11 @@ pub(crate) fn finalize_recovering_diagnostics(
     }
     diagnostics
 }
-fn lower_green_tokens<'token>(
+/// Borrow the original lexer tape so CST construction can reuse it after lowering.
+pub(crate) fn lower_green_tokens(
     source: &SourceFile,
     budget: FrontendBudget,
-    green_tokens: impl IntoIterator<Item = &'token crate::syntax::cst::GreenToken>,
+    green_tokens: &[crate::syntax::cst::GreenToken],
     mut diagnostics: Vec<Diagnostic>,
     omitted_diagnostics: usize,
 ) -> (Vec<Token>, Vec<Diagnostic>, usize) {

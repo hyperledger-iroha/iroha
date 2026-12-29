@@ -1149,12 +1149,23 @@ impl Builtin {
     }
     /// Resolve a source-visible builtin by its canonical spelling.
     pub fn from_source_name(name: &str) -> Option<Self> {
-        Self::all().find(|builtin| {
-            matches!(
-                builtin.surface(),
-                BuiltinSurface::Function | BuiltinSurface::FunctionOrMethod
-            ) && builtin.source_name() == name
-        })
+        use std::{collections::BTreeMap, sync::LazyLock};
+
+        // Preserve declaration order when resolving a spelling. Only entries
+        // callable as free functions belong in the source index.
+        static FUNCTIONS: LazyLock<BTreeMap<&'static str, Builtin>> = LazyLock::new(|| {
+            let mut functions = BTreeMap::new();
+            for builtin in Builtin::all() {
+                if matches!(
+                    builtin.surface(),
+                    BuiltinSurface::Function | BuiltinSurface::FunctionOrMethod
+                ) {
+                    functions.entry(builtin.source_name()).or_insert(builtin);
+                }
+            }
+            functions
+        });
+        FUNCTIONS.get(name).copied()
     }
     /// Return how V1 source may call this builtin.
     pub const fn surface(self) -> BuiltinSurface {
@@ -2910,6 +2921,24 @@ mod tests {
         assert_eq!(Builtin::from_name("remove"), Some(Builtin::StateMapRemove));
         assert_eq!(Builtin::from_name("state_map_remove"), None);
         assert_eq!(Builtin::from_name("ledger::asset::transfer"), None);
+    }
+
+    #[test]
+    fn indexed_source_lookup_matches_the_visible_registry_in_declaration_order() {
+        for builtin in Builtin::all() {
+            for spelling in [builtin.source_name(), builtin.name()] {
+                let visible = Builtin::all().find(|candidate| {
+                    matches!(
+                        candidate.surface(),
+                        BuiltinSurface::Function | BuiltinSurface::FunctionOrMethod
+                    ) && candidate.source_name() == spelling
+                });
+                assert_eq!(Builtin::from_source_name(spelling), visible, "{spelling}");
+            }
+        }
+        for invalid in ["", "Name::parse ", "NAME::PARSE", "ledger::unknown"] {
+            assert_eq!(Builtin::from_source_name(invalid), None);
+        }
     }
 
     #[test]

@@ -46,13 +46,13 @@ fn xor(micro: u128) -> Vec<u8> {
 /// A movement of a reserve that `account` asked for and `judge` decided.
 fn movement(account: &[u8], judge: &[u8], id: [u8; 32], words: &str) -> Vec<u8> {
     members::<ReserveMovementRecordV1>(&[
-        id.encode(),
+        id.to_vec(),
         ProviderId::new(id).encode(),
         ReserveMovementKindV1::TopUp.encode(),
         xor(3),
         account.to_vec(),
         1_u64.encode(),
-        [5_u8; 32].encode(),
+        [5_u8; 32].to_vec(),
         ReserveMovementStatusV1::Approved.encode(),
         1_u64.encode(),
         some(judge.to_vec()),
@@ -83,7 +83,7 @@ fn rows(account: &AccountController, id: [u8; 32], words: &str) -> Vec<(StatePat
             ReserveDuration::Monthly.encode(),
             4_u64.encode(),
         ]),
-        [5_u8; 32].encode(),
+        [5_u8; 32].to_vec(),
         1_u64.encode(),
         xor(0),
         xor(0),
@@ -113,7 +113,7 @@ fn rows(account: &AccountController, id: [u8; 32], words: &str) -> Vec<(StatePat
         },
     };
     let appeal = members::<ReserveAppealRecordV1>(&[
-        id.encode(),
+        id.to_vec(),
         provider.encode(),
         own.clone(),
         ReserveLifecycleStage::Active.encode(),
@@ -134,7 +134,7 @@ fn rows(account: &AccountController, id: [u8; 32], words: &str) -> Vec<(StatePat
         predecessor_id_bytes(account).unwrap(),
     ];
     let admission = members::<AdmissionHistoryRecordV1>(&[
-        [2_u8; 32].encode(),
+        [2_u8; 32].to_vec(),
         none(),
         1_u64.encode(),
         none(),
@@ -149,7 +149,7 @@ fn rows(account: &AccountController, id: [u8; 32], words: &str) -> Vec<(StatePat
         RetailMonetaryPurposeV1::MintToReserve.encode(),
         none(),
         Quantity::from(100_u32).encode(),
-        id.encode(),
+        id.to_vec(),
     ]);
     let spent = norito::encode_canonical(&(
         RetailDailyUsageKeyV1 {
@@ -241,15 +241,33 @@ fn the_rest_of_a_row_is_all_that_the_caller_did_not_choose() {
     let (one, two) = (row(&account, 7, "one"), row(&account, 8, "two"));
     let moved = row(&other, 7, "one");
     for (((at, one), (second, two)), (_, moved)) in one.iter().zip(&two).zip(&moved) {
-        let (place, value) = chosen::rest(at, Some(one));
-        let (next, same) = chosen::rest(second, Some(two));
+        // A frame checksum covers even the chosen fields. Check it against the original
+        // bytes, then compare all other header bytes and all unmasked payload bytes.
+        let rest = |path: &StatePath, raw: &[u8]| {
+            let (place, value) = chosen::rest(path, Some(raw));
+            let mut bytes = value.unwrap().into_owned();
+            if raw.starts_with(b"NRT0") {
+                use norito::core::{Header, hardware_crc64};
+                let header = Header::read(raw).unwrap();
+                let payload = &raw[raw.len() - usize::try_from(header.length).unwrap()..];
+                assert_eq!(header.checksum, hardware_crc64(payload));
+                // The checksum immediately precedes the final flags byte.
+                let flags = Header::SIZE - 1;
+                let checksum = &mut bytes[flags - size_of::<u64>()..flags];
+                assert_eq!(checksum, header.checksum.to_le_bytes());
+                checksum.fill(0);
+            }
+            (place.into_owned(), bytes)
+        };
+        let (place, value) = rest(at, one);
+        let (next, same) = rest(second, two);
         assert_eq!(value, same, "{at}");
         // The path of a claim is a digest over the account and the choice.
         if !at.as_ref().starts_with(CLAIM) {
             assert_eq!(place, next, "{at}");
         }
-        let named = inside(value.as_deref().unwrap(), &account.encode());
-        let (_, moved) = chosen::rest(at, Some(moved));
+        let named = inside(&value, &account.encode());
+        let (_, moved) = rest(at, moved);
         assert_eq!(named, value != moved, "{at}");
         let kinds = [CLAIM, "sorafs_reserve_", "sorafs/provider_admission/"];
         let expected = kinds.iter().any(|kind| at.as_ref().starts_with(kind));

@@ -769,7 +769,12 @@ fn a_closed_record_with_a_time_that_does_not_fit_its_status_is_refused_by_name()
 fn a_closed_proposal_needs_no_registered_account_and_an_open_one_does() {
     let [mut closed, mut open] = [Source::new(), Source::new()];
     closed.finish(&case(1));
-    open.open(&case(1), 1);
+    let ended = Ended {
+        path: open.open(&case(1), 1),
+        account: open.address(),
+        expires: 1,
+        approvals: 1,
+    };
     let expected = Reservations::from([closed.slot(&case(1))]);
     let registry = closed.registry();
     let without_accounts = |rows: &Rows| {
@@ -777,10 +782,10 @@ fn a_closed_proposal_needs_no_registered_account_and_an_open_one_does() {
         rows.retain(|path, _| group(path) != Ok("account"));
         rows
     };
-    for source in [&closed, &open] {
+    for (source, ended) in [(&closed, vec![]), (&open, vec![ended])] {
         assert_eq!(
-            reservations(&source.rows, Some(&registry), CUT),
-            Ok(expected.clone())
+            reservations(&source.rows, Some(&registry)),
+            Ok((expected.clone(), ended))
         );
     }
     let unregistered = [&closed, &open].map(|source| Source {
@@ -792,10 +797,10 @@ fn a_closed_proposal_needs_no_registered_account_and_an_open_one_does() {
         (&[closed, open], &without_accounts(&registry)),
     ] {
         assert_eq!(
-            reservations(&closed.rows, Some(registry), CUT),
-            Ok(expected.clone())
+            reservations(&closed.rows, Some(registry)),
+            Ok((expected.clone(), Vec::new()))
         );
-        let refusal = reservations(&open.rows, Some(registry), CUT).unwrap_err();
+        let refusal = reservations(&open.rows, Some(registry)).unwrap_err();
         assert_eq!(refusal.code, 1325);
         for part in [
             open.original(1).to_string(),

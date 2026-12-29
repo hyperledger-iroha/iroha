@@ -42,7 +42,13 @@ fn stored(height: u64) -> Vec<u8> {
         block_hash: qc.block_hash,
         result: qc.result,
         signers: qc.signers,
-        agg_sig: FixedAggregate(qc.agg_sig.0),
+        agg_sig: FixedAggregate(
+            qc.agg_sig
+                .0
+                .as_ref()
+                .try_into()
+                .expect("the old release used a 96-byte BLS signature"),
+        ),
     })
     .unwrap();
     assert_ne!(old, bytes);
