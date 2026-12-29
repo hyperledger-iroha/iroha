@@ -154,7 +154,7 @@ pub struct LimitsV1 {
 
 /// Published, independently retrievable annexes. Digests identify immutable records,
 /// never self-attestations that a requirement was satisfied.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::RulesV1")]
 pub struct RulesV1 {
     /// Beneficiary criteria and control group disclosure.
@@ -343,7 +343,7 @@ pub fn sample_mandate() -> MandateV1 {
         purpose: PurposeV1::ImportReplacement,
         currency: CurrencyV1 {
             asset: AssetDefinitionId::derive_from_components(
-                crate::domain::DomainId::try_new("island", "universal").unwrap(),
+                iroha_model_base::domain::DomainId::try_new("island", "universal").unwrap(),
                 "shell".parse().unwrap(),
             ),
             scale: 0,

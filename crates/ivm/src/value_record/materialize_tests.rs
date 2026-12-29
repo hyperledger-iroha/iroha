@@ -293,6 +293,10 @@ fn funded_arguments_install_once_without_public_input_transport_or_record_decode
     source.store_u64(base, 1).unwrap();
     let budget = iroha_allocation::AllocationBudget::new(8 * 1024 * 1024);
     let quote = quote_argument_record(&source, schema, base, 1, source.remaining_gas()).unwrap();
+    // One field and its single Bool node, plus the two canonical schemas.
+    let outer_bytes = norito::canonical_frame_len(schema).unwrap() as u64;
+    let inner_bytes = norito::canonical_frame_len(&schema.fields[0].ty).unwrap() as u64;
+    assert_eq!(quote.gas, 96 + outer_bytes + inner_bytes);
     let insufficient = quote_argument_record(&source, schema, base, 1, quote.gas - 1).unwrap_err();
     assert!(matches!(
         insufficient.as_unmetered(),
@@ -306,7 +310,7 @@ fn funded_arguments_install_once_without_public_input_transport_or_record_decode
     let gas_before = child.remaining_gas();
     crate::argument_record::reset_argument_record_decode_count();
     install_captured_arguments(&captured, schema, &mut child, 1, &budget).unwrap();
-    assert!(child.remaining_gas() < gas_before);
+    assert_eq!(gas_before - child.remaining_gas(), 32 + 32 + 16);
     assert!(install_captured_arguments(&captured, schema, &mut child, 1, &budget).is_err());
     drop(captured);
     assert_eq!(budget.reserved_bytes(), 0);
@@ -363,7 +367,8 @@ fn funded_return_transfer_uses_explicit_escrow_and_preserves_call_descriptors() 
     complete_test_result(&mut source, &[1]);
     let budget = iroha_allocation::AllocationBudget::new(1024 * 1024);
     let quote = quote_completed_return_record(&source, &schema, u64::MAX).unwrap();
-    assert!(quote.gas > 0);
+    let schema_bytes = norito::canonical_frame_len(&schema).unwrap() as u64;
+    assert_eq!(quote.gas, 32 + 8 + 64 + schema_bytes);
     let captured = capture_completed_return_funded(&source, &schema, &budget).unwrap();
     let retained = budget.reserved_bytes();
     let mut parent = IVM::new(0);
@@ -387,7 +392,7 @@ fn funded_return_transfer_uses_explicit_escrow_and_preserves_call_descriptors() 
         &budget,
     )
     .unwrap();
-    assert!(gas > 0);
+    assert_eq!(gas, 64);
     assert_eq!(parent.remaining_gas(), 0);
     assert!(matches!(parent.load_u64(table), Ok(1)));
     assert_eq!(parent.register(10), 91);
@@ -499,7 +504,8 @@ fn funded_return_copy_retries_original_record_after_pool_shrink_and_guest_capaci
         &budget,
     )
     .unwrap();
-    assert!(gas > envelope.len() as u64);
+    // Option and leaf visits, a two-word sum allocation and the entire TLV.
+    assert_eq!(gas, 32 + 2 * 32 + 16 + envelope.len() as u64);
     let (_, words) = crate::sum::read_words(
         &parent,
         parent.load_u64(table).unwrap(),

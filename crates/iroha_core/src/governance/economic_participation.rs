@@ -135,26 +135,29 @@ impl CivicStateV1 {
         Ok(())
     }
 
-    /// Apply a signed step using the containing block height. A rejection has
-    /// no transfer and leaves the prior state unchanged.
+    /// Apply a signed step at the transaction's height using its verified pulse
+    /// history and current bond holds. A refusal leaves the prior state unchanged.
     ///
     /// # Errors
-    /// Returns the procedural, custody, or authority refusal before committing.
+    /// Returns the pulse, procedural, custody or authority refusal before committing.
     pub fn apply(
         &mut self,
         signer: &AccountId,
-        height: u64,
+        state: &StateTransaction<'_, '_>,
         action: CivicActionV1,
     ) -> Result<CivicReceiptV1> {
         if signer == &self.policy.escrow || signer.class() == AccountClass::Protocol {
             return Err(Error::Unauthorized);
         }
-        if height == 0 || height < self.height {
+        let height = state.block_height();
+        if height < self.height {
             return Err(Error::Stale);
         }
+        self.policy.validate()?;
         let before = self.escrow_balance()?;
         let mut next = self.clone();
         next.height = height;
+        next.sync_pulse(state)?;
         let mut receipt = CivicReceiptV1 {
             height,
             petition: None,

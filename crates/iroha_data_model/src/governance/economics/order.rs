@@ -3,7 +3,7 @@
 use super::*;
 
 /// A single independently dischargeable milestone in the common unit.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::ClaimV1")]
 pub struct ClaimV1 {
     /// Authoritative identity of this partial entitlement.
@@ -89,8 +89,7 @@ impl CommitmentV1 {
         if self.purpose != m.purpose
             || self.days == 0
             || self.days > m.limits.term_days
-            || self.due <= self.quote_until
-            || self.quote_until < m.starts
+            || !(m.starts..self.due).contains(&self.quote_until)
             || self.title_until < self.quote_until
             || self.principal == 0
             || !(1..=16).contains(&self.schedule.len())
@@ -124,16 +123,14 @@ impl CommitmentV1 {
                 return Err(RefusalV1::Conflict);
             }
         }
+        let last_release = m.expires.min(self.title_until).min(self.due);
         let mut sum = 0u64;
         for (i, c) in self.schedule.iter().enumerate() {
             if c.id == [0; 32]
                 || c.condition == [0; 32]
                 || c.amount == 0
                 || c.earliest <= self.quote_until
-                || c.earliest > c.deadline
-                || c.deadline > m.expires
-                || c.deadline > self.title_until
-                || c.deadline > self.due
+                || !(c.earliest..=last_release).contains(&c.deadline)
                 || (c.earliest - m.starts) / m.limits.period
                     != (c.deadline - m.starts) / m.limits.period
                 || (i > 0 && c.earliest < self.schedule[i - 1].earliest)
@@ -156,7 +153,7 @@ impl CommitmentV1 {
 }
 
 /// An invited provider's signed terms. No rights outside the application are conferred.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::QuoteV1")]
 pub struct QuoteV1 {
     /// Full commitment digest.
@@ -180,7 +177,7 @@ pub struct QuoteV1 {
 }
 
 /// An inspector's proof for one entitled release.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::ReleaseV1")]
 pub struct ReleaseV1 {
     /// Partial claim identity.
@@ -208,7 +205,7 @@ pub enum FinalityV1 {
 }
 
 /// Authoritative valuation after collection. No correction of an earlier receipt is implicit.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::RecoveryV1")]
 pub struct RecoveryV1 {
     /// Independently valued recovery evidence.

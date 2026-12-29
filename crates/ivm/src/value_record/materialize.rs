@@ -3,6 +3,7 @@
 use super::{capture::*, *};
 use crate::VMError;
 use crate::error::{VmDeferral, VmTrap};
+use crate::gas::{HOST_SCHEMA_GAS_BASE, SYSCALL_GAS_PER_BYTE};
 use iroha_allocation::{AllocationBudget, ChargedBuffer};
 use iroha_data_model::smart_contract::entrypoint::{
     ENTRYPOINT_ARGUMENT_SCHEMA_HASH_DOMAIN_V1, ENTRYPOINT_RETURN_SCHEMA_HASH_DOMAIN_V1,
@@ -300,11 +301,16 @@ impl Quote {
         Ok(0)
     }
     fn gas(&self) -> Result<u64, VMError> {
+        // Match capture's base, schema visit and canonical byte prices.
+        let bytes = self
+            .raw_heap
+            .checked_add(self.pointer_bytes)
+            .and_then(|count| count.checked_mul(SYSCALL_GAS_PER_BYTE))
+            .ok_or(VMError::Trap(VmTrap::OutOfGas))?;
         self.nodes
-            .checked_mul(32)
-            .and_then(|gas| gas.checked_add(32))
-            .and_then(|gas| gas.checked_add(self.raw_heap))
-            .and_then(|gas| gas.checked_add(self.pointer_bytes))
+            .checked_mul(HOST_SCHEMA_GAS_BASE)
+            .and_then(|gas| gas.checked_add(HOST_SCHEMA_GAS_BASE))
+            .and_then(|gas| gas.checked_add(bytes))
             .ok_or(VMError::Trap(VmTrap::OutOfGas))
     }
 }
@@ -468,11 +474,11 @@ pub fn install_empty_captured_arguments(vm: &mut IVM, result_words: usize) -> Re
     vm.validate_captured_root_schema(None, result_words)?;
     let bytes = (result_words * 8) as u64;
     vm.preflight_host_tlv_allocations_with_reserved_heap(&[], bytes)?;
-    vm.debit_gas(
-        32u64
-            .checked_add(bytes)
-            .ok_or(VMError::Trap(VmTrap::OutOfGas))?,
-    )?;
+    let quote = Quote {
+        raw_heap: bytes,
+        ..Quote::default()
+    };
+    vm.debit_gas(quote.gas()?)?;
     let results = vm.alloc_heap(bytes)?;
     vm.retain_captured_root_tables(0, 0, results, result_words)
 }

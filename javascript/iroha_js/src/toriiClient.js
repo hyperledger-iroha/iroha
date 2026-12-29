@@ -11073,6 +11073,9 @@ export class ToriiClient {
     try {
       accountId = requireCanonicalAuthAccount(rawAccountId, `${context}.accountId`);
     } catch (error) {
+      if (error?.code === "ERR_IROHA_NATIVE_BINDING") {
+        throw error;
+      }
       throw createValidationError(
         ValidationErrorCode.INVALID_OBJECT,
         `${context}.accountId must be an exact canonical I105 account or ASCII account alias`,

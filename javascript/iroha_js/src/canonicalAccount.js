@@ -51,8 +51,11 @@ export function requireCanonicalAuthAccount(value, context) {
   try {
     parseCanonicalI105AccountLiteral(value);
     return value;
-  } catch {
-    // Use the single stable diagnostic below for every malformed identifier.
+  } catch (error) {
+    // An unavailable codec cannot determine whether this identifier is valid.
+    if (error?.code === "ERR_IROHA_NATIVE_BINDING") {
+      throw error;
+    }
   }
   throw new TypeError(
     `${context} must be an exact canonical I105 account or ASCII account alias`,

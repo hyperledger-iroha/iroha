@@ -53,6 +53,18 @@ ROOT_INPUTS = (
     Path(".cargo/config.toml"),
     SOURCE_PATH,
     GENERATOR_PATH,
+    # iroha_data_model::oracle::kits embeds these with include_str! from
+    # outside the package trees traversed through Cargo manifests.
+    Path("fixtures/oracle/connector_request_price_xor_usd.json"),
+    Path("fixtures/oracle/connector_request_social_follow.json"),
+    Path("fixtures/oracle/feed_config_price_xor_usd.json"),
+    Path("fixtures/oracle/feed_config_social_follow.json"),
+    Path("fixtures/oracle/feed_event_price_xor_usd.json"),
+    Path("fixtures/oracle/feed_event_social_follow.json"),
+    Path("fixtures/oracle/observation_price_xor_usd.json"),
+    Path("fixtures/oracle/observation_social_follow.json"),
+    Path("fixtures/oracle/report_price_xor_usd.json"),
+    Path("fixtures/oracle/report_social_follow.json"),
     # Exact local JS parser dependencies; external package pins are owned by the SDK.
     Path("javascript/iroha_js/src/accountId.js"),
     Path("javascript/iroha_js/src/accountIdCommitment.js"),
