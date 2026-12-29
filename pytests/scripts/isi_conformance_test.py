@@ -34,7 +34,11 @@ OK = {"ok": {key: [] for key in isi_conformance.SUCCESSOR}}
 
 
 def test_current_files_pass():
-    produced = {"a.json": vectors(case("x", OK), case("y", {"err": "policy"}))}
+    produced = {
+        "a.json": vectors(
+            case("x", OK), case("y", {"err": "policy"}), case("z", {"err": "invalid_parameter"})
+        )
+    }
     committed = {name: isi_conformance.render(content) for name, content in produced.items()}
     assert isi_conformance.problems_of(produced, committed, {"a.json"}) == []
 

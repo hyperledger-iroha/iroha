@@ -49,46 +49,18 @@ theorem identity_ok {w : World State} {i : Payload} (hp : controllerPrecheck w i
   exact ⟨by simpa using check_ok h2,by simpa using check_ok h1,⟨policy,e,hp⟩,
     by simpa using check_ok h3,h4,by simpa using check_ok h5,h6⟩
 
-/-- A small multisig under implicit receipt can only be registered on an authenticated
-global root, regardless of member weight, quorum or the fee program. -/
-theorem small_multisig_requires_global {charge who i} {w v : World State} {q ms o}
-    (h : (exec charge who i).run w = .ok ((),v))
-    (controller : i.controller = some (.multisig q ms)) (few : ms.length < 2)
-    (ordinary : w.fam.initialGenesis = false) (policy : w.fam.admission = .ok o)
-    (implicit : (o.getD {}).implicitReceive = true) : w.fam.globalRoot = .ok true := by
-  obtain ⟨_,_,_,hl,_⟩ := (ok ..).1 h
-  have members : i.multisigMembers = some ms.length := by simp [Payload.multisigMembers,controller]
-  unfold Limited at hl
-  rw [if_pos ⟨by simp [members],ordinary⟩] at hl
-  obtain ⟨_,hp,_⟩ := hl
-  unfold registrationPolicy at hp
-  obtain ⟨_,ho,root⟩ := bind_ok hp
-  rw [policy] at ho
-  cases ho
-  simp [implicit,members,few] at root
-  cases hr : w.fam.globalRoot with
-  | error e => rw [hr] at root; cases root
-  | ok b =>
-    cases b with
-    | false => rw [hr] at root; cases root
-    | true => rfl
-
 /-- The limits change the creation count, and of the ledger only what the fee program changes. -/
 theorem limited_fam {charge a} {w l : World State} (h : Limited charge a w l) :
     ∃ n, l.fam = {w.fam with createdTx := n} := by
-  unfold Limited at h
-  split at h
-  · obtain ⟨_,_,_,_,_,rfl⟩ := h
-    exact ⟨_,rfl⟩
-  · rw [h]
-    exact ⟨w.fam.createdTx,rfl⟩
+  exact limits_fam ((limits_ok ..).2 h)
 
 theorem limited_accounts {charge : Fee → Prog Unit Unit} {a}
     (hc : ∀ f, (charge f).Within feeClass) {w l : World State} (h : Limited charge a w l) :
     l.ledger.account = w.ledger.account := by
   unfold Limited at h
   split at h
-  · obtain ⟨o,_,m,hm,_,rfl⟩ := h
+  · rw [h]
+  · obtain ⟨o,_,_,m,hm,_,rfl⟩ := h
     revert hm
     cases (o.getD {}).fee with
     | none =>
@@ -96,7 +68,6 @@ theorem limited_accounts {charge : Fee → Prog Unit Unit} {a}
       simp only [Iroha.Isi.Asset.Admission.feeProg,pure_ok_iff] at hm
       rw [hm.2]
     | some f => exact fun hm => AccountFrame.accounts (hc f) rfl hm
-  · rw [h]
 
 /-- Every registration passed the identity checks. -/
 theorem registered_identity {charge who i} {w v : World State}
@@ -353,6 +324,12 @@ theorem uaid_claim_counterexample {charge who i} {w v : World State}
   rw [final,mem]
   exact List.mem_filterMap.2 ⟨(d,m),hm,by simp [active,nonzero]⟩
 
+theorem private_minimum {charge who i w v} (h : (exec charge who i).run w = .ok ((),v))
+    (ordinary : w.fam.initialGenesis = false) (root : w.fam.executionRoot = some .dataspace)
+    {o} (policy : w.fam.admission = .ok o) (mode : (o.getD {}).implicitReceive = true)
+    {q ms} (revealed : i.controller = some (.multisig q ms)) : 2 ≤ ms.length :=
+  ((ok ..).1 h).2.private_minimum ordinary root policy mode revealed
+
 isi "iroha.register" / "Account" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Register<Account> {",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn precheck_register_account(",
@@ -364,7 +341,13 @@ isi "iroha.register" / "Account" where
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(super) fn purge_stale_account_label_state(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(crate) fn ensure_clear_curve_admitted(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(crate) fn apply_multisig_registration_limits(",
+    "crates/iroha_core/src/executor.rs::pub(crate) fn is_initial_genesis_context(",
+    "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::fn load_account_admission_policy(",
+    "crates/iroha_data_model/src/account/admission.rs::impl Default for AccountAdmissionPolicy {",
     "crates/iroha_core/src/executor/root_scope.rs::pub fn execution_root_scope(",
+    "crates/iroha_core/src/sumeragi/lanes/routing.rs::pub fn read_routing_root_scope(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn map_validation_fail(",
+    "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::fn apply_implicit_creation_fee(",
     "crates/iroha_core/src/alias/mod.rs::pub fn authority_can_manage_account_alias(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_account_id_is_not_retired_rekey_predecessor(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn fx_corridor_registry(",
@@ -384,7 +367,7 @@ isi "iroha.register" / "Account" where
   authority := [label_authority, unlabelled_permissionless]
   conservation := [conservation]
   invariant := [no_replay, uaid_fresh, uaid_stable, opaque_stable, reachable_once]
-  property := [registered_tables, registered_controller, fee_free, small_multisig_requires_global,
+  property := [registered_tables, registered_controller, private_minimum, refused_before_fee, fee_free,
     uaid_claim_counterexample]
 
 end Iroha.Isi.Registry.AccountCreation

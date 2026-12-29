@@ -58,6 +58,8 @@ inductive Err where
   | spec
   /-- A policy, lifecycle or custody rule rejects the operation. -/
   | policy
+  /-- An instruction parameter or its required execution context is invalid. -/
+  | invalidParameter
   /-- Malformed or non-canonical input. -/
   | malformed
   /-- A proof, signature or certificate did not verify. -/

@@ -80,6 +80,39 @@ theorem replay_ttl {charge c who i} {w v : World State} (h : (exec charge c who 
     exact ⟨p,by rw [ho,e],t⟩
   · rw [live] at no; cases no
 
+private theorem mapped_length {α β : Type} {f : α → Iroha.Isi.Account.Alias.Check β}
+    {xs : List α} {ys : List β} (h : xs.mapM f = .ok ys) : ys.length = xs.length := by
+  induction xs generalizing ys with
+  | nil => rw [List.mapM_nil] at h; cases h; rfl
+  | cons a xs ih =>
+    rw [List.mapM_cons] at h
+    obtain ⟨_,_,h⟩ := Whole.bind_ok h
+    obtain ⟨_,ht,h⟩ := Whole.bind_ok h
+    cases h
+    exact congrArg Nat.succ (ih ht)
+
+/-- The fresh branch counts the specification's signatories. Deriving the
+controller sorts the keys while preserving the number of members. -/
+theorem fresh_private_minimum {charge c who i} {w v : World State}
+    (h : (exec charge c who i).run w = .ok ((),v))
+    (new : w.ledger.account i.account = false)
+    (ordinary : w.fam.creation.initialGenesis = false)
+    (root : w.fam.creation.executionRoot = some .dataspace)
+    {o} (policy : w.fam.creation.admission = .ok o) (mode : (o.getD {}).implicitReceive = true) :
+    2 ≤ i.spec.signatories.length := by
+  obtain ⟨_,_,⟨live,_⟩ | ⟨_,_,hr,_,⟨_,ha,_⟩,_⟩⟩ := (exec_ok ..).1 h
+  · rw [new] at live; cases live
+  obtain ⟨_,ctl,hc,_⟩ := admitted_ok hr
+  have revealed : (payload c i).controller = some ctl := by simp [payload,hc,Except.toOption]
+  simp only [controller] at hc
+  obtain ⟨ms,hm,hc⟩ := Whole.bind_ok hc
+  obtain ⟨_,_,hc⟩ := Whole.bind_ok hc
+  obtain ⟨_,_,hc⟩ := Whole.bind_ok hc
+  obtain ⟨_,_,hc⟩ := Whole.bind_ok hc
+  cases hc
+  have minimum := AccountCreation.Admitted.private_minimum ha ordinary root policy mode revealed
+  simpa only [List.length_map,List.length_mergeSort,mapped_length hm] using minimum
+
 isi "iroha.custom" / "Register" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn execute_register(",
     "crates/iroha_core/src/runtime/multisig_registration.rs::pub(crate) fn selected(",
@@ -93,7 +126,13 @@ isi "iroha.custom" / "Register" where
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_registration_controller(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_revealed_controller_admitted(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(crate) fn apply_multisig_registration_limits(",
+    "crates/iroha_core/src/executor.rs::pub(crate) fn is_initial_genesis_context(",
+    "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::fn load_account_admission_policy(",
+    "crates/iroha_data_model/src/account/admission.rs::impl Default for AccountAdmissionPolicy {",
     "crates/iroha_core/src/executor/root_scope.rs::pub fn execution_root_scope(",
+    "crates/iroha_core/src/sumeragi/lanes/routing.rs::pub fn read_routing_root_scope(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn map_validation_fail(",
+    "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::fn apply_implicit_creation_fee(",
     "crates/iroha_core/src/state.rs::pub(crate) fn record_account_controller("]
   model := exec
   characterization := [exec_ok]
@@ -101,6 +140,6 @@ isi "iroha.custom" / "Register" where
   authority := [fresh_permissionless]
   conservation := [conservation]
   invariant := [replay_immutable, record, backed]
-  property := [anchor_derived, foreign_anchor_refused, fresh_moves_nothing, replay_ttl]
+  property := [anchor_derived, foreign_anchor_refused, fresh_moves_nothing, fresh_private_minimum, replay_ttl]
 
 end Iroha.Isi.Registry.MultisigRegister
