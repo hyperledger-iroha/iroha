@@ -1357,13 +1357,15 @@ mod registry_dispatch_tests {
                 );
             }
         }
-        for module in ADDITION_HANDLERS.keys() {
+        for (module, handlers) in ADDITION_HANDLERS.iter() {
+            let addition = catalog
+                .additions
+                .iter()
+                .find(|addition| addition.module == *module)
+                .unwrap_or_else(|| panic!("handlers registered for unknown addition {module}"));
             assert!(
-                catalog
-                    .additions
-                    .iter()
-                    .any(|addition| addition.module == *module),
-                "handlers registered for {module}, which is not an addition of this release"
+                handlers.keys().eq(addition.rebinds.keys()),
+                "handlers for {module} must cover exactly its governed rebindings"
             );
         }
     }
@@ -1413,6 +1415,30 @@ mod registry_dispatch_tests {
                 result.expect("the active program owner accepts a local sponsor");
                 assert!(tx.world.fee_sponsor_programs.get(&id).is_some());
             }
+        }
+    }
+    #[test]
+    fn private_fee_selections_dispatch_the_rebound_program_instruction() {
+        use crate::runtime::catalog::additions::{PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP};
+        use iroha_data_model::{isi::nexus::PauseFeeSponsorProgram, nexus::FeeSponsorProgramId};
+
+        let instruction = InstructionBox::from(PauseFeeSponsorProgram {
+            program_id: FeeSponsorProgramId::new(
+                iroha_test_samples::ALICE_ID.clone(),
+                "local".parse().unwrap(),
+            ),
+        });
+        let catalog = crate::runtime::release_catalog().expect("release catalog");
+        let expected: InstructionHandler = dispatch_selected_native;
+        for addition in [PRIVATE_SPONSORSHIP, PRIVATE_FEE_CUSTODY] {
+            let selected = catalog
+                .additions
+                .iter()
+                .find(|entry| entry.module == addition.module)
+                .expect("private fee implementation");
+            let handler = native_handler(Some(selected.implementation), &instruction)
+                .expect("registered program handler");
+            assert!(std::ptr::fn_addr_eq(handler, expected));
         }
     }
     #[test]

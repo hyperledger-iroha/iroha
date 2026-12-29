@@ -274,31 +274,96 @@ pub fn prove_axt_bound_batch_when_available(
     let tree_bytes = limits
         .allocation_bytes(limits.max_updates, limits.max_unique_keys)
         .expect("the maintained fixture tree policy fits");
+    prove_axt_bound_batch_with_tree_bytes(batch, binding, tree_bytes)
+}
+
+/// Prove a fixture under its original tree budget, even across producer contention.
+pub(crate) fn prove_axt_bound_batch_with_tree_bytes(
+    batch: &fastpq_prover::TransitionBatch,
+    binding: &iroha_data_model::nexus::AxtFastpqBinding,
+    tree_bytes: usize,
+) -> Vec<u8> {
+    // A full libtest run can queue many multi-minute debug proofs on the
+    // same process-wide permit. Allow the queue to drain without waiting forever.
+    try_axt_fixture_proof(
+        tree_bytes,
+        std::time::Duration::from_hours(2),
+        |budget, reservation| {
+            fastpq_prover::prove_axt_bound_batch(batch, binding, budget, reservation)
+        },
+    )
+    .expect("produce and self-verify the canonical masked AXT artifact")
+}
+
+fn try_axt_fixture_proof(
+    tree_bytes: usize,
+    wait_limit: std::time::Duration,
+    mut produce: impl FnMut(
+        &iroha_allocation::AllocationBudget,
+        &mut iroha_allocation::AllocationReservation,
+    ) -> fastpq_prover::Result<Vec<u8>>,
+) -> fastpq_prover::Result<Vec<u8>> {
+    use std::time::{Duration, Instant};
+
     let budget = iroha_allocation::AllocationBudget::new(tree_bytes);
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(10);
     loop {
         let mut reservation = budget
             .try_reserve_bytes(tree_bytes)
             .expect("the original fixture pool is reusable after contention");
-        let result =
-            fastpq_prover::prove_axt_bound_batch(batch, binding, &budget, &mut reservation);
+        let result = produce(&budget, &mut reservation);
         drop(reservation);
         assert_eq!(
             budget.reserved_bytes(),
             0,
             "private tree backing was released"
         );
-        match result {
-            Ok(proof) => return proof,
-            Err(fastpq_prover::Error::ProducerBusy) => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(error) => panic!("original AXT fixture proof failed: {error:?}"),
+        if !matches!(result, Err(fastpq_prover::Error::ProducerBusy)) {
+            return result;
         }
+        // Busy is the process-wide producer permit. Bound only the wait for
+        // it, never the work of a producer that actually acquired it.
+        let remaining = wait_limit.saturating_sub(start.elapsed());
+        if remaining <= delay {
+            return result;
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_secs(1));
     }
 }
 
 mod tests {
     use super::synthetic_network_id;
+
+    #[test]
+    fn axt_fixture_retries_only_busy_and_restores_the_same_tree_budget() {
+        use fastpq_prover::Error;
+        use std::time::Duration;
+
+        let mut calls = 0;
+        let result =
+            super::try_axt_fixture_proof(64, Duration::from_secs(60), |budget, reservation| {
+                calls += 1;
+                assert_eq!(budget.reserved_bytes(), 64);
+                assert_eq!(reservation.remaining_bytes(), 64);
+                assert!(reservation.belongs_to(budget));
+                let _taken = reservation.try_partition_bytes(32).unwrap();
+                match calls {
+                    1 => Err(Error::ProducerBusy),
+                    2 => Err(Error::AllocationForeignPool),
+                    _ => panic!("a non-busy failure must not be retried"),
+                }
+            });
+        assert!(matches!(result, Err(Error::AllocationForeignPool)));
+        assert_eq!(calls, 2);
+        let result = super::try_axt_fixture_proof(64, Duration::ZERO, |_, _| {
+            calls += 1;
+            Err(Error::ProducerBusy)
+        });
+        assert!(matches!(result, Err(Error::ProducerBusy)));
+        assert_eq!(calls, 3);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

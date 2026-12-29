@@ -760,7 +760,7 @@ mod tests {
             [2; 32],
         )
         .unwrap();
-        assert_eq!(start.publish.len(), 54);
+        assert_eq!(start.publish.len(), 56);
         let applied = start.apply(&before, &known).unwrap();
         let copying = applied.selection;
         assert_eq!(before.bindings, copying.bindings);
@@ -1200,7 +1200,7 @@ mod tests {
         let change = draft(&world.view(), network(), MigrationStep::Start, 4, [4; 32]).unwrap();
         assert_eq!(change.root, RootScopeV1::Universal);
         assert_eq!(change.qualification, [4; 32]);
-        assert_eq!(change.publish.len(), 54);
+        assert_eq!(change.publish.len(), 56);
     }
 
     #[test]

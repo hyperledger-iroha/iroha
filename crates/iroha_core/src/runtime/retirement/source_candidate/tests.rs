@@ -113,22 +113,48 @@ fn descriptor_census_streams_the_frozen_identity_and_rejects_substitution() {
         descriptor_identity(&descriptor).unwrap(),
         descriptor.id().unwrap()
     );
-    validate_definitions(std::iter::once((&id, &descriptor)), 1).unwrap();
+    validate_root_definitions(std::iter::once((&id, &descriptor))).unwrap();
     let mut wrong = id;
     wrong.0[0] ^= 1;
-    assert!(validate_definitions(std::iter::once((&wrong, &descriptor)), 1).is_err());
+    assert!(validate_root_definitions(std::iter::once((&wrong, &descriptor))).is_err());
+    let substituted = [(&id, &descriptor), (&wrong, &descriptor)];
+    assert!(validate_root_definitions(substituted.into_iter()).is_err());
 }
 
 #[test]
-fn descriptor_census_rejects_the_first_definition_beyond_its_own_capacity() {
-    let catalog = crate::runtime::release_catalog().unwrap();
-    let entries = catalog.definitions.iter().take(2);
-    validate_definitions(entries.clone(), 2).unwrap();
+fn root_census_accepts_the_exact_limit_and_rejects_one_more_row() {
+    // Reusing a small valid descriptor isolates the streaming counter from
+    // the cost of building a complete World at the publication limit.
+    let value = crate::runtime::state_row_permission::descriptor();
+    let id = value.id().unwrap();
+    let rows = std::iter::repeat_n((&id, &value), MAX_RETIREMENT_DEFINITIONS);
+    validate_root_definitions(rows.clone()).unwrap();
+    let excess = rows.chain(std::iter::once((&id, &value)));
     assert!(matches!(
-        validate_definitions(entries, 1),
+        validate_root_definitions(excess),
         Err(Attempt::Rejected(Error::Invalid(reason)))
             if reason == "source candidate definition census exceeds capacity"
     ));
+}
+
+#[test]
+fn compiled_census_verifies_the_last_descriptor() {
+    let mut compiled: BTreeMap<_, _> = [
+        crate::runtime::state_row_permission::descriptor(),
+        crate::runtime::state_scope_permission::descriptor(),
+    ]
+    .into_iter()
+    .map(|value| (value.id().unwrap(), value))
+    .collect();
+    validate_compiled_definitions(&compiled).unwrap();
+    let first = compiled.first_key_value().unwrap().1.clone();
+    *compiled.last_entry().unwrap().get_mut() = first;
+    let error = validate_compiled_definitions(&compiled).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("differs from its immutable identity")
+    );
 }
 
 #[test]

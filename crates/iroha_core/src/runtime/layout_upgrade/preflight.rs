@@ -17,7 +17,7 @@ pub(super) type Attempt = ExecutionAttemptError<MigrationError>;
 impl InstalledSource<'_> {
     /// Check one bare compact V1 key and value against their
     /// installed definition and the proposed successor codec. This covers
-    /// data triggers, manifests, proposals, settlement and SoraCloud evidence.
+    /// data triggers, manifests, sponsor revisions, proposals, settlement and SoraCloud evidence.
     /// The source owner supplies authenticated leaves from the bound view,
     /// including the owned action projection for a data trigger.
     ///

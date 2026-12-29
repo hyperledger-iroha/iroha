@@ -1,11 +1,11 @@
 # Storage evidence for a fresh genesis with the PQ beacon
 
-The [36 recorded changes](runtime_pq_genesis_storage_layouts.tsv) apply to
+The [37 recorded changes](runtime_pq_genesis_storage_layouts.tsv) apply to
 the first release on an empty State. The [original local
 capture](runtime_baseline_storage_layouts.tsv) from `f6b3044dd2` stays intact.
 The [Core test](../crates/iroha_core/src/state/authority_registry/storage_layout.rs)
 pins its SHA-256 and checks the same 460 ordered positions and declared codecs.
-424 positions retain their exact structural digests. The changes cover 20
+423 positions retain their exact structural digests. The changes cover 21
 values and the keys of 16 SCCP tables. For each changed position, the test
 compares both digests and the complete list of reachable changed Rust types
 against the separate evidence file. A changed key must belong to a recorded
@@ -14,6 +14,7 @@ against the separate evidence file. A changed key must belong to a recorded
 | World position | Change in its recursive schema |
 | --- | --- |
 | `consensus_schedule` | A ready slot holds the epoch context. Its authorization now admits `BeaconEpochBindingV1::PqV1`. |
+| `fee_sponsor_program_revisions` | `FeeSponsorRuleSelector` adds `PrivatePayment` and `BeneficiaryLimit`. Only the revision value changes. Retained revisions require a [separate governed storage definition](runtime_successor_storage_layouts.tsv). |
 | `private_dataspaces` | The registration's initial epoch reaches the same beacon binding. |
 | `private_settlement_receipts`, `private_settlement_staged_locks` | Prepare and Commit phase certificates carry a quorum signature tagged with the committee's signature suite. |
 | `public_lane_stake_shares` | Bonded and pending unbonding principal carry lots keyed by the first liable height. |

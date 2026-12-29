@@ -31,6 +31,26 @@ struct Charges {
 }
 
 impl Charges {
+    fn for_self_bond() -> Result<Self> {
+        // Keep the fixed burn distinct from the one-XOR bond. Only the separate
+        // pipeline gas asset varies with metered work, including controller writes.
+        Ok(Self {
+            root: RootFeePolicy {
+                fee_sink_account_id: ALICE_ID.clone(),
+                base_fee: Quantity::zero(),
+                per_byte_fee: Quantity::zero(),
+                per_instruction_fee: "0.001".parse()?,
+                per_gas_unit_fee: Quantity::zero(),
+                ..defaults::nexus::fees::genesis_policy()
+            },
+            gas: AssetDefinitionId::derive_from_components(
+                iroha_model_base::domain::DomainId::try_new("universal", "universal")?,
+                "gas".parse()?,
+            ),
+            receiver: BOB_ID.clone(),
+        })
+    }
+
     fn genesis(&self) -> Result<NetworkBuilder> {
         let npos = SumeragiNposParameters {
             epoch_length_blocks: NonZeroU64::new(EPOCH).unwrap(),
@@ -458,25 +478,38 @@ pub(super) async fn refuse_fee(
     Ok(())
 }
 
+#[test]
+fn self_bond_intent_covers_fixed_burn_and_a_separate_gas_budget() -> Result<()> {
+    let charges = Charges::for_self_bond()?;
+    let parameter = charges.root.clone().into_custom_parameter()?;
+    assert_eq!(
+        RootFeePolicy::from_custom_parameter(&parameter)?,
+        charges.root
+    );
+    let intent = charges.intent(GAS_BUDGET.into());
+    intent.validate()?;
+    assert!(charges.root.base_fee.is_zero());
+    assert!(charges.root.per_byte_fee.is_zero());
+    assert!(charges.root.per_gas_unit_fee.is_zero());
+    assert_ne!(charges.root.fee_asset_id, charges.gas);
+    assert_eq!(
+        intent.charge_limits(),
+        [
+            FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                charges.root.fee_asset_id,
+                "0.001".parse()?
+            ),
+            FeeChargeLimit::new(FeeChargeKind::PipelineGas, charges.gas, GAS_BUDGET.into()),
+        ]
+    );
+    Ok(())
+}
+
 /// Require all four daemons to replay the original paid self-bond without snapshots.
 pub(super) async fn run() -> Result<()> {
     init_instruction_registry();
-    let mut root = defaults::nexus::fees::genesis_policy();
-    root.fee_sink_account_id = ALICE_ID.clone();
-    // Keep the fixed burn distinct from the one-XOR bond. Only the separate
-    // pipeline asset pays for metered gas at RATE units per gas.
-    root.base_fee = Quantity::zero();
-    root.per_byte_fee = Quantity::zero();
-    root.per_instruction_fee = "0.001".parse()?;
-    root.per_gas_unit_fee = Quantity::zero();
-    let charges = Charges {
-        root,
-        gas: AssetDefinitionId::derive_from_components(
-            iroha_model_base::domain::DomainId::try_new("universal", "universal")?,
-            "gas".parse()?,
-        ),
-        receiver: BOB_ID.clone(),
-    };
+    let charges = Charges::for_self_bond()?;
     let network = sandbox::build_network_or_skip(charges.genesis()?, "npos-staking-gas")
         .ok_or_else(|| eyre!("separate staking fees require four real peers"))?;
     let result = Box::pin(async {

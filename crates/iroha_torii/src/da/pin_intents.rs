@@ -98,9 +98,11 @@ enum DaPinIntentListError {
     InvalidRequest(DaQueryValidationError),
     StaleSnapshot,
     UnknownLocation,
+    Capacity,
 }
 fn pin_list_error(error: DaPinIntentListError) -> Error {
     let (code, message) = match error {
+        DaPinIntentListError::Capacity => return super::page_capacity_error(),
         DaPinIntentListError::InvalidRequest(error) => (
             if matches!(error, DaQueryValidationError::LimitOutOfRange { .. }) {
                 "invalid_da_pin_intent_limit"
@@ -129,7 +131,7 @@ fn list_page_from_store(
     store: &DaPinStore,
     request: &DaPinIntentListRequest,
     snapshot: DaListSnapshot,
-    mut is_visible: impl FnMut(&DaPinIntentWithLocation) -> bool,
+    is_visible: impl FnMut(&DaPinIntentWithLocation) -> bool,
 ) -> Result<DaPinIntentPage, DaPinIntentListError> {
     let limit = request
         .page_size()
@@ -144,58 +146,39 @@ fn list_page_from_store(
         Ok(cursor.after)
     });
     let after = after.transpose()?;
-    let mut ordered = store.all_sorted_after(after);
-    let mut intents = Vec::with_capacity(limit);
-    let mut last_examined = None;
-    for entry in ordered.by_ref().take(limit) {
-        last_examined = Some(entry.location);
-        if is_visible(entry) {
-            intents.push(entry.clone());
-        }
-    }
-    let next_cursor = if ordered.next().is_some() {
-        last_examined.map(|after| DaPinIntentListCursor { snapshot, after })
-    } else {
-        None
-    };
+    let (intents, continuation) = super::visible_page(
+        store.all_sorted_after(after),
+        limit.min(store.len()),
+        is_visible,
+    )
+    .map_err(|_| DaPinIntentListError::Capacity)?;
+    let next_cursor = continuation.map(|row| DaPinIntentListCursor {
+        snapshot,
+        after: row.location,
+    });
     Ok(DaPinIntentPage {
         intents,
         next_cursor,
     })
 }
-fn find_active_in_store(
-    store: &DaPinStore,
+fn find_in_store<'a>(
+    store: &'a DaPinStore,
     request: &DaPinIntentQueryRequest,
-    policy_context: &ActiveLaneProofPolicyContext<'_>,
-) -> Option<DaPinIntentWithLocation> {
-    find_in_store(store, request).filter(|entry| pin_intent_lane_is_active(policy_context, entry))
-}
-fn find_in_store(
-    store: &DaPinStore,
-    request: &DaPinIntentQueryRequest,
-) -> Option<DaPinIntentWithLocation> {
-    if let Some(ticket) = request.storage_ticket {
-        let target = store.get_by_ticket(&ticket)?.clone();
-        return request_matches_pin_intent(&target, request).then_some(target);
-    }
-    if let Some(alias) = &request.alias {
-        let target = store
-            .get_by_alias(alias)
-            .map(|(_, record)| record.clone())?;
-        return request_matches_pin_intent(&target, request).then_some(target);
-    }
-    if let Some(manifest) = request.manifest_hash {
-        let target = store.get_by_manifest(&manifest)?.clone();
-        return request_matches_pin_intent(&target, request).then_some(target);
-    }
-    let (Some(lane_id), Some(epoch), Some(sequence)) =
-        (request.lane_id, request.epoch, request.sequence)
-    else {
-        return None;
+) -> Option<&'a DaPinIntentWithLocation> {
+    let target = if let Some(ticket) = request.storage_ticket {
+        store.get_by_ticket(&ticket)?
+    } else if let Some(alias) = &request.alias {
+        store.get_by_alias(alias)?.1
+    } else if let Some(manifest) = request.manifest_hash {
+        store.get_by_manifest(&manifest)?
+    } else {
+        return store.get_by_lane_epoch_sequence(
+            request.lane_id?,
+            request.epoch?,
+            request.sequence?,
+        );
     };
-    store
-        .get_by_lane_epoch_sequence(lane_id, epoch, sequence)
-        .cloned()
+    request_matches_pin_intent(target, request).then_some(target)
 }
 fn request_matches_pin_intent(
     target: &DaPinIntentWithLocation,
@@ -245,7 +228,7 @@ fn pin_intent_lane_is_active(
     proof: &DaPinIntentWithLocation,
 ) -> bool {
     policy_context
-        .policy_at_height(proof.intent.lane_id, proof.location.block_height)
+        .require_active_lane_at_height(proof.intent.lane_id, proof.location.block_height)
         .is_ok()
 }
 fn build_active_proof_from_state(
@@ -259,7 +242,9 @@ fn build_active_proof_from_state(
         let store = state
             .da_pin_intents()
             .map_err(crate::canonical_history::da_hydration_error)?;
-        find_active_in_store(&store, request, &policy_context)
+        find_in_store(&store, request)
+            .filter(|target| pin_intent_lane_is_active(&policy_context, target))
+            .cloned()
     };
     let Some(target) = target else {
         return Ok(None);
@@ -685,6 +670,7 @@ mod tests {
         )
         .expect("second page");
         assert_eq!(second.intents.len(), 1);
+        assert_eq!(second.intents.capacity(), 1);
         assert_eq!(second.intents[0].location.block_height, 7);
         assert!(second.next_cursor.is_none());
     }
@@ -820,6 +806,7 @@ mod tests {
         })
         .expect("bounded filtered page");
         assert!(page.intents.is_empty());
+        assert_eq!(page.intents.capacity(), 0);
         assert_eq!(examined.get(), 2, "visibility work is bounded by limit");
         let cursor = page
             .next_cursor
@@ -827,6 +814,44 @@ mod tests {
         cursor
             .validate()
             .expect("filtered continuation must remain within the committed snapshot");
+    }
+    #[test]
+    fn pin_selectors_borrow_the_matching_index_record() {
+        let store = store_with_records();
+        let indexed = store.get_by_lane_epoch_sequence(3, 1, 5).unwrap();
+        let mut request = DaPinIntentQueryRequest {
+            lane_id: Some(3),
+            epoch: Some(1),
+            sequence: Some(5),
+            ..DaPinIntentQueryRequest::default()
+        };
+        assert!(std::ptr::eq(
+            find_in_store(&store, &request).unwrap(),
+            indexed
+        ));
+        let manifest = indexed.intent.manifest_hash;
+        request.manifest_hash = Some(manifest);
+        assert!(std::ptr::eq(
+            find_in_store(&store, &request).unwrap(),
+            store.get_by_manifest(&manifest).unwrap()
+        ));
+        let ticket = indexed.intent.storage_ticket;
+        request.storage_ticket = Some(ticket);
+        assert!(std::ptr::eq(
+            find_in_store(&store, &request).unwrap(),
+            store.get_by_ticket(&ticket).unwrap()
+        ));
+        request.alias = Some("different".into());
+        assert!(find_in_store(&store, &request).is_none());
+    }
+    #[test]
+    fn pin_page_capacity_is_a_retryable_query_error() {
+        assert!(matches!(
+            pin_list_error(DaPinIntentListError::Capacity),
+            Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+            ))
+        ));
     }
     #[test]
     fn prove_uses_lane_epoch_sequence() {

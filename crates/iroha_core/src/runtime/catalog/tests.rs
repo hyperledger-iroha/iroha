@@ -728,13 +728,18 @@ mod addition_tests {
         assert!(
             !crate::runtime::attestation::release_host_profiles(catalog).contains(&carrier.host)
         );
-        // The Oracle host has a separate review-only identity outside the baseline.
-        let oracle = catalog.oracle_candidate.expect("Oracle host candidate");
-        assert!(!catalog.executes_definition(&oracle));
+        // The dormant Soracles candidate publishes one distinct host definition.
+        let oracle = crate::smartcontracts::ivm::profile::ResolvedIvmProfile::of_policy(
+            ivm::SyscallPolicy::AbiV1Oracle,
+        )
+        .definition_id();
+        assert_eq!(catalog.oracle_candidate, Some(oracle));
         assert!(
             expected.insert(oracle),
-            "Oracle host must have its own owner"
+            "the Soracles candidate is the sole definition owner"
         );
+        assert!(!catalog.executes_definition(&oracle));
+        assert!(!crate::runtime::attestation::release_host_profiles(catalog).contains(&oracle));
         // The authority service adds only its exact compiled profile and native owners
         // composed with that profile; its declared interfaces/storage are counted above.
         for (id, descriptor) in &catalog.definitions {

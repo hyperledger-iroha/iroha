@@ -826,10 +826,21 @@ fn hosted_tenant_request(
         deadline: tokio::time::Instant::now() + Duration::from_secs(20),
     }
 }
-/// Assert a typed failure. Only one that proves the application did not receive the request may
-/// advise a retry.
+/// Public error negotiation supplies a retry delay on pre-dispatch 503s.
 #[cfg(feature = "app_api")]
 fn assert_hosted_http_failure(response: &Response, status: StatusCode, code: &str) {
+    let delay = (status == StatusCode::SERVICE_UNAVAILABLE).then_some("1");
+    assert_hosted_http_failure_headers(response, status, code, delay);
+}
+
+/// Local dispatch and peer responses have not passed through error negotiation.
+#[cfg(feature = "app_api")]
+fn assert_hosted_http_failure_headers(
+    response: &Response,
+    status: StatusCode,
+    code: &str,
+    retry_after: Option<&str>,
+) {
     assert_eq!(
         (
             response.status(),
@@ -838,10 +849,42 @@ fn assert_hosted_http_failure(response: &Response, status: StatusCode, code: &st
         (status, Some(code))
     );
     assert_eq!(
-        torii_response_header(response, "retry-after").is_some(),
-        status == StatusCode::SERVICE_UNAVAILABLE,
+        torii_response_header(response, "retry-after"),
+        retry_after,
         "retry advice of `{code}`"
     );
+}
+/// Direct dispatch and peer responses precede the public error middleware.
+/// Check the raw refusal, then pass that same response through the layer that owns retry advice.
+#[cfg(all(feature = "app_api", feature = "connect"))]
+async fn hosted_http_public_refusal(response: Response) -> Response {
+    assert_hosted_http_failure_headers(
+        &response,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hosted_http_not_dispatched",
+        None,
+    );
+    let refusal = Arc::new(Mutex::new(Some(response)));
+    axum::Router::new()
+        .route(
+            "/",
+            any(move || async move {
+                refusal
+                    .lock()
+                    .expect("hosted refusal")
+                    .take()
+                    .expect("one response")
+            }),
+        )
+        .layer(axum::middleware::from_fn(enforce_typed_error_contract))
+        .oneshot(
+            axum::http::Request::post("/")
+                .header(axum::http::header::ACCEPT, "application/json")
+                .body(Body::empty())
+                .expect("public hosted request"),
+        )
+        .await
+        .expect("public hosted refusal")
 }
 /// List `peer` as a current validator, whose hosted requests the other nodes accept.
 #[cfg(feature = "app_api")]
@@ -1790,6 +1833,7 @@ async fn hosted_http_incoming_proxy_rejects_stale_generation_missing_and_duplica
                 request,
                 Some(ingress.clone()),
             ) => {
+                let response = hosted_http_public_refusal(response).await;
                 assert_hosted_http_failure(
                     &response,
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -2872,6 +2916,7 @@ async fn hosted_http_write_is_not_dispatched_when_its_hosting_peer_is_disconnect
         hosted_tenant_request(HttpMethod::POST, HeaderMap::new(), b""),
     )
     .await;
+    let response = hosted_http_public_refusal(response).await;
     assert_hosted_http_failure(
         &response,
         StatusCode::SERVICE_UNAVAILABLE,

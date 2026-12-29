@@ -281,7 +281,7 @@ fn every_table_rejects_a_noncanonical_key_before_emitting_an_effect() {
             Err(MigrationError::UnknownTable)
         );
     }
-    assert_eq!(namespaces.len(), 54);
+    assert_eq!(namespaces.len(), 56);
 }
 
 #[test]

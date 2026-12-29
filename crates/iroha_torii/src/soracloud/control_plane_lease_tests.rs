@@ -178,6 +178,10 @@ fn control_plane_snapshot_lists_every_admitted_version_of_a_service() -> Result<
     let bundle = fixture_bundle("1.0.0");
     let service_name = bundle.service.service_name.clone();
     install_fixture_service(&mut world, &bundle, &service_name);
+    let audit = fixture_service_deploy_audit_event(&bundle);
+    world
+        .soracloud_service_audit_events_mut_for_testing()
+        .insert(audit.sequence, audit);
     let revisions = world.soracloud_service_revisions_mut_for_testing();
     for (service, version) in [
         (service_name.to_string(), "0.9.0"),
@@ -186,10 +190,22 @@ fn control_plane_snapshot_lists_every_admitted_version_of_a_service() -> Result<
         (format!("{service_name}_next"), "3.0.0"),
         ("a_service_before".to_owned(), "4.0.0"),
     ] {
-        revisions.insert((service, version.to_owned()), bundle.clone());
+        let mut revision = bundle.clone();
+        revision.service.service_name = service.parse()?;
+        revision.service.service_version = version.to_owned();
+        revisions.insert((service, version.to_owned()), revision);
     }
     let app = mk_app_state_for_tests_with_world(world);
-    let snapshot = control_plane_snapshot(&app, None, 0)?;
+    assert!(matches!(
+        control_plane_snapshot(&app, None, 0),
+        Err(SoracloudError {
+            kind: SoracloudErrorKind::BadRequest,
+            ..
+        })
+    ));
+    // The minimum audit window must not truncate the service's revision list.
+    let snapshot = control_plane_snapshot(&app, None, 1)?;
+    assert_eq!(snapshot.recent_audit_events.len(), 1);
     let [service] = snapshot.services.as_slice() else {
         panic!("one service expected: {:?}", snapshot.service_errors);
     };
