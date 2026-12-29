@@ -193,6 +193,8 @@ def test_exact_public_build_fixtures_do_not_admit_adjacent_assets(tmp_path, monk
         "specs/runtime_baseline_catalog.json",
         "specs/runtime_baseline_instruction_layouts.tsv",
         "specs/runtime_ironwood_catalog.json",
+        "specs/runtime_pq_genesis_storage_layouts.tsv",
+        "specs/runtime_successor_storage_layouts.tsv",
         "specs/state_table_inventory.json",
         "specs/sumeragi.md",
         "specs/zk_operation_inventory.json",

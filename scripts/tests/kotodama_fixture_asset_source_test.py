@@ -256,7 +256,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_lang/src/resolved.rs',
-        'f4ae375e2fdfca2dcd70ba4f6e13e09cf57056e7d4917ffcd36fd3aeae9f9958',
+        '59a97da764c52f3ede8a702ffa4df51a8cee48666b84ee7ce3e67c6fbc5110c5',
         (
             AssetSpec('001.ko', 'a15f6256b419624f839af6961586120b08958cb3886b9f7a51671471b7a85e88', 176, False),
             AssetSpec('002.ko', 'fbdce614e48b118614c6817b2ec40eaa3719125c19ec72fe332acd0d5c0e8577', 249, False),
@@ -391,6 +391,10 @@ SOURCE_REQUIRED_FRAGMENTS = {
         b'.map(|(source, index)| originals[source].items[*index].clone())',
         b'file.attach_sources(typed);',
         b'state.source = Some(source);',
+        # Count each HIR call by both source range and resolved target.
+        b'validate_call_bindings(&calls, &arena, source, &mut diagnostics);',
+        b'call_counts.get(&(call.source, call.target)) != Some(&1)',
+        b'fn call_binding_counts_distinguish_duplicates_from_other_targets_and_sources()',
     ),
     'crates/kotodama_lang/src/secret.rs': (
         b'Type::Tuple(items) => items.contains_secret(),',

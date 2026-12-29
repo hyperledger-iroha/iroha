@@ -2105,7 +2105,9 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
     // Torii's applied height proves both ingress States have installed the
     // active routes; a downloaded Kura block or consensus tip is insufficient.
     rt.block_on(async {
-        let deadline = tokio::time::Instant::now() + STATUS_WAIT_TIMEOUT;
+        // Both non-voters must catch up to the activation block before
+        // delegated reads. Keep one network sync window for the full roster.
+        let deadline = tokio::time::Instant::now() + network.sync_timeout();
         loop {
             let latest = wait_for_applied_readers(
                 [&bob_via_ds1, &alice_via_ds2],
@@ -2314,7 +2316,8 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
                 .block_height
                 .and_then(NonZeroU64::new)
                 .ok_or_else(|| eyre!("{context}: probe has no applied height"))?;
-            let deadline = deadline.min(Instant::now() + STATUS_WAIT_TIMEOUT);
+            // Bound all fifteen readers by the remaining transaction budget.
+            let deadline = deadline.min(Instant::now() + network.sync_timeout());
             wait_for_applied_readers(readers.each_ref(), height.get(), deadline.into())
                 .await
                 .wrap_err_with(|| format!("{context}: probe propagation"))?;

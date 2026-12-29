@@ -435,7 +435,8 @@ jobs:
   android-mobile-sdk:
     needs: checker-self-test
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    # Four serial native targets took almost three hours before Gradle validation.
+    timeout-minutes: 360
     permissions:
       actions: read
       contents: read

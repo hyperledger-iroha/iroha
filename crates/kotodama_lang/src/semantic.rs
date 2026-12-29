@@ -79,7 +79,7 @@ mod value_traits;
 
 pub use super::ast::SpecOp;
 pub use call_target::{CallTarget, CompilerIntrinsic, ContractMethod};
-pub(crate) use specification::visit_expressions;
+pub(crate) use specification::{Node as TypedBodyNode, visit_body_nodes, visit_expressions};
 pub use specification::{TypedClause, TypedInvariant, TypedSpec};
 use trigger_lowering::analyze_trigger;
 use value_traits::render_source_type_name;
@@ -167,6 +167,19 @@ struct FunctionSummary {
     specification_calls: IndexSet<String>,
     /// Diagnostic-only source sites for the effects and calls above.
     sites: effect_sites::EffectSites,
+}
+impl FunctionSummary {
+    fn from_body(context: &SemanticContext, body: &TypedBlock) -> Self {
+        let direct_effects = block_effects(context, body);
+        let calls = collect_called_functions(context, body);
+        let sites = effect_sites::effect_sites(context, body, direct_effects, &calls);
+        Self {
+            direct_effects,
+            calls,
+            specification_calls: IndexSet::new(),
+            sites,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedParam {
@@ -2643,7 +2656,13 @@ fn type_expr_mentions_name(ty: &TypeExpr, expected: &str) -> bool {
     false
 }
 fn recursive_function_call_cycle(context: &SemanticContext) -> Option<Vec<String>> {
-    let summaries = context.function_summaries.borrow().clone();
+    let summaries = context.function_summaries.borrow();
+    if summaries
+        .values()
+        .all(|summary| summary.calls.is_empty() && summary.specification_calls.is_empty())
+    {
+        return None;
+    }
     let mut function_names = summaries.keys().cloned().collect::<Vec<_>>();
     function_names.sort();
     let mut visit_state = function_names
@@ -2871,12 +2890,8 @@ fn validate_linked_program_inline(
                 .map(|param| param.name.clone())
                 .collect(),
         );
-        let summary = FunctionSummary {
-            direct_effects: block_effects(&context, &function.body),
-            calls: collect_called_functions(&context, &function.body),
-            specification_calls: specification::called_functions(&context, function),
-            sites: effect_sites::effect_sites(&context, &function.body),
-        };
+        let mut summary = FunctionSummary::from_body(&context, &function.body);
+        summary.specification_calls = specification::called_functions(&context, function);
         context
             .function_summaries
             .borrow_mut()
@@ -4219,7 +4234,7 @@ fn numeric_kind_to_type(kind: NumericKind) -> Type {
     }
 }
 fn typed_int_literal(value: &BigInt) -> Result<TypedExpr, SemanticError> {
-    if value.to_twos_bytes().len() > MAX_MANTISSA_BYTES {
+    if value.twos_byte_len() > MAX_MANTISSA_BYTES {
         return Err(SemanticError {
             code: "E_INT_LITERAL_OVERFLOW",
             message: "integer literal is outside the signed 512-bit Kotodama int domain".into(),
@@ -4420,15 +4435,15 @@ fn runtime_function_call_error(
     }
 }
 /// Reorder builtin call arguments after applying [`builtin_argument_labels`].
-fn reorder_builtin_call_arguments(
+fn reorder_builtin_call_arguments<'args>(
     builtin: Builtin,
     call_name: &str,
-    args: &[Expr],
+    args: &'args [Expr],
     argument_names: Option<&[Option<String>]>,
     implicit_receiver: bool,
     parameter_names: &[String],
     required: &[bool],
-) -> Result<CallArgumentPlan, SemanticError> {
+) -> Result<CallArgumentPlan<'args>, SemanticError> {
     let (labels, labelled) = builtin_argument_labels(
         builtin,
         call_name,
@@ -4455,14 +4470,14 @@ fn reorder_builtin_call_arguments(
 /// This is the label rule's "receiver methods and pure helpers" case for the
 /// List, StateMap paging, rounding and conversion intrinsics that are not
 /// registry builtins.
-fn reorder_flexible_call_arguments(
+fn reorder_flexible_call_arguments<'args>(
     call_name: &str,
-    args: &[Expr],
+    args: &'args [Expr],
     argument_names: Option<&[Option<String>]>,
     implicit_receiver: bool,
     parameter_names: &[String],
     required: &[bool],
-) -> Result<CallArgumentPlan, SemanticError> {
+) -> Result<CallArgumentPlan<'args>, SemanticError> {
     let receiver_count = usize::from(implicit_receiver);
     let user_args = args.get(receiver_count..).unwrap_or_default();
     let mut labelled = false;
@@ -4606,9 +4621,9 @@ fn render_simple_expr(expression: &Expr) -> Option<String> {
     })
 }
 #[derive(Debug)]
-struct CallArgumentPlan {
+struct CallArgumentPlan<'args> {
     /// Arguments in declaration/ABI order.
-    ordered: Vec<Expr>,
+    ordered: std::borrow::Cow<'args, [Expr]>,
     /// Indices into `ordered` in source evaluation order.
     evaluation_order: Vec<usize>,
     /// Whether the source call supplied any named arguments.
@@ -4777,15 +4792,15 @@ fn capture_named_argument_help(
         type_help::unknown_labels_help(call_name, &unknown, parameter_names),
     );
 }
-fn reorder_call_arguments(
+fn reorder_call_arguments<'args>(
     call_name: &str,
-    args: &[Expr],
+    args: &'args [Expr],
     argument_names: Option<&[Option<String>]>,
     implicit_receiver: bool,
     parameter_names: &[String],
     required: &[bool],
     positional_prefix: usize,
-) -> Result<CallArgumentPlan, SemanticError> {
+) -> Result<CallArgumentPlan<'args>, SemanticError> {
     let receiver_count = usize::from(implicit_receiver);
     if args.len() < receiver_count || positional_prefix > parameter_names.len() {
         return Err(SemanticError {
@@ -4871,11 +4886,8 @@ fn reorder_call_arguments(
             });
         }
     }
-    let mut ordered = Vec::with_capacity(args.len());
+    let mut next_slot = receiver_count;
     let mut evaluation_order = vec![0; args.len()];
-    if implicit_receiver {
-        ordered.push(args[0].clone());
-    }
     let mut first_omitted_optional = None;
     for (index, source_index) in source_slots.iter().enumerate() {
         let parameter_name = &parameter_names[index];
@@ -4890,8 +4902,8 @@ fn reorder_call_arguments(
                     ),
                 });
             }
-            evaluation_order[source_index + receiver_count] = ordered.len();
-            ordered.push(user_args[*source_index].clone());
+            evaluation_order[source_index + receiver_count] = next_slot;
+            next_slot += 1;
         } else if required.get(index).copied().unwrap_or(true) {
             return Err(SemanticError {
                 code: "E_MISSING_NAMED_ARGUMENT",
@@ -4903,6 +4915,18 @@ fn reorder_call_arguments(
             first_omitted_optional = Some(parameter_name);
         }
     }
+    // Keep source-order expressions borrowed when the validated ABI order already matches.
+    let ordered = if evaluation_order.iter().copied().eq(0..args.len()) {
+        std::borrow::Cow::Borrowed(args)
+    } else {
+        std::borrow::Cow::Owned(
+            args[..receiver_count]
+                .iter()
+                .chain(source_slots.into_iter().flatten().map(|i| &user_args[i]))
+                .cloned()
+                .collect(),
+        )
+    };
     Ok(CallArgumentPlan {
         ordered,
         evaluation_order,
@@ -4961,7 +4985,7 @@ fn append_test_call_site(
     };
     Ok(TypedExpr { expr, ty })
 }
-fn retain_named_call_evaluation_order(typed: TypedExpr, plan: &CallArgumentPlan) -> TypedExpr {
+fn retain_named_call_evaluation_order(typed: TypedExpr, plan: &CallArgumentPlan<'_>) -> TypedExpr {
     if !plan.is_named {
         return typed;
     }
@@ -5924,12 +5948,7 @@ fn analyze_function(
             });
         }
     }
-    let mut summary = FunctionSummary {
-        direct_effects: block_effects(context, &body),
-        calls: collect_called_functions(context, &body),
-        specification_calls: IndexSet::new(),
-        sites: effect_sites::effect_sites(context, &body),
-    };
+    let mut summary = FunctionSummary::from_body(context, &body);
     let function = TypedFunction {
         name: func.name.clone(),
         params: param_names,
@@ -6453,12 +6472,12 @@ fn analyze_test_assertion_call(
     context: &SemanticContext,
     call: &Expr,
     builtin: Builtin,
-    plan: &CallArgumentPlan,
+    plan: &CallArgumentPlan<'_>,
     vars: &mut HashMap<String, Type>,
 ) -> Result<TypedExpr, SemanticError> {
     use crate::testing::{AssertionKind, AssertionSite};
     validate_builtin_mode(context, builtin)?;
-    let args = plan.ordered.as_slice();
+    let args = plan.ordered.as_ref();
     let (kind, mut typed, value_type) = match builtin {
         Builtin::Assert => {
             if !(1..=2).contains(&args.len()) {
@@ -7076,7 +7095,7 @@ fn analyze_binding_pattern(
                 }]);
             }
             ensure_new_local_binding(context, name, vars)?;
-            // Bind the name and, if it's a tuple, also synthesize per-field bindings name#i.
+            // Named tuples and structs also expose their projected field bindings.
             let mut out = Vec::new();
             vars.insert(name.clone(), expr.ty.clone());
             if mutable {
@@ -7085,6 +7104,12 @@ fn analyze_binding_pattern(
                     .current_mutable_bindings
                     .borrow_mut()
                     .insert(name.clone());
+            }
+            if !matches!(expr.ty, Type::Tuple(_) | Type::Struct { .. }) {
+                return Ok(vec![TypedStatement::Let {
+                    name: name.clone(),
+                    value: expr,
+                }]);
             }
             out.push(TypedStatement::Let {
                 name: name.clone(),
@@ -12690,7 +12715,7 @@ fn analyze_expr_expected_inner(
                 });
             }
             let mut argument_plan = CallArgumentPlan {
-                ordered: args.clone(),
+                ordered: std::borrow::Cow::Borrowed(args),
                 evaluation_order: (0..args.len()).collect(),
                 is_named: false,
             };
@@ -12894,7 +12919,7 @@ fn analyze_expr_expected_inner(
                     )?;
                 }
             }
-            let args = argument_plan.ordered.as_slice();
+            let args = argument_plan.ordered.as_ref();
             if matches!(
                 source_builtin,
                 Some(Builtin::PointerConstructor(PointerConstructor::Json))
@@ -16066,6 +16091,40 @@ mod tests {
     }
 
     #[test]
+    fn named_binding_moves_nonaggregate_initializer_into_its_statement() {
+        let context = SemanticContext::new();
+        let mut vars = HashMap::new();
+        let mut mutable_bindings = HashSet::new();
+        let text = String::from("initializer");
+        let allocation = text.as_ptr();
+        let initializer = TypedExpr {
+            expr: ExprKind::String(text),
+            ty: Type::String,
+        };
+        let statements = analyze_binding_pattern(
+            &context,
+            &Pattern::Name("bound".into()),
+            true,
+            initializer,
+            &mut vars,
+            &mut mutable_bindings,
+        )
+        .expect("fresh binding");
+        let [TypedStatement::Let { name, value }] = statements.as_slice() else {
+            panic!("expected a single binding")
+        };
+        let ExprKind::String(text) = &value.expr else {
+            panic!("expected the original initializer")
+        };
+        assert_eq!(name, "bound");
+        assert_eq!(text, "initializer");
+        assert_eq!(text.as_ptr(), allocation);
+        assert_eq!(vars.get(name), Some(&Type::String));
+        assert!(mutable_bindings.contains(name));
+        assert!(context.current_mutable_bindings.borrow().contains(name));
+    }
+
+    #[test]
     fn typed_aggregate_traits_are_spawn_free_for_flat_width() {
         let expressions: Vec<_> = (0..16_384)
             .map(|_| TypedExpr {
@@ -17569,6 +17628,36 @@ mod tests {
             assert_eq!(error.code, code, "{}", error.message);
         }
     }
+    #[test]
+    fn validated_call_plan_borrows_source_order_and_retains_reordered_evaluation() {
+        let args = [Expr::String("first".into()), Expr::String("second".into())];
+        let parameters = ["left".into(), "right".into()];
+        let labels = [Some("left".into()), Some("right".into())];
+        let plan =
+            reorder_call_arguments("f", &args, Some(&labels), false, &parameters, &[true; 2], 0)
+                .unwrap();
+        assert!(
+            matches!(plan.ordered, std::borrow::Cow::Borrowed(ordered) if std::ptr::eq(ordered, &args[..]))
+        );
+        assert_eq!(plan.evaluation_order, [0, 1]);
+        let reversed = [Some("right".into()), Some("left".into())];
+        let reordered = reorder_call_arguments(
+            "f",
+            &args,
+            Some(&reversed),
+            false,
+            &parameters,
+            &[true; 2],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            reordered.ordered.as_ref(),
+            &[args[1].clone(), args[0].clone()]
+        );
+        assert_eq!(reordered.evaluation_order, [1, 0]);
+    }
+
     #[test]
     fn named_user_call_arguments_are_reordered_to_parameter_order() {
         let program = parse(

@@ -62,6 +62,16 @@ Its `irohad/test-network-private-settlement-route-control` feature is compiled s
 `target/ci-binaries/shipping`. Staging preserves both distinct daemon files.
 Cargo's `CARGO_BIN_EXE_*` supplies sibling binaries for other package tests.
 
+The PR runs `iroha_deploy` on three workers for ordinary tests, retained
+body history, and the 64-body expiry campaign. The ordinary worker also
+runs Clippy, builds, docs, integration targets and doctests. When Core is
+selected, the remaining binary-free node packages share a single build.
+Up to six workers run disjoint exact test names from the same Core library
+archive. The other harnesses run whole. Verification checks the combined
+results against the original inventory, including ignored cases.
+The CLI library receives the verified
+OpenSSH client as a read-only mount in both focused and archived jobs.
+
 Foundation-only source changes retain the affected library and local CLI
 checks, while deferring node-launching packages and the manifest's
 `daemon_packages` owners. This includes changes to `iroha_crypto` and `norito`:

@@ -1090,7 +1090,8 @@ fn ballot_advice_is_exactly_what_the_next_block_accepts() {
                 seen.insert(format!("{refusal:?}/{update}"));
             }
             if ledger.height + 1 == start + 2 {
-                ledger.ok(&ann, vote("park", &ann, 0));
+                let blocks = ledger.advice("park", &ann).minimum_duration_blocks;
+                ledger.ok(&ann, advised("park", &ann, false, 4, blocks));
             } else {
                 ledger.block(|_| Ok(())).expect("empty block");
             }

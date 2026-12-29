@@ -40,7 +40,7 @@ jobs:
         with:
           cache-on-failure: "true"
           shared-key: rust-lane-1.99.1-execution-privacy
-      - uses: ./.github/actions/start-privacy-test-container
+      - uses: ./.github/actions/start-archived-test-container
         with:
           image: ${{ inputs.image }}
       - name: Enforce data-model compile-unit budget
@@ -108,7 +108,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/start-privacy-test-container
+      - uses: ./.github/actions/start-archived-test-container
         with:
           image: ${{ inputs.image }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333

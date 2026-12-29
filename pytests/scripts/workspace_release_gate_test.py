@@ -40,7 +40,7 @@ BUILD_EFFICIENCY_PROVENANCE_TEST = (
     "scripts/tests/check_build_efficiency_provenance_test.py"
 )
 RESULT_CONSUMERS = (
-    "STANDARD", "SWAP", "PRIVACY", "NETWORK", "BUILD", "CONSISTENCY", "KOTODAMA", "PYTESTS",
+    "STANDARD", "SWAP", "NODE", "PRIVACY", "NETWORK", "BUILD", "CONSISTENCY", "KOTODAMA", "PYTESTS",
     "PARLIAMENT",
 )
 REQUIRED_NUMERIC_TEST_COMMANDS = (
@@ -444,7 +444,7 @@ def _aggregate_results(environment: dict[str, str]) -> subprocess.CompletedProce
 
     job = _job_block(PR_WORKFLOW.read_text(encoding="utf-8"), "rust_required")
     script = textwrap.dedent(job.split("        run: |\n", 1)[1])
-    selections = [environment.get(f"{pool}_SELECTED") for pool in ("STANDARD", "SWAP", "PRIVACY")]
+    selections = [environment.get(f"{pool}_SELECTED") for pool in ("STANDARD", "SWAP", "NODE", "PRIVACY")]
     environment = {"BINARY_FREE_SELECTED": str("true" in selections).lower(), **environment}
     return subprocess.run(
         ["bash", "-c", script], env={**os.environ, **environment},
@@ -466,16 +466,17 @@ def test_required_aggregate_accepts_only_explicit_success_or_skip(selected: bool
 @pytest.mark.parametrize("standard", [False, True])
 @pytest.mark.parametrize("swap", [False, True])
 @pytest.mark.parametrize("privacy", [False, True])
-def test_required_aggregate_matches_original_binary_free_selection(standard, swap, privacy) -> None:
+@pytest.mark.parametrize("node", [False, True])
+def test_required_aggregate_matches_original_binary_free_selection(standard, swap, privacy, node) -> None:
     """All resource pools must cover the independently selected binary-free work."""
     environment = {"CLASSIFIER_RESULT": "success", "SOURCE_GUARDS_RESULT": "success"}
     for name in RESULT_CONSUMERS:
-        selected = {"STANDARD": standard, "SWAP": swap, "PRIVACY": privacy}.get(name, False)
+        selected = {"STANDARD": standard, "SWAP": swap, "PRIVACY": privacy, "NODE": node}.get(name, False)
         environment[f"{name}_SELECTED"] = str(selected).lower()
         environment[f"{name}_RESULT"] = "success" if selected else "skipped"
-    environment["BINARY_FREE_SELECTED"] = str(standard or swap or privacy).lower()
+    environment["BINARY_FREE_SELECTED"] = str(standard or swap or privacy or node).lower()
     assert _aggregate_results(environment).returncode == 0
-    environment["BINARY_FREE_SELECTED"] = str(not (standard or swap or privacy)).lower()
+    environment["BINARY_FREE_SELECTED"] = str(not (standard or swap or privacy or node)).lower()
     assert _aggregate_results(environment).returncode != 0
     environment["BINARY_FREE_SELECTED"] = ""
     assert _aggregate_results(environment).returncode != 0
@@ -1001,7 +1002,7 @@ def _validate_pr_parity(workflow: str) -> list[str]:
         normalized_required = _normalized(required_job)
         for requirement in (
             "if: always()",
-            "needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_privacy, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]",
+            "needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_node, rust_privacy, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]",
             "SOURCE_GUARDS_RESULT: ${{ needs.rust_source_guards.result }}",
             "BINARY_FREE_SELECTED: ${{ needs.rust_changes.outputs.has_binary_free_rust }}",
             'test "$BINARY_FREE_SELECTED" = "$pool_selected"',
@@ -1009,6 +1010,8 @@ def _validate_pr_parity(workflow: str) -> list[str]:
             "STANDARD_SELECTED: ${{ needs.rust_changes.outputs.has_standard_rust }}",
             "SWAP_RESULT: ${{ needs.rust_affected_swap.result }}",
             "SWAP_SELECTED: ${{ needs.rust_changes.outputs.has_swap_rust }}",
+            "NODE_RESULT: ${{ needs.rust_node.result }}",
+            "NODE_SELECTED: ${{ needs.rust_changes.outputs.has_node_rust }}",
             "PRIVACY_RESULT: ${{ needs.rust_privacy.result }}",
             "PRIVACY_SELECTED: ${{ needs.rust_changes.outputs.has_privacy_rust }}",
             'test "$SOURCE_GUARDS_RESULT" = success',
