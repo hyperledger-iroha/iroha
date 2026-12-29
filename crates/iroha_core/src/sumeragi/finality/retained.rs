@@ -177,9 +177,12 @@ fn holds(
     }
 }
 
-/// Lowest height that an execution walk can read. Below it, on the original Taira network, lies
-/// the archive: the strict startup audit covers it, and each archived read is checked again.
+/// Lowest full frame readable by a descending execution walk. A portable prefix
+/// is reverified separately through that frame at mint and at every scrub.
 fn walk_floor(kura: &Kura) -> u64 {
+    if let Some(height) = kura.checkpoint_prefix_height() {
+        return height.saturating_add(1);
+    }
     kura.taira_encoding_boundary()
         .map_or(1, |boundary| boundary.last_archived + 1)
 }
@@ -569,7 +572,7 @@ impl RetainedAttestationProducer {
             .map_err(ProofError::from)
             .and_then(|chain| {
                 let (genesis, _) = super::attestation_genesis_proof(&chain)?;
-                super::current_execution_proof(&chain, height, genesis)?;
+                super::complete_attestation_proof(view, &chain, height, genesis)?;
                 Ok(genesis)
             });
         let genesis = match minted {
@@ -733,21 +736,43 @@ impl RetainedAttestationProducer {
             }
             return;
         }
-        // Genesis must still be the decision every request checks its own frame against. After a
-        // Taira archive that is the archived decision which the first current block extends.
-        let own = if floor == 1 { Some(own) } else { parent };
-        let Some(own) = own else {
-            return self.fault(holder, retained, "scrub receipt names no archived parent");
-        };
-        if own.iroha_hash() != pass.genesis.block_hash
-            || own.core_hash() != pass.genesis.core_hash
-            || own.result() != pass.genesis.result
-        {
-            return self.fault(
-                holder,
-                retained,
-                "scrubbed genesis differs from the retained decision",
-            );
+        if self.kura.checkpoint_prefix_height().is_some() {
+            // Rejoin the lowest native frame in this pass to a fresh proof of the
+            // entire omitted prefix. A stale shared cursor cannot renew coverage.
+            let genesis = pass.genesis;
+            let checked = CertifiedChain::new(view).and_then(|chain| {
+                chain.certified_portable_attestation(
+                    floor,
+                    (genesis.block_hash, genesis.core_hash, genesis.result),
+                )
+            });
+            match checked {
+                Ok(receipt) if AuthenticatedExecutionIdentity::of(receipt.committed()) == own => {}
+                Err(ExecutionAttemptError::Deferred(_)) => return,
+                _ => {
+                    return self.fault(
+                        holder,
+                        retained,
+                        "scrubbed portable prefix differs from retained history",
+                    );
+                }
+            }
+        } else {
+            // After a Taira archive the first current block extends the archived decision.
+            let own = if floor == 1 { Some(own) } else { parent };
+            let Some(own) = own else {
+                return self.fault(holder, retained, "scrub receipt names no archived parent");
+            };
+            if own.iroha_hash() != pass.genesis.block_hash
+                || own.core_hash() != pass.genesis.core_hash
+                || own.result() != pass.genesis.result
+            {
+                return self.fault(
+                    holder,
+                    retained,
+                    "scrubbed genesis differs from the retained decision",
+                );
+            }
         }
         self.scrub = None;
         self.next_scrub = pass.started_at + SCRUB_INTERVAL;

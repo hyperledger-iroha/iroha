@@ -20,7 +20,10 @@ fn installed_signer() -> KeyPair {
 fn status(view: &impl StateReadOnly, height: u64) -> SumeragiStatus {
     SumeragiStatus {
         protocol_version: iroha_data_model::sumeragi::PROTOCOL_VERSION,
-        config_fingerprint: Hash::new(b"adopted store configuration"),
+        config_fingerprint: match view.kura().taira_origin() {
+            Some(origin) => origin.config_fingerprint().unwrap(),
+            None => Hash::new(b"ordinary test network configuration"),
+        },
         beacon_horizon: None,
         instance: CertifiedChain::new(view).unwrap().instance().0,
         height: height + 1,
@@ -51,7 +54,7 @@ fn attest(
     let signer = installed_signer();
     let identity = NodeIdentity {
         node_id: iroha_model_base::peer::PeerId::new(signer.public_key().clone()),
-        config_fingerprint: status.config_fingerprint,
+        config_fingerprint: Hash::new(b"adopted store local driver configuration"),
     };
     build_attestation(
         view,
@@ -77,7 +80,7 @@ fn statement(store: &AdoptedTairaStore, height: u64) -> SumeragiFinalityAttestat
         node_fingerprint: Hash::new(node_id.encode()),
         node_id,
         build_fingerprint: Hash::new(b"adopted store build"),
-        config_fingerprint: status.config_fingerprint,
+        config_fingerprint: Hash::new(b"adopted store local driver configuration"),
         genesis_block_hash: store.hash(1),
         genesis_finality_proof: store.predecessor_proof(1),
         status,
@@ -287,6 +290,7 @@ fn a_client_accepts_the_statement_of_the_adopted_network() {
     refused(&|body| {
         body.genesis_finality_proof.committee.pop();
     });
+    refused(&|body| body.genesis_finality_proof.committee.swap(0, 1));
     // An archived tip is not a current statement, whatever the status says.
     refused(&|body| {
         body.finality_proof = store.predecessor_proof(A);
@@ -299,6 +303,10 @@ fn a_client_accepts_the_statement_of_the_adopted_network() {
         body.status.applied_height = 1;
     });
     refused(&|body| body.status.instance[0] ^= 1);
+    refused(&|body| body.status.config_fingerprint = body.config_fingerprint);
+    let mut altered = sign(original.clone());
+    altered.body.challenge[0] ^= 1;
+    assert!(altered.verify(SCOPE).is_err());
     // The private scope does not read this network's genesis.
     let private = CertifiedResultScope::NonGlobal;
     assert!(original.validate_consistency(private).is_err());
@@ -330,6 +338,7 @@ fn statements_of_two_networks_cannot_be_mixed() {
     claimed.finality_proof = other.body.finality_proof.clone();
     claimed.status.committed_height = 2;
     claimed.status.applied_height = 2;
+    assert!(claimed.validate_consistency(SCOPE).is_err());
     claimed.status.instance = other.body.status.instance;
     assert!(claimed.validate_consistency(SCOPE).is_err());
     claimed.network_id = other.body.network_id;

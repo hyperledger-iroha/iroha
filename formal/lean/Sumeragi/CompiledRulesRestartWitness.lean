@@ -45,6 +45,7 @@ def xR : SafetyRecord where
   timeout := some ⟨0, some rawQc⟩
   lock := some rawQc
   highTc := some rawTc
+  alternateTc := none
   firstPrepare := none
 
 /-- The checks that accept every key and certificate. -/
@@ -54,7 +55,7 @@ def chkAll : Checks := ⟨fun _ => true, fun _ => true, fun _ => true⟩
 theorem xR_ok : checkConsistency chkAll xR = .ok () := by
   have here : PrepareHere chkAll xR rawQc := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
   have tcHere : TcHere chkAll xR rawTc := ⟨rfl, rfl, rfl, rfl, rfl⟩
-  refine (checkConsistency_ok_iff chkAll).mpr ⟨Or.inr rfl, Or.inl rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩
+  refine (checkConsistency_ok_iff chkAll).mpr ⟨Or.inr rfl, Or.inl rfl, rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro qc h
     cases h
   · intro qc h
@@ -63,6 +64,7 @@ theorem xR_ok : checkConsistency chkAll xR = .ok () := by
   · intro t h
     cases h
     exact tcHere
+  · intro _ h; cases h
   · intro t h qc hq
     cases h
     cases hq
@@ -94,6 +96,7 @@ def coreR : CompiledRestore.CoreView SafetyRecord where
   verifyTc := fun _ _ => true
   prepareSigOk := fun _ => true
   proposalSigOk := fun _ => true
+  consistent := fun _ => true
 
 /-- **The compiled `record_matches_tip` accepts the record.** -/
 theorem tipR : CompiledRestore.matchesTip coreR (toRestore xR) = true := by

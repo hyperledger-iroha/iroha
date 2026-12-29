@@ -874,8 +874,7 @@ impl SnapshotMerkleMetadata {
         let leaves = self.parse_leaves()?;
         Ok(MerkleTree::<[u8; 32]>::from_hashed_leaves_sha256(leaves))
     }
-    fn verify_self(&self) -> Result<(), SnapshotMerkleError> {
-        let chunk_size = self.chunk_size()?;
+    fn verify_leaf_count(&self, chunk_size: NonZeroUsize) -> Result<(), SnapshotMerkleError> {
         let expected_leaves = self.expected_leaf_count(chunk_size)?;
         let actual_leaves = self.leaf_hashes_hex.len() as u64;
         if expected_leaves != actual_leaves {
@@ -884,6 +883,10 @@ impl SnapshotMerkleMetadata {
                 actual: actual_leaves,
             });
         }
+        Ok(())
+    }
+    fn verify_self(&self) -> Result<(), SnapshotMerkleError> {
+        self.verify_leaf_count(self.chunk_size()?)?;
         let tree = self.tree()?;
         let Some(root) = tree.root() else {
             return Err(SnapshotMerkleError::RootHexMalformed);
@@ -919,11 +922,22 @@ impl SnapshotMerkleMetadata {
                 actual: bytes_len,
             });
         }
-        let computed = SnapshotMerkleMetadata::from_bytes(bytes, metadata_chunk_size);
-        if computed.root_hex != self.root_hex {
+        // The transfer's chunk size is untrusted. Reject impossible leaf counts before
+        // allocating the payload tree. Only its root is needed, never a second hex list.
+        self.verify_leaf_count(metadata_chunk_size)?;
+        let computed = MerkleTree::<[u8; 32]>::from_hashed_leaves_sha256(chunk_hashes(
+            bytes,
+            metadata_chunk_size,
+        ));
+        let root = computed
+            .root()
+            .ok_or(SnapshotMerkleError::RootHexMalformed)?;
+        let actual = hex::encode(root.as_ref());
+        drop(computed);
+        if actual != self.root_hex {
             return Err(SnapshotMerkleError::RootMismatch {
                 expected: self.root_hex.clone(),
-                actual: computed.root_hex,
+                actual,
             });
         }
         if bytes.is_empty() {
@@ -3945,11 +3959,16 @@ where
         }
         // The newest signed generation below the Kura tip: the next Kura block certifies its
         // World. The snapshot written at shutdown sits at the tip and waits for its successor.
+        // A portable prefix authenticates the omitted bodies but cannot execute them.
+        // The physical replay floor and any governed startup floor both apply.
+        let restore_floor = kura
+            .history_boundary()
+            .map_or(0, |checkpoint| checkpoint.height)
+            .max(kura.checkpoint_prefix_height().unwrap_or(0));
         let Some(restorable) = restorable_snapshot_generations(
             store_dir,
             block_count,
-            kura.history_boundary()
-                .map_or(0, |checkpoint| checkpoint.height),
+            restore_floor,
             verification_key,
             expected_chain_id,
             *expected_network_id,
@@ -4016,12 +4035,11 @@ where
             }
         }
         Err(first_failure.unwrap_or_else(|| {
-            if let Some(boundary) = kura.history_boundary()
-                && restorable.current_height.is_none_or(|height| height < boundary.height)
+            if restore_floor > 0
+                && restorable.current_height.is_none_or(|height| height < restore_floor)
             {
                 return TryReadError::InvalidSnapshotBoundary(format!(
-                    "no authenticated snapshot is available at or above durable runtime history boundary {}",
-                    boundary.height,
+                    "no authenticated snapshot is available at or above restore height {restore_floor}",
                 ));
             }
             restorable.current_height.map_or_else(

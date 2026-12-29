@@ -394,3 +394,59 @@ async fn a_state_that_differs_from_the_signed_boundary_at_a_is_refused() {
     assert_eq!(sums(&sut.telemetry), [0; 5]);
     assert_eq!(reads(&sut.telemetry).await, Vec::<usize>::new());
 }
+
+#[tokio::test(start_paused = true)]
+async fn portable_status_uses_certified_cut_and_requires_every_suffix_body() {
+    let fixture = std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(crate::snapshot::tests::transferred_checkpoint_fixture)
+        .unwrap()
+        .join()
+        .unwrap();
+    let state = &fixture.restored;
+    let local = checked_peer_id();
+    let mut peers = state.world.peers.block();
+    peers.get_mut().extend([local.clone()]);
+    peers.commit();
+    let (_, online) = watch::channel(OnlinePeers::default());
+    let elapsed = Duration::from_secs(10);
+    let genesis = fixture.source.committed(1).block().header().creation_time();
+    let (_clock, time) = TimeSource::new_mock(genesis + elapsed);
+    let queue = Arc::new(Queue::test(
+        iroha_config::parameters::actual::Queue::default(),
+        &time,
+    ));
+    let (telemetry, _child) = start(
+        Arc::new(Metrics::default()),
+        Arc::clone(state),
+        Arc::clone(&fixture.kura),
+        queue,
+        (online, local),
+        time,
+        true,
+    )
+    .unwrap();
+    let build = BuildStatus::default();
+    let (status, height) = telemetry
+        .status_snapshot(&build)
+        .await
+        .unwrap()
+        .into_parts();
+    assert_eq!((status.blocks, height, status.uptime.0), (2, 2, elapsed));
+    assert_eq!(sums(&telemetry), [0; 5]);
+    // Mimic publication of the certified successor in the applied journal.
+    let mut journal = state.block_hashes.block();
+    journal.push_for_tests(fixture.source.committed(3).block_hash());
+    journal.commit_for_tests();
+    fixture
+        .kura
+        .corrupt_canonical_body_for_testing(NonZeroUsize::new(3).unwrap())
+        .unwrap();
+    assert!(matches!(
+        telemetry.status_snapshot(&build).await,
+        Err(StatusSnapshotError::MissingBlock)
+    ));
+    assert_eq!(telemetry.metrics.block_height.get(), 2);
+    assert_eq!(sums(&telemetry), [0; 5]);
+    assert_eq!(reads(&telemetry).await, [1, 3]);
+}

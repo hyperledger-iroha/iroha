@@ -35910,12 +35910,18 @@ impl State {
     /// # Errors
     ///
     /// Returns a `LaneLifecycleError` if the catalog does not match Kura's immutable configured
-    /// baseline or the retained geometry journal no longer reaches the primary replay floor.
+    /// baseline, the retained geometry journal no longer reaches the primary replay floor,
+    /// or a portable prefix omits bodies required to replay from genesis.
     pub fn preflight_configured_primary_geometry_replay(
         kura: &Kura,
         network_id: &iroha_data_model::NetworkId,
         configured_lane_catalog: &LaneCatalog,
     ) -> Result<(), LaneLifecycleError> {
+        if let Some(height) = kura.checkpoint_prefix_height() {
+            return Err(LaneLifecycleError::Storage(format!(
+                "portable Kura omits bodies through height {height}; restore an authenticated snapshot at or above that height"
+            )));
+        }
         kura.bind_lane_storage_network(*network_id)
             .map_err(|error| LaneLifecycleError::Storage(error.to_string()))?;
         let configured_hash = LaneLifecycleParameterV1::catalog_hash(configured_lane_catalog);
@@ -36008,10 +36014,10 @@ impl State {
     }
     /// Anchor Kura's physical primary to a trusted, decoded Nexus runtime snapshot.
     ///
-    /// Unlike [`Self::prepare_configured_primary_geometry_anchor`], this does not replace the
-    /// effective runtime catalog in State. It verifies the journal's original H0
-    /// reference against the configured baseline; the snapshot's current and
-    /// predecessor instances are authenticated separately during geometry recovery.
+    /// Keep the snapshot's effective runtime catalog. A fresh portable prefix ending at
+    /// the checkpoint's certified successor may establish its initial local bindings after
+    /// complete State authentication. Every other store must already have the original
+    /// H0 reference. Geometry recovery separately authenticates retained instances.
     ///
     /// # Errors
     /// Returns an error if storage cannot bind the network, State lacks a restored
@@ -36055,6 +36061,7 @@ impl State {
         if self.kura.emergency_fast_startup_enabled() {
             Ok(())
         } else {
+            self.prepare_portable_checkpoint_geometry(&geometry, configured_hash)?;
             self.kura
                 .verify_configured_primary_geometry_reference(
                     geometry.lane_config.primary(),

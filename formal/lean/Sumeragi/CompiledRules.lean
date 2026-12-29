@@ -70,7 +70,7 @@ are replaced by:
   per-certificate verifier observations `QcBridge`/`TcBridge`, into the restored pool step
   (`poolRestored`), a reservation (`recordedRestored`), a lock (`lockRestored`), the cache
   insertions (`stepRestore`), the `high_tc` write (`CWrite.restore`) and the resend rule
-  (`CAccepted.resendRestored`).
+  (`CAccepted.resendRestored` and `CAccepted.restoredFresh`).
 * `FormedQc`: a `FormationReentry` formation call, with the log `voteLog`; `recorded` is
   `voteLog_recorded` and pool custody at the call is `FormationReentry.Reentry.inv` along a
   chain of reducer steps from the fresh pool of `enter_height`.
@@ -1076,9 +1076,21 @@ inductive CAccepted (B : Base C H) (D : Digests H) : Held → Prop where
       (high : i.high = t.head.high.map (fun q => D.digest (.qc q)))
       (full : i.full = true → TcAccepts (qcSetting B) (tcSetting B) true t)
       (withHigh : i.withHigh = true → TcAccepts (qcSetting B) (tcSetting B) false t)
-      (observed : (verifyTcCached i c).1 = p.verified) (core : p.height = D.height) : CAccepted B D h
+      (observed : (verifyTcCached i c).1 = p.verified) (core : p.height = D.height)
+      (witness : CompiledJustify.WitnessCall D (tcOf B) p (verifyTcCached i c).2) : CAccepted B D h
   | own {s : SendIn} (sent : SentDerived (CHead B D) s) {v : UInt64} {j : Option TcHead} {bh : Nat}
       (acc : (sendProposal s).accepts = some (v, j, bh)) : CAccepted B D (accept v j bh)
+  /-- Both heads at reservation are backed by verified evidence. In particular
+  the alternate may differ from the one that prompted fresh work. -/
+  | fresh {s : SendIn} {tc : TcHead} {a : CompiledJustifyProgram.Exclusion} {bh : Nat}
+      (d : CompiledOwnProposalProgram.AuthoredIn)
+      (authored : CompiledOwnProposalProgram.authoredAttachments d = some (s.body, some tc, some a))
+      (high : tc.high.isSome = true) (prior : tc.view.toNat + 1 = d.view.toNat)
+      (main : CHead B D tc)
+      (other : ∀ x, d.alternate = some x → ∃ t : Tc, t.head = x.tc ∧
+        TcAccepts (qcSetting B) (tcSetting B) true t)
+      (acc : (sendProposal s).accepts = some (d.view, some tc, bh)) :
+      CAccepted B D (accept d.view (CompiledJustifyProgram.required (some tc) (some a)) bh)
   /-- `resend_recorded_proposal` of the proposal of a record `restore_round` received: the
   premises of `SentDerived.resend` with its `rule` replaced by
   `RestoredRecordRules.resendRecorded_rule`. `link` [obs]: the `Recorded` it read is the
@@ -1089,9 +1101,30 @@ inductive CAccepted (B : Base C H) (D : Digests H) : Held → Prop where
       (frame : s.view = r.view) (store : CompiledBuildState.StoreReach s.hash r.blocks)
       {core : CompiledRestore.CoreView SafetyRecord} {x : SafetyRecord} (rin : RecordIn B core x)
       (link : r.recorded = x.proposal.map RestoredRecordRules.recordedOf)
+      (ordinary : ∀ p, x.proposal = some p → p.exclusion = none)
       (bridge : ∀ p, x.proposal = some p → ∀ tc, p.justify = some tc → TcBridge (qcSetting B) (tcSetting B) core tc)
       {v : UInt64} {j : Option TcHead} {bh : Nat}
       (acc : (sendProposal s).accepts = some (v, j, bh)) : CAccepted B D (accept v j bh)
+  /-- Resend with the exclusion of this signed proposal, irrespective of the
+  current alternate. `link` projects the restored proposal's view, block and
+  justification. The handoff of `recorded.exclusion` to `send_proposal` is
+  observed separately from that projection in the reviewed MIR. The two
+  verifier observations apply to the original attachments. -/
+  | restoredFresh {s : SendIn} (r : CompiledOwnProposalProgram.ResendIn) (me : CompiledOwnProposalProgram.Me)
+      (decided : CompiledOwnProposalProgram.resendRecorded r = some (me, s.body, s.justify))
+      (frame : s.view = r.view) (store : CompiledBuildState.StoreReach s.hash r.blocks)
+      {core : CompiledRestore.CoreView SafetyRecord} {x : SafetyRecord} (rin : RecordIn B core x)
+      (link : r.recorded = x.proposal.map RestoredRecordRules.recordedOf)
+      {p : CompiledRecordCheck.RecordedProposal} (held : x.proposal = some p)
+      {t a : CompiledTcVerifierProgram.TimeoutCert} (justify : p.justify = some t)
+      (exclusion : p.exclusion = some a)
+      (main : TcBridge (qcSetting B) (tcSetting B) core t)
+      (other : TcBridge (qcSetting B) (tcSetting B) core a)
+      {v : UInt64} {j : Option TcHead} {bh : Nat}
+      (acc : (sendProposal s).accepts = some (v, j, bh)) :
+      CAccepted B D (accept p.view (CompiledJustifyProgram.required
+        (some (RestoredRecordRules.tcHead t)) (some (RestoredRecordRules.exclusionOf t a)))
+        (RestoredRecordRules.recordedOf p).blockHash)
 
 /-- **The resend rule of a restored proposal, derived**: `SentDerived.resend` with
 `P = SoundHead H`, its `rule` from `RestoredRecordRules.resendRecorded_rule`. -/
@@ -1101,21 +1134,37 @@ theorem resendDerived {B : Base C H} {s : SendIn} (r : CompiledOwnProposalProgra
     (frame : s.view = r.view) (store : CompiledBuildState.StoreReach s.hash r.blocks)
     {core : CompiledRestore.CoreView SafetyRecord} {x : SafetyRecord} (rin : RecordIn B core x)
     (link : r.recorded = x.proposal.map RestoredRecordRules.recordedOf)
+    (ordinary : ∀ p, x.proposal = some p → p.exclusion = none)
     (bridge : ∀ p, x.proposal = some p → ∀ tc, p.justify = some tc → TcBridge (qcSetting B) (tcSetting B) core tc) :
     SentDerived (SoundHead H) s := by
   obtain ⟨⟨chk, frame', pOk, qOk, bytes, decoded⟩, tip, setting⟩ := rin
   exact .resend r me decided frame store
-    (RestoredRecordRules.resendRecorded_rule (S := qcSetting B) (T := tcSetting B) decoded tip r link bridge setting)
+    (RestoredRecordRules.resendRecorded_rule (S := qcSetting B) (T := tcSetting B) decoded tip r link ordinary bridge setting)
 
 theorem CAccepted.accepted {B : Base C H} {D : Digests H} {h : Held} (a : CAccepted B D h) :
     AcceptedDerived D (qcOf B) (tcOf B) h := by
   cases a with
-  | received acc t head c cache i digest high full withHigh observed core =>
+  | received acc t head c cache i digest high full withHigh observed core witness =>
     exact .received acc t head c cache.covered i digest high (fun f => okOf (full f))
-      (fun w => okHighOf (withHigh w)) observed core
+      (fun w => okHighOf (withHigh w)) observed core witness
   | own sent acc => exact .own (sentDerived_mono (fun _ ch => ch.sound) sent) acc
-  | resendRestored r me decided frame store rin link bridge acc =>
-    exact .own (resendDerived r me decided frame store rin link bridge) acc
+  | fresh d authored high prior main other acc =>
+    refine .fresh (OwnProposalJustified.authored_override_sent authored high prior main.sound ?_) acc
+    intro x slot
+    obtain ⟨t, head, verified⟩ := other x slot
+    exact ⟨t, head, VerifierContracts.tc_sound (qcSetting B) (tcSetting B) verified⟩
+  | resendRestored r me decided frame store rin link ordinary bridge acc =>
+    exact .own (resendDerived r me decided frame store rin link ordinary bridge) acc
+  | restoredFresh r me decided frame store rin link held justify exclusion main other acc =>
+    obtain ⟨⟨_, _, _, _, _, decoded⟩, tip, setting⟩ := rin
+    have sent := RestoredRecordRules.restoredExclusion decoded tip held justify exclusion main other setting
+    obtain ⟨rec, hash, _, read, view, key, body, cert⟩ := CompiledOwnProposal.resendRecorded_some decided
+    rw [link, held, Option.map_some] at read
+    cases Option.some.inj read
+    obtain ⟨hv, hj, hb, _⟩ := CompiledOwnProposal.sendProposal_accepts acc
+    rw [hv, frame, ← view, hj, cert, hb, CompiledBuildState.storeReach_keyed store _ _ body, ← key] at acc
+    simp only [RestoredRecordRules.recordedOf, justify, Option.map_some] at acc
+    exact .fresh sent acc
 
 /-! ## 5. The two programs of `on_qc` -/
 
@@ -1519,7 +1568,7 @@ theorem prefix_of_calls {i : PrepareInput} {me : Nat} {c : PrepareReservation.Vo
 on the compiled contracts of the derived settings. -/
 theorem PreparedBy.justified {B : Base C H} {D : Digests H} {w : Nat} {x : Value} (pb : PreparedBy B D w x)
     {p t : Nat} (ev : H.events p t = .prepare (w + 1) x) :
-    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → x = y := by
+    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → x = y ∨ HonestOverride H w u y.blockHash := by
   obtain ⟨controls, base, me, c, calls, evidence, hv, hx⟩ := pb
   have pos : c.view ≠ 0 := by
     intro z
@@ -1667,7 +1716,9 @@ structure Compiled (C : Committee) (H : History C) where
   digests : Digests H
   run : ∀ p, C.Honest p → Run base digests (H.events p)
 
-/-- **`HonestMemberRules` from the compiled history.** -/
+/-- **`HonestMemberRules` from the compiled history.** Received proposals
+include both TC verifier calls. The own-proposal model covers ordinary
+proposals only. -/
 theorem rules (K : Compiled C H) : HonestMemberRules H where
   signing p honest := (K.run p honest).follows
   learned p honest t v x ev := ((K.run p honest).evidenced.learn t v x ev).honest

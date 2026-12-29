@@ -218,7 +218,7 @@ theorem tcHit_ok : (CompiledCertCacheProgram.verifyTcCached tcHit cR).1 = prop1.
 cache (`CAccepted.received` against `cache_restored`). -/
 theorem acceptedR : CAccepted B D held1 :=
   CAccepted.received prop1_accepts tW rfl cR cache_restored tcHit rfl rfl (fun h => by cases h)
-    (fun h => by cases h) tcHit_ok rfl
+    (fun h => by cases h) tcHit_ok rfl (by intro a h; cases h)
 
 /-- `try_prepare`'s record input on the restored state. -/
 def baseR : RecordInput := {base1 with safety := sR.sig.safety, high := sR.sig.high}
@@ -299,6 +299,15 @@ theorem signing_restored : ∀ p, C4.Honest p → Signer.Follows (H.events p) :=
 
 /-- `justified`, derived, at key 0's Prepare of view 1 after the restart. -/
 theorem justified_restored : ∃ tc : HonestTimeoutCert H 0, ∀ u y, tc.high = some (u, y) → x = y :=
+  by
+    obtain ⟨tc, high⟩ := CompiledJustify.verifyTc_sound (T := tcOf B) (t := tW) (i := tcHit)
+      cache_restored.covered rfl rfl (fun h => by cases h) (fun h => by cases h) rfl tcHit_ok
+    refine ⟨tc, fun u y hy => ?_⟩
+    rw [high] at hy
+    exact (Prod.mk.inj (Option.some.inj hy)).2
+
+theorem justified_event_restored :
+    ∃ tc : HonestTimeoutCert H 0, ∀ u y, tc.high = some (u, y) → x = y ∨ HonestOverride H 0 u y.blockHash :=
   (rules KR).justified 0 rfl 5 0 x rfl
 
 /-- **`CompiledSafety.commitAgreement` applied to the instance.** -/

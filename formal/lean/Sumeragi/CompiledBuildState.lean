@@ -9,14 +9,13 @@ writer of `Core.view`, `Core.build`, `Core.fresh_build` and `Core.high_tc` onto
 `St = (view, build, fresh_build.is_some(), high_tc)`, and of every writer of
 `Core.blocks` onto `Store`.
 
-**The build invariant.** `Busy s` is "`build ≠ Idle` or `fresh_build` is `Some`". The
-invariant `Inv` says: above view zero, a busy state has a `Core.high_tc` that is either
-the TC of `view − 1` without a PrepareQC, or a TC of view at least `view`. Its corollary
-`Inv.gate` is the statement "while `view = v > 0` and the build is busy, the
-`Core.high_tc` whose view is `v − 1` carries no PrepareQC". The corollary alone is not
-preserved: `on_verified_tc` may store a TC while `awaiting` without advancing the view,
-and the TC it stores then has a view of at least `v` (`newerTc`), which is the second
-disjunct.
+**The build invariant.** Above view zero a busy build has either a TC of
+`view − 1` with no high or with an exclusion at build time, or a newer TC
+stored while awaiting an advance. A retry is a separate monitored transition.
+It needs a pending re-proposal, an idle builder, the fetch deadline, the
+requested high block and a matching alternate (`retry_allowed`). The current
+alternate is checked again at dispatch by `authoredAttachments`. No invariant
+assumes that a particular alternate is retained through asynchronous authoring.
 
 * `Step` has one constructor per compiled writer (`CompiledBuildStateProgram.models`);
   the inlined callees (`request_build`, `wait_for_work`, `request_authoring`,
@@ -26,14 +25,12 @@ disjunct.
   `Core::blank` and after every height entry. `restore_inv`: after `restore_round`,
   given the named hypothesis that the build is idle; `enter_idle` discharges it for the
   compiled call (`enter_height` runs `reset_view` at bb22, which dominates the call at
-  bb70 with no modeled call between; translator check).
-* `busy_created`: a busy state is created from an idle one only by `propose`, either
-  scheduling at view zero or requesting a build for `TC(view − 1)` without a PrepareQC
-  (`propose_build`). Every other call of `request_build` (`build_tick` from `Scheduled`
-  or `IdleWait`, `wait_for_work`, `on_payload_ready` from `IdleWait`) runs in a busy
-  state at the same view and `high_tc`.
-* `gate_of_reach`: at `request_authoring`, reached from `on_control_witness_built` in a
-  reachable state, `Sent.authored`'s `gate` holds.
+  bb72 with no modeled call between; translator check).
+* `busy_created`: only `propose` and `retry_excluded_high` can start a busy build
+  from idle. All other calls to `request_build` run in an already busy state.
+* `gate_of_reach`: at a reachable call of `request_authoring`, a preceding TC
+  with a high requires an exclusion. This is a comparison on observed inputs.
+  Certificate verification is a separate premise of the proposal rule.
 
 **Views.** `Core.view` is written only by `advance_to`, `enter_height` and
 `restore_round` (`CompiledViewInvariantProgram.viewWriters`, the view-invariant writer
@@ -49,31 +46,45 @@ parameter. -/
 namespace Sumeragi.CompiledBuildState
 
 open CompiledBuildStateProgram CompiledOwnProposalProgram CompiledOwnProposal
-open CompiledJustifyProgram (TcHead)
+open CompiledJustifyProgram (TcHead Exclusion permitsFresh)
 
 /-! ## The invariant -/
 
 /-- A build is in progress: `build ≠ Build::Idle` or `fresh_build.is_some()`. -/
 def Busy (s : St) : Prop := s.build ≠ .idle ∨ s.fresh = true
 
-/-- Above view zero a busy state's `Core.high_tc` is `TC(view − 1)` without a PrepareQC, or a
-TC of view at least `view`. -/
+/-- A preceding TC permits building when it lacks a high or an observed alternate
+satisfies the exclusion rule. This predicate does not authenticate either certificate. -/
+def BuildGate (tc : TcHead) : Prop :=
+  tc.high = none ∨ ∃ w, permitsFresh tc w = true
+
+/-- Above view zero a busy build keeps its preceding TC or a strictly newer TC. -/
 def Inv (s : St) : Prop :=
   0 < s.view.toNat → Busy s →
     ∃ tc, s.highTc = some tc ∧
-      ((tc.view.toNat + 1 = s.view.toNat ∧ tc.high = none) ∨ s.view.toNat ≤ tc.view.toNat)
+      ((tc.view.toNat + 1 = s.view.toNat ∧ BuildGate tc) ∨ s.view.toNat ≤ tc.view.toNat)
 
-/-- **The view-change statement.** While the build is busy at view `v`, the `Core.high_tc`
-whose view is `v − 1` carries no PrepareQC. -/
 theorem Inv.gate {s : St} (inv : Inv s) (busy : Busy s) :
-    ∀ tc, s.highTc = some tc → tc.view.toNat + 1 = s.view.toNat → tc.high = none := by
+    ∀ tc, s.highTc = some tc → tc.view.toNat + 1 = s.view.toNat → BuildGate tc := by
   intro tc high view
   obtain ⟨tc', high', h⟩ := inv (by omega) busy
   rw [high] at high'
   obtain rfl := Option.some.inj high'
-  rcases h with ⟨_, none⟩ | le
-  · exact none
+  rcases h with ⟨_, gate⟩ | le
+  · exact gate
   · omega
+
+/-- Exact observations needed to request fresh work from a stalled fetch. A timer
+cannot justify a retry on its own. In particular the witness is the observed slot. -/
+theorem retry_allowed (i : RetryIn) (s : St) :
+    retryAllowed i s = true ↔
+      ((i.repropose = true ∧ s.build = .idle) ∧
+        i.now.toNat ≥ min (i.entered.toNat + i.fetchRetry.toNat) u64Max.toNat) ∧
+      ∃ tc, s.highTc = some tc ∧
+        (tc.view.toNat + 1 = s.view.toNat ∧
+          ∃ q, tc.high = some q ∧ q.fields.value.blockHash = i.hash) ∧
+        ∃ w, i.alternate = some w ∧ permitsFresh tc w = true := by
+  simp only [retryAllowed, Bool.and_eq_true, decide_eq_true_eq, Option.any_eq_true, beq_iff_eq]
 
 theorem not_busy {s : St} (build : s.build = .idle) (fresh : s.fresh = false) : ¬ Busy s := by
   rintro (h | h)
@@ -314,6 +325,8 @@ inductive Step : St → St → Prop where
   and `Core.high_tc` itself. -/
   | propose (s : St) (i : ProposeIn) (view : i.view = s.view) (high : i.highTc = s.highTc)
       (due : UInt64) (r : RequestIn) (b : Option Me) : Step s (proposeEffect i due r b s)
+  /-- A pending high fetch may trigger a fresh request on its retry deadline. -/
+  | retry (s : St) (i : RetryIn) : Step s (retryExcludedHigh i s)
   /-- `try_repropose()` → `propose_block`. -/
   | repropose (s : St) (i : ReproposeIn) (b : Option Me) : Step s (reproposeEffect i b s)
   /-- `on_payload_authored` → `propose_block`. -/
@@ -348,12 +361,21 @@ theorem step_inv {s s' : St} (inv : Inv s) (step : Step s s') : Inv s' := by
       obtain ⟨tc, hh, hv, hn⟩ := propose_build hp
       have frame := frame_requestBuild r s
       intro _ _
-      refine ⟨tc, frame.2.trans (high ▸ hh), Or.inl ⟨?_, hn⟩⟩
+      refine ⟨tc, frame.2.trans (high ▸ hh), Or.inl ⟨?_, Or.inl hn⟩⟩
       rw [frame.1, ← view]
       exact hv
     | block body j => exact inv_frame inv (frame_blockEffect b s) (grows_blockEffect b s)
     | fetch q => exact inv
     | idle => exact inv
+  | retry i =>
+    unfold retryExcludedHigh
+    split
+    · rename_i allowed
+      obtain ⟨_, tc, hh, ⟨hv, _⟩, w, _, permit⟩ := (retry_allowed i s).mp allowed
+      have frame := frame_requestBuild i.request s
+      intro _ _
+      exact ⟨tc, frame.2.trans hh, Or.inl ⟨hv.trans (congrArg UInt64.toNat frame.1.symm), Or.inr ⟨w, permit⟩⟩⟩
+    · exact inv
   | repropose i b => exact inv_frame inv (frame_reproposeEffect i b s) (grows_reproposeEffect i b s)
   | authored i b => exact inv_frame inv (frame_authoredEffect i b s) (grows_authoredEffect i b s)
   | tick i => exact inv_frame inv (frame_buildTick i s) (grows_buildTick i s)
@@ -425,6 +447,8 @@ theorem step_waiting {s s' : St} {req wake : UInt64} (step : Step s s')
     · exact block b
     · exact .inl waiting
     · exact .inl waiting
+  | retry i =>
+    exact .inl (by simp [retryExcludedHigh, retryAllowed, waiting])
   | repropose i b =>
     unfold reproposeEffect
     split
@@ -503,14 +527,21 @@ theorem deferred_wait_bounded {i : AuthoredIn} {b : Option Me} {path : Nat → S
   exact (wait_ends (waiting_fixed steps first lasts)
     (UInt64.le_iff_toNat_le.mpr (Nat.le_trans armed due))).1
 
-/-- **Where a build starts.** A step that makes an idle state busy is `propose` deciding to
-schedule (view zero) or to request a build for `TC(view − 1)` without a PrepareQC. -/
+/-- Only the entry decision or a qualified fetch retry can start a build. -/
 theorem busy_created {s s' : St} (step : Step s s') (idle : ¬ Busy s) (busy : Busy s') :
-    ∃ i due r b, s' = proposeEffect i due r b s ∧ i.view = s.view ∧ i.highTc = s.highTc ∧
+    (∃ i due r b, s' = proposeEffect i due r b s ∧ i.view = s.view ∧ i.highTc = s.highTc ∧
       (propose i = .schedule ∧ s.view = 0 ∨
-        propose i = .build ∧ ∃ tc, s.highTc = some tc ∧ tc.view.toNat + 1 = s.view.toNat ∧ tc.high = none) := by
+        propose i = .build ∧ ∃ tc, s.highTc = some tc ∧ tc.view.toNat + 1 = s.view.toNat ∧ tc.high = none)) ∨
+    (∃ i, retryAllowed i s = true ∧ s' = requestBuild i.request s) := by
   cases step with
+  | retry i =>
+    unfold retryExcludedHigh at *
+    split at busy
+    · rename_i allowed
+      exact Or.inr ⟨i, allowed, if_pos allowed⟩
+    · exact absurd busy idle
   | propose i view high due r b =>
+    left
     refine ⟨i, due, r, b, rfl, view, high, ?_⟩
     cases hp : propose i with
     | schedule => exact Or.inl ⟨rfl, view ▸ propose_schedule hp⟩
@@ -550,13 +581,11 @@ theorem busy_created {s s' : St} (step : Step s s') (idle : ¬ Busy s) (busy : B
     · split at busy <;> exact idle busy
     · exact idle busy
 
-/-- **`gate` derived.** When `on_control_witness_built` calls `request_authoring` in a
-reachable state `s`, and `request_authoring` reads `s`'s view and `Core.high_tc` (no modeled
-write runs between; translator check), the TC it may store as justification carries no
-PrepareQC when it is the TC of `view − 1`: `Sent.authored`'s `gate`. -/
+/-- At the call to `request_authoring`, a preceding TC must satisfy the build gate.
+The alternate read before reservation need not be the same as the retry observation. -/
 theorem gate_of_reach {s : St} (reach : Reach s) {w : WitnessIn} (calls : witnessCalls w s = true)
     {a : AuthoringIn} (view : a.view = s.view) (high : a.highTc = s.highTc) :
-    ∀ tc, a.highTc = some tc → tc.view.toNat + 1 = a.view.toNat → tc.high = none := by
+    ∀ tc, a.highTc = some tc → tc.view.toNat + 1 = a.view.toNat → BuildGate tc := by
   intro tc htc hv
   rw [high] at htc
   rw [view] at hv
@@ -681,7 +710,7 @@ theorem reach4 : Reach s4 :=
 theorem calls4 : witnessCalls w s4 = true := rfl
 
 /-- `gate` at the `request_authoring` of the run, derived from `reach4`. -/
-theorem gate4 : ∀ tc, a.highTc = some tc → tc.view.toNat + 1 = a.view.toNat → tc.high = none :=
+theorem gate4 : ∀ tc, a.highTc = some tc → tc.view.toNat + 1 = a.view.toNat → BuildGate tc :=
   gate_of_reach reach4 calls4 rfl rfl
 
 theorem stored4 : requestAuthoring a = some (some tcNoLock) := rfl
@@ -690,11 +719,30 @@ theorem stored4 : requestAuthoring a = some (some tcNoLock) := rfl
 keeps the wait; the tick at 5000 requests build 1. -/
 theorem deferred4 :
     let i : AuthoredIn := ⟨false, some me, true, false, false, some 0, 0, some (some tcNoLock), false, 1, 1, 1, 1,
-      false, false, false, true, true, 5000, 40⟩
+      false, false, false, true, true, 5000, 40, none⟩
     let waits := authoredEffect i (some me) s4
     let tick (now : UInt64) := buildTick ⟨now, ⟨some me, 1, now + 100⟩, now + 5000⟩ waits
     waits.build = .idleWait 0 5000 ∧ tick 4999 = waits ∧ (tick 5000).build = .requested 1 5100 false := by
   decide +kernel
+
+/-- The preceding TC names a high. Only an observed contrary TC can enable the
+first retry at the deadline. The same high or an absent witness leaves the build idle. -/
+def locked : TcHead :=
+  ⟨5, 0, true, some ⟨⟨.prepare, 1, 0, 5, 0, ⟨7, 8⟩⟩, [0, 1, 2], 0⟩⟩
+
+def fetching : St := advanceTo 1 false (storeTc locked s0)
+def retryInput : RetryIn := ⟨true, 110, 100, 10, 7, some ⟨tcNoLock, true, true, true⟩, r⟩
+
+theorem retry_starts :
+    retryExcludedHigh { retryInput with now := 109 } fetching = fetching ∧
+    retryExcludedHigh { retryInput with alternate := none } fetching = fetching ∧
+    retryExcludedHigh { retryInput with alternate := some ⟨locked, true, true, true⟩ } fetching = fetching ∧
+    (retryExcludedHigh retryInput fetching).build = .requested 0 100 false := by
+  decide +kernel
+
+theorem retry_reachable : Reach (retryExcludedHigh retryInput fetching) :=
+  .step (.step (.step (.entry blankSt) (.verifiedTc s0 locked))
+    (.advance (storeTc locked s0) 1 false)) (.retry fetching retryInput)
 
 /-- The store after `on_body` of block body `40` with the hash `b / 10`. -/
 def hash : Nat → Nat := fun b => b / 10

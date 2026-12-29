@@ -141,9 +141,11 @@ impl From<Record> for SafetyRecord {
             proposal: record.proposal.map(|proposal| RecordedProposal {
                 view: proposal.view,
                 block_hash: proposal.block_hash,
+                exclusion: None,
                 justify: proposal.justify.map(TimeoutCert::from),
             }),
             proposal_signature: record.proposal_signature.map(|sig| Signature(sig.0)),
+            alternate_tc: None,
             first_prepare: None,
             prepare: record.prepare,
             prepare_signature: record.prepare_signature.map(|sig| Signature(sig.0)),

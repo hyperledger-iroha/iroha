@@ -262,29 +262,46 @@ pub fn tc_digest(crypto: &dyn Crypto, tc: &TimeoutCert) -> Hash32 {
     crypto.hash(&tc_digest_preimage(crypto, tc))
 }
 
-/// Preimage of `att_digest(justify, parent_qc)`:
-/// `TAG_ATT ‖ opt(justify.map(tc_digest)) ‖ opt(parent_qc.map(qc_digest))` (§3.3).
+/// Exact attachment bytes (§3.3). Each ordinary field has a presence byte.
+/// A present exclusion adds one tagged digest after the two complete fields.
 pub fn att_digest_preimage(
-    crypto: &dyn Crypto,
-    justify: Option<&TimeoutCert>,
-    parent_qc: Option<&Qc>,
+    justify: Option<&Hash32>,
+    parent: Option<&Hash32>,
+    exclusion: Option<&Hash32>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(TAG_ATT.len() + 66);
-    out.extend_from_slice(TAG_ATT);
-    let tc = justify.map(|tc| tc_digest(crypto, tc));
-    opt_digest(&mut out, tc.as_ref());
-    let qc = parent_qc.map(|qc| qc_digest(crypto, qc));
-    opt_digest(&mut out, qc.as_ref());
-    out
+    let mut frame = Vec::with_capacity(TAG_ATT.len() + 99);
+    frame.extend_from_slice(TAG_ATT);
+    opt_digest(&mut frame, justify);
+    opt_digest(&mut frame, parent);
+    if let Some(witness) = exclusion {
+        opt_digest(&mut frame, Some(witness));
+    }
+    frame
 }
 
-/// `ad = att_digest(justify, parent_qc)` (§3.3).
+/// Hash already authenticated attachment digests from either consensus suite.
+pub(crate) fn attachment_hash(
+    crypto: &dyn Crypto,
+    justify: Option<&Hash32>,
+    parent: Option<&Hash32>,
+    exclusion: Option<&Hash32>,
+) -> Hash32 {
+    crypto.hash(&att_digest_preimage(justify, parent, exclusion))
+}
+
+/// `ad` commits the exact justification, parent QC and optional exclusion TC (§3.3).
 pub fn att_digest(
     crypto: &dyn Crypto,
     justify: Option<&TimeoutCert>,
     parent_qc: Option<&Qc>,
+    exclusion: Option<&TimeoutCert>,
 ) -> Hash32 {
-    crypto.hash(&att_digest_preimage(crypto, justify, parent_qc))
+    attachment_hash(
+        crypto,
+        justify.map(|tc| tc.digest(crypto)).as_ref(),
+        parent_qc.map(|qc| qc.digest(crypto)).as_ref(),
+        exclusion.map(|tc| tc.digest(crypto)).as_ref(),
+    )
 }
 
 /// Preimage of `committee_digest(C) = H(TAG_COMMITTEE ‖ be32(n) ‖ kb(C[0]) ‖ … ‖ kb(C[n−1]))`.
@@ -707,7 +724,7 @@ mod tests {
         };
         assert_eq!(*tc_digest_preimage(&crypto, &tc_none).last().unwrap(), 0);
 
-        let att = att_digest_preimage(&crypto, Some(&tc), Some(&qc));
+        let att = att_digest_preimage(Some(&tc.digest(&crypto)), Some(&qc.digest(&crypto)), None);
         assert_eq!(
             hex(&att),
             format!(
@@ -718,15 +735,15 @@ mod tests {
             )
         );
         assert_eq!(
-            hex(&att_digest_preimage(&crypto, None, None)),
+            hex(&att_digest_preimage(None, None, None)),
             format!("{}0000", hex(TAG_ATT))
         );
         assert_eq!(
-            att_digest(&crypto, Some(&tc), Some(&qc)).to_string(),
+            att_digest(&crypto, Some(&tc), Some(&qc), None).to_string(),
             "7ef70ca29f7a2d2c8fcfcc4ddd6edb36cd2a36134741f20a4ed2c3c8bb6e723b"
         );
         assert_eq!(
-            att_digest(&crypto, None, None).to_string(),
+            att_digest(&crypto, None, None, None).to_string(),
             "21f1533cc89e45310d5124187eef8e5ff7dbeb6da41314863ecae13dd75a61a9"
         );
         // Every certificate field is bound.

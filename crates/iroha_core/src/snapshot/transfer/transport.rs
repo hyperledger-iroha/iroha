@@ -470,6 +470,93 @@ fn destination_directory(root: &OwnerDirectory, relative: &Path) -> Attempt<Owne
     Ok(directory)
 }
 
+/// A received package with the original sealed file identities retained across copied replay.
+/// It confers no execution authority. The caller must authenticate the checkpoint against
+/// independently pinned genesis and the actual certified successor on a Strict store.
+pub struct ReceivedCheckpoint {
+    pub(super) root: OwnerDirectory,
+    descriptor: PackageDescriptorV1,
+    originals: ChargedBuffer<Original>,
+    marker: FileSnapshot,
+    manifest: CheckpointTransferV1,
+    budget: AllocationBudget,
+}
+
+impl ReceivedCheckpoint {
+    /// The sender's transport claims. Neither the manifest nor its signer selects genesis.
+    #[must_use]
+    pub fn manifest(&self) -> &CheckpointTransferV1 {
+        &self.manifest
+    }
+
+    /// Read the original Merkle sidecar's declared chunk size using the receiver's pool.
+    /// The Strict checkpoint reader independently verifies its canonical bytes and every leaf.
+    ///
+    /// # Errors
+    /// Local memory refusal, changed source, malformed metadata or invalid chunk size.
+    pub fn snapshot_chunk_size(&self) -> Attempt<NonZeroUsize> {
+        // The final snapshot artifact is snapshot.merkle.json, independent of HTTP chunks.
+        let original = self
+            .originals
+            .as_slice()
+            .get(SNAPSHOTS.len() - 1)
+            .ok_or_else(|| invalid("missing snapshot Merkle metadata"))?;
+        let file = original.reopen(&self.root, &self.descriptor)?;
+        let length = usize::try_from(original.artifact.length)
+            .map_err(|_| invalid("snapshot Merkle metadata length overflows"))?;
+        let mut metadata = bytes(length, &self.budget)?;
+        original.read_file(&file, 0, metadata.as_mut_slice())?;
+        let text = std::str::from_utf8(metadata.as_slice())
+            .map_err(|_| invalid("snapshot Merkle metadata is not UTF-8"))?;
+        let raw = super::super::snapshot_object_field_raw(text, "chunk_size_bytes")
+            .map_err(|_| invalid("malformed snapshot Merkle metadata"))?
+            .ok_or_else(|| invalid("missing snapshot Merkle chunk size"))?;
+        let chunk: u64 = norito::json::from_str(raw)
+            .map_err(|error| json_decode_attempt_error(error, Error::Json))?;
+        let size = usize::try_from(chunk)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| invalid("invalid snapshot Merkle chunk size"))?;
+        // The fixed inventory's first artifact is the actual payload. Even before
+        // decoding leaf strings, each SHA-256 digest needs 64 hex characters.
+        let payload = self.originals.as_slice()[0].artifact.length;
+        let leaves = payload.div_ceil(chunk).max(1);
+        if leaves > original.artifact.length / 64
+            || original.artifact.length > super::super::snapshot_merkle_max_bytes(payload, size)
+        {
+            return Err(invalid(
+                "Merkle sidecar cannot describe the received snapshot",
+            ));
+        }
+        Ok(size)
+    }
+
+    /// Fund the recipient's encoded sidecar before constructing its local Merkle tree.
+    /// The snapshot payload itself remains charged to the independent read-buffer pool.
+    pub(super) fn merkle_output_buffer(&self, limit: u64) -> Attempt<ChargedBuffer<u8>> {
+        let capacity =
+            usize::try_from(limit).map_err(|_| invalid("local Merkle sidecar length overflows"))?;
+        bytes(capacity, &self.budget)
+    }
+
+    /// Require the exact sealed destination files to survive the whole restore operation.
+    ///
+    /// # Errors
+    /// The destination or any original artifact was removed, edited or replaced.
+    pub fn revalidate(&self) -> Attempt<()> {
+        self.root.revalidate().map_err(io)?;
+        for original in self.originals.as_slice() {
+            original.reopen(&self.root, &self.descriptor)?;
+        }
+        let file =
+            RetainedFile::open_private(self.root.path().join(TRANSFER_MARKER)).map_err(io)?;
+        if file.snapshot().map_err(io)? != self.marker {
+            return Err(invalid("received transfer marker changed"));
+        }
+        self.root.revalidate().map_err(io)
+    }
+}
+
 /// Receive one exact inventory into a fresh owner-private directory, publishing its marker last.
 ///
 /// This returns transport DATA only. The caller must independently configure genesis, snapshot
@@ -490,7 +577,7 @@ pub fn receive_checkpoint(
     limits: TransferLimits,
     budget: &AllocationBudget,
     destination: &Path,
-) -> Attempt<CheckpointTransferV1> {
+) -> Attempt<ReceivedCheckpoint> {
     receive_checkpoint_with_clock(
         transport,
         expected,
@@ -513,7 +600,7 @@ fn receive_checkpoint_with_clock(
     budget: &AllocationBudget,
     destination: &Path,
     now: impl Fn() -> Instant,
-) -> Attempt<CheckpointTransferV1> {
+) -> Attempt<ReceivedCheckpoint> {
     let count = check_descriptor(expected, chain, network, limits)?;
     // Sample the deadline only once. A successful late response must neither renew
     // the receiver's budget nor authorize another write to the destination.
@@ -677,8 +764,34 @@ fn receive_checkpoint_with_clock(
         iroha_fs::PublishMode::CreateNew,
     )
     .map_err(io)?;
-    root.revalidate().map_err(io)?;
-    Ok(manifest)
+    let file = RetainedFile::open_private(root.path().join(TRANSFER_MARKER)).map_err(io)?;
+    let marker = file.snapshot().map_err(io)?;
+    let mut offset = 0;
+    for requested in marker_bytes.chunks(scratch.as_slice().len()) {
+        let sealed = &mut scratch.as_mut_slice()[..requested.len()];
+        iroha_fs::read_exact_at(file.file(), sealed, offset).map_err(io)?;
+        if sealed != requested {
+            return Err(invalid(
+                "published transfer marker differs from received bytes",
+            ));
+        }
+        offset += requested.len() as u64;
+    }
+    if file.file().metadata().map_err(io)?.len() != marker_len as u64 {
+        return Err(invalid(
+            "published transfer marker differs from received bytes",
+        ));
+    }
+    let received = ReceivedCheckpoint {
+        root,
+        descriptor: expected.clone(),
+        originals: written,
+        marker,
+        manifest,
+        budget: budget.clone(),
+    };
+    received.revalidate()?;
+    Ok(received)
 }
 
 #[cfg(test)]

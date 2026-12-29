@@ -819,7 +819,7 @@ fn det_s19_wrong_parent_rejected() {
     p.proposal.parent_qc = Some(h.cqc_for(&fake_parent, 0));
     let leader = h.leader(0);
     let bh = h.bh(&b);
-    let ad = preimage::att_digest(&h.v.crypto, None, p.proposal.parent_qc.as_ref());
+    let ad = preimage::att_digest(&h.v.crypto, None, p.proposal.parent_qc.as_ref(), None);
     p.proposal.sig = h
         .signer_of(&h.key_at(leader))
         .sign(&preimage::prop_preimage(
@@ -949,7 +949,7 @@ fn det_s21_forged_commitqc_via_parent_qc() {
     let b2 = h.block_at(2, (h.bh(&b1), result_of(&b1)), leader2, b"B2");
     let make = |h: &H, parent_qc: Qc| {
         let bh = h.bh(&b2);
-        let ad = preimage::att_digest(&h.v.crypto, None, Some(&parent_qc));
+        let ad = preimage::att_digest(&h.v.crypto, None, Some(&parent_qc), None);
         ProposalMessage {
             availability: b2.availability().clone(),
             proposal: Proposal {
@@ -957,6 +957,7 @@ fn det_s21_forged_commitqc_via_parent_qc() {
                 height: 2,
                 view: 0,
                 header: b2.header().clone(),
+                exclusion: None,
                 justify: None,
                 parent_qc: Some(parent_qc),
                 sig: h

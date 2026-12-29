@@ -26,6 +26,22 @@ MANIFEST = ROOT / "formal" / "lean" / "sumeragi_anchors.json"
 # and rules. The same handler can discharge obligations for several models.
 MODELS = {
     DRIVER_MODEL: wiring_anchors(),
+    "Sumeragi.TimeoutExclusion": {
+        "message": ("fn permits_fresh_with(", "fn required_high(", "fn justify_defect(", "fn header_defect("),
+        "preimage": ("fn att_digest_preimage(", "fn att_digest("),
+        "machine/timeout": ("fn useful_alternate(", "fn remember_alternate(", "fn on_tc(", "fn on_verified_tc("),
+        "machine/proposal": ("fn check_justify(", "fn accept_proposal("),
+        "machine/propose": ("fn retry_excluded_high(", "fn on_payload_authored(", "fn propose_block(", "fn send_proposal("),
+        "machine/timers": ("fn broadcast_status(", "fn probe_tick("),
+        "machine/sync": ("fn fetch_tick(",),
+        "machine/round": ("fn enter_height(",),
+        "machine/restart": ("fn record_round_certificates_verify(", "fn restore_round("),
+        "machine/mod": ("fn persist(", "fn keeps_body("),
+        "safety": ("fn check_consistency(", "fn proposal_signature_verifies("),
+        "crates/iroha_core/src/sumeragi/driver/custody.rs": (
+            "impl RecordLock {", "fn refuses(", "pub fn record_routed(", "pub fn durable(", "pub fn releasable(",
+        ),
+    },
     "Sumeragi.BodyRetention": {
         "crates/iroha_core/src/sumeragi/driver/custody.rs": (
             "impl RecordLock {", "impl SignedViews {", "pub fn releasable(",

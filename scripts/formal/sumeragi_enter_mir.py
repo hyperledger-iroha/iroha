@@ -1320,6 +1320,8 @@ def _leaf_programs(mir):
                         return owner.removeprefix("capture:")
                     need(owner in paths and int(ix) in layouts[paths[owner]], raw)
                     return owner + "." + layouts[paths[owner]][int(ix)]
+                if name == "propose" and raw == "std::option::Option::<Box<TimeoutCert>>::None":
+                    return "noExclusion"
                 raise Unsupported(f"{name} operand {raw}")
 
             def rhs(raw):
@@ -1393,7 +1395,7 @@ def _leaf_programs(mir):
                     ops = {
                         ("Pacemaker::set_t_max_eff", ("core.pm","effective")):"[.setCap effective]",
                         ("propose::<impl Core>::request_build", ("core",)):"[.requestBuild]",
-                        ("propose::<impl Core>::propose_block", ("core","body","someTC")):"[.proposeHeld]",
+                        ("propose::<impl Core>::propose_block", ("core","body","someTC","noExclusion")):"[.proposeHeld]",
                         ("machine::sync::<impl Core>::want", ("core","lock.block_hash","core.height","sources")):"[.wantHeld]",
                     }
                     need((fn,args) in ops, (fn,args))
@@ -1912,8 +1914,9 @@ def restore_round_program(mir):
                 tag = {("prepare.block_hash","empty"):"want_prepare",("wantedQc.block_hash","sources"):"want_lock",
                        ("proposal.block_hash","empty"):"want_proposal"}.get((args[1],args[3]))
                 require(tag, args); return "unit",op("call",tag),keep
-            if m:=re.fullmatch(r"<std::option::Option<(Qc|TimeoutCert|TimeoutVote)> as Clone>::clone_from",fn):
+            if m:=re.fullmatch(r"<std::option::Option<(Qc|TimeoutCert|Box<TimeoutCert>|TimeoutVote)> as Clone>::clone_from",fn):
                 expected={"Qc":("core.high_pqc","record.lock"),"TimeoutCert":("core.high_tc","record.high_tc"),
+                          "Box<TimeoutCert>":("core.alternate_tc","record.alternate_tc"),
                           "TimeoutVote":("core.mine.timeout","builtTimeout")}[m[1]]
                 if m[1]=="TimeoutVote":
                     require(args[0]==expected[0] and member(args[1])=="timeoutVote",args)

@@ -226,6 +226,7 @@ theorem learned (S : QcSetting C H) (T : TcSetting C H S) {D : Digests H} {j : C
 /-- `CompiledJustify.justified` for the compiled contracts. -/
 theorem justified (S : QcSetting C H) (T : TcSetting C H S) {D : Digests H}
     {p : CompiledJustifyProgram.ProposalIn} {h : CompiledJustifyProgram.Held}
+    (ordinary : p.exclusion = none)
     (acc : CompiledJustifyProgram.onProposalAccepts p = some h) {w : Nat} (view : p.view.toNat = w + 1)
     {pi : CompiledSigningProgram.PrepareInput} {me : Nat} {cv : PrepareReservation.Vote}
     (chosen : CompiledSigningProgram.preparePrefix pi = some (me, cv)) {lock : Option QC}
@@ -238,13 +239,54 @@ theorem justified (S : QcSetting C H) (T : TcSetting C H S) {D : Digests H}
     (withHigh : i.withHigh = true → (tcContract S T).okHigh t = true)
     (observed : (CompiledCertCacheProgram.verifyTcCached i c).1 = p.verified) (core : p.height = D.height) :
     ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → cv.value = y :=
-  CompiledJustify.justified acc view chosen held certified head covered digest high full withHigh observed core
+  CompiledJustify.justified ordinary acc view chosen held certified head covered digest high full withHigh observed core
 
 /-- A TC accepted by the compiled `verify_tc` gives an `HonestTimeoutCert` binding its attached
 QC. -/
 theorem tc_sound (S : QcSetting C H) (T : TcSetting C H S) {t : Tc} (ok : TcAccepts S T true t) :
     CompiledJustify.TcSound H t :=
   (tcContract S T).sound (Or.inl (@decide_eq_true _ (Classical.propDecidable _) ok))
+
+/-- The high and the alternate were each authenticated in the same history.
+The remaining inputs are the projected view and block comparisons of
+`TimeoutCert::permits_fresh_with`. This proof also accepts sound cache hits
+via `CompiledJustify.verifyTc_sound`. It does not extract those comparisons
+or the proposal's attachment binding from the compiled dispatcher. -/
+theorem exclusion_sound {t witness : Tc} {q : QC}
+    (main : CompiledJustify.TcSound H t) (other : CompiledJustify.TcSound H witness)
+    (high : t.head.high = some q)
+    (lower : q.fields.view ≤ witness.head.view) (upper : witness.head.view ≤ t.head.view)
+    (different : ∀ a, witness.head.high = some a → a.fields.value.blockHash ≠ q.fields.value.blockHash) :
+    ∃ tc : HonestTimeoutCert H t.head.view.toNat,
+      tc.high = some (q.fields.view.toNat, q.fields.value) ∧
+      ∀ u y, tc.high = some (u, y) → HonestOverride H t.head.view.toNat u y.blockHash := by
+  obtain ⟨tc, attached⟩ := main
+  obtain ⟨alt, altHigh⟩ := other
+  have present : tc.high = some (q.fields.view.toNat, q.fields.value) := by
+    rw [attached, CompiledJustify.Tc.high, high]
+    rfl
+  refine ⟨tc, present, fun u y eq => ?_⟩
+  rw [present] at eq
+  cases eq
+  refine ⟨_, UInt64.le_iff_toNat_le.mp upper, UInt64.le_iff_toNat_le.mp lower, alt, ?_⟩
+  rw [altHigh, CompiledJustify.Tc.high]
+  cases wh : witness.head.high with
+  | none => simp
+  | some a => simpa using different a wh
+
+/-- Two ordinary full verifier calls at the same setting supply the
+evidence for the exclusion branch at the immediately following view. -/
+theorem exclusion_justified (S : QcSetting C H) (T : TcSetting C H S) {t witness : Tc} {q : QC}
+    (main : TcAccepts S T true t) (other : TcAccepts S T true witness)
+    (high : t.head.high = some q)
+    (lower : q.fields.view ≤ witness.head.view) (upper : witness.head.view ≤ t.head.view)
+    (different : ∀ a, witness.head.high = some a → a.fields.value.blockHash ≠ q.fields.value.blockHash)
+    (x : Value) :
+    ∃ tc : HonestTimeoutCert H t.head.view.toNat, ∀ u y, tc.high = some (u, y) →
+      x = y ∨ HonestOverride H t.head.view.toNat u y.blockHash := by
+  obtain ⟨tc, _, excluded⟩ := exclusion_sound (tc_sound S T main) (tc_sound S T other)
+    high lower upper different
+  exact ⟨tc, fun u y eq => Or.inr (excluded u y eq)⟩
 
 /-! ## A concrete setting
 
