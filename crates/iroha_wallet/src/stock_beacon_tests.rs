@@ -2,7 +2,7 @@
 use super::*;
 use crate::stock::{
     StockFinalityPolicyV1, StockHistoryV1, StockStatePolicyV1, StockSuccessorV1,
-    tests::{finality_keys, key, pq_verifier},
+    tests::{EXECUTION_SEED, finality_keys, key, pq_verifier},
 };
 use iroha_crypto::Signature;
 use iroha_data_model::sumeragi_finality::{
@@ -35,7 +35,7 @@ fn sign(
         .map(|i| {
             (
                 i,
-                Signature::new(key(100 + i).private_key(), challenge.message()),
+                Signature::new(key(EXECUTION_SEED + i).private_key(), challenge.message()),
             )
         })
         .collect::<Vec<_>>();

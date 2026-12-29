@@ -224,9 +224,12 @@ C10 identity `f06b6d0e…` with the DA proof scheme's corrected label (tag 0 `So
 formerly `MerkleSha256`) and the exact BLAKE3 commitment `chunk_root`; the stored pin-intent
 types keep the frozen baseline layout. The new closure includes
 the tag-7 C10 result with its original rejection, receipts, emissions and source. The current build computes
-`af4e7138ecb2fae3ea25f107a67546dc589db8ef5273a7c3db56f75241c22073`
+`dd227d5fd1106761a72b48bb3b88c4bb5bdbfb10f4ca2d974b7348a41445cda3`
 with the single IVM ABI, the certified result's projected validator rosters
-and the `PqV1` beacon binding. The signed block covers the pre- and
+and the `PqV1` beacon binding. The consensus schema includes the optional
+`Proposal.exclusion` timeout certificate between `justify` and `parent_qc`
+in both proposal messages and signed evidence (§7.4 of `sumeragi.md`).
+The signed block covers the pre- and
 post-State roots in `AxtFinalizedSpendAnchorV1`. Both use `KeyedStateRoot`
 to retain all 256 bits. A decoder expecting a marked `Hash` can reject a
 valid 32-byte root with a clear marker bit. The schema also covers the

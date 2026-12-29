@@ -2046,7 +2046,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_core/src/snapshot.rs",
-        uses: &[("MerkleTree", 7)],
+        uses: &[("MerkleTree", 8)],
         owner: UseOwner::Roots(&["state_snapshot_chunk_root"]),
     },
     ConstructionUse {
@@ -2227,6 +2227,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
+        ),
+    },
+    ConstructionUse {
+        path: "crates/iroha_data_model/src/block/prepared_signatures/immutable.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Decodes the block result's execution output Merkle tree from the immutable signed block.",
         ),
     },
     ConstructionUse {
@@ -9290,6 +9298,41 @@ fn source_scan_classifies_every_domain_literal_and_construction_use() {
         )])
     );
 
+    // The hub signs a close record. The transport names distinguish paths in a holder proof.
+    let route = "crates/iroha_data_model/src/soranet/kaigi_route.rs";
+    for (literal, usage) in [
+        ("iroha.soranet.kaigi.hub.close.v1", Use::Record),
+        ("quic.stream.v1", Use::Name),
+        ("strict.core.exit.bulk.v1", Use::Name),
+    ] {
+        assert_eq!(owners.get(literal), Some(&DomainOwner::Other(usage)));
+        assert_eq!(
+            scan.literal_uses[literal],
+            BTreeMap::from([(route.to_owned(), 1)])
+        );
+    }
+
+    // The signed block decoder reads its output tree. Only the snapshot tree binds local files.
+    let construction = |path: &str| {
+        CONSTRUCTION_USES
+            .iter()
+            .find(|entry| entry.path == path)
+            .unwrap()
+    };
+    let decoder =
+        construction("crates/iroha_data_model/src/block/prepared_signatures/immutable.rs");
+    assert_eq!(decoder.uses, &[("MerkleTree", 2)]);
+    assert!(matches!(
+        decoder.owner,
+        UseOwner::Other(Use::BlockContent, _)
+    ));
+    let snapshot = construction("crates/iroha_core/src/snapshot.rs");
+    assert_eq!(snapshot.uses, &[("MerkleTree", 8)]);
+    assert!(matches!(
+        snapshot.owner,
+        UseOwner::Roots(["state_snapshot_chunk_root"])
+    ));
+
     // The nested fixture stays visible so an additional tree requires its own review.
     let path = "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/chain.rs";
     assert!(!is_test_source(path));
@@ -11569,6 +11612,7 @@ fn state_hash_scan_current_execution_proof_classifies_certified_identity() {
     const TRANSPORT: &str = "crates/iroha_core/src/sumeragi/finality/pq/transport.rs";
     for (path, name) in [
         (FINALITY, "attestation_proofs"),
+        (FINALITY, "complete_attestation_proof"),
         (FINALITY, "current_execution_proof"),
         (PQ, "current_proof"),
         (PQ, "execution_proof"),

@@ -29322,6 +29322,16 @@
         }
       },
       {
+        "path": "crates/iroha_torii/src/routing/collection_sources.rs",
+        "reason": "Read-only history queries reserve the smaller of the route body allowance and 64 KiB from the existing allocation budget for the page and its continuation. This partitions the query budget without changing transaction admission, block validation or the response cap.",
+        "symbols": [
+          "HISTORY_CONTINUATION_RESERVE"
+        ],
+        "exprs": {
+          "HISTORY_CONTINUATION_RESERVE": "64 * 1024"
+        }
+      },
+      {
         "path": "crates/iroha_sccp/src/api/evidence.rs",
         "reason": "Product-specific read-only forgery evidence page size: at most 64 records per response. This bounds one query projection, never offence validity, penalty execution or retained-history authority.",
         "symbols": [
@@ -35043,17 +35053,6 @@
           ]
         },
         {
-          "reason": "Each snapshot Merkle leaf needs 64 hexadecimal characters for its SHA-256 digest. This minimum encoded width rejects impossible sidecars before decoding. The payload and chunk size determine the separate maximum sidecar size.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/snapshot/transfer/transport.rs",
-              "sites": {
-                "leaves > original.artifact.length / 64": 1
-              }
-            }
-          ]
-        },
-        {
           "reason": "Each already checked leaf contributes four fixed width digests to the optional archive. This lower bound avoids counting an impossible transport record. It cannot admit a record, change verification or raise the transport limit.",
           "files": [
             {
@@ -36034,6 +36033,40 @@
           ]
         },
         {
+          "reason": "The QUIC stream identifier fits the protocol's 62-bit integer. This check validates a single route identity without allocating or iterating by stream number.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/soranet/kaigi_route.rs",
+              "sites": {
+                "id < (1 << 62)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Catalog construction uses serial identification for small batches and at most six local workers for larger batches. Both paths compute the same descriptor identities and report errors in input order.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
+              "sites": {
+                "descriptors.len() < 8": 1,
+                "std::thread::available_parallelism().ok()?.get().min(6)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Each Merkle leaf needs 64 hexadecimal characters. This lower bound rejects a sidecar too short to describe the received snapshot before decoding. The payload-derived sidecar size limit still applies.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/snapshot/transfer/transport.rs",
+              "sites": {
+                "leaves > original.artifact.length / 64": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "The Ironwood proposal must follow the signing-key activation at height 3720. This comparison enforces the order of governed selections and places no limit on work or payload size.",
           "files": [
             {
@@ -36236,29 +36269,6 @@
               "path": "crates/iroha_core/src/sumeragi/node/taira_cut.rs",
               "sites": {
                 "height > self.archived.height() + 2": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Kaigi route proofs bind the transport path to a valid QUIC stream ID. The comparison checks the 62-bit representation of one ID and places no limit on the number of streams or the work per route.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/soranet/kaigi_route.rs",
-              "sites": {
-                "id < (1 << 62)": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The release catalog processes batches of fewer than eight descriptors serially and uses at most six local workers for larger batches. Both paths process the same descriptors and return identities or the first error in input order.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
-              "sites": {
-                "descriptors.len() < 8": 1,
-                "std::thread::available_parallelism().ok()?.get().min(6)": 1
               }
             }
           ]

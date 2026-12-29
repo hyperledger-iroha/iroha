@@ -1684,25 +1684,34 @@ fn native_amx_global_source_requires_signed_parent_real_h2_and_exact_instance() 
         assert_eq!(budget.reserved_bytes(), before);
         budget.set_limit_bytes(original_limit);
     }
+    // Unlike a slot refusal, the enclosing decode refusal keeps the original
+    // prepared counter alive until the caller drops the diagnostic.
     let refused = norito::core::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX),
         || {
-            authenticated_global_source(
+            super::authenticated_global_source(
                 &chain_id,
                 global.network_id(),
                 &genesis_wire,
                 &successor_wire,
+                &budget,
             )
         },
     )
     .unwrap_err();
-    assert!(
-        matches!(
-            refused,
-            crate::execution_attempt::ExecutionAttemptError::Deferred(_)
-        ),
-        "original source decoder refusal must remain local: {refused:?}"
+    let crate::execution_attempt::ExecutionAttemptError::Deferred(reason) = &refused else {
+        panic!("original source decoder refusal must remain local: {refused:?}");
+    };
+    assert_eq!(
+        reason
+            .decode_refusal()
+            .expect("original decode refusal")
+            .kind(),
+        norito::core::DecodeLocalRefusalKind::EnclosingLimit
     );
+    let counter = norito::core::PreparedDecodeWorkspace::allocation_layouts()[0].size();
+    assert_eq!(budget.reserved_bytes(), before + counter);
+    drop(refused);
     assert_eq!(budget.reserved_bytes(), before);
     assert_eq!(
         authenticated_global_source(

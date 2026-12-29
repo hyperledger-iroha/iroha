@@ -540,6 +540,16 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "The Kaigi hub signs the opening ticket digest, holder challenge and close code for one off-ledger route. The close proof commits no State content.",
+        literals: &[r"iroha.soranet.kaigi.hub.close.v1"],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Transport profile names in the Kaigi holder's signed opening and renewal messages distinguish a QUIC stream from a strict Core Exit/Bulk path with the same numeric identifier. The route opening or renewal supplies the digest domain.",
+        literals: &[r"quic.stream.v1", r"strict.core.exit.bulk.v1"],
+    },
+    OtherDomains {
         usage: Use::Name,
         reason: "Exact wire identities of the five instructions of the iroha.private_swap.v1 addition (specs/private_swap.md), including their built-in dispatch entries and catalog bindings: swap-pool registration and update, priced Prepare registration, Commit recording and release after expiry. Each selects an instruction layout; none computes a digest or grants authority",
         literals: &[
