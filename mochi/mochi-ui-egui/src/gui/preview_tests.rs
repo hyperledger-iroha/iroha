@@ -561,10 +561,7 @@ fn fixture_tip(height: u64) -> home::TipObservation {
 #[test]
 #[ignore = "starts genuine validators; set MOCHI_PREVIEW_RUNTIME and MOCHI_PREVIEW_OUT"]
 fn design_previews_with_a_real_generation() {
-    let Some(runtime) = std::env::var_os("MOCHI_PREVIEW_RUNTIME") else {
-        eprintln!("MOCHI_PREVIEW_RUNTIME is unset; nothing rendered");
-        return;
-    };
+    let runtime = std::env::var_os("MOCHI_PREVIEW_RUNTIME").expect("MOCHI_PREVIEW_RUNTIME");
     let out = PathBuf::from(std::env::var_os("MOCHI_PREVIEW_OUT").expect("MOCHI_PREVIEW_OUT"));
     std::fs::create_dir_all(&out).unwrap();
     let temporary = tempfile::tempdir().unwrap();
@@ -575,6 +572,7 @@ fn design_previews_with_a_real_generation() {
         "seiyaku Coffee { view fn quote(int cups) authorize(anyone) -> int { return cups * 10; } }",
     )
     .unwrap();
+    let opening = Instant::now();
     let workspace = DeveloperWorkspace::with_runtime(
         &temporary.path().join("state"),
         &project,
@@ -588,6 +586,10 @@ fn design_previews_with_a_real_generation() {
     let mut desktop = Desktop::model(project.clone());
     desktop.localnet_startup_timeout = workspace.localnet_startup_timeout();
     desktop.install_opened(inspect_workspace(workspace.clone()).unwrap());
+    eprintln!(
+        "MOCHI_DESKTOP phase=workspace elapsed_us={}",
+        opening.elapsed().as_micros()
+    );
     let mut light = Renderer::new(Theme::Light);
     desktop.brand = brand::Brand::load(&light.context);
     light.capture(&mut desktop, &out.join("01-welcome.ppm"));
@@ -599,6 +601,7 @@ fn design_previews_with_a_real_generation() {
         network: None,
         stopped: false,
     };
+    let started = Instant::now();
     desktop.quickstart();
     assert!(desktop.busy, "Quickstart dispatched");
     light.capture(&mut desktop, &out.join("02-quickstart-working.ppm"));
@@ -609,6 +612,11 @@ fn design_previews_with_a_real_generation() {
             |desktop| !desktop.busy
         ),
         "localnet creation finished"
+    );
+    eprintln!(
+        "MOCHI_DESKTOP phase=quickstart_outcome elapsed_us={} ready={}",
+        started.elapsed().as_micros(),
+        desktop.ready()
     );
     light.capture(&mut desktop, &out.join("03-quickstart-outcome.ppm"));
     assert!(desktop.error.is_none(), "Quickstart: {:?}", desktop.error);
@@ -622,6 +630,10 @@ fn design_previews_with_a_real_generation() {
         "ledger read finished"
     );
     assert!(desktop.ledger_error.is_none(), "{:?}", desktop.ledger_error);
+    eprintln!(
+        "MOCHI_DESKTOP phase=ledger_observed elapsed_us={}",
+        started.elapsed().as_micros()
+    );
     let ledger = desktop.ledger.as_ref().unwrap();
     let funding = ledger
         .holdings_of(&network.prepared().context.account_id)
@@ -736,10 +748,7 @@ fn proof_design_previews() {
     use mochi_core::proofs::{LoadedProof, ProofOrigin, ProofReport};
     use proofs::samples;
 
-    let Some(out) = std::env::var_os("MOCHI_PREVIEW_OUT").map(PathBuf::from) else {
-        eprintln!("MOCHI_PREVIEW_OUT is unset; nothing rendered");
-        return;
-    };
+    let out = PathBuf::from(std::env::var_os("MOCHI_PREVIEW_OUT").expect("MOCHI_PREVIEW_OUT"));
     std::fs::create_dir_all(&out).unwrap();
     // Shown as the bundled catalog appears; its instructions and theorems are invented.
     let catalog = |report: ProofReport| LoadedProof {
@@ -834,13 +843,39 @@ fn settle(desktop: &mut Desktop) {
     );
 }
 
+// The UI tolerates a spreading commit. A walkthrough can only claim agreement once
+// every independent Explorer returns the same post-genesis height and hash.
+fn four_matching_tips(observed: &[home::TipObservation]) -> bool {
+    matches!(observed, [Ok(Some(first)), rest @ ..] if rest.len() == 3 && first.height > 1 &&
+        rest.iter().all(|tip| matches!(tip, Ok(Some(other)) if other == first)))
+}
+
+#[test]
+fn agreement_requires_all_four_post_genesis_heights_and_hashes() {
+    let mut tips = vec![fixture_tip(2); 4];
+    assert!(four_matching_tips(&tips));
+    assert!(!four_matching_tips(&tips[..3]));
+    assert!(!four_matching_tips(&vec![fixture_tip(1); 4]));
+    let mut divergent = fixture_tip(3).unwrap().unwrap();
+    divergent.height = 2;
+    for bad in [
+        Ok(None),
+        Err("offline".to_owned()),
+        fixture_tip(3),
+        Ok(Some(divergent)),
+    ] {
+        tips[2] = bad;
+        assert!(!four_matching_tips(&tips));
+    }
+}
+
 /// Read every validator's newest block as Home does on arrival, until all of them report
 /// the newest block the observed validator streamed.
 fn fresh_block_tips(desktop: &mut Desktop) {
     assert!(
         wait_until(desktop, Duration::from_secs(30), |desktop| {
             let observed = &desktop.block_tips.observed;
-            !observed.is_empty()
+            four_matching_tips(observed)
                 && observed.iter().all(
                     |tip| matches!(tip, Ok(Some(tip)) if Some(tip.height) == desktop.latest_height),
                 )
@@ -888,6 +923,7 @@ fn live_walkthrough_with_a_real_generation() {
     let project = temporary.path().join("coffee-shop");
     std::fs::create_dir(&project).unwrap();
     std::fs::write(project.join("coffee.ko"), LIVE_CONTRACT).unwrap();
+    let opening = Instant::now();
     let workspace = DeveloperWorkspace::with_runtime(
         &temporary.path().join("state"),
         &project,
@@ -908,6 +944,10 @@ fn live_walkthrough_with_a_real_generation() {
     let mut desktop = Desktop::model(project.clone());
     desktop.localnet_startup_timeout = workspace.localnet_startup_timeout();
     desktop.install_opened(inspect_workspace(workspace.clone()).unwrap());
+    eprintln!(
+        "MOCHI_DESKTOP phase=workspace elapsed_us={}",
+        opening.elapsed().as_micros()
+    );
     let mut light = Renderer::new(Theme::Light);
     desktop.brand = brand::Brand::load(&light.context);
 
@@ -924,6 +964,11 @@ fn live_walkthrough_with_a_real_generation() {
             |desktop| !desktop.busy
         ),
         "localnet creation finished"
+    );
+    eprintln!(
+        "MOCHI_DESKTOP phase=quickstart_outcome elapsed_us={} ready={}",
+        started.elapsed().as_micros(),
+        desktop.ready()
     );
     eprintln!("LIVE quickstart outcome after {:?}", started.elapsed());
     assert!(desktop.error.is_none(), "{:?}", desktop.error);
@@ -945,15 +990,23 @@ fn live_walkthrough_with_a_real_generation() {
         "ledger read finished"
     );
     assert!(desktop.ledger_error.is_none(), "{:?}", desktop.ledger_error);
+    eprintln!(
+        "MOCHI_DESKTOP phase=ledger_observed elapsed_us={}",
+        started.elapsed().as_micros()
+    );
     // Home reads every genuine validator's newest block; none is out of sync.
     assert!(
         wait_until(&mut desktop, Duration::from_secs(30), |desktop| {
-            !desktop.block_tips.observed.is_empty()
+            four_matching_tips(&desktop.block_tips.observed)
         }),
-        "block tips read"
+        "all four validators must report the same post-genesis block"
     );
     let tips = &desktop.block_tips;
     eprintln!("LIVE block tips: {:?}", tips.observed);
+    eprintln!(
+        "MOCHI_DESKTOP phase=four_latest_blocks elapsed_us={}",
+        started.elapsed().as_micros()
+    );
     let sync = home::tip_sync(&tips.observed, tips.settled);
     assert!(
         sync.iter().all(|sync| *sync == home::TipSync::Current),
@@ -1025,12 +1078,18 @@ fn live_walkthrough_with_a_real_generation() {
     desktop.auto_approve = true;
     desktop.auto_approve_cap = "1000".into();
     settle(&mut desktop);
+    let deploying = Instant::now();
     desktop.deploy(false);
     assert!(
         wait_until(&mut desktop, Duration::from_secs(300), |desktop| {
             desktop.receipt.is_some() || desktop.error.is_some() || desktop.review.is_some()
         }),
         "deployment finished"
+    );
+    eprintln!(
+        "MOCHI_DESKTOP phase=deployment_outcome elapsed_us={} receipt={}",
+        deploying.elapsed().as_micros(),
+        desktop.receipt.is_some()
     );
     if let Some(review) = &desktop.review {
         panic!("automatic approval still asked: {:?}", review.summary);
@@ -1186,16 +1245,14 @@ fn wait_for_balance(desktop: &mut Desktop, developer: &str, definition: &str, va
 #[test]
 #[ignore = "starts genuine validators; set MOCHI_PREVIEW_RUNTIME and MOCHI_PREVIEW_OUT"]
 fn live_mint_walkthrough_with_a_real_generation() {
-    let Some(runtime) = std::env::var_os("MOCHI_PREVIEW_RUNTIME") else {
-        eprintln!("MOCHI_PREVIEW_RUNTIME is unset; nothing rendered");
-        return;
-    };
+    let runtime = std::env::var_os("MOCHI_PREVIEW_RUNTIME").expect("MOCHI_PREVIEW_RUNTIME");
     let out = PathBuf::from(std::env::var_os("MOCHI_PREVIEW_OUT").expect("MOCHI_PREVIEW_OUT"))
         .join("mint");
     std::fs::create_dir_all(&out).unwrap();
     let temporary = tempfile::tempdir().unwrap();
     let project = temporary.path().join("mint-shop");
     std::fs::create_dir(&project).unwrap();
+    let opening = Instant::now();
     let workspace = DeveloperWorkspace::with_runtime(
         &temporary.path().join("state"),
         &project,
@@ -1209,6 +1266,10 @@ fn live_mint_walkthrough_with_a_real_generation() {
     let mut desktop = Desktop::model(project.clone());
     desktop.localnet_startup_timeout = workspace.localnet_startup_timeout();
     desktop.install_opened(inspect_workspace(workspace.clone()).unwrap());
+    eprintln!(
+        "MOCHI_DESKTOP phase=workspace elapsed_us={}",
+        opening.elapsed().as_micros()
+    );
     let mut light = Renderer::new(Theme::Light);
     desktop.brand = brand::Brand::load(&light.context);
     let mut cleanup = LiveWalkthroughCleanup {
@@ -1217,6 +1278,7 @@ fn live_mint_walkthrough_with_a_real_generation() {
         network: None,
         stopped: false,
     };
+    let started = Instant::now();
     desktop.quickstart();
     assert!(
         wait_until(
@@ -1225,6 +1287,11 @@ fn live_mint_walkthrough_with_a_real_generation() {
             |desktop| !desktop.busy
         ),
         "localnet creation finished"
+    );
+    eprintln!(
+        "MOCHI_DESKTOP phase=quickstart_outcome elapsed_us={} ready={}",
+        started.elapsed().as_micros(),
+        desktop.ready()
     );
     assert!(desktop.error.is_none(), "{:?}", desktop.error);
     assert!(desktop.ready(), "Quickstart selects the Ready localnet");
@@ -1237,6 +1304,10 @@ fn live_mint_walkthrough_with_a_real_generation() {
         "ledger read finished"
     );
     assert!(desktop.ledger_error.is_none(), "{:?}", desktop.ledger_error);
+    eprintln!(
+        "MOCHI_DESKTOP phase=ledger_observed elapsed_us={}",
+        started.elapsed().as_micros()
+    );
     let developer = network.prepared().context.account_id.clone();
     assert!(
         !desktop.owns_mintable_token(),

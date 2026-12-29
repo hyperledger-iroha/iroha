@@ -529,9 +529,9 @@ fn claim(all: &Accounts, kind: &str) -> (String, Value) {
         uaid: UniversalAccountId::from_hash(hash),
         account_id: all.id(Who::Alice),
         verified_at_ms: 1,
-        expires_at_ms: None,
+        expires_at_ms: Some(60_001),
     };
-    (opaque_id.to_string(), encode(&row))
+    (written(&opaque_id), encode(&row))
 }
 
 /// A domain with a list of allowed relays. The old one also has a call.

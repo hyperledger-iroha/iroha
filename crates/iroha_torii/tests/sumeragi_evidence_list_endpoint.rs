@@ -14,18 +14,57 @@ use iroha_data_model::block::consensus::{
 };
 use iroha_torii::{Error, EvidenceListQuery, NoritoQuery, handle_v1_sumeragi_evidence_list};
 use std::sync::Arc;
+
+fn evidence_state() -> CoreState {
+    CoreState::with_telemetry(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+        StateTelemetry::default(),
+    )
+}
+
+#[tokio::test]
+async fn evidence_endpoints_reject_bad_accept_after_query_validation() {
+    let state = Arc::new(evidence_state());
+    let accept = Some(axum::http::HeaderValue::from_static(
+        "application/json, text/plain;q=bad",
+    ));
+    let count =
+        iroha_torii::handle_v1_sumeragi_evidence_count(State(state.clone()), accept.clone())
+            .await
+            .unwrap();
+    assert_eq!(count.status(), axum::http::StatusCode::NOT_ACCEPTABLE);
+    let list = handle_v1_sumeragi_evidence_list(
+        State(state.clone()),
+        NoritoQuery(EvidenceListQuery::default()),
+        accept.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(list.status(), axum::http::StatusCode::NOT_ACCEPTABLE);
+    let invalid = handle_v1_sumeragi_evidence_list(
+        State(state),
+        NoritoQuery(EvidenceListQuery {
+            limit: Some(0),
+            ..EvidenceListQuery::default()
+        }),
+        accept,
+    )
+    .await;
+    assert!(matches!(
+        invalid,
+        Err(Error::AppQueryValidation {
+            code: "sumeragi_evidence_pagination_invalid",
+            ..
+        })
+    ));
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn evidence_list_endpoint_supports_filters_and_pagination() {
-    let kura = Arc::new(Kura::blank_kura_for_testing());
-    let query = LiveQueryStore::start_test();
-    let state = CoreState::with_telemetry(
-        World::default(),
-        Arc::clone(&kura),
-        query,
-        StateTelemetry::default(),
-    );
-    let mut state = state;
+    let mut state = evidence_state();
     let records = [
         EvidenceRecord {
             evidence: RecordedEvidenceV1::Native(make_phase_vote_evidence(10, 0xA1)),

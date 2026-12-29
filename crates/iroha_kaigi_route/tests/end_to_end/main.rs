@@ -12,11 +12,12 @@ use call::{Call, HOST, assert_unnamed};
 use iroha_data_model::soranet::kaigi_route::KaigiRouteCloseV1 as Close;
 use iroha_kaigi_route::client::{RouteError, SessionError, TicketError};
 use live::LiveCall;
-use network::Network;
+use local::Network;
 
 mod call;
 mod ledger;
 mod live;
+mod local;
 mod network;
 mod node;
 
@@ -45,7 +46,7 @@ async fn a_call_carries_media_and_evicts_one_listener() {
     assert!(
         matches!(
             member.interruption,
-            Some(SessionError::Route(RouteError::Closed(Close::Revoked)))
+            Some(SessionError::Route(RouteError::Closed(Close::Revoked) | RouteError::HubClosed(Close::Revoked)))
         ),
         "{:?}",
         member.interruption

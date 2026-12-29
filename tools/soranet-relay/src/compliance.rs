@@ -27,9 +27,12 @@ use std::{
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod log_file;
-#[cfg_attr(not(unix), allow(dead_code, reason = "TODO: Windows log custody"))]
+#[cfg_attr(
+    not(any(unix, windows)),
+    allow(dead_code, reason = "no native log custody")
+)]
 mod writer;
 pub use writer::RecordError;
 use writer::RecordWriter;
@@ -585,7 +588,7 @@ impl Drop for ComplianceLogger {
         zeroize::Zeroize::zeroize(&mut self.hash_key);
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn open_writer(
     config: &ComplianceConfig,
     lost: Arc<AtomicU64>,
@@ -597,14 +600,13 @@ fn open_writer(
         ))
     })
 }
-/// TODO: Windows log custody.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn open_writer(
     _config: &ComplianceConfig,
     _lost: Arc<AtomicU64>,
 ) -> Result<RecordWriter, ComplianceError> {
     Err(ComplianceError::Config(
-        "compliance persistence requires Unix filesystem custody guarantees".to_owned(),
+        "compliance persistence requires native filesystem custody guarantees".to_owned(),
     ))
 }
 fn timestamp_string() -> String {
@@ -630,7 +632,7 @@ impl ComplianceLogger {
         }
     }
 }
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use crate::capability::{
@@ -638,14 +640,21 @@ mod tests {
         SignatureId,
     };
     use norito::json::{self, Value as JsonValue};
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
     use std::{
-        fs::{self, DirBuilder, OpenOptions},
-        io::Write as _,
+        fs,
         net::{IpAddr, Ipv4Addr, SocketAddr},
-        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
         path::Path,
         sync::atomic::Ordering,
     };
+    #[cfg(unix)]
+    use std::{
+        fs::{DirBuilder, OpenOptions},
+        io::Write as _,
+        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
+    };
+    #[cfg(unix)]
     use tempfile::tempdir;
     /// Longer than any test should take, so only a hang reaches it.
     const HANG: Duration = Duration::from_secs(600);
@@ -663,17 +672,41 @@ mod tests {
         hasher.finalize().to_hex().to_string()
     }
 
+    #[cfg(windows)]
+    fn create_private_dir(path: &Path) {
+        iroha_fs::PrivateDirectory::open_or_create(path).expect("create private directory");
+    }
+    #[cfg(unix)]
     fn create_private_dir(path: &Path) {
         let mut builder = DirBuilder::new();
         builder.mode(0o700);
         builder.create(path).expect("create private directory");
     }
+    #[cfg(windows)]
+    fn private_tempdir() -> crate::tests::PrivateTestDir {
+        crate::tests::private_test_tempdir_in(std::env::temp_dir())
+    }
+    #[cfg(unix)]
     fn private_tempdir() -> tempfile::TempDir {
         let temp = tempdir().expect("tempdir");
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))
             .expect("protect tempdir");
         temp
     }
+    #[cfg(windows)]
+    fn write_hash_key(directory: &Path) -> PathBuf {
+        let name = "compliance-hash-key.hex";
+        iroha_fs::PrivateDirectory::open(directory)
+            .expect("private parent")
+            .write_atomic(
+                name,
+                hex::encode(TEST_HASH_KEY).as_bytes(),
+                iroha_fs::PublishMode::CreateNew,
+            )
+            .expect("private hash key");
+        directory.join(name)
+    }
+    #[cfg(unix)]
     fn write_hash_key(directory: &Path) -> PathBuf {
         let path = directory.join("compliance-hash-key.hex");
         let mut options = OpenOptions::new();
@@ -692,7 +725,11 @@ mod tests {
     fn open(config: &ComplianceConfig) -> Result<Option<ComplianceLogger>, ComplianceError> {
         ComplianceLogger::from_config(config, Arc::default())
     }
-    fn build_logger() -> (ComplianceLogger, std::path::PathBuf, tempfile::TempDir) {
+    fn build_logger() -> (
+        ComplianceLogger,
+        std::path::PathBuf,
+        crate::tests::PrivateTestDir,
+    ) {
         let temp = private_tempdir();
         let log_path = temp.path().join("compliance.jsonl");
         let hash_salt_path = write_hash_key(temp.path());
@@ -919,16 +956,25 @@ mod tests {
         assert_eq!(value["event"].as_str().unwrap(), "handshake_accepted");
         let expected_hash = expected_hash(HASH_DOMAIN_REMOTE, remote.ip().to_string().as_bytes());
         assert_eq!(value["remote_hash"].as_str().unwrap(), expected_hash);
-        let metadata = fs::metadata(entries[0].path()).expect("spool metadata");
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-        assert_eq!(metadata.nlink(), 1);
+        #[cfg(unix)]
+        {
+            let metadata = fs::metadata(entries[0].path()).expect("spool metadata");
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            assert_eq!(metadata.nlink(), 1);
+        }
+        #[cfg(windows)]
+        iroha_fs::RetainedFile::open_private(entries[0].path())
+            .expect("single-link, protected spool original");
     }
 
     #[test]
     fn compliance_paths_reject_aliases_links_and_permissive_custody() {
         let temp = private_tempdir();
         let target = temp.path().join("target");
+        #[cfg(windows)]
+        drop(iroha_fs::RetainedFile::create_new_private(&target).expect("private target"));
         fs::write(&target, b"do not modify").expect("write target");
+        #[cfg(unix)]
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("protect target");
         let link = temp.path().join("compliance.jsonl");
         symlink(&target, &link).expect("create log symlink");
@@ -941,9 +987,14 @@ mod tests {
         assert_eq!(fs::read(&target).expect("read target"), b"do not modify");
 
         let permissive = temp.path().join("permissive");
-        create_private_dir(&permissive);
-        fs::set_permissions(&permissive, fs::Permissions::from_mode(0o750))
-            .expect("make directory permissive");
+        #[cfg(unix)]
+        {
+            create_private_dir(&permissive);
+            fs::set_permissions(&permissive, fs::Permissions::from_mode(0o750))
+                .expect("make directory permissive");
+        }
+        #[cfg(windows)]
+        fs::create_dir(&permissive).expect("directory without a protected DACL");
         config.log_path = Some(permissive.join("compliance.jsonl"));
         assert!(open(&config).is_err());
 
@@ -1011,13 +1062,25 @@ mod tests {
         create_private_dir(&spool);
         let config = ComplianceConfig {
             pipeline_spool_dir: Some(spool.clone()),
+            #[cfg(windows)]
+            max_log_bytes: 64 * 1024,
             ..private_config(temp.path())
         };
+        // NTFS pins the spool directory. Force a real disk refusal by filling the log
+        // and occupying the next backup name with a directory.
+        #[cfg(windows)]
+        {
+            let log = iroha_fs::RetainedFile::create_new_private(config.log_path().expect("log"))
+                .expect("create log");
+            log.file().set_len(config.max_log_bytes).expect("fill log");
+            create_private_dir(&temp.path().join("compliance.jsonl.1"));
+        }
         let lost = Arc::<AtomicU64>::default();
         let logger = ComplianceLogger::from_config(&config, Arc::clone(&lost))
             .expect("logger result")
             .expect("logger");
         // Without its spool directory, the log takes no record.
+        #[cfg(unix)]
         fs::remove_dir(&spool).expect("remove spool");
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9_002);
         let accepted = logger

@@ -4,6 +4,29 @@ use super::*;
 use std::io::Write as _;
 
 #[test]
+fn lock_observation_brackets_the_leaf_with_two_complete_ancestry_walks() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = OwnerDirectory::open_or_create(root.path().join("store")).unwrap();
+    let original = owner.open_lock("lock").unwrap();
+    let other = owner.open_lock("other").unwrap();
+    let start = CustodyWorkV1::current_thread();
+    owner.revalidate().unwrap();
+    let single = CustodyWorkV1::current_thread().since(start);
+    assert_eq!(single.ancestry_walks, 1);
+    assert!(single.ancestry_opens > 0);
+    for (name, valid) in [("lock", true), ("other", false), ("absent", false)] {
+        let start = CustodyWorkV1::current_thread();
+        let result = owner.require_same_lock(name, &original);
+        let work = CustodyWorkV1::current_thread().since(start);
+        assert_eq!(result.is_ok(), valid, "{name}: {result:?}");
+        assert_eq!(work.ancestry_walks, 2, "{name}");
+        assert_eq!(work.ancestry_opens, 2 * single.ancestry_opens, "{name}");
+    }
+    owner.require_same_regular_file("other", &other).unwrap();
+    assert!(owner.require_same_regular_file("other", &original).is_err());
+}
+
+#[test]
 fn exclusive_creator_keeps_original_and_refuses_slot_or_name_reuse() {
     let root = tempfile::tempdir().unwrap();
     let owner = OwnerDirectory::open(root.path()).unwrap();

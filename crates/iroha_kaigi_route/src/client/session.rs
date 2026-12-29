@@ -332,7 +332,7 @@ impl KaigiSession {
             return Ok(());
         };
         match self.shared.revoke(&route, &revocation).await {
-            Err(RouteError::Closed(_)) => Ok(()),
+            Err(RouteError::Closed(_) | RouteError::HubClosed(_)) => Ok(()),
             result => result,
         }
     }

@@ -287,7 +287,12 @@ mod tests {
         assert_eq!(quiet().fast_enough(seconds(3)).unwrap(), None);
         let almost = Duration::from_millis(5_999);
         let warning = quiet().fast_enough(almost).unwrap().unwrap();
-        for part in ["took 5999 ms", "all four seats at the same moment"] {
+        for part in [
+            "took 5999 ms",
+            "From 6000 ms on `check` refuses",
+            "When all four seats show this text, press Return on all four",
+            "all four execute at the same moment",
+        ] {
             assert!(warning.contains(part), "{warning}");
         }
         // The apply is not measured, and it must fit into the same view.

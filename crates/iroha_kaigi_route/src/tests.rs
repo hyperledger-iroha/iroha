@@ -9,7 +9,11 @@ use iroha_data_model::soranet::{
         KaigiRouteTicketV1, route_public_key,
     },
 };
-use std::{env, fs, time::Duration};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tempfile::TempDir;
 
 pub(crate) mod hub;
@@ -20,8 +24,20 @@ pub(crate) const NOW: u64 = 1_800_000_000_000;
 /// Longest time a test waits for an event before it fails. Nothing waits this long on success.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+/// Keep the temporary parent alive until the hub and its state are dropped.
+pub(crate) struct PrivateTestDir {
+    _root: TempDir,
+    path: PathBuf,
+}
+
+impl PrivateTestDir {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// An owner-private directory without symbolic links on its path.
-pub(crate) fn private_directory() -> TempDir {
+pub(crate) fn private_directory() -> PrivateTestDir {
     let parent = fs::canonicalize(env::temp_dir()).expect("temporary directory");
     let mut builder = tempfile::Builder::new();
     builder.prefix("kaigi-route-");
@@ -30,7 +46,18 @@ pub(crate) fn private_directory() -> TempDir {
         use std::os::unix::fs::PermissionsExt as _;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    builder.tempdir_in(parent).expect("private directory")
+    let root = builder.tempdir_in(parent).expect("temporary directory");
+    // A plain TempDir inherits its parent's DACL on Windows. Create the fixture
+    // through the same protected directory API that checks it on reopen.
+    let path = root.path().join("private");
+    iroha_fs::PrivateDirectory::open_or_create(&path).expect("private directory");
+    PrivateTestDir { _root: root, path }
+}
+
+#[test]
+fn private_fixture_reopens_with_owner_only_access() {
+    let directory = private_directory();
+    iroha_fs::PrivateDirectory::open(directory.path()).expect("reopen private directory");
 }
 
 pub(crate) fn random_key() -> PrivateKey {

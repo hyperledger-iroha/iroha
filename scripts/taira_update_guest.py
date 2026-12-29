@@ -1538,13 +1538,60 @@ def observe_cohort(rows, before, *, after, commit, retained_tip, expected_proces
     return observations
 
 
+def startup_replay_progress(row, stopped_height):
+    """Read one progress hint, separate from the bounded snapshot proof stream."""
+    props = row['systemd']
+    unit = f"iroha3d-{row['role']}.service"
+    invocation, pid = props['InvocationID'], props['MainPID']
+    try:
+        query = subprocess.run(
+            ['/usr/bin/journalctl', '--no-pager', '-o', 'json', '-n', '1', '-u', unit,
+             '_SYSTEMD_INVOCATION_ID=' + invocation, '_PID=' + pid,
+             '--grep=Strict startup replay progress'],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=15, env=ENV)
+        if query.returncode or query.stderr or len(query.stdout) > 65536:
+            return None
+        event = json.loads(query.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError, RecursionError):
+        return None
+    if (not isinstance(event, dict) or event.get('_SYSTEMD_UNIT') != unit
+            or event.get('_SYSTEMD_INVOCATION_ID') != invocation or event.get('_PID') != pid
+            or event.get('_TRANSPORT') != 'stdout'):
+        return None
+    stamp_us = event.get('__MONOTONIC_TIMESTAMP')
+    message = event.get('MESSAGE')
+    if (not isinstance(stamp_us, str) or not re.fullmatch('[1-9][0-9]{0,19}', stamp_us)
+            or not isinstance(message, str) or '\n' in message or '\r' in message):
+        return None
+    words = native_log_words(message)
+    # Match node::prepare's exact progress event, including field order. Even
+    # its last height precedes the archive barrier and cold state-root check.
+    timestamp = r'[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}\.[0-9]+Z'
+    if (len(words) != 15 or not re.fullmatch(timestamp, words[0])
+            or words[1:7] != ['INFO', 'iroha_core::sumeragi::node:', 'Strict', 'startup',
+                              'replay', 'progress']):
+        return None
+    fields = ('height', 'stored_height', 'restored_height', 'elapsed_ms', 'restore_ms',
+              'body_read_ms', 'execution_ms', 'retirement_ms')
+    values = {}
+    for name, word in zip(fields, words[7:], strict=True):
+        if not re.fullmatch(name + '=(0|[1-9][0-9]{0,19})', word):
+            return None
+        values[name] = int(word.split('=')[1])
+    height, restored = values['height'], values['restored_height']
+    if (values['stored_height'] != stopped_height or not max(1, restored) < height <= stopped_height
+            or (height % 128 != 0 and height != stopped_height)):
+        return None
+    return int(stamp_us), restored, height
+
+
 def wait_for_cohort(rows, before, *, after, commit, retained_tip, startup_processes=None,
-                    verified=None, minimum_heights=None, sample_receipts=None,
+                    verified=None, minimum_heights=None, sample_receipts=None, replay_tips=None,
                     timeout=COHORT_STALL_TIMEOUT_SECONDS,
                     max_timeout=COHORT_MAX_TIMEOUT_SECONDS):
     """Require two fresh anchored quorum samples and all four own restorations.
 
-    Only progressing Ready peers extend their own catch-up budget. A fourth
+    During startup, replay can extend a peer's pre-HTTP stall budget. A fourth
     stalled peer cannot block a coherent quorum or conceal a permanent failure.
     """
     need(0 < timeout <= max_timeout <= COHORT_MAX_TIMEOUT_SECONDS,
@@ -1553,6 +1600,13 @@ def wait_for_cohort(rows, before, *, after, commit, retained_tip, startup_proces
     hard_deadline = started + max_timeout
     progress_deadlines = [started + timeout for _ in rows]
     previous_heights = [None] * len(rows)
+    track_replay = after and verified is None and replay_tips is not None
+    if track_replay:
+        need(startup_processes is not None and replay_tips == minimum_heights
+             and len(replay_tips) == len(rows) and all(type(h) is int and h > 0 for h in replay_tips),
+             'startup replay requires the stopped cohort and captured processes')
+        replay_progress = [None] * len(rows)
+        next_poll = started
     expected_processes = startup_processes
     deadline = min(hard_deadline, started + timeout)
     confirmations = []
@@ -1571,6 +1625,28 @@ def wait_for_cohort(rows, before, *, after, commit, retained_tip, startup_proces
         if expected_processes is None:
             expected_processes = [{'role': row['role'], 'systemd': dict(row['systemd'])}
                                   for row in observations]
+        # Before Torii opens, only a second, strictly newer replay height
+        # from this same invocation can renew this peer's stall timer.
+        if track_replay and now >= next_poll:
+            pending = [i for i, row in enumerate(observations)
+                       if previous_heights[i] is None and row['public'] is None]
+            if pending:
+                hints = [(i, startup_replay_progress(observations[i], replay_tips[i]))
+                         for i in pending]
+                verify_cohort_processes(expected_processes)
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                for index, hint in hints:
+                    if hint is None:
+                        continue
+                    prior = replay_progress[index]
+                    if prior is None:
+                        replay_progress[index] = hint
+                    elif hint[0] > prior[0] and hint[1] == prior[1] and hint[2] > prior[2]:
+                        replay_progress[index] = hint
+                        progress_deadlines[index] = now + timeout
+            next_poll = now + min(30, timeout / 3)
         for index, row in enumerate(observations):
             sample = row['cohort_observation']
             if sample['public_fresh']:
@@ -2254,7 +2330,8 @@ def apply(plan, capacity_source):
         initial_samples = []
         after = wait_for_cohort(plan['units'], before, after=True, commit=plan['commit'],
                                 retained_tip=retained_tip, startup_processes=startup_processes,
-                                minimum_heights=minimum_heights, sample_receipts=initial_samples)
+                                minimum_heights=minimum_heights, sample_receipts=initial_samples,
+                                replay_tips=minimum_heights)
         record('after.json', after)
         record('cohort-initial-quorum.json', {'samples': initial_samples})
         restored = [verify_restored_checkpoint(row, checkpoint, allow_authenticated_replay=True)

@@ -244,10 +244,10 @@ recursive Cargo/Rustc controls use anonymous kernel-sealed executable originals
 and retained filesystem witnesses. These results do not qualify the combined
 Windows repairs, installed SDK packages or the release corridor.
 
-The [native Windows checks](docs/validation/windows_native.md) cover commit
-`c8466f0406` on MSVC Rust 1.99.1. All seven native consumer groups passed
-5,541 tests in 23 selections with the daemon test fixes. The unsigned
-packages use the clean commit. The checks pass for the CAR library, manifest builder,
+The [unsigned Windows packages](docs/validation/windows_native.md) use
+clean commit `79d83ab089` on MSVC Rust 1.99.1. The earlier native consumer
+run on `c8466f0406` with the daemon test fixes passed 5,541 tests in 23
+selections across all seven groups. The checks pass for the CAR library, manifest builder,
 fetch, orchestrator, CLI and its parity and integration targets. Deployment
 authenticates signed genesis on a larger Windows worker stack. Signed
 moderation records accommodate ML-DSA-87 within
@@ -265,23 +265,23 @@ symlink checks across Core, the CLI and the daemon pass on NTFS, as do both
 SoraFS packaging symlink checks. The rebuilt unsigned Iroha and SoraFS CLI
 packages reproduce their archives, manifests and checksums across two NTFS
 checkout paths. The 31 Windows stage checksums pass. Source and platform scans
-reported no high or critical findings. Three medium findings remain in the
-source inventory.
+reported no findings. The source scan reported two Swift coverage warnings.
 The rebuilt daemon persists long block-body paths on NTFS. Four local
 validators retained the same signed transaction across restart and replay.
 In a separate run one validator rejoined from genesis after the other three
 committed and caught up to the same tip. All four release programs build.
 The Taira launcher requires Unix descriptor custody and refuses to run on
-Windows. The Windows daemon passes the four-peer beacon profile. Four
-validators committed the real SCCP heartbeat, sealed the anchor at height
-4,097 and applied the prior-generation forgery penalty at height 4,101.
-In the separate disjoint-committee test both lanes applied height 1, but
-the global chain did not merge the paid work before its expiry.
-Snapshot replacement preserves open readers. The
-full MSVC workspace run on the frozen December candidate finished with
-76 failed targets, including deployment, Core and Torii. Managed profiles
-now preserve Windows drive path spelling, but private-root decode accounting
-and complete deployment qualification remain open.
+Windows. The Windows daemon passes the four-peer beacon profile. On
+`79d83ab089`, four validators committed the real SCCP heartbeat, sealed the
+anchor at height 4,097 and applied the prior-generation forgery penalty at
+height 4,100.
+After the filesystem fix, the 12-peer disjoint-committee test passed
+paid merges, lane isolation, recovery and a full restart. The loaded
+host still showed little margin against the 200 ms build deadline.
+Snapshot replacement preserves open readers. The full MSVC workspace run
+on `c8466f0406` with the test patch finished with 19 failed targets, including
+Core, Torii and the relay. The deployment library passed all 1,298 active
+tests, including private-root reopening. Full-service qualification remains open.
 The native Windows and Linux source manifests agree on the clean base
 commit. Windows now meets the native build memory and disk requirements.
 The reviewed release source digest has drifted. Authenticated packaging,

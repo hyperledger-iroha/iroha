@@ -1,7 +1,8 @@
 //! A call's members: the SDK's rooms, tickets and media over this crate's sessions.
 use crate::{
     ledger::{Ledger, issuer, random_key, secret, session_config},
-    network::{Network, now_ms},
+    local::Network,
+    network::now_ms,
 };
 use futures::future::select_all;
 use iroha::kaigi::{
