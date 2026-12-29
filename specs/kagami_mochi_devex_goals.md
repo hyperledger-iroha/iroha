@@ -179,12 +179,22 @@ adoption, genesis availability, readiness submission, local Applied evidence and
 peer connectivity. Only a fresh authenticated Ready response establishes success.
 Launcher and daemon content checks overlap within each process. Both complete
 before admission, with independent native custody and launcher-first error reporting.
-The genesis generator, daemon preflight and each validator still build and check
-their own release catalog. Service and Stock projections share access lists within
-one build. Each table replacement detaches only the lists that reference the old
-table. A private pool of at most eight workers validates and hashes independent
-descriptors in bounded batches. Publication and error selection follow the original owner order,
-including when workers are unavailable and the same checks run serially.
+
+On fresh global startup the launcher starts the daemon check under the operation
+lock after validating both programs. The daemon builds its release catalog
+concurrently with genesis preparation. It waits for a byte (`0x01`) and EOF on a
+private pipe before opening the published configuration. The launcher releases
+the check only for the validated generation's exact path, with the original
+deadline. An abandoned preparation closes the pipe and reaps the child. The
+ordinary successful JSON Ready check still precedes validator launch.
+
+The genesis generator, daemon preflight and each validator build and check
+their own release catalog. Service and Stock projections share immutable access
+lists within one build. Replacing a table detaches only the lists that reference
+the old table. A private pool of at most eight workers validates and hashes
+independent descriptors in bounded batches. Publication and error selection follow
+the original owner order, including when workers are unavailable and the same
+checks run serially.
 
 Foreground status and attachment control exchanges share their original caller deadline,
 with at most two seconds per observation including native connection admission and fragmented

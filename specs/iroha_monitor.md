@@ -3,7 +3,8 @@
 Iroha Monitor opens directly on the dashboard with Etenraku playing. Press
 `m` to pause or resume, or start with `--no-audio`. With no endpoints it runs
 a four-peer simulation marked **DEMO**. Use **LIVE** mode to compare Torii
-endpoints on the same network.
+endpoints on the same network. List each base URL once. Monitor rejects
+duplicate endpoints after URL normalization so they cannot inflate peer counts.
 
 ```sh
 cargo run -p iroha_monitor -- --spawn-lite --peers 4
@@ -15,6 +16,10 @@ The default refresh is 800 ms. Set `--interval` in milliseconds, with a
 per frame. The first frame waits for initial polls within a bounded deadline.
 Headless output stops after 240 frames by default. Use `--headless-max-frames 1`
 for a single observation or `--headless-max-frames 0` for continuous output.
+After the peer summaries, each headless frame lists new incidents in observation
+order, including separate outage durations for peers that return together.
+The monitor retains up to 32 pending events and clears them after a successful
+frame write. The interactive dashboard keeps its own rolling incident history.
 For a single consensus instance, the headless summary compares signers at
 the highest fresh reported round and view. Each peer lists its own round,
 the Sumeragi lane count and the progress of each lane. A failed read shows
@@ -22,12 +27,19 @@ the reason and leaves other observations intact.
 
 ## Reading the dashboard
 
+The dashboard uses a neon 24-bit palette with scan lines, like a 1980s
+terminal. Plain borders fade from cyan to magenta. The selected peer's border
+shows its health. Large overview screens add an animated scene, and
+`--art-theme` selects its `night`, `dawn` or `sakura` colors.
+
 - **1 Overview** shows the highest fresh observed height, peers at that
   height, individual lag, health and the selected peer's measurements.
   Replicas report the same ledger. Each transaction, fee and gas figure
   belongs to one peer. The UTC incident log retains 32 recent events and
-  reports outage durations on recovery. `--show-gas-trend` plots the newest
-  selected-peer samples, with gaps for missing readings.
+  reports outage durations on recovery. During an outage, the last known
+  height stays separate from the current tip, lag and signer comparison.
+  `--show-gas-trend` plots the newest selected-peer samples, with gaps for
+  missing readings.
 - **2 Consensus** compares rounds, leaders, views, committed and applied
   heights. The selected round counts distinct eligible signing keys reporting
   the same configuration, instance, height, view and leader. This observation
@@ -46,19 +58,34 @@ the reason and leaves other observations intact.
   commit times by observed height.
 - **4 Data spaces** groups each peer's reported routes by data space, then
   lane. It pairs backlog and scheduler usage with the corresponding lane's
-  local round, certified tip and applied height. **Merged** counts lane
+  local round, observed signers, certified tip and applied height. Each
+  lane uses its own committed committee size and incarnation. **Merged** counts lane
   blocks included by the global chain. **Last merge at global** identifies
   the global block that advanced that frontier. It stays blank (—) until the
   first merge. **Rescued** counts transactions the global chain executed
   directly for that lane since the last advance. A catalog entry alone
   establishes neither an independent data space root nor local participation.
 
+**Running** describes a local lane driver. **Below threshold** means the
+fresh observations contain fewer distinct eligible keys for that instance
+than required. **Rounds differ** means enough keys are visible across the
+instance but too few agree on the displayed round. Neither message proves
+that a network has stopped committing. A partial attach list or failed
+reads can also limit visibility. Check queued work and changes in the
+certified, applied and merged heights. With `--committee-size` set, the tab
+bar shows the global comparison for the highest fresh round when space
+permits. On narrow screens, page names collapse to keep the warning visible.
+
 Lane 0 is the global route. The local instance count covers only reported
 Sumeragi lane instances. A fixed lane starts after the peer applies the
 global block at `active_from`. Earlier records are pending. At activation
 the monitor allows five seconds for the instance to publish its first round
-before flagging continued absence. An instance already missing when first
-observed beyond its activation height needs attention immediately.
+before flagging continued absence. After a peer goes **DOWN**, the first
+successful pair of round and lane reads starts a fresh five-second wait
+for restored records without local instances. A partial read leaves an
+existing timer running. Outside these windows, a missing active instance
+needs attention immediately. Telemetry restoration marks the return of
+public status. Check lag and lane progress separately for catch-up.
 When the global round is unavailable the monitor leaves activation unknown.
 An observer can run a healthy instance without signing. Closing records
 remain visible until retirement. See [the lane lifecycle](sumeragi_lanes.md).
@@ -79,8 +106,13 @@ seconds of observed queued or in-flight work without a height advance or
 queue reduction.
 
 `INVALID` identifies malformed or oversized status data. `NO DATA` indicates
-a reachable service without usable status. `DOWN` indicates a transport
-failure. Optional `/metrics` access restrictions leave ledger health intact.
+a reachable service without usable status. Receiving HTTP headers establishes
+reachability even if the response body is interrupted. `DOWN` indicates a
+transport failure. **All peers down** appears only when every attached peer
+is `DOWN`. The current tip, alignment, quorum and lane reads are then unknown.
+The last height remains visible for each previously observed peer. Polling
+continues and each returning peer contributes only fresh observations.
+Optional `/metrics` access restrictions leave ledger health intact.
 A dash means unavailable. Fees use the reported decimal scale or display
 raw units when scale is unknown. Requests have a two-second deadline.
 If public `/status` returns HTTP 503 with a single `status_state_busy`
@@ -128,12 +160,27 @@ start playback after launching with `--no-audio`. During search, `m` enters
 text. Use `--intro` to add the animated banner. Headless runs and demo snapshots
 never open an audio device.
 
-On macOS, Windows and default Linux builds, the monitor renders the MIDI note
-events in `etenraku.rs` directly into a 48 kHz stereo device callback. It needs
-no player, soundfont or temporary audio file. The ryūteki opens the piece,
-the hichiriki slide between pitches, and the shō sustains common pipes across
-chord changes. Koto, biwa, kakko, taiko and shōkō complete the arrangement.
-The 48-beat score loops with its natural releases until the monitor exits.
+The score follows the court performance of Etenraku in hyōjō, tuned to
+A = 430 Hz. A solo ryūteki opens over the percussion. The ensemble joins at the
+first strong taiko stroke, plays A A B B C C A A B B in 16-beat cycles, and
+gradually quickens. The drums double their strokes when A returns. A short coda
+closes with the biwa and koto alone. One pass lasts about nine minutes, then
+repeats after its last notes fade.
+
+On macOS, Windows and default Linux builds, the monitor renders the note events
+in `etenraku.rs` directly into a 48 kHz stereo device callback. It needs no
+player, soundfont or temporary audio file. `synth.rs` gives each part a 1980s
+synthesizer voice:
+
+| Part | Voice |
+| --- | --- |
+| Shō | Pulse-wave pad that swells with each breath and holds shared pipes across chord changes |
+| Hichiriki | Resonant pulse and sawtooth lead that slides between pitches |
+| Ryūteki | Square-wave lead with breath noise and an octave flip on fresh attacks |
+| Koto | Chip blips with a ping-pong echo |
+| Biwa, shōkō | Two-operator FM strings and metal |
+| Taiko, kakko | Pitch-swept drum and short beeps |
+
 If the device cannot start, monitoring continues silently. Press `m` to retry.
 
 Linux builds with `--no-default-features` omit device output. Enable

@@ -31088,6 +31088,16 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs",
+        "reason": "Stack buffer for the variant name of a tagged value in a retained global snapshot: consensus mode, result scope, AMX outcome, epoch decision and beacon binding. Its capacity is the length of retain_and_cancel, the longest accepted name. A longer name fails before the buffer is built, and it could match no variant. This is the width of a fixed vocabulary; it does not limit the payload beside the tag.",
+        "symbols": [
+          "MAX_TAG_BYTES"
+        ],
+        "exprs": {
+          "MAX_TAG_BYTES": "\"retain_and_cancel\".len()"
+        }
+      },
+      {
         "reason": "The certified Taira lane cut identifies the stored frames with original encoding. A fixed-width entry tag bounds the count that can fit in those bytes. The certificate read ceiling covers its metadata, signer bitmap and fixed aggregate. Both checks apply only to archived lane frames.",
         "files": [
           {

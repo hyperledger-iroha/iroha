@@ -45,9 +45,8 @@ impl ReleaseCatalog {
                 (self
                     .runtime_lifecycle_compositions
                     .contains_key(&implementation.services_profile)
-                    && self
-                        .native_module(id)
-                        .is_some_and(|name| name != additions::STOCK_REPLAY.module)
+                    && matches!(&implementation.code, ImplementationCodeV1::Native { module, .. }
+                        if module != additions::STOCK_REPLAY.module)
                     && [
                         &implementation.reads,
                         &implementation.writes,
@@ -58,7 +57,7 @@ impl ReleaseCatalog {
                 .then_some(*id)
             })
             .collect();
-        let mut access = build_memo::AccessProjection::replacing(source, target);
+        let mut access = build_memo::AccessProjection::cutover(source, target);
         // Bound transient descriptors while retaining one frozen inventory of owners.
         for owners in candidates.chunks(build_memo::PROJECTION_BATCH) {
             let mut projections = Vec::with_capacity(owners.len());
@@ -266,7 +265,7 @@ mod tests {
     #[test]
     fn stock_access_projection_shares_only_equal_lists_within_one_cutover() {
         let id = |tag| DefinitionId([tag; 32]);
-        let mut access = build_memo::AccessProjection::replacing(id(2), id(4));
+        let mut access = build_memo::AccessProjection::cutover(id(2), id(4));
         let mut memo = build_memo::BuildMemo::default();
         let mut expected: DefinitionIds = vec![id(1), id(3), id(4)].into();
         memo.share(&mut expected);
@@ -281,15 +280,14 @@ mod tests {
         assert_eq!(project(&vec![id(2), id(4)].into()), vec![id(4)]);
         assert_eq!(project(&DefinitionIds::default()), vec![id(4)]);
         assert_eq!(project(&vec![id(5)].into()), vec![id(4), id(5)]);
-        let mut other = build_memo::AccessProjection::replacing(id(2), id(0));
+        let mut other = build_memo::AccessProjection::cutover(id(2), id(0));
         let mut changed = original.clone();
-        assert_eq!(
-            other.project(&original, &mut None),
-            vec![id(0), id(1), id(3)]
-        );
         let projected = other.project(&changed, &mut None);
+        assert_eq!(projected, vec![id(0), id(1), id(3)]);
         assert!(projected.shares_storage_with(&other.project(&original, &mut None)));
         changed.push(id(5));
+        assert_eq!(project(&changed), vec![id(1), id(3), id(4), id(5)]);
+        assert!(first.shares_storage_with(&project(&original)));
         assert_eq!(
             other.project(&changed, &mut None),
             vec![id(0), id(1), id(3), id(5)]
