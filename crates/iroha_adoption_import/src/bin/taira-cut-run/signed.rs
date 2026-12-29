@@ -233,7 +233,7 @@ pub(super) fn walk(
     end: u64,
     mut seen: impl FnMut(u64, [u8; 32]) -> Result<()>,
 ) -> Result<TairaSourceAnchorV1> {
-    eprintln!("Reading ARCHIVE from block 1 to block {end}.");
+    diagnostic!("Reading ARCHIVE from block 1 to block {end}.");
     directory(history).map_err(|error| format!("ARCHIVE is not complete: {error}"))?;
     let unusable = |height: u64, error: &dyn std::fmt::Display| {
         format!("ARCHIVE is not usable at block {height}: {error}")

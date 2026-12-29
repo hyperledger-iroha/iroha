@@ -1,7 +1,9 @@
 """Exact forwarding and refusal only; Rust owns signature/finality/proof verification."""
 import json
 from types import SimpleNamespace
+
 import pytest
+
 import iroha_python.crypto as crypto
 
 
@@ -144,9 +146,11 @@ def test_client_refuses_before_dependent_query_when_first_proof_fails(monkeypatc
 
 
 def test_generic_fetch_sends_exact_selectors_to_one_signed_path():
-    from iroha_python.client import ToriiClient
-    from requests import Response
     import io
+
+    from requests import Response
+
+    from iroha_python.client import ToriiClient
     seen = []
     auth = object()
     wire = b"generic-row-proof"
@@ -170,9 +174,11 @@ def test_generic_fetch_sends_exact_selectors_to_one_signed_path():
 
 @pytest.mark.parametrize("size,accepted", [(32 * 1024 * 1024, True), (32 * 1024 * 1024 + 1, False)])
 def test_generic_fetch_uses_portable_frame_ceiling_and_closes_oversize(size, accepted):
-    from iroha_python.client import ToriiClient
-    from requests import Response
     import io
+
+    from requests import Response
+
+    from iroha_python.client import ToriiClient
 
     response = Response()
     response.status_code = 200
@@ -195,10 +201,12 @@ def test_generic_fetch_uses_portable_frame_ceiling_and_closes_oversize(size, acc
 
 
 def test_generic_fetch_closes_denied_response_without_reading_its_body():
-    from iroha_python.client import ToriiClient
+    import io
+
     from iroha_torii_client.errors import ToriiForbiddenError
     from requests import Response
-    import io
+
+    from iroha_python.client import ToriiClient
     response = Response()
     response.status_code = 403
     class Body(io.BytesIO):

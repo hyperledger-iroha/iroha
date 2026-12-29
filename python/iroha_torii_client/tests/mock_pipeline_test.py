@@ -12,9 +12,15 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode, urlparse
 
+if __name__ == "__main__":
+    # Isolated unittest runs have no pytest collector to add the helper directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from client_test_support import torii_package_root  # noqa: E402
+
 # The standalone mock has no native dependencies; load it without importing the
 # SDK package and its unrelated native-backed identity implementation.
-MODULE_PATH = Path(__file__).resolve().parents[1] / "mock.py"
+MODULE_PATH = torii_package_root() / "mock.py"
 MODULE_SPEC = importlib.util.spec_from_file_location(
     "iroha_torii_client_mock_pipeline_test_module", MODULE_PATH
 )
@@ -82,7 +88,7 @@ def test_minimal_submission_has_matching_marked_identity_headers() -> None:
 
 
 def test_configured_submission_uses_the_sdk_fixture_identity_once() -> None:
-    fixture_path = MODULE_PATH.parents[2] / "fixtures/sdk/transaction_submission_receipt_v1.json"
+    fixture_path = Path(__file__).resolve().parents[3] / "fixtures/sdk/transaction_submission_receipt_v1.json"
     fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
     identity = fixture["signed_transaction_hash_hex"]
     state = MOCK._MockState()

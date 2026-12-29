@@ -13,11 +13,9 @@ import json
 from pathlib import Path
 
 import pytest
-
+from account_id_owner_test import CORPUS
 from iroha_torii_client.account_id_commitment import AccountIdBytes
 from iroha_torii_client.identifier_receipts import _identifier_account_id_payload
-
-from account_id_owner_test import CORPUS
 
 _REPO = Path(__file__).resolve().parents[3]
 ML_DSA_FIXTURE_PATH = _REPO / "fixtures/sdk/nexus_connect_transfer_ml_dsa_v1.json"

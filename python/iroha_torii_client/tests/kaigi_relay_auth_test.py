@@ -3,25 +3,18 @@
 from __future__ import annotations
 
 import hashlib
-import sys
-from pathlib import Path
 from typing import List, Optional
 from urllib.parse import quote
 
+import iroha_torii_client.client as client_module
 import pytest
 import requests
 from client_test_support import CANONICAL_OWNER, canonical_hash
-from sumeragi_exact_json_test_support import RecordingSession, StubResponse
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-import iroha_torii_client.client as client_module  # noqa: E402
-from iroha_torii_client import (  # noqa: E402
+from iroha_torii_client import (
     ToriiClient,
     ToriiOperatorSigningContext,
 )
+from sumeragi_exact_json_test_support import RecordingSession, StubResponse
 
 NETWORK_ID = canonical_hash(0xA5)
 HPKE_PUBLIC_KEY = b"ABCD"

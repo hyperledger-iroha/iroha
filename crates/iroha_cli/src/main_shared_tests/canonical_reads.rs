@@ -103,6 +103,162 @@ fn canonical_read_context(
     )
 }
 #[test]
+fn trigger_export_follows_signed_pages_and_preserves_canonical_action_frames() {
+    use base64::Engine as _;
+    use iroha::data_model::{
+        events::time::{ExecutionTime, TimeEventFilter},
+        query::{
+            QueryItemKind, QueryOutput, QueryOutputBatchBox, QueryRequest, QueryResponse,
+            SignedQuery, parameters::ForwardCursor,
+        },
+        trigger::{
+            Trigger,
+            action::{Action, Repeats},
+        },
+    };
+    use iroha_version::codec::DecodeVersioned;
+
+    let authority = fallback_config().account;
+    let triggers = ["first_trigger", "second_trigger"].map(|name| {
+        Trigger::new(
+            name.parse().unwrap(),
+            Action::new(
+                vec![InstructionBox::from(Log::new(Level::INFO, name.into()))],
+                Repeats::Exactly(1),
+                authority.clone(),
+                TimeEventFilter::new(ExecutionTime::PreCommit),
+            )
+            .unwrap(),
+        )
+    });
+    let cursor = ForwardCursor {
+        query: "ab".repeat(32),
+        cursor: NonZeroU64::new(1).unwrap(),
+        gas_budget: None,
+    };
+    let capabilities = || {
+        iroha::http::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(
+                format!(
+                    "{{\"data_model_version\":{}}}",
+                    iroha::data_model::DATA_MODEL_VERSION
+                )
+                .into_bytes(),
+            )
+            .unwrap()
+    };
+    let page = |rows: Vec<Trigger>, more, next| {
+        let output =
+            QueryOutput::new_bounded(QueryOutputBatchBox::Trigger(rows).into(), more, next);
+        iroha::http::Response::builder()
+            .status(200)
+            .header("content-type", "application/x-norito")
+            .body(norito::encode_canonical(&QueryResponse::Iterable(output)).unwrap())
+            .unwrap()
+    };
+    let first = || page(vec![triggers[0].clone()], true, Some(cursor.clone()));
+    let last = || page(vec![triggers[1].clone()], false, None);
+    let args = ["iroha", "trigger", "export", "--fetch-size", "1"];
+    let (mut context, transport) = canonical_read_context(vec![capabilities(), first(), last()]);
+    Args::try_parse_from(args)
+        .unwrap()
+        .command
+        .run(&mut context)
+        .unwrap();
+    let output = context.output.unwrap();
+    let frames: Vec<String> = norito::json::from_json(&output).unwrap();
+    let decoded: Vec<Trigger> = norito::json::from_json(&output).unwrap();
+    assert_eq!(frames.len(), triggers.len());
+    assert_eq!(decoded.len(), triggers.len());
+    for ((frame, decoded), source) in frames.iter().zip(&decoded).zip(&triggers) {
+        let bytes = norito::encode_canonical(source).unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(frame)
+                .unwrap(),
+            bytes
+        );
+        assert_eq!(norito::encode_canonical(decoded).unwrap(), bytes);
+    }
+    let requests = transport.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for (index, request) in requests[1..].iter().enumerate() {
+        assert_eq!(request.url.path(), "/v1/query");
+        assert_eq!(
+            request.url.query(),
+            Some("cursor_mode=stored&count_mode=bounded")
+        );
+        let signed = SignedQuery::decode_all_versioned(&request.body).unwrap();
+        signed.verify_signature().unwrap();
+        assert_eq!(signed.authority(), &authority);
+        match (index, signed.request()) {
+            (0, QueryRequest::Start(query)) => {
+                assert_eq!(query.item, QueryItemKind::Trigger);
+                assert_eq!(query.params.fetch_size.value(), NonZeroU64::new(1));
+                assert_eq!(query.params.pagination, Default::default());
+            }
+            (1, QueryRequest::Continue(actual)) => assert_eq!(actual, &cursor),
+            _ => panic!("expected one unfiltered start and a signed continuation"),
+        }
+    }
+
+    let mut skipped = cursor.clone();
+    skipped.cursor = NonZeroU64::new(2).unwrap();
+    let (mut context, transport) = canonical_read_context(vec![
+        capabilities(),
+        page(vec![triggers[0].clone()], true, Some(skipped)),
+        last(),
+    ]);
+    assert!(
+        Args::try_parse_from(args)
+            .unwrap()
+            .command
+            .run(&mut context)
+            .is_err()
+    );
+    assert!(context.output.is_none());
+    assert_eq!(transport.requests.lock().unwrap().len(), 2);
+
+    for failed in [
+        page(vec![triggers[1].clone()], true, None),
+        page(vec![triggers[0].clone()], false, None),
+        page(vec![triggers[1].clone()], true, Some(cursor.clone())),
+        iroha::http::Response::builder()
+            .status(403)
+            .body(Vec::new())
+            .unwrap(),
+    ] {
+        let (mut context, _) = canonical_read_context(vec![capabilities(), first(), failed]);
+        assert!(
+            Args::try_parse_from(args)
+                .unwrap()
+                .command
+                .run(&mut context)
+                .is_err()
+        );
+        assert!(context.output.is_none());
+    }
+    for expected in ["0", "1"] {
+        let (mut context, _) =
+            canonical_read_context(vec![capabilities(), page(vec![], false, None)]);
+        let result =
+            Args::try_parse_from(["iroha", "trigger", "export", "--expected-count", expected])
+                .unwrap()
+                .command
+                .run(&mut context);
+        if expected == "0" {
+            result.unwrap();
+            assert_eq!(context.output.as_deref(), Some("[]"));
+        } else {
+            assert!(result.is_err());
+            assert!(context.output.is_none());
+        }
+    }
+}
+
+#[test]
 fn transaction_get_uses_exact_authenticated_details_and_preserves_rejection() {
     use iroha::data_model::{
         query::{

@@ -226,10 +226,13 @@ artifacts are not generic transaction builders.
 
 ## 5. Next Steps & Owners
 
-Closed: the generator, fixtures, documentation, and CI gate are all in place.
-Future schema changes should follow the change-log workflow
-(`specs/sdk/android/norito_instruction_changes.md`). Generate reviewed candidate
-outputs out of tree first; update recorded hashes and docs only after the two
-independent sealed replays are byte-identical. The developer make targets use
+The Android SDK owner must include the regular file
+`artifacts/android/codegen_parity_summary.json` in the reviewed commit.
+A local summary cannot satisfy the gate. Regenerate from a clean checkout
+with `bash ci/check_android_codegen.sh`. If the checked-in outputs are stale
+or absent, compare both retained stages before updating the summary, hash
+tree and generated files. Review the schema changes against
+`specs/sdk/android/norito_instruction_changes.md`. Rerun the gate on the
+committed outputs and require the final receipt. The developer make targets use
 `scripts/sumeragi_release_cargo_proxy.sh` and therefore require a fresh,
 owner-private external `CARGO_TARGET_DIR`.

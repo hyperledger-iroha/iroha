@@ -48,6 +48,11 @@ digest. Review dependency changes before updating the candidate pin in
 `scripts/check_kotodama_perf.py`. Keep the comparison baseline and its lockfile
 fixed. The [Kotodama benchmark job](../.github/workflows/kotodama_perf.yml)
 also verifies the complete fixture with the staged candidate compiler.
+The performance checker reconstructs the 100-observation median for each
+of 46 baseline and candidate workloads and checks the saved candidate copy.
+It rejects ambiguous measurements and any change between comparison and
+reporting. The five percent ceiling is inclusive. List comprehension must
+take no longer than the manual loop. Keep the raw files with the report.
 The [Rust admission suite](../crates/ivm_artifact_admission/tests/current_artifact.rs)
 checks the executable policy separately.
 KDX10 tracks the native SDK, four-validator, workspace and release-artifact

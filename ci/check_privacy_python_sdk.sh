@@ -815,7 +815,7 @@ unset \
   PYTHONSTARTUP \
   PYTHONUSERBASE \
   PYTHONWARNINGS
-unset PYTEST_ADDOPTS PYTEST_PLUGINS
+unset PYTEST_ADDOPTS PYTEST_PLUGINS PY_IGNORE_IMPORTMISMATCH
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 "${PYTHON_BIN}" -I -B \
   "${ROOT_DIR}/scripts/check_privacy_python_witness_boundary.py" \
@@ -1275,7 +1275,10 @@ assert_privacy_sdk_inputs_unchanged
 export IROHA_PYTHON_TEST_INSTALLED_PACKAGE=1
 NATIVE_TEST_XML="${PRIVATE_CARGO_WRAPPER_DIR}/installed-tests.xml"
 PYTEST_STATUS=0
+# Collect the three test directories directly. Importlib from the repository
+# root loads the Torii checkout under a second package name.
 "${VENV_DIR}/bin/python" -I -B -m pytest -q \
+  --import-mode=prepend --confcutdir=../iroha_torii_client/tests \
   --junitxml "${NATIVE_TEST_XML}" \
   tests/confidential_wallet_native_test.py \
   tests/privacy_catalog_test.py \

@@ -41,12 +41,18 @@ MUTATIONS = (
         "⟨completed, internal, none⟩",
         "⟨completed, internal, some internal⟩",
     ),
-    ("LostPrefix", "no_export", "prior ++ prefixItems\n", "prior ++ prefixItems.take 0\n"),
+    ("LostPrefix", "restore_exact", "(prior ++ pending).take prior.length", "(prior ++ pending).take 0"),
+    (
+        "KeepStaged",
+        "restore_exact",
+        "(prior ++ pending).take prior.length",
+        "(prior ++ pending).take (prior.length + 1)",
+    ),
     (
         "PriceRetainedOnly",
         "no_export",
-        "decide (accumulated 0 (queue a) ≤ available)",
-        "decide (accumulated 0 prefixItems ≤ available)",
+        "else some (settle cap available available available false)",
+        "else some (settle cap available available (accumulated 0 prefixItems) false)",
     ),
     (
         "SuppressBudgetTrap",
@@ -59,7 +65,37 @@ MUTATIONS = (
     ("PriceOnlyFloor", "funding_iff", "max 4096 (cost a)", "max 4096 (0 * cost a)"),
 )
 
+RETURN_MODEL = flow.LEAN / "Kotodama/SubscriptionReturn.lean"
+RETURN_MUTATIONS = (
+    ("ShortBillingQueue", "shape", "then 1 else 5", "then 1 else 4"),
+    ("WrongUsageCapacity", "covered", "64 + 1 * 1048576", "64 + 1 * 1048575"),
+    ("DropInvoiceCharge", "covered", "writePrice + writePrice", "writePrice + 0"),
+    ("DropPaymentCharge", "covered", "180 + (150", "0 + (150"),
+    ("DropRenewalFee", "covered", "(200 + 50)", "(200 + 0)"),
+    (
+        "PricePeakAsSpend",
+        "projected",
+        "FlowBudget.debits (.one ⟨reserved, actual, true⟩ fits)",
+        ".one ⟨reserved, actual, true⟩ fits",
+    ),
+    (
+        "RefundAtMaximum",
+        "returned",
+        ".balance + cost a = available",
+        ".balance + price (operation a) = available",
+    ),
+    (
+        "ForgetCaller",
+        "approved",
+        "overhead + price (operation a) ≤ bound",
+        "0 * overhead + price (operation a) ≤ bound",
+    ),
+    ("ShortUsageRoot", "checked", "price .usage = 1048681", "price .usage = 1048680"),
+    ("UnmeteredRefund", "checked", "false).balance = 0", "false).balance = 1"),
+)
+
 
 if __name__ == "__main__":
     argparse.ArgumentParser(description=__doc__).parse_args()
     flow.check_model(MODEL, MUTATIONS)
+    flow.check_model(RETURN_MODEL, RETURN_MUTATIONS)

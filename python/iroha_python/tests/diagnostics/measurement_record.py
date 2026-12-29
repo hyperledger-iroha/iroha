@@ -13,16 +13,15 @@ measurement qualification, not SDK operations. Files are created exclusively.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import resource
 import stat
 import sys
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
-REPOSITORY = Path(__file__).resolve().parents[4]
-sys.path.insert(0, str(REPOSITORY / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts"))
 import zk_resource_harness as harness
 
 DESCRIPTOR = harness.load_descriptor()
@@ -192,10 +191,10 @@ class Session:
     def _close(self, error=None):
         end = _clocks()
         index, start, children = self.stack.pop()
-        elapsed = [b - a for a, b in zip(start, end)]
-        if any(v < 0 or v < child for v, child in zip(elapsed, children)):
+        elapsed = [b - a for a, b in zip(start, end, strict=True)]
+        if any(v < 0 or v < child for v, child in zip(elapsed, children, strict=True)):
             self.clock_anomalies += 1
-        elapsed = [max(v, child, 0) for v, child in zip(elapsed, children)]
+        elapsed = [max(v, child, 0) for v, child in zip(elapsed, children, strict=True)]
         node = self.nodes[index]
         node["completed" if error is None else "interrupted"] += 1
         if error is not None and not isinstance(error, self.expected_error):

@@ -1582,10 +1582,25 @@ reach a deployable artifact; a private helper of the seiyaku itself cannot call
 them. `koto check` checks a `koto_test` module in test mode against its target
 instead of rejecting it.
 
+When invoked on a target, `koto test` looks for sibling `*.test.ko` modules
+and scans its `tests/` directory recursively. Explicit includes may own bare
+fragments, including nested fragments. A separate bounded source inventory
+identifies companions of other modules when necessary. Only the selected suite
+supplies tests and helpers. Unowned files must parse as complete source units.
+
 The `koto test` driver is the explicit test-mode boundary. It compiles the full
 suite in test mode, then derives a test-free runtime seiyaku when the target has
-an invocable public or lifecycle declaration. A pure unit-test target containing
-only private helpers and `#[test]` functions needs no runtime artifact; its
+an invocable public or lifecycle declaration. Both standalone and linked suites
+prove a specified runtime before returning its production image, including under
+the lifecycle host profile. A linked suite checks the combined graph, then
+links the target's own includes and imports from the same captured sources
+and locked packages. Standalone helpers, test-only imports and their error
+catalogs stay in the harness. Requested bytecode comparison and entry coverage
+apply to the runtime. An upgrade fixture anywhere in the suite also requires
+retained-state proofs.
+
+A pure unit-test target containing only private helpers and `#[test]` functions
+needs no runtime artifact. Its
 tests, coverage, and trace data run from the test projection. This runner-only
 derivation is not available to ordinary production builds. The two projections
 retain separate immutable prepared artifacts, compiler reports, and code hashes.

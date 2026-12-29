@@ -13,7 +13,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from iroha_torii_client import _account_id
 from iroha_torii_client.client import inspect_i105_network_prefix
 
@@ -59,8 +58,10 @@ def _rust_owner(monkeypatch, literals):
             assert expected_discriminant is None
             try:
                 return literals[literal]
-            except KeyError:
-                raise ValueError("invalid account address: unsupported account address format")
+            except KeyError as exc:
+                raise ValueError(
+                    "invalid account address: unsupported account address format"
+                ) from exc
 
     monkeypatch.setattr(_account_id, "_native_account_codec", lambda: Codec())
 

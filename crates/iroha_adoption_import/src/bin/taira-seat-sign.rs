@@ -436,11 +436,14 @@ fn file(path: impl AsRef<Path>, refusal: &'static str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn write_line(output: &mut impl Write, text: &str) -> std::io::Result<()> {
+    writeln!(output, "{text}")?;
+    output.flush()
+}
+
 /// Write the text about one signature. Without it nothing is signed.
 fn tell(notice: &mut impl Write, text: &str) -> Result<()> {
-    writeln!(notice, "{text}")
-        .and_then(|()| notice.flush())
-        .map_err(|_| NOT_SHOWN)
+    write_line(notice, text).map_err(|_| NOT_SHOWN)
 }
 
 /// Everything before the signature goes to `notice`. The result is the last line, or the text
@@ -484,15 +487,25 @@ fn run(args: &[String], notice: &mut impl Write) -> Result<String> {
 
 fn main() -> ExitCode {
     // The default hook prints the panic text, which a library could build from its input.
-    std::panic::set_hook(Box::new(|_| eprintln!("refused: internal error")));
+    // A closed diagnostic pipe must not cause a second panic in the hook.
+    std::panic::set_hook(Box::new(|_| {
+        let _ = writeln!(std::io::stderr().lock(), "refused: internal error");
+    }));
     let args: Vec<_> = std::env::args().skip(1).collect();
     match run(&args, &mut std::io::stderr()) {
         Ok(line) => {
-            println!("{line}");
+            // The signature may already have been published. Do not report a refusal.
+            if write_line(&mut std::io::stdout().lock(), &line).is_err() {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "command completed but could not display its result"
+                );
+                return ExitCode::FAILURE;
+            }
             ExitCode::SUCCESS
         }
         Err(reason) => {
-            eprintln!("refused: {reason}");
+            let _ = writeln!(std::io::stderr().lock(), "refused: {reason}");
             ExitCode::FAILURE
         }
     }

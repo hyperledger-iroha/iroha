@@ -65,7 +65,7 @@ pub(super) fn choices() -> Choices {
         },
         state: LaneState::Active,
         frames: 9,
-        tip: tip.clone(),
+        tip,
         cursor: Some(tip),
         last_merge: 0,
         unexecuted: Unexecuted {
@@ -556,7 +556,12 @@ fn a_text_that_cannot_be_written_stops_the_signature() {
     ];
     assert_eq!(run(&args, &mut Closed).err(), Some(NOT_SHOWN));
     assert!(!seat.path("0.sig").exists());
-    run(&args, &mut Vec::new()).unwrap();
+    let result = run(&args, &mut Vec::new()).unwrap();
+    assert_eq!(
+        write_line(&mut Closed, &result).unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(seat.path("0.sig").is_file());
 }
 
 /// One seat with a finished snapshot folder and the signed operation 4.

@@ -814,7 +814,7 @@ def test_connect_account_public_key_frame_refuses_every_non_canonical_form() -> 
         "zero key": _reframed(framed(bytes([0x00]) + bytes(32))),
         "secp256k1 tag on an Ed25519 key": _reframed(framed(bytes([0x01]) + _ED25519_KEY)),
     }
-    for name, frame in refused.items():
+    for _name, frame in refused.items():
         with pytest.raises(ValueError):
             connect.decode_connect_account_public_key(frame)
         with pytest.raises(ValueError):

@@ -1668,12 +1668,9 @@ fn walk_committed_transaction_carriers(
         HistoryStart::Tip => {
             history.visit_executed_backwards_until(first, last, before_read, visit_receipt)
         }
-        HistoryStart::Checkpoint { .. } => history.visit_transaction_page_from_checkpoints(
-            first,
-            last,
-            before_read,
-            visit_receipt,
-        ),
+        HistoryStart::Checkpoint { .. } => {
+            history.visit_transaction_page_from_checkpoints(first, last, before_read, visit_receipt)
+        }
     };
     match read_budget {
         Some(budget) => budget.with(walk),

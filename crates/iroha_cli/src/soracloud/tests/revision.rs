@@ -938,14 +938,7 @@ fn a_staged_initrd_that_no_manifest_names_is_refused() {
     assert!(error.contains("initrd_image_path"), "{error}");
     let mut named = source;
     for (isa, image) in &mut named.container.inrou.as_mut().unwrap().guest_images {
-        fs::write(
-            images
-                .join("inrou")
-                .join(isa.to_string())
-                .join("initrd.img"),
-            b"initrd",
-        )
-        .unwrap();
+        fs::write(images.join("inrou").join(isa).join("initrd.img"), b"initrd").unwrap();
         image.initrd_image_path = Some(format!("/inrou/{isa}/initrd.img"));
     }
     validate_local_inrou_guest_image_sources(Some(&images), &named).unwrap();

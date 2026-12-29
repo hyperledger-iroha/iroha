@@ -4,11 +4,11 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import io
-from pathlib import Path
 import struct
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 MODULE_PATH = Path(__file__).parents[1] / "src/iroha_python/privacy_wallet_worker.py"

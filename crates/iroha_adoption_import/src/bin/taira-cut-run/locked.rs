@@ -349,7 +349,7 @@ pub(super) fn look_here(
         live,
         allowed,
     })? {
-        eprintln!("{line}.");
+        diagnostic!("{line}.");
     }
     Ok(())
 }

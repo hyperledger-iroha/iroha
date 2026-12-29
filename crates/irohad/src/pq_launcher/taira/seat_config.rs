@@ -467,7 +467,7 @@ pub(super) fn locate(path: &Path) -> io::Result<(OwnerDirectory, &std::ffi::OsSt
         .file_name()
         .ok_or_else(|| refused("a file must be named"))?;
     let folder = path.parent().filter(|folder| *folder != Path::new(""));
-    let folder = OwnerDirectory::open(folder.unwrap_or(Path::new(".")))?;
+    let folder = OwnerDirectory::open(folder.unwrap_or_else(|| Path::new(".")))?;
     Ok((folder, name))
 }
 
