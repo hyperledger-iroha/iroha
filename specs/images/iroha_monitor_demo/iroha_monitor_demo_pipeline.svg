@@ -48,6 +48,6 @@
     <text x="14" y="731" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                                                       ███████████████████████████████│</text>
     <text x="14" y="747" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                                                       ███████████████████████████████│</text>
     <text x="14" y="763" textLength="960" lengthAdjust="spacingAndGlyphs">└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
-    <text x="14" y="779" textLength="584" lengthAdjust="spacingAndGlyphs"> q quit  ↑↓ peer  s sort:health  f:all  / search  x clear  PgUp/Dn scroll</text>
+    <text x="14" y="779" textLength="688" lengthAdjust="spacingAndGlyphs"> q quit  m music off  ↑↓ peer  s sort:health  f:all  / search  x clear  PgUp/Dn scroll</text>
   </g>
 </svg>

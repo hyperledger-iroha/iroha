@@ -169,6 +169,7 @@ impl PeerSlot {
         events: &mut VecDeque<EventEntry>,
         show_gas: bool,
     ) {
+        let recovering = self.outage.is_some() && sample.status.is_some();
         if let Some(status) = &sample.status {
             self.history.record(status, now);
             self.last_height = Some(status.blocks);
@@ -204,7 +205,11 @@ impl PeerSlot {
         let before = self.latest.as_ref().and_then(PeerSnapshot::primary_notice);
         let after = sample.primary_notice();
         if before != after {
-            if let Some(alert) = after {
+            // The headless frame shows the latest event. A routine capability
+            // announcement on the first good poll must not hide recovery.
+            if let Some(alert) =
+                after.filter(|notice| !recovering || notice.level != NoticeLevel::Info)
+            {
                 push_event(
                     events,
                     utc,
@@ -259,7 +264,8 @@ impl PeerSlot {
         if self.assessment.saturated
             || self.assessment.sealed_lanes > 0
             || self.round().is_some_and(|r| r.unanchored || r.awaiting)
-            || sample.details.lanes.iter().any(|lane| lane.halted)
+            || sample.details.lanes().iter().any(|lane| lane.halted)
+            || sample.details.signed_read_failed()
         {
             return PeerHealth::Degraded;
         }
@@ -356,9 +362,17 @@ impl PeerSlot {
                 if self
                     .latest
                     .as_ref()
-                    .is_some_and(|s| s.details.lanes.iter().any(|lane| lane.halted)) =>
+                    .is_some_and(|s| s.details.lanes().iter().any(|lane| lane.halted)) =>
             {
                 return "Lane halted · inspect data spaces".into();
+            }
+            PeerHealth::Degraded
+                if self
+                    .latest
+                    .as_ref()
+                    .is_some_and(|s| s.details.signed_read_failed()) =>
+            {
+                return "Signed read failed · check Consensus and Data spaces".into();
             }
             PeerHealth::Degraded => return "Check configuration and anchor in Consensus".into(),
             _ => {}

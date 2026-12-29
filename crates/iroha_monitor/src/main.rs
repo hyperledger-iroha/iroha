@@ -18,7 +18,7 @@ mod synth;
 mod theme;
 use crate::{
     fetch::{NoticeLevel, PeerFetcher, PeerUpdate, spawn_stub_cluster},
-    theme::{ThemeIntro, ThemeOptions},
+    theme::{MusicStatus, ThemeOptions},
 };
 use axum::http::Uri;
 use clap::{Parser, ValueEnum};
@@ -85,10 +85,10 @@ struct Args {
     /// Private operator key file for signed Sumeragi observations
     #[arg(long, requires_all = ["attach", "network_id"], value_name = "PATH")]
     operator_private_key_file: Option<std::path::PathBuf>,
-    /// Play the festival introduction and music on an interactive terminal
+    /// Show the festival animation before the dashboard
     #[arg(long, conflicts_with = "demo_snapshot")]
     intro: bool,
-    /// Render Etenraku live as looping background music (intro optional)
+    /// Play Etenraku in the background (interactive default, press m to toggle)
     #[arg(long, conflicts_with_all = ["demo_snapshot", "no_audio", "midi_player"])]
     bgm: bool,
     /// Print a deterministic demo frame and exit
@@ -100,7 +100,7 @@ struct Args {
     /// Demo snapshot height
     #[arg(long, default_value_t = 48, value_parser = clap::value_parser!(u16).range(1..=200), requires = "demo_snapshot")]
     rows: u16,
-    /// Mute Etenraku background music while keeping the intro
+    /// Start with music off (press m to turn it on)
     #[arg(long = "no-audio", default_value_t = false)]
     no_audio: bool,
     /// Override the live ensemble with an external MIDI player
@@ -123,13 +123,13 @@ struct Args {
     headless_max_frames: Option<u64>,
 }
 impl Args {
-    fn theme_options(&self, interactive: bool) -> Option<ThemeOptions> {
-        (interactive && (self.intro || self.bgm)).then(|| ThemeOptions {
+    fn theme_options(&self) -> ThemeOptions {
+        ThemeOptions {
             animate: self.intro,
             audio: !self.no_audio,
             midi_player: self.midi_player.clone(),
             midi_file: self.midi_file.clone(),
-        })
+        }
     }
 }
 #[tokio::main]
@@ -155,14 +155,7 @@ async fn main() -> Result<()> {
     if let Some(page) = args.demo_snapshot {
         return overview::demo_snapshot(&args, endpoints, ascii_config, page);
     }
-    let theme_playback = match args.theme_options(interactive) {
-        Some(options) => Some(ThemeIntro::new().play(options).await?),
-        None => None,
-    };
     let monitor_result = run_monitor(&args, endpoints, ascii_config, interactive).await;
-    if let Some(mut playback) = theme_playback {
-        playback.stop().await;
-    }
     drop(stub_cluster);
     monitor_result
 }
@@ -322,8 +315,8 @@ async fn run_monitor(
     // Restore the terminal even if a cursor query fails during initialization.
     let _guard = TerminalGuard;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
-    terminal.clear()?;
-    run_monitor_loop(app, fetcher, &mut terminal).await
+    // Only open an audio device once all headless fallback paths are behind us.
+    run_monitor_loop(app, fetcher, &mut terminal, args.theme_options()).await
 }
 struct TerminalGuard;
 impl Drop for TerminalGuard {
@@ -395,7 +388,10 @@ async fn run_monitor_loop(
     mut app: AppState,
     mut fetcher: PeerFetcher,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    theme: ThemeOptions,
 ) -> Result<()> {
+    let mut playback = theme.play().await?;
+    terminal.clear()?;
     let mut ticker = time::interval(app.refresh);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let (tx_input, mut rx_input) = mpsc::channel::<InputEvent>(16);
@@ -403,17 +399,21 @@ async fn run_monitor_loop(
     loop {
         match next_frame(&mut app, &mut fetcher, &mut rx_input, &mut ticker).await {
             FrameAction::Quit => break,
+            FrameAction::ToggleMusic => playback.toggle(&theme).await,
             FrameAction::Resize => terminal.clear()?,
             FrameAction::Draw => {}
         }
+        app.music = playback.status();
         terminal.draw(|frame| render_ui(frame, &app))?;
     }
+    playback.stop().await;
     Ok(())
 }
 
 enum FrameAction {
     Draw,
     Resize,
+    ToggleMusic,
     Quit,
 }
 
@@ -437,8 +437,7 @@ async fn next_frame(
             }
             Some(event) = input.recv() => {
                 return match event {
-                    InputEvent::Key(code, modifiers) if app.handle_key(code, modifiers) => FrameAction::Quit,
-                    InputEvent::Key(..) => FrameAction::Draw,
+                    InputEvent::Key(code, modifiers) => app.handle_key(code, modifiers),
                     InputEvent::Resize => FrameAction::Resize,
                 };
             }
@@ -478,6 +477,7 @@ impl Page {
 
 struct AppState {
     refresh: Duration,
+    music: MusicStatus,
     ascii: ascii::AsciiAnimator,
     peers: Vec<PeerSlot>,
     focus: Option<usize>,
@@ -518,6 +518,7 @@ impl AppState {
             .as_secs();
         Self {
             refresh,
+            music: MusicStatus::Off,
             ascii: ascii::AsciiAnimator::with_config(ascii_config),
             focus: (!peers.is_empty()).then_some(0),
             committee_size: (demo
@@ -553,12 +554,14 @@ impl AppState {
         self.start_utc
             .saturating_add(self.now.saturating_duration_since(self.started).as_secs())
     }
-    fn mixed_instances(&self) -> bool {
-        let mut rounds = self
-            .peers
+    fn fresh_rounds(&self) -> impl Iterator<Item = &consensus::Round> {
+        self.peers
             .iter()
             .filter(|p| p.history.fresh_height(self.now, self.refresh).is_some())
-            .filter_map(PeerSlot::round);
+            .filter_map(PeerSlot::round)
+    }
+    fn mixed_instances(&self) -> bool {
+        let mut rounds = self.fresh_rounds();
         rounds
             .next()
             .is_some_and(|first| rounds.any(|other| other.instance != first.instance))
@@ -580,14 +583,7 @@ impl AppState {
         let Some(reference) = slot.round() else {
             return "Quorum unknown • no round".into();
         };
-        consensus::quorum(
-            reference,
-            self.peers
-                .iter()
-                .filter(|slot| fresh(slot))
-                .filter_map(PeerSlot::round),
-            self.committee_size,
-        )
+        consensus::quorum(reference, self.fresh_rounds(), self.committee_size)
     }
     fn advance_animation(&mut self) {
         self.now = Instant::now();
@@ -709,10 +705,10 @@ impl AppState {
         &mut self,
         code: crossterm::event::KeyCode,
         modifiers: crossterm::event::KeyModifiers,
-    ) -> bool {
+    ) -> FrameAction {
         use crossterm::event::{KeyCode, KeyModifiers};
         if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c')) {
-            return true;
+            return FrameAction::Quit;
         }
         if self.search_editing {
             match code {
@@ -735,10 +731,11 @@ impl AppState {
                 }
                 _ => {}
             }
-            return false;
+            return FrameAction::Draw;
         }
         match code {
-            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Char('q') | KeyCode::Esc => return FrameAction::Quit,
+            KeyCode::Char('m') if modifiers.is_empty() => return FrameAction::ToggleMusic,
             KeyCode::Char('n') | KeyCode::Right | KeyCode::Down => self.move_focus(FocusStep::Next),
             KeyCode::Char('p') | KeyCode::Left | KeyCode::Up => {
                 self.move_focus(FocusStep::Previous)
@@ -764,7 +761,7 @@ impl AppState {
             KeyCode::Char('x') => self.clear_search(),
             _ => {}
         }
-        false
+        FrameAction::Draw
     }
     fn filter_label(&self) -> &'static str {
         if self.filter_issues_only {

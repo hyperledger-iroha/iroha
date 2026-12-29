@@ -660,8 +660,10 @@ fn data_spaces_report(report: &mut Report, snapshot: &PeerSnapshot, sample: &Ass
             format!("Lane certificates unavailable · {reason}"),
             THEME.warning,
         );
+    } else if matches!(snapshot.details.lanes.as_deref(), Some([])) {
+        report.heading("No Sumeragi lane records reported", THEME.muted);
     }
-    for lane in &snapshot.details.lanes {
+    for lane in snapshot.details.lanes() {
         spaces
             .entry(lane.dataspace)
             .or_default()
@@ -943,13 +945,13 @@ mod tests {
             }),
             ..Default::default()
         };
-        snapshot.details.lanes.push(Lane {
+        snapshot.details.lanes = Some(vec![Lane {
             lane: 2,
             dataspace: 5,
             merged: 7,
             committed_height: Some(9),
             halted: true,
-        });
+        }]);
         let mut app = app_with(snapshot);
         let text = screen(&app, 80, 19, render_data_spaces);
         for label in [

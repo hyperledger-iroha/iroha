@@ -36,7 +36,10 @@ fn sample(blocks: u64, observed_at_ms: u64) -> PeerSnapshot {
 }
 
 fn key(app: &mut AppState, code: KeyCode) {
-    assert!(!app.handle_key(code, KeyModifiers::NONE));
+    assert!(matches!(
+        app.handle_key(code, KeyModifiers::NONE),
+        FrameAction::Draw
+    ));
 }
 
 fn screen(app: &AppState, width: u16, height: u16) -> (String, Buffer) {
@@ -117,15 +120,22 @@ fn cli_separates_live_demo_and_opt_in_intro() {
 }
 
 #[test]
-fn background_music_is_independent_of_the_splash_and_never_starts_headless() {
-    let args = Args::parse_from(["monitor", "--bgm"]);
-    let options = args.theme_options(true).expect("interactive music");
-    assert!(options.audio && !options.animate && options.midi_player.is_none());
-    assert!(args.theme_options(false).is_none());
-    assert!(Args::parse_from(["monitor"]).theme_options(true).is_none());
-    let intro = Args::parse_from(["monitor", "--intro", "--no-audio"])
-        .theme_options(true)
-        .unwrap();
+fn interactive_music_defaults_on_independently_of_the_intro() {
+    for args in [
+        vec!["monitor"],
+        vec!["monitor", "--bgm"],
+        vec!["monitor", "--spawn-lite"],
+        vec!["monitor", "--attach", "localhost:8080"],
+    ] {
+        let options = Args::parse_from(args).theme_options();
+        assert!(options.audio && !options.animate && options.midi_player.is_none());
+    }
+    assert!(
+        !Args::parse_from(["monitor", "--no-audio"])
+            .theme_options()
+            .audio
+    );
+    let intro = Args::parse_from(["monitor", "--intro", "--no-audio"]).theme_options();
     assert!(intro.animate && !intro.audio);
     assert!(Args::try_parse_from(["monitor", "--bgm", "--no-audio"]).is_err());
     assert!(
@@ -138,6 +148,39 @@ fn background_music_is_independent_of_the_splash_and_never_starts_headless() {
         ])
         .is_err()
     );
+}
+
+#[test]
+fn music_key_and_status_are_shared_by_every_page_but_search_owns_text() {
+    let mut app = live(1);
+    for page in Page::ALL {
+        app.page = page;
+        assert!(matches!(
+            app.handle_key(KeyCode::Char('m'), KeyModifiers::NONE),
+            FrameAction::ToggleMusic
+        ));
+        for (status, hint) in [
+            (MusicStatus::Off, "m music off"),
+            (MusicStatus::On, "m music on"),
+            (MusicStatus::Unavailable, "m retry music"),
+        ] {
+            app.music = status;
+            for width in [35, 48, 80, 120] {
+                let (text, _) = screen(&app, width, 16);
+                assert!(text.lines().last().unwrap().contains(hint), "{text}");
+            }
+        }
+    }
+    assert!(matches!(
+        app.handle_key(KeyCode::Char('m'), KeyModifiers::CONTROL),
+        FrameAction::Draw
+    ));
+    key(&mut app, KeyCode::Char('/'));
+    key(&mut app, KeyCode::Char('m'));
+    assert_eq!(app.search_query, "m");
+    assert!(screen(&app, 48, 16).0.contains("search /m_"));
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&app, 48, 16).0.contains("m retry music"));
 }
 
 #[test]
@@ -157,6 +200,119 @@ fn headless_limits_and_terminal_selection() {
     assert!(should_fallback_to_headless(&io::Error::from_raw_os_error(
         25
     )));
+}
+
+#[test]
+fn signed_reads_report_empty_lane_lists_and_compare_fresh_rounds() {
+    let mut app = live(4);
+    app.committee_size = Some(4);
+    for index in 0..4 {
+        let mut snapshot = sample(2, 10);
+        snapshot.details = consensus::demo(index + 1, 4, snapshot.status.as_ref().unwrap());
+        snapshot.details.lanes = Some(Vec::new());
+        snapshot.details.responded = true;
+        snapshot.details.signed = true;
+        app.update_peer(PeerUpdate { index, snapshot });
+    }
+    let line = format_headless_line(&app);
+    assert!(
+        line.contains("Round 3 view 0 · 4 signers observed / 3 needed"),
+        "{line}"
+    );
+    assert_eq!(
+        line.matches("committed 2 applied 2 round 3 view 0 Sumeragi lanes 0")
+            .count(),
+        4
+    );
+    app.page = Page::DataSpaces;
+    assert!(
+        screen(&app, 80, 20)
+            .0
+            .contains("No Sumeragi lane records reported")
+    );
+
+    let mut partial = app.peers[0].latest.clone().unwrap();
+    partial.details.global = None;
+    partial.details.global_error = Some("403 Forbidden".into());
+    app.update_peer(PeerUpdate {
+        index: 0,
+        snapshot: partial,
+    });
+    let line = format_headless_line(&app);
+    assert!(line.contains("3 signers observed / 3 needed"), "{line}");
+    assert!(line.contains("round unavailable (403 Forbidden) Sumeragi lanes 0"));
+    assert_eq!(app.peers[0].health, PeerHealth::Degraded);
+
+    let mut other = app.peers[1].latest.clone().unwrap();
+    other.details.global.as_mut().unwrap().instance = "other".into();
+    app.update_peer(PeerUpdate {
+        index: 1,
+        snapshot: other,
+    });
+    assert!(!format_headless_line(&app).contains("signers observed"));
+}
+
+#[test]
+fn headless_signer_comparison_is_independent_of_peer_order() {
+    for awaiting in [0, 3] {
+        let mut app = live(4);
+        app.committee_size = Some(4);
+        for index in 0..4 {
+            let mut snapshot = sample(2, 10);
+            snapshot.details = consensus::demo(index + 1, 4, snapshot.status.as_ref().unwrap());
+            if index == awaiting {
+                let round = snapshot.details.global.as_mut().unwrap();
+                round.leader = None;
+                round.awaiting = true;
+            }
+            app.update_peer(PeerUpdate { index, snapshot });
+        }
+        assert!(format_headless_line(&app).contains("3 signers observed / 3 needed"));
+        let mut conflict = app.peers[1].latest.clone().unwrap();
+        conflict.details.global.as_mut().unwrap().leader = Some("other".into());
+        app.update_peer(PeerUpdate {
+            index: 1,
+            snapshot: conflict,
+        });
+        let line = format_headless_line(&app);
+        assert!(line.contains("conflicting leaders"));
+        assert!(!line.contains("signers observed"));
+    }
+}
+
+#[test]
+fn operator_errors_preserve_public_status_and_flag_only_requested_access() {
+    let mut app = live(1);
+    let mut snapshot = sample(2, 10);
+    snapshot.details.responded = true;
+    snapshot.details.global_error = Some("401 Unauthorized".into());
+    snapshot.details.lanes_error = Some("401 Unauthorized".into());
+    app.update_peer(PeerUpdate {
+        index: 0,
+        snapshot: snapshot.clone(),
+    });
+    let line = format_headless_line(&app);
+    assert!(line.contains("round and lanes unavailable (401 Unauthorized)"));
+    assert!(!line.contains("Sumeragi lanes 0"));
+    assert_eq!(app.peers[0].health, PeerHealth::Healthy);
+
+    snapshot.details.signed = true;
+    snapshot.details.global_error = None;
+    snapshot.details.global = Some(consensus::Round::default());
+    app.update_peer(PeerUpdate {
+        index: 0,
+        snapshot: snapshot.clone(),
+    });
+    let line = format_headless_line(&app);
+    assert!(line.contains("Attention 1"), "{line}");
+    assert!(line.contains("WARN height 2"));
+    assert!(line.contains("lanes unavailable (401 Unauthorized)"));
+    assert!(line.contains("Signed read failed"));
+    snapshot.details.lanes_error = None;
+    snapshot.details.lanes = Some(Vec::new());
+    app.update_peer(PeerUpdate { index: 0, snapshot });
+    assert_eq!(app.peers[0].health, PeerHealth::Healthy);
+    assert!(format_headless_line(&app).contains("Sumeragi lanes 0"));
 }
 
 #[test]
@@ -188,6 +344,44 @@ fn replicated_observations_do_not_multiply_ledger_counters() {
     });
     assert_eq!(app.tip(), Some(100));
     assert!(format_headless_line(&app).contains("Fresh 3/4"));
+}
+
+#[test]
+fn a_capability_notice_does_not_replace_headless_recovery() {
+    let mut app = live(1);
+    let start = app.started;
+    let unavailable = PeerSnapshot {
+        notices: vec![PeerNotice {
+            kind: NoticeKind::StatusUnavailable,
+            level: NoticeLevel::Warning,
+            message: "503 Service Unavailable".into(),
+        }],
+        ..Default::default()
+    };
+    app.record(
+        PeerUpdate {
+            index: 0,
+            snapshot: unavailable,
+        },
+        start,
+    );
+    assert_eq!(app.peers[0].health, PeerHealth::Unavailable);
+    let mut restored = sample(3, 6);
+    restored.notices.push(PeerNotice {
+        kind: NoticeKind::SmHelpersAdvertised,
+        level: NoticeLevel::Info,
+        message: "peer advertises SM helpers".into(),
+    });
+    for seconds in [1, 2] {
+        app.record(
+            PeerUpdate {
+                index: 0,
+                snapshot: restored.clone(),
+            },
+            start + Duration::from_secs(seconds),
+        );
+        assert!(format_headless_line(&app).contains("telemetry restored after 1s"));
+    }
 }
 
 #[test]
@@ -416,8 +610,14 @@ fn compact_views_keys_and_windows_keep_the_focus() {
     assert!(app.focus.is_none());
     key(&mut app, KeyCode::Esc);
     assert!(app.focus.is_some());
-    assert!(app.handle_key(KeyCode::Char('q'), KeyModifiers::NONE));
-    assert!(app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(matches!(
+        app.handle_key(KeyCode::Char('q'), KeyModifiers::NONE),
+        FrameAction::Quit
+    ));
+    assert!(matches!(
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        FrameAction::Quit
+    ));
 }
 
 #[test]

@@ -11,10 +11,23 @@ use std::collections::BTreeSet;
 pub(crate) struct Details {
     /// At least one route returned an HTTP response, including access denials.
     pub responded: bool,
+    /// An operator was configured for these reads.
+    pub signed: bool,
     pub global: Option<Round>,
     pub global_error: Option<String>,
-    pub lanes: Vec<Lane>,
+    /// `Some([])` is a successful read with no committed lane records.
+    pub lanes: Option<Vec<Lane>>,
     pub lanes_error: Option<String>,
+}
+
+impl Details {
+    pub fn signed_read_failed(&self) -> bool {
+        self.signed && (self.global_error.is_some() || self.lanes_error.is_some())
+    }
+
+    pub fn lanes(&self) -> &[Lane] {
+        self.lanes.as_deref().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -116,8 +129,8 @@ async fn observe<T: norito::json::JsonDeserialize>(
     if response.truncated {
         return Err(format!("body exceeds {STATUS_BODY_LIMIT} bytes"));
     }
-    norito::json::from_slice(&response.body)
-        .map_err(|err| format!("invalid {route} response: {err}"))
+    // Diagnostics also appear in single-line output. Keep response text out of it.
+    norito::json::from_slice(&response.body).map_err(|_| format!("invalid {route} response"))
 }
 
 pub(crate) async fn poll(
@@ -142,14 +155,13 @@ pub(crate) async fn poll(
     });
     Details {
         responded: global_http || lanes_http,
+        signed: operator.is_some(),
         global_error: global.as_ref().err().cloned(),
         global: global.ok().map(Round::from),
         lanes_error: lanes.as_ref().err().cloned(),
         lanes: lanes
-            .unwrap_or_default()
-            .into_iter()
-            .map(Lane::from)
-            .collect(),
+            .ok()
+            .map(|rows| rows.into_iter().map(Lane::from).collect()),
     }
 }
 
@@ -177,13 +189,13 @@ pub(crate) fn demo(index: usize, count: usize, status: &StatusPayload) -> Detail
             applied_height: blocks,
             ..Round::default()
         }),
-        lanes: vec![Lane {
+        lanes: Some(vec![Lane {
             lane: 1,
             dataspace: 1,
             merged: blocks / 2,
             committed_height: Some(blocks / 2),
             halted: false,
-        }],
+        }]),
         ..Details::default()
     }
 }
@@ -267,7 +279,7 @@ mod tests {
                 .contains("invalid status")
         );
         assert_eq!(details.lanes_error, None);
-        assert!(details.lanes.is_empty());
+        assert!(matches!(details.lanes.as_deref(), Some([])));
         task.abort();
     }
 
@@ -318,11 +330,11 @@ mod tests {
         let details = poll(&client, &endpoint, None).await;
         assert_eq!(details.global_error, None);
         assert_eq!(details.lanes_error, None);
-        let round = details.global.unwrap();
+        let round = details.global.as_ref().unwrap();
         assert_eq!(round.view, u64::MAX);
         assert_eq!((round.committed_height, round.applied_height), (14, 13));
         assert!(round.signer.is_some());
-        assert_eq!(details.lanes[0].lane, 1);
+        assert_eq!(details.lanes()[0].lane, 1);
         let mismatch = poll(&client, &format!("{endpoint}/wrong"), None).await;
         for error in [mismatch.global_error, mismatch.lanes_error] {
             assert_eq!(error.as_deref(), Some("unsupported Sumeragi version 2"));

@@ -1,6 +1,9 @@
 //! Composition of an explicitly selected native service with existing immutable definitions.
 use super::*;
 
+/// Bound temporary descriptors while distributing several profiles per pool wakeup.
+pub(super) const PROJECTION_BATCH: usize = 2048;
+
 #[derive(Clone, Debug)]
 pub(super) struct Composition {
     pub(super) services: DefinitionId,
@@ -270,12 +273,12 @@ impl ReleaseCatalog {
         let mut restricted_reads = BTreeMap::new();
         // Every projection here declares the same extra storage. Equal predecessor
         // lists therefore share one widened list, including across service profiles.
-        let mut widened = BTreeMap::<DefinitionIds, DefinitionIds>::new();
+        let mut access =
+            widen.map(|base| build_memo::AccessProjection::new(base.storage.values().copied()));
         // These replacements are independent across the frozen inventory. Group
         // adjacent families so a cold validator doesn't wake and join the whole
         // catalog pool once per service profile. Keep only one batch of descriptors.
-        const BATCH: usize = 512;
-        let mut descriptors = Vec::with_capacity(BATCH);
+        let mut descriptors = Vec::with_capacity(PROJECTION_BATCH);
         let mut published = Vec::new();
         let mut families = Vec::new();
         for (profile, owners) in native {
@@ -311,23 +314,19 @@ impl ReleaseCatalog {
                     return Err(failure("missing native service implementation"));
                 };
                 implementation.services_profile = services;
-                if let Some(base) = widen {
+                if let Some(access) = &mut access {
                     for touched in [
                         &mut implementation.reads,
                         &mut implementation.writes,
                         &mut implementation.scans,
                     ] {
-                        let projected = widened.entry(touched.clone()).or_insert_with_key(|ids| {
-                            let mut ids = ids.clone();
-                            declare(&mut ids, base.storage.values().copied());
-                            ids
-                        });
-                        touched.clone_from(projected);
+                        *touched = access.project(touched, &mut self.memo);
                     }
                 }
                 descriptors.push(DefinitionDescriptorV1::Implementation(implementation));
-                if descriptors.len() == BATCH {
-                    let batch = std::mem::replace(&mut descriptors, Vec::with_capacity(BATCH));
+                if descriptors.len() == PROJECTION_BATCH {
+                    let batch =
+                        std::mem::replace(&mut descriptors, Vec::with_capacity(PROJECTION_BATCH));
                     published.extend(self.publish_projections(batch)?);
                 }
             }
@@ -422,6 +421,7 @@ impl ReleaseCatalog {
         let profiles =
             self.compose_service_profiles(module, service, widen_replacements.then_some(&base))?;
         let mut compositions = BTreeMap::new();
+        let mut access = build_memo::AccessProjection::new(base.storage.values().copied());
         let failure = |reason: &str| CatalogError::Addition {
             module: module.into(),
             reason: reason.into(),
@@ -472,30 +472,9 @@ impl ReleaseCatalog {
                     .collect(),
             ));
             implementation.services_profile = services;
-            implementation.reads = sorted(
-                bundle
-                    .reads
-                    .iter()
-                    .copied()
-                    .chain(base.storage.values().copied())
-                    .collect(),
-            );
-            implementation.writes = sorted(
-                bundle
-                    .writes
-                    .iter()
-                    .copied()
-                    .chain(base.storage.values().copied())
-                    .collect(),
-            );
-            implementation.scans = sorted(
-                bundle
-                    .scans
-                    .iter()
-                    .copied()
-                    .chain(base.storage.values().copied())
-                    .collect(),
-            );
+            implementation.reads = access.project(&bundle.reads, &mut self.memo);
+            implementation.writes = access.project(&bundle.writes, &mut self.memo);
+            implementation.scans = access.project(&bundle.scans, &mut self.memo);
             implementation.events = sorted(bundle.events.into_iter().chain(event).collect());
             // This registration handler is native. The root selects the VM host separately.
             implementation.permissions = bundle.permissions;

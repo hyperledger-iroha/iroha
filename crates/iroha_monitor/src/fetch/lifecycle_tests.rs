@@ -324,6 +324,8 @@ async fn operator_headers_are_limited_to_direct_consensus_reads() {
         .unwrap()
         .unwrap();
     server.await.unwrap();
+    assert!(update.snapshot.details.signed_read_failed());
+    assert!(update.snapshot.details.lanes.is_none());
     for error in [
         update.snapshot.details.global_error,
         update.snapshot.details.lanes_error,
