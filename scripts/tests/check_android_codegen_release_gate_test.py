@@ -299,3 +299,64 @@ def test_android_codegen_owner_doc_describes_authenticated_completion() -> None:
     assert "both" in owner_doc
     assert "final `COMPLETED.json` receipt" in owner_doc
     assert "never interrupt an in-flight child" in owner_doc
+
+
+def test_android_parity_summary_is_tracked_and_matches_the_release_tree(
+    tmp_path: Path,
+) -> None:
+    """An ignored local file cannot satisfy the release summary comparison."""
+
+    relative = "artifacts/android/codegen_parity_summary.json"
+    gate = read("ci/check_android_codegen.sh")
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+    def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, env=environment, capture_output=True,
+            text=True, check=check,
+        )
+
+    git("init", "-q")
+    (tmp_path / ".gitignore").write_text(read(".gitignore"), encoding="utf-8")
+    git("add", ".gitignore")
+    summary = tmp_path / relative
+    summary.parent.mkdir(parents=True)
+    summary.write_bytes(b'{"status":"ok"}')
+    assert git("check-ignore", "--no-index", relative, check=False).returncode == 1
+    assert git(
+        "check-ignore", "--no-index", "artifacts/android/local.log", check=False
+    ).returncode == 0
+    missing = git("write-tree").stdout.strip()
+    git("add", relative)
+    tree = git("write-tree").stdout.strip()
+    assert missing != tree
+    start = gate.index("verify_summary_input() {")
+    end = gate.index("\n}", start) + 2
+    function = gate[start:end]
+    assert gate.count('\nverify_summary_input\n') == 1
+    assert gate.index('\nverify_summary_input\n') < gate.index(
+        'cmp -s "${ROOT_DIR}/${SUMMARY_REL}"'
+    )
+
+    def accepted(selected: str) -> bool:
+        result = subprocess.run(
+            ["/bin/bash", "-c", "set -euo pipefail\n" + function + "\nverify_summary_input"],
+            cwd=tmp_path, capture_output=True, check=False,
+            env=dict(environment, ROOT_DIR=str(tmp_path), HEAD_TREE=selected, SUMMARY_REL=relative),
+        )
+        return result.returncode == 0
+
+    assert accepted(tree)
+    assert not accepted(missing)
+    summary.write_bytes(b'{"status":"no"}')
+    assert not accepted(tree)
+    summary.write_bytes(b'{"status":"ok"}')
+    summary.chmod(0o755)
+    git("update-index", "--chmod=+x", relative)
+    assert not accepted(git("write-tree").stdout.strip())
+    summary.rename(tmp_path / "actual.json")
+    summary.symlink_to(tmp_path / "actual.json")
+    assert not accepted(tree)
+    summary.unlink()
+    assert not accepted(tree)

@@ -198,6 +198,13 @@ def test_baseline_private_call_yields_its_proof_state() -> None:
     assert_invalid(invited.call_state)
 
 
+def test_private_call_state_requires_a_sequence() -> None:
+    body = baseline(sequence=None)
+    assert_invalid(read(body).call_state)
+    del body["sequence"]
+    assert_invalid(read(body).call_state)
+
+
 def test_typed_call_yields_its_instance() -> None:
     for privacy in ("transparent", "private"):
         participation = read(typed(privacy_mode=privacy))
@@ -289,7 +296,7 @@ def test_call_view_is_one_unsigned_get_of_the_requested_call() -> None:
         {"tariff": None},
         {"instance_hex": None},
     ):
-        assert_invalid(lambda: read_call({**body, **changes}))
+        assert_invalid(lambda changes=changes: read_call({**body, **changes}))
     assert_invalid(lambda: read_call({}))
     with pytest.raises(ToriiNotFoundError):
         read_call({}, status=404)

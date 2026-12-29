@@ -266,7 +266,13 @@ def test_native_child_temporary_directory_requires_original_private_capture(tmp_
     root = tmp_path / 'source'; output = root / 'target/qualification/output'
     output.mkdir(parents=True, mode=0o700)
     temporary = output / 'temporary'
-    if change == 'public': temporary.mkdir(mode=0o755)
+    if change == 'public':
+        # A restrictive umask can turn mkdir(mode=0o755) into a private directory.
+        temporary.mkdir(mode=0o700)
+        temporary.chmod(0o755)
+        with pytest.raises(RuntimeError, match='mode0700'):
+            unit.environment(root, {}, output)
+        return
     elif change == 'alias':
         other = output / 'other'; other.mkdir(mode=0o700)
         temporary.symlink_to(other, target_is_directory=True)

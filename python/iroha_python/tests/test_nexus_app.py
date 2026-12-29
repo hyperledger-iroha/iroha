@@ -715,6 +715,40 @@ def test_account_algorithm_drives_wallet_signature_verification(algorithm):
         _normalize_signature({"signature": raw, "algorithm": "ml-dsa" if algorithm == "ed25519" else "ed25519"}, actual_algorithm)
 
 
+@pytest.mark.parametrize("key_source", ["session", "config"])
+def test_request_signature_uses_the_bound_account_key_when_signable_omits_it(key_source):
+    connect = FakeConnect(FIXTURE_SIGNATURE)
+    client = NexusAppClient(
+        NexusAppConfig(
+            network_id=FIXTURE_NETWORK_ID,
+            account_chain_discriminant=FIXTURE_CHAIN_DISCRIMINANT,
+            authority=FIXTURE_ACCOUNT_ID,
+            signing_public_key=FIXTURE_PUBLIC_KEY if key_source == "config" else None,
+        ),
+        connect_transport=connect,
+    )
+    session = _nexus_connect_session(
+        network_id=FIXTURE_NETWORK_ID,
+        approved_account=FIXTURE_ACCOUNT_ID,
+        signing_public_key=FIXTURE_PUBLIC_KEY if key_source == "session" else None,
+    )
+    signable = NexusSignableTransaction(
+        payload_bytes=FIXTURE_PAYLOAD,
+        payload_hash_hex=FIXTURE["expected"]["payload_hash_hex"],
+        authority=FIXTURE_ACCOUNT_ID,
+        signature_algorithm="ed25519",
+    )
+    assert client.request_signature(session, signable) == NexusWalletSignature(
+        FIXTURE_SIGNATURE, "ed25519"
+    )
+
+    connect.signature = bytes([FIXTURE_SIGNATURE[0] ^ 1]) + FIXTURE_SIGNATURE[1:]
+    with pytest.raises(NexusAppError) as invalid:
+        client.request_signature(session, signable)
+    assert invalid.value.code == "invalid_signature"
+    assert connect.requested_payloads == [FIXTURE_PAYLOAD, FIXTURE_PAYLOAD]
+
+
 def test_nexus_app_runs_wallet_transfer_flow():
     payload = FIXTURE_PAYLOAD
     signed = b"signed-transaction"

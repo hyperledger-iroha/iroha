@@ -36026,7 +36026,7 @@
               "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
               "sites": {
                 "descriptors.len() < 8": 1,
-                "std::thread::available_parallelism().ok()?.get().min(6)": 1
+                "std::thread::available_parallelism().ok()?.get().min(8)": 1
               }
             }
           ]

@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 import requests
-from client_test_support import canonical_hash
+from client_test_support import canonical_hash, torii_package_root
 from iroha_torii_client import ProtectedNamespacesDraft, ToriiClient, ToriiOperatorSigningContext
 from iroha_torii_client import client as torii_client
 from iroha_torii_client.mock import _canonical_hash, _MockState
@@ -193,7 +193,7 @@ def test_draft_protected_namespaces_signs_as_operator_and_returns_the_full_draft
 
 def test_mock_drafts_without_the_sdk_package() -> None:
     # The CLI smoke tests start the file itself, and the pipeline tests load it by path.
-    path = Path(__file__).resolve().parents[1] / "mock.py"
+    path = torii_package_root() / "mock.py"
     standalone = runpy.run_path(str(path), run_name="standalone_torii_mock")
     response = standalone["_MockState"]()._gov_protected_set(
         json.dumps(PROTECTED_DRAFT["request"]).encode()

@@ -32,14 +32,14 @@ struct Charges {
 
 impl Charges {
     fn for_self_bond() -> Result<Self> {
-        // Each transfer and bond burns exactly one XOR. Only the separate
+        // Keep the fixed burn distinct from the one-XOR bond. Only the separate
         // pipeline gas asset varies with metered work, including controller writes.
         Ok(Self {
             root: RootFeePolicy {
                 fee_sink_account_id: ALICE_ID.clone(),
                 base_fee: Quantity::zero(),
                 per_byte_fee: Quantity::zero(),
-                per_instruction_fee: Quantity::one(),
+                per_instruction_fee: "0.001".parse()?,
                 per_gas_unit_fee: Quantity::zero(),
                 ..defaults::nexus::fees::genesis_policy()
             },
@@ -480,7 +480,7 @@ pub(super) async fn refuse_fee(
 }
 
 #[test]
-fn self_bond_intent_covers_one_xor_and_a_separate_gas_budget() -> Result<()> {
+fn self_bond_intent_covers_fixed_burn_and_a_separate_gas_budget() -> Result<()> {
     let charges = Charges::for_self_bond()?;
     let parameter = charges.root.clone().into_custom_parameter()?;
     assert_eq!(
@@ -499,7 +499,7 @@ fn self_bond_intent_covers_one_xor_and_a_separate_gas_budget() -> Result<()> {
             FeeChargeLimit::new(
                 FeeChargeKind::Nexus,
                 charges.root.fee_asset_id,
-                Quantity::one()
+                "0.001".parse()?
             ),
             FeeChargeLimit::new(FeeChargeKind::PipelineGas, charges.gas, GAS_BUDGET.into()),
         ]

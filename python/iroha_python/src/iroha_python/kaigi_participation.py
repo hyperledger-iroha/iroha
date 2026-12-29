@@ -191,7 +191,7 @@ class KaigiParticipationV1:
                     named,
                 )
             status = _status(response)
-            flags = [response[name] for name in ("is_host", "active", "admission_granted")]
+            flags = (response["is_host"], response["active"], response["admission_granted"])
             if any(type(flag) is not bool for flag in flags):
                 raise TypeError("is_host, active and admission_granted must be booleans")
             deposit = KaigiDepositV1._read(response["deposit"]) if "deposit" in response else None

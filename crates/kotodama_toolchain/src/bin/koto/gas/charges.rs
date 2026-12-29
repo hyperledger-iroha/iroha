@@ -94,6 +94,17 @@ fn instruction_reservation() -> Bound {
     add(gas::CONSERVATIVE_SYSCALL_GAS_BASE, add(inputs, responses)?)
 }
 
+/// Maximum net charge for one successful subscription metadata write.
+/// The meter reads the canonical document after serialization. A document
+/// that cannot be constructed cannot occur on a normally returning path.
+fn subscription_write() -> Bound {
+    let bytes = u64::try_from(iroha_primitives::json::MAX_JSON_BYTES).map_err(|_| OVERFLOW)?;
+    let payload = gas::native::PER_BYTE_JSON
+        .checked_mul(bytes)
+        .ok_or(OVERFLOW)?;
+    add(gas::native::BASE_SET_KV, payload)
+}
+
 /// Bound encode_state_value and decode_state_value after a successful refund.
 /// The flat V1 record contains every pointer envelope in full (including
 /// repeated aliases). The sum/list layouts are billed separately, so count
@@ -238,17 +249,16 @@ pub(super) fn quote(
         SYSCALL_CURRENT_TIME_MS | SYSCALL_SYSVAR_BLOCK_TIME_MS | SYSCALL_SYSVAR_BLOCK_HEIGHT => {
             Ok(gas::HOST_BYTE_GAS_BASE)
         }
-        // Core can reserve all remaining gas when the exact authority
-        // encoding is unknown. Only a successful publication proves the
-        // payload fits a VM region and the remainder was refunded.
+        // Core always obtains an exact Norito length for the fixed AccountId
+        // commitment. A missing contract subject traps before reservation.
+        // ContractAddress is either absent or a fixed-length V1 literal.
+        // A whole region covers each preflight as well as publication.
         SYSCALL_GET_AUTHORITY
         | SYSCALL_SYSVAR_AUTHORITY
         | SYSCALL_SYSVAR_CONTRACT_SUBJECT
-        | SYSCALL_SYSVAR_CHAIN_ID
-        | SYSCALL_SYSVAR_CONTRACT_ADDRESS
-        | SYSCALL_SYSVAR_ENTRYPOINT
-            if pricing.scope == Scope::Returned =>
-        {
+        | SYSCALL_SYSVAR_CONTRACT_ADDRESS => byte_price(gas::HOST_BYTE_GAS_BASE, 1),
+        // Only a successful publication proves these runtime strings fit.
+        SYSCALL_SYSVAR_CHAIN_ID | SYSCALL_SYSVAR_ENTRYPOINT if pricing.scope == Scope::Returned => {
             byte_price(gas::HOST_BYTE_GAS_BASE, 1)
         }
         SYSCALL_VRF_EPOCH_SEED => {
@@ -420,6 +430,20 @@ pub(super) fn quote(
                 .map_err(|_| OVERFLOW)?;
             let pair = add(gas::native::BASE_REGISTER, gas::NATIVE_TRANSFER_GAS)?;
             Ok(gas::HOST_BYTE_GAS_BASE.max(pair.checked_mul(cap).ok_or(OVERFLOW)?))
+        }
+        SYSCALL_SUBSCRIPTION_RECORD_USAGE if pricing.scope == Scope::Returned => {
+            subscription_write()
+        }
+        SYSCALL_SUBSCRIPTION_BILL if pricing.scope == Scope::Returned => {
+            // Include the payment, state, invoice, trigger removal and renewal.
+            // Skips and cancellations can only omit effects from this list.
+            let write = subscription_write()?;
+            let renewal = add(
+                gas::native::BASE_REGISTER,
+                gas::native::TRIGGER_REGISTRATION_SURCHARGE,
+            )?;
+            let triggers = add(gas::native::BASE_UNREGISTER, renewal)?;
+            add(add(write, write)?, add(gas::NATIVE_TRANSFER_GAS, triggers)?)
         }
         SYSCALL_AXT_TOUCH if pricing.scope == Scope::Returned => {
             // Data space ID and optional manifest are priced independently.

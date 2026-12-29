@@ -87,6 +87,29 @@ adds the argument register and gas per payload byte as two little-endian
 u64s. A missing or extraneous native price prevents schedule construction.
 Installed schedules retain their published encodings.
 
+The candidate hashes the following bytes in order using Iroha `Hash::new`.
+
+1. The ASCII domain `iroha.ivm.oracle-metering.v1` followed by one zero byte.
+2. The 32-byte hash of the extended tariff descriptor above.
+3. The 32-byte [prepared pricing hash](../../crates/ivm/src/gas/prepared.rs)
+   rooted in the installed schedule. It commits the argument decoder, value
+   utilities, numeric widths and the other named prepared-call inputs.
+4. The extra [policy inputs](../../crates/ivm/src/gas.rs) in declaration
+   order. Encode each ASCII name, one zero byte and a little-endian u64.
+   The JSON construction and typed getter bases determine measured charges.
+   The host TLV envelope size enters the pointer and input publication
+   quotes. The JSON node, schema and literal limits and the Oracle reading
+   word count are additional admission and memory bounds.
+
+The getter tests compare the quoted and measured Option allowance with
+the prepared pricing input and the ABI layout. Utility tests check the
+private schema limit and output envelope against the prepared bounds.
+State-dependent pricing still requires the committed policy snapshot,
+including confidential rates and public input descriptors.
+
+This identity does not establish a per-call bound. The compiler's gas
+analysis supports non-ZK C10 ABI V1 and C10 runtime lifecycle images.
+
 The VM debits the reservation before dispatch. A flat-price document adds
 64 gas per payload byte to the reservation and refunds all of it on success.
 An absent optional document adds zero. A metadata write reserves 64 plus

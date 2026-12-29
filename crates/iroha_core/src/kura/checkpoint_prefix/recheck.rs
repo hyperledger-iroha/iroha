@@ -123,7 +123,7 @@ impl ProofWindow {
         };
         let height = proof.checkpoint().header().height().get();
         let extent = usize::try_from(height).map_err(|error| proof::storage_error(error.into()))?;
-        if count < extent || chain.as_str() != proof.chain_id() || proof.network_id() != network {
+        if count < extent || (proof.chain_id(), proof.network_id()) != (chain.as_str(), network) {
             return fail(
                 &directory,
                 "portable checkpoint differs from the pinned source",

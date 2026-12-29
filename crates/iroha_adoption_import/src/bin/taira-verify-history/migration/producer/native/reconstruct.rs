@@ -1103,9 +1103,8 @@ fn materialize(
     // The caller settled its own copy and has the list of what is paid back. `input` is the
     // original text, so its rows need the same step before any converter reads them.
     let settled = super::stakes::settle(&mut state, &mut world, g.height)?;
-    // The list of what stays in the archive comes from these tables. Most of them are still the
-    // text of `input`, so the copies are small.
-    let (old_state, old_world) = (state.clone(), world.clone());
+    // Archive modules read the World after settlement and before conversion.
+    let old_world = world.clone();
     let original_sccp = state.get("sccp").ok_or(82u32)?.clone();
     let ballots = historical_ballots(&world, &original_sccp, g.height);
     if let Ok(closed) = &ballots {
@@ -1412,10 +1411,8 @@ fn materialize(
         Err(code) => diagnostic.reject(&mut status, format!("world.{CAPACITY}"), code),
     }
     let old = archived::Old {
-        state: &old_state,
         world: &old_world,
         addresses: &census.addresses,
-        height: g.height,
         settled: &settled,
     };
     // The permissions on a trigger that stays in the archive end with it. If this refuses, the

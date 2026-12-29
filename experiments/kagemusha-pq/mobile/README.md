@@ -37,6 +37,17 @@ individual evaluation messages. Both sizing circuits include the actual
 Receive transition. Authenticating the table reads remains open. Only
 the original FRI proofs authorize payments.
 
+The [routing study](route/README.md) applies the same two conditional
+parent reductions across monetary steps. The four public coordinates
+address fixed wiring. Both private tensor reads still need authentication.
+Only the pinned FRI proof authorizes the wallet.
+
+The [two-point study](twin/README.md) derives both queries in a
+separate process from the approved setup and bounded transcript. Its
+sizing test keeps both parent transcripts private and applies the
+reduction to the linked Receive itself. The private remainder identity
+still requires a hiding public opening against both commitments.
+
 The optional [tensor build](tensor/README.md) changes the verifier,
 gate set, transcript and circuit pin in an isolated copy. It is mutually
 exclusive with the other studies. Its two parents can be verified again

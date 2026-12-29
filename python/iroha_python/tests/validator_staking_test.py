@@ -4,6 +4,7 @@ from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
 import pytest
+from iroha_torii_client.account_id_commitment import AccountIdBytes
 from norito.codec import NoritoDecoder, NoritoEncoder
 from norito.errors import DecodeError
 from norito.header import COMPACT_LEN
@@ -17,7 +18,6 @@ from iroha_python.address import (
     asset_definition_id_to_bytes,
 )
 from iroha_python.crypto import NetworkId
-from iroha_torii_client.account_id_commitment import AccountIdBytes
 from iroha_python.validator_staking import (
     StakingAssetIdV1,
     StakingAssetScopeV1,

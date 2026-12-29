@@ -121,7 +121,7 @@ impl Pair {
                 Err(error) => Err(error),
             };
             if let Err(error) = copied {
-                eprintln!(
+                diagnostic!(
                     "WARNING: the second copy of block {height} beside the signing records is \
                      missing: {error}. Copy RUN/pair to another disk"
                 );
@@ -153,7 +153,7 @@ impl Pair {
         match self.spare_proof(height) {
             Ok(found) => found.map(|found| found.block_wire),
             Err(error) => {
-                eprintln!(
+                diagnostic!(
                     "WARNING: the second copy of block {height} beside the signing records is not \
                      usable: {error}"
                 );

@@ -24,6 +24,7 @@ use crate::{
         transaction::{
             SignedTransaction, TransactionEntrypoint, error::TransactionRejectionReason,
         },
+        trigger::Trigger,
     },
     http::{Method as HttpMethod, RequestBuilder},
     http_default::{DefaultHttpTransport, DefaultRequestBuilder},
@@ -568,6 +569,97 @@ mod tests {
     }
 }
 impl Client {
+    /// Read all registered triggers, including inactive ones, through one signed stored query.
+    ///
+    /// Every page uses the same authority and Torii endpoint. A completed cursor does not
+    /// authenticate the ledger height or establish completeness against the trigger stores.
+    ///
+    /// # Errors
+    /// Fails on access denial, transport or canonical decoding errors, pages over 64 MiB,
+    /// inconsistent pagination, truncated responses or duplicate trigger identifiers.
+    pub fn query_registered_triggers(&self, fetch_size: NonZeroU64) -> QueryResult<Vec<Trigger>> {
+        use iroha_data_model::query::{
+            QueryOutputBatchBox, parameters::FetchSize, trigger::prelude::FindTriggers,
+        };
+
+        const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
+        validate_fetch_size(fetch_size)?;
+        self.ensure_data_model_compatibility()
+            .map_err(QueryError::from)?;
+        let (_, start) = self
+            .query(FindTriggers)
+            .with_fetch_size(FetchSize::new(Some(fetch_size)))
+            .into_request();
+        let head = self.get_query_request_head();
+        let route = format!(
+            "{}?cursor_mode=stored&count_mode=bounded",
+            torii_routes::pipeline::QUERY.path()
+        );
+        let mut request = QueryRequest::Start(start);
+        let mut previous: Option<ForwardCursor> = None;
+        let mut total = None;
+        let mut ids = std::collections::BTreeSet::new();
+        let mut triggers = Vec::new();
+        loop {
+            let body = head.sign_and_encode(request)?;
+            let response = send_once(|| {
+                Ok(head
+                    .assemble_canonical_norito_body_at(body.clone(), &route)
+                    .max_response_bytes(MAX_PAGE_BYTES))
+            })?;
+            if response.status() != StatusCode::OK {
+                return Err(decode_query_failure(&response));
+            }
+            let QueryResponse::Iterable(page) = Client::decode_canonical_norito_response(
+                &response,
+                MAX_PAGE_BYTES,
+                "query.registered_triggers",
+            )?
+            else {
+                return Err(eyre!("expected an iterable trigger page").into());
+            };
+            let mut columns = page.batch.into_iter();
+            let Some(QueryOutputBatchBox::Trigger(rows)) = columns.next() else {
+                return Err(eyre!("expected full trigger rows").into());
+            };
+            if columns.next().is_some()
+                || rows.len() as u64 > fetch_size.get()
+                || (rows.is_empty() && (page.has_more || previous.is_some()))
+                || page.has_more != page.continue_cursor.is_some()
+                || rows.iter().any(|row| !ids.insert(row.id().clone()))
+            {
+                return Err(eyre!("invalid or incomplete trigger page").into());
+            }
+            triggers.extend(rows);
+            let received = triggers.len() as u64;
+            if let Some(remaining) = page.remaining_items {
+                let count = received
+                    .checked_add(remaining)
+                    .ok_or_else(|| eyre!("trigger count overflow"))?;
+                if total.replace(count).is_some_and(|prior| prior != count) {
+                    return Err(eyre!("inconsistent trigger count").into());
+                }
+            }
+            if total.is_some_and(|count| received > count || (received < count) != page.has_more) {
+                return Err(eyre!("incomplete trigger inventory").into());
+            }
+            let Some(cursor) = page.continue_cursor else {
+                return Ok(triggers);
+            };
+            // The unfiltered stored trigger query returns the cumulative row
+            // offset. A larger cursor would silently skip part of the registry.
+            if cursor.cursor.get() != received
+                || previous
+                    .as_ref()
+                    .is_some_and(|prior| cursor.query != prior.query)
+            {
+                return Err(eyre!("inconsistent trigger cursor").into());
+            }
+            previous = Some(cursor.clone());
+            request = QueryRequest::Continue(cursor);
+        }
+    }
+
     /// Fetch the exact committed transaction selected by its entrypoint hash.
     ///
     /// This uses the dedicated authenticated transaction-details route with the one canonical
@@ -2431,6 +2523,28 @@ pub(crate) mod query_errors_handling {
             .lock()
             .expect("fixture compatibility cache") = DataModelCompatibility::SubmitCompatible;
         client
+    }
+    #[test]
+    fn registered_triggers_rejects_inconsistent_counts_and_id_projections() {
+        for (column, remaining) in [
+            (QueryOutputBatchBox::Trigger(Vec::new()), Some(1)),
+            (QueryOutputBatchBox::TriggerId(Vec::new()), None),
+        ] {
+            let page = QueryResponse::Iterable(QueryOutput {
+                batch: column.into(),
+                remaining_items: remaining,
+                has_more: false,
+                continue_cursor: None,
+            });
+            let result = with_mock_http(
+                move |_| Ok(norito_query_response(&page)),
+                |transport| {
+                    mocked_compatible_client(transport)
+                        .query_registered_triggers(DEFAULT_FETCH_SIZE)
+                },
+            );
+            assert!(result.is_err());
+        }
     }
     #[test]
     fn sync_iteration_yields_delivered_rows_then_reports_truncation() {

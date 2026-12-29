@@ -9,6 +9,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
 from enum import Enum
+from itertools import pairwise
 from typing import Any, Optional, Sequence, Union, cast
 
 from ._account_id import (
@@ -891,7 +892,7 @@ class GovernanceValidationFeeRetailSchedule:
         if tiers[0].minimum_average_balance_minor != 0 or any(
             right.minimum_average_balance_minor <= left.minimum_average_balance_minor
             or right.monthly_fee_minor < left.monthly_fee_minor
-            for left, right in zip(tiers, tiers[1:])
+            for left, right in pairwise(tiers)
         ):
             raise TypeError(f"{context} requires a zero floor, increasing thresholds and nondecreasing charges")
         return cls(
@@ -1303,7 +1304,7 @@ class GovernanceMusubiRegistryPolicy:
             for index, item in enumerate(record["allowlisted_dataspaces"])
         )
         if len(allowlisted) > 1_024 or any(
-            left >= right for left, right in zip(allowlisted, allowlisted[1:])
+            left >= right for left, right in pairwise(allowlisted)
         ):
             raise TypeError(
                 f"{context}.allowlisted_dataspaces must be bounded, sorted, and unique"

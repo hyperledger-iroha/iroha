@@ -50,11 +50,6 @@ from iroha_torii_client._strict_json_response import (
     expect_status_without_body,
     read_bounded_identity_response,
 )
-from iroha_torii_client.orderbook_submission import response_header as _submission_header
-from iroha_torii_client.transaction_submission import (
-    TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1,
-    TRANSACTION_SUBMISSION_ROUTE_V1,
-)
 from iroha_torii_client.canonical_request_v1 import (
     require_zero_retry_adapter as _require_zero_retry_adapter,
 )
@@ -128,7 +123,6 @@ from iroha_torii_client.client_status_models import (
     SccpGenerationEvidenceScope,
     SumeragiEvidenceAppliedPenaltyStatus,
     SumeragiEvidenceListPage,
-    SumeragiEvidenceOffender,
     SumeragiEvidencePenaltyDetails,
     SumeragiEvidencePenaltyStatus,
     SumeragiEvidencePendingPenaltyStatus,
@@ -139,6 +133,9 @@ from iroha_torii_client.client_status_models import (
     TransportConfig,
     TransportNoritoRpcConfig,
     parse_sumeragi_json_object,
+)
+from iroha_torii_client.client_status_models import (
+    SumeragiEvidenceOffender as SumeragiEvidenceOffender,
 )
 from iroha_torii_client.collection import (
     Account,
@@ -208,13 +205,18 @@ from iroha_torii_client.native_sumeragi import (
     SumeragiParameters,
     SumeragiStatus,
 )
+from iroha_torii_client.orderbook_submission import response_header as _submission_header
+from iroha_torii_client.transaction_submission import (
+    TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1,
+    TRANSACTION_SUBMISSION_ROUTE_V1,
+)
 
-from ._validation import _validate_state_row_selectors
 from ._privacy_backends import (
     _require_production_verify_backend_label,
     _verifier_backend_registry_tag_v1,
 )
 from ._torii_error_envelope import decode_typed_error_envelope_v1
+from ._validation import _validate_state_row_selectors
 from .address import (
     I105_DISCRIMINANT_MAX,
     AccountAddress,
@@ -223,6 +225,8 @@ from .address import (
 )
 from .address import (
     is_asset_balance_scope as _is_asset_balance_scope,
+)
+from .address import (
     require_canonical_asset_definition_id as _require_canonical_asset_definition_id,
 )
 from .connect import (
@@ -326,10 +330,15 @@ from .torii_client_space_directory import create_torii_client_space_directory_mi
 from .torii_client_streaming_query import create_torii_client_streaming_query_mixin
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    class _BoundedStakingResponse(requests.Response):
+        """Response metadata supplied by requests_deadline.send_bounded_request."""
+
+        _iroha_alias_evaluation: Optional[SorafsAliasEvaluation]
+
     from .connect import _ConnectControlBase as ConnectControlBase  # noqa: F401
     from .crypto import (
-        IronwoodStateSchemaV1,  # noqa: F401
         Instruction,
+        IronwoodStateSchemaV1,  # noqa: F401
         NetworkId,
         PrivacyExact12CapabilityManifestV1,
         SignedTransactionEnvelope,
@@ -11587,9 +11596,11 @@ def _require_retry_count(value: Any) -> int:
 
 websocket: Optional[ModuleType]
 try:  # pragma: no cover - optional dependency
-    import websocket
+    import websocket as _websocket
 except ImportError:  # pragma: no cover - optional dependency
     websocket = None
+else:
+    websocket = _websocket
 
 class TransactionStatusError(RuntimeError):
     """Raised when a transaction reaches a terminal failure status."""
@@ -13078,6 +13089,8 @@ class ToriiClient(
         def fetch(rows: list[dict[str, str]]) -> bytes:
             return self.get_state_rows_proof(height, rows, canonical_auth=canonical_auth)
 
+        originals: tuple[bytes, ...]
+        balance_rows: bytes | None
         if previous is None:
             pool_rows = fetch(crypto._ironwood_pool_selectors(pool_id_hex))
             details, plan = crypto._ironwood_balance_selectors(pool_rows, **pins)
@@ -16161,7 +16174,7 @@ class ToriiClient(
             # passed validation within the original deadline.
             metrics = self._sorafs_alias_metrics
             check_alias_state(metrics, self._last_sorafs_alias_evaluation)
-            evaluation = response._iroha_alias_evaluation
+            evaluation = cast("_BoundedStakingResponse", response)._iroha_alias_evaluation
             _remaining(deadline_ns)
             self._last_sorafs_alias_evaluation = evaluation
             if evaluation is not None:
@@ -20077,6 +20090,9 @@ class ToriiClient(
         request: Dict[str, Any] = {"namespaces": protected_namespace_list(namespaces)}
         if authority is not None:
             request["authority"] = authority
+        signing_context = self.operator_signing_context
+        if signing_context is None:
+            raise ValueError("draft_protected_namespaces requires immutable operator_signing_context")
         response = self._operator_post(
             "/v1/gov/protected-namespaces",
             json.dumps(request, separators=(",", ":")).encode("utf-8"),
@@ -20086,7 +20102,7 @@ class ToriiClient(
         return ProtectedNamespacesDraft.from_payload(
             self._maybe_json(response),
             request,
-            network_id=self.operator_signing_context.network_id.to_bytes(),
+            network_id=signing_context.network_id.to_bytes(),
         )
 
     def get_protected_namespaces(

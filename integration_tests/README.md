@@ -79,6 +79,15 @@ This crate hosts cross-component tests for Iroha.
   process exits separately for the commit, restart, leader replacement and
   delayed observer tests. The final list of passed tests cannot supply a
   missing observation.
+  Run the paid escrow case with
+  `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api threshold_escrow::settlement::paid_progress_and_escrow_settle_on_four_validators -- --exact --show-output --test-threads=1`.
+  It uses two fresh four-validator networks because the sample closes permanently.
+  Each restarts all validators with funds in escrow and again after a charged
+  duplicate close. One releases ten units to the recipient. The other returns
+  three units to the payer through `refund`. Each checks all nine escrow fields,
+  principal balances and exact charges, then replays all four stores from
+  signed genesis. A missing network fails the case. Use the full qualification
+  runner for the deploy binaries, proof binding and transcript checks.
   The Kotodama/IVM V1 release gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test core_api contracts::contract_v1_executes_and_survives_four_peer_native_finality_restart -- --exact --nocapture --test-threads=1`.
   It authenticates the signed NPoS/mandatory-DA genesis contract, requires

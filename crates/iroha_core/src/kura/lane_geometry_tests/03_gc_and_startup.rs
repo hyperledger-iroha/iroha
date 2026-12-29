@@ -633,9 +633,13 @@ fn configured_catalog_preflight_refuses_to_bind_a_nonpristine_root() {
 #[cfg(unix)]
 #[test]
 fn configured_catalog_admits_only_the_bound_public_reset_storage_marker() {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{PermissionsExt as _, chown};
 
     let temp = TempDir::new().expect("temporary directory");
+    // On macOS a new directory inherits its parent's group. Match the reset
+    // controller's ownership even when TMPDIR belongs to a different group.
+    chown(temp.path(), None, Some(rustix::process::getegid().as_raw()))
+        .expect("set reset fixture group");
     let state = temp.path().join("taira-validator-1");
     let root = state.join("storage");
     fs::create_dir_all(&root).expect("create fresh validator storage");

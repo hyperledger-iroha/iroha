@@ -5,11 +5,17 @@ import _winapi
 import ctypes as c
 import msvcrt
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from ctypes import wintypes as w
+from typing import TYPE_CHECKING
 
-_kernel = c.WinDLL("kernel32", use_last_error=True)
+if TYPE_CHECKING and sys.platform != "win32":
+    # Non-Windows typeshed omits WinDLL. Its CDLL base exposes the same symbol lookup.
+    _kernel: c.CDLL
+else:
+    _kernel = c.WinDLL("kernel32", use_last_error=True)
 _CREATE_SUSPENDED = 0x00000004
 _KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_BASIC_ACCOUNTING_INFORMATION = 1

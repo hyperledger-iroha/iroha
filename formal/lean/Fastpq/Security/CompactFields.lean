@@ -5,7 +5,7 @@ Every reader consumes its whole slice, and every variable count is bounded
 by the bytes still available. A sequence begins with a fixed u64 count.
 Each member has a minimal compact field length. -/
 
--- Rust: crates/iroha_data_model/src/transaction/signed.rs::fn read_aos_field<'a>(
+-- Rust: crates/iroha_data_model/src/transaction/signed.rs::fn read_aos_field(
 -- Rust: crates/iroha_data_model/src/transaction/signed.rs::fn decode_slice_field<T>(
 -- Rust: crates/iroha_data_model/src/transaction/signed.rs::fn decode_codec_field<T>(
 -- Rust: crates/norito/src/core.rs::pub fn read_len_from_slice_with_flags(

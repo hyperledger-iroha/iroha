@@ -2,26 +2,19 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 from typing import Callable, List, Tuple
 
 import pytest
 import requests
 from client_test_support import canonical_hash
-from requests.adapters import HTTPAdapter
-from sumeragi_exact_json_test_support import RecordingSession, StubResponse
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-from iroha_torii_client import (  # noqa: E402
+from iroha_torii_client import (
     ToriiClient,
     ToriiOperatorSigningContext,
     build_operator_request_headers,
     operator_network_request_signature_message,
 )
+from requests.adapters import HTTPAdapter
+from sumeragi_exact_json_test_support import RecordingSession, StubResponse
 
 NETWORK_ID = canonical_hash(0xA5)
 FOREIGN_NETWORK_ID = canonical_hash(0xA7)
@@ -72,6 +65,68 @@ def test_public_operator_header_builder_signs_the_requests_prepared_target() -> 
             nonce=headers["X-Iroha-Operator-Nonce"],
         )
     ]
+
+
+def test_operator_transport_rejects_a_lost_prepared_url_before_signing() -> None:
+    class IncompleteSession(RecordingSession):
+        def prepare_request(self, request):
+            self.prepared = super().prepare_request(request)
+            return self.prepared
+
+        def merge_environment_settings(self, *args, **kwargs):
+            settings = super().merge_environment_settings(*args, **kwargs)
+            self.prepared.url = None
+            return settings
+
+    session = IncompleteSession()
+    captured: List[bytes] = []
+    client = ToriiClient(
+        "https://node.test",
+        session=session,
+        operator_signing_context=operator_context(captured),
+    )
+    with pytest.raises(ValueError, match="no exact URL"):
+        client.list_peers()
+    assert not captured
+    assert not session.calls
+
+
+@pytest.mark.parametrize("phase", ["settings", "adapter"])
+@pytest.mark.parametrize(
+    "field,value",
+    [("url", "https://node.test/v1/time/status"), ("method", "POST"), ("body", b"changed")],
+)
+def test_operator_transport_rechecks_the_prepared_request_before_dispatch(
+    phase: str, field: str, value: object
+) -> None:
+    class ChangingSession(RecordingSession):
+        def prepare_request(self, request):
+            self.prepared = super().prepare_request(request)
+            return self.prepared
+
+        def merge_environment_settings(self, *args, **kwargs):
+            settings = super().merge_environment_settings(*args, **kwargs)
+            if phase == "settings":
+                setattr(self.prepared, field, value)
+            return settings
+
+        def get_adapter(self, url):
+            adapter = super().get_adapter(url)
+            if phase == "adapter" and hasattr(self, "prepared"):
+                setattr(self.prepared, field, value)
+            return adapter
+
+    session = ChangingSession()
+    captured: List[bytes] = []
+    client = ToriiClient(
+        "https://node.test",
+        session=session,
+        operator_signing_context=operator_context(captured),
+    )
+    with pytest.raises(ValueError, match="prepared request changed"):
+        client.list_peers()
+    assert len(captured) == (0 if phase == "settings" else 1)
+    assert not session.calls
 
 
 def test_operator_transport_signs_and_sends_one_prepared_target() -> None:

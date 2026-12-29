@@ -160,6 +160,9 @@ pub struct LinkedSourceGraph {
     pub program: TypedProgram,
     /// Domain-separated digest of source contents, logical paths, imports, and exports.
     pub fingerprint: Hash,
+    /// The target with its own includes and imports, before removing inline tests.
+    /// Only standalone test modules require a separate target from the combined suite.
+    standalone_target: Option<Box<TypedProgram>>,
     /// Whether an inline or standalone test fixture installs a prior instance.
     has_upgrade_fixture: bool,
 }
@@ -437,7 +440,7 @@ impl ParsedSourceCache {
 /// A call parses independent changed modules in parallel. Equal source contents are parsed once,
 /// while a bounded LRU retains exact source text to defend against digest collisions without
 /// permitting unbounded service memory. The final linker still receives a deterministic request and
-/// performs whole-graph type/effect analysis exactly once.
+/// performs whole-graph type/effect analysis once per distinct source closure.
 #[derive(Default)]
 pub struct ModuleBuildGraph {
     parsed: Mutex<ParsedSourceCache>,
@@ -651,10 +654,27 @@ impl ModuleBuildGraph {
             || parsed_tests
                 .iter()
                 .any(source_bundle::ParsedTestUnit::has_upgrade_fixture);
-        let program = TypedLinker::new(options).link_with_tests(resolved, parsed_tests)?;
+        let linker = TypedLinker::new(options);
+        let program = linker.link_with_tests(resolved, parsed_tests)?;
+        let standalone_target = if test_sources.is_empty() {
+            None
+        } else {
+            // A standalone module contributes ordinary private helpers, types
+            // and messages, including from its own includes and local imports.
+            // Removing #[test] functions from the suite cannot remove those.
+            // Reuse the validated source buffers and locked packages, resolving
+            // only the root's closure with the same compiler capabilities.
+            retain_root_source_closure(&mut request, &[]);
+            #[cfg(test)]
+            self.link_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let target = source_bundle::resolve(self, &request)?;
+            Some(Box::new(linker.link(target)?))
+        };
         Ok(LinkedSourceGraph {
             program,
             fingerprint,
+            standalone_target,
             has_upgrade_fixture,
         })
     }
@@ -726,10 +746,11 @@ impl ModuleBuildGraph {
     ) -> Result<crate::session::TestCompileOutput, DiagnosticBundle> {
         self.build_test_project_with_sources(request, &[], options, source_name)
     }
-    /// Compile a target and explicitly supplied standalone test modules with one exact graph.
+    /// Compile a target and standalone tests from one captured source inventory.
     ///
     /// Every source has its own stable identity and is parsed without filesystem discovery.
     /// Standalone modules inherit the target interface and only the supplied import bindings.
+    /// The combined suite supplies the fixtures. The runtime uses only the target's closure.
     pub fn build_test_project_with_sources(
         &self,
         request: SourceLinkRequest,
@@ -757,22 +778,26 @@ impl ModuleBuildGraph {
                 None,
             )));
         }
-        let session = crate::session::CompilerSession::new(options.clone());
+        let zk_enabled = options.force_zk;
+        let session = crate::session::CompilerSession::new(options);
         let _chain_discriminant = session.enter_chain_discriminant();
         let linked = self
             .link_sources_inner(
                 request,
                 test_sources,
                 LinkerOptions {
-                    zk_enabled: options.force_zk,
+                    zk_enabled,
                     test_builtins_enabled: true,
                     include_tests: true,
                 },
             )
             .map_err(SourceGraphError::into_diagnostics)?;
         let suite_typed = linked.program;
+        let target_for_projection = linked
+            .standalone_target
+            .map_or_else(|| suite_typed.clone(), |target| *target);
         let runtime_typed =
-            semantic::project_test_target_to_production(suite_typed.clone(), options.force_zk)
+            semantic::project_test_target_to_production(target_for_projection, zk_enabled)
                 .map_err(|error| {
                     DiagnosticBundle::single(Diagnostic::error(
                         error.code(),
@@ -781,26 +806,12 @@ impl ModuleBuildGraph {
                         None,
                     ))
                 })?;
-        let suite = session.build_test_harness(suite_typed, source_name)?;
-        let has_runtime_entrypoint = runtime_typed.items.iter().any(|item| {
-            let TypedItem::Function(function) = item;
-            function.modifiers.kind != FunctionKind::Private
-        });
-        let runtime = if has_runtime_entrypoint {
-            let mut runtime_options = options;
-            runtime_options.mode = crate::compiler::CompilerMode::Production;
-            Some(
-                crate::session::CompilerSession::new(runtime_options)
-                    .with_verification(crate::verify::VerificationOptions {
-                        upgrade: linked.has_upgrade_fixture,
-                        ..crate::verify::VerificationOptions::default()
-                    })
-                    .build_typed_program(runtime_typed, Some(source_name))?,
-            )
-        } else {
-            None
-        };
-        Ok(crate::session::TestCompileOutput { suite, runtime })
+        session.build_test_projections(
+            suite_typed,
+            runtime_typed,
+            source_name,
+            linked.has_upgrade_fixture,
+        )
     }
     #[cfg(test)]
     pub(crate) fn parse_attempt_count(&self) -> usize {

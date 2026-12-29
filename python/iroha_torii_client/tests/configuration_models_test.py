@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 
 import pytest
-
 from iroha_torii_client import (
     ConfidentialGasSchedule,
     ConfigurationSnapshot,

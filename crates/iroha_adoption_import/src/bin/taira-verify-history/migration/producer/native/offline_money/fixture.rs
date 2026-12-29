@@ -273,7 +273,7 @@ pub(crate) fn signed(snapshot: &[u8], accepted: Vec<Remainder>) -> SignedChoices
         },
         state: LaneState::Active,
         frames: 9,
-        tip: tip.clone(),
+        tip,
         cursor: Some(tip),
         last_merge: 0,
         unexecuted: Unexecuted {
