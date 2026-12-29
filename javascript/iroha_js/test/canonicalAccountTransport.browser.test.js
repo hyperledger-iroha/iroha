@@ -84,6 +84,23 @@ test("Torii inspection binds the ML-DSA-65 testnet literal, prefix, bytes and cl
   ]) await assert.rejects(check(literal, change));
 });
 
+test("browser request auth reports unavailable I105 admission before signing", () => {
+  const client = (accountId) => new browser.ToriiBrowserClient(BASE, {
+    networkId: NETWORK,
+    canonicalRequestAuth: {
+      accountId,
+      publicKey: SIGNING_KEY.publicKey,
+      sign() { assert.fail("unverified accounts must never sign"); },
+    },
+    fetchImpl() { assert.fail("unverified accounts must never send"); },
+  });
+  assert.throws(() => client(ACCOUNT_ID), {
+    code: "ERR_IROHA_NATIVE_BINDING", nativeStatus: "browser_unavailable",
+  });
+  assert.throws(() => client(` ${ACCOUNT_ID}`), TypeError);
+  assert.doesNotThrow(() => client("reader@example.public"));
+});
+
 test("browser keeps native admission mandatory and authenticates reads with exact native-inspected identity", async () => {
   assert.ok(Object.keys(bundle.metafile.inputs).some((path) => /native\.browser\.js$/u.test(path)));
   assert.throws(() => browser.AccountAddress.fromI105(ACCOUNT_ID), {

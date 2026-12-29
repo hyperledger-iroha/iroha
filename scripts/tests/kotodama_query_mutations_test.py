@@ -186,6 +186,8 @@ def test_formal_ci_tracks_oracle_and_proof_inputs():
     for name in (
         "crates/iroha_data_model/src/block/consensus/root_fees.rs",
         "crates/ivm/src/core_host.rs", "crates/ivm/src/json.rs", "crates/ivm/src/oracle.rs",
+        "crates/ivm/src/execution_summary.rs", "crates/ivm/src/value_record.rs",
+        "crates/ivm/src/value_record/**",
         "crates/ivm/src/gas.rs", "crates/ivm/src/gas/**", "crates/ivm/src/value_utilities.rs",
         "crates/ivm/src/value_utilities/**", "crates/ivm_abi/src/json.rs",
         "crates/ivm/tests/gas_schedule_hash.rs", "crates/ivm/tests/grouped/group_03.rs",
@@ -202,7 +204,7 @@ def test_formal_ci_tracks_oracle_and_proof_inputs():
 
 
 @pytest.mark.parametrize("title, command, cases", [
-    ("Oracle prices", "ivm --lib -- oracle_schedule_ schedule_hash_binds_", (
+    ("Oracle prices", 'ivm --lib -- oracle_schedule_ schedule_hash_binds_ "${cases[@]}"', (
         "gas::tests::schedule_hash_binds_domain_version_opcode_order_and_costs",
         "gas::tests::schedule_hash_binds_every_named_host_formula_parameter_and_order",
         "gas::tests::schedule_hash_binds_the_complete_live_ledger_query_formula",
@@ -218,6 +220,12 @@ def test_formal_ci_tracks_oracle_and_proof_inputs():
         "gas::tests::oracle_schedule_rejects_registry_without_native_prices",
         "core_host::tests::oracle_schedule_json_reservation_and_debit_include_the_prepared_option_size",
         "value_utilities::tests::oracle_schedule_utility_bounds_match_the_prepared_inputs",
+        "host::tests::oracle_schedule_abort_quote_enforces_the_prepared_descriptor_cap",
+        "host::tests::execution_summary_and_merkle_quotes_match_actual_costs",
+        "value_record::materialize_tests::funded_arguments_install_once_without_public_input_transport_or_record_decode",
+        "value_record::materialize_tests::funded_return_transfer_uses_explicit_escrow_and_preserves_call_descriptors",
+        "value_record::materialize_tests::empty_captured_root_is_metered_and_selection_invalidates_preparation",
+        "value_record::materialize_tests::funded_return_copy_retries_original_record_after_pool_shrink_and_guest_capacity_failure",
     )),
     ("Oracle schedule golden", "ivm --test ivm_group_03 -- gas_schedule_hash:: --show-output", (
         "gas_schedule_hash::candidate_metering_cannot_replace_a_live_schedule",

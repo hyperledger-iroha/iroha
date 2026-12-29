@@ -77,7 +77,9 @@ pub(crate) fn request_nominal_contract_abort(
     let code =
         u32::try_from(vm.public_register(11)?).map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))?;
     let tlv = vm.public_tlv(resolve(vm, vm.public_register(10)?))?;
-    if tlv.type_id != PointerType::NoritoBytes || tlv.payload.len() > 64 * 1024 {
+    if tlv.type_id != PointerType::NoritoBytes
+        || tlv.payload.len() as u64 > gas::prepared::MAX_ABORT_PAYLOAD_BYTES
+    {
         return Err(VMError::Trap(VmTrap::NoritoInvalid));
     }
     let descriptor_len = tlv.payload.len();
@@ -1811,7 +1813,7 @@ pub(crate) fn common_syscall_gas_quote(
                 DefaultHost::resolve_code_tlv_addr(vm, vm.public_register(10)?),
                 PointerType::NoritoBytes,
             )?;
-            if len > 64 * 1024 {
+            if len as u64 > gas::prepared::MAX_ABORT_PAYLOAD_BYTES {
                 return Err(VMError::Trap(VmTrap::NoritoInvalid));
             }
             let tlv = vm.public_tlv(DefaultHost::resolve_code_tlv_addr(
@@ -2609,9 +2611,7 @@ impl DefaultHost {
         let event_count = vm.execution_summary_event_count();
         let payload_len = crate::execution_summary::ExecutionSummary::encoded_len_v1()
             .map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))?;
-        Ok(128_u64
-            .saturating_add(event_count.saturating_mul(2))
-            .saturating_add(u64::try_from(payload_len).unwrap_or(u64::MAX)))
+        Ok(gas::execution_summary_gas(event_count, payload_len))
     }
     fn signature_verify_gas(
         message_len: usize,
@@ -2886,7 +2886,7 @@ impl IVMHost for DefaultHost {
                 return Err(VMError::Trap(VmTrap::NoritoInvalid));
             }
             let maximum_output = gas::HOST_CODEC_MAX_OUTPUT_BYTES;
-            let output = maximum_output.saturating_add(16);
+            let output = maximum_output.saturating_add(gas::prepared::JSON_RESULT_SLACK);
             return Ok(crate::json::typed_getter_gas(
                 json.saturating_add(key),
                 output,
@@ -4105,10 +4105,7 @@ impl IVMHost for DefaultHost {
                 let ptr = Self::alloc_norito_bytes_tlv(vm, &payload)?;
                 vm.write_register(10, ptr)?;
                 vm.write_register(11, 0)?;
-                let payload_len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
-                Ok(128_u64
-                    .saturating_add(event_count.saturating_mul(2))
-                    .saturating_add(payload_len))
+                Ok(gas::execution_summary_gas(event_count, payload.len()))
             }
             crate::syscalls::SYSCALL_VERIFY_PROOF => {
                 // Execution proof verification is implemented at the node layer (CoreHost),
@@ -5246,6 +5243,43 @@ mod tests {
                 .expect("the same syscall succeeds with decoder capacity");
         }
         assert_eq!(host.state.get(&key).map(Vec::as_slice), Some(&b"value"[..]));
+    }
+    #[test]
+    fn oracle_schedule_abort_quote_enforces_the_prepared_descriptor_cap() {
+        use iroha_data_model::smart_contract::manifest::ContractErrorTypeDescriptor;
+
+        // Preflight prices the canonical archive. Its nominal schema and membership
+        // are validated separately on dispatch. Both checks must reject excess bytes.
+        let limit = usize::try_from(gas::prepared::MAX_ABORT_PAYLOAD_BYTES).unwrap();
+        let mut descriptor = ContractErrorTypeDescriptor {
+            identity: "x".repeat(limit),
+            variants: Vec::new(),
+        };
+        let overhead = encode_canonical_norito(&descriptor).unwrap().len() - limit;
+        let mut host = DefaultHost::new();
+        for bytes in [limit + 1, limit, limit - 1] {
+            descriptor.identity.truncate(bytes - overhead);
+            let encoded = encode_canonical_norito(&descriptor).unwrap();
+            assert_eq!(encoded.len(), bytes);
+            let mut vm = IVM::new(u64::MAX);
+            let ptr = vm
+                .alloc_host_tlv(&test_tlv(PointerType::NoritoBytes, &encoded))
+                .unwrap();
+            vm.set_register(10, ptr);
+            vm.set_register(11, 1);
+            let number = syscalls::SYSCALL_CONTRACT_ABORT;
+            let quote = host.prepare_syscall(number, vm.syscall_quote());
+            if bytes > limit {
+                assert!(matches!(quote, Err(VMError::Trap(VmTrap::NoritoInvalid))));
+            } else {
+                assert_eq!(quote.unwrap(), gas::HOST_DEBUG_GAS_BASE + bytes as u64);
+            }
+            // The descriptor is intentionally absent from the signed interface.
+            assert!(matches!(
+                host.syscall(number, &mut vm),
+                Err(VMError::Trap(VmTrap::NoritoInvalid))
+            ));
+        }
     }
     #[test]
     fn debug_log_quote_and_execution_charge_payload_bytes() {
@@ -6917,6 +6951,11 @@ mod tests {
         let proof_quote = host
             .prepare_syscall(syscalls::SYSCALL_EXECUTION_SUMMARY, vm.syscall_quote())
             .expect("quote proof");
+        let width = crate::execution_summary::ExecutionSummary::encoded_len_v1().unwrap() as u64;
+        assert_eq!(
+            proof_quote,
+            128 + 2 * vm.execution_summary_event_count() + width
+        );
         assert_eq!(
             host.syscall(syscalls::SYSCALL_EXECUTION_SUMMARY, &mut vm)
                 .expect("produce proof"),
