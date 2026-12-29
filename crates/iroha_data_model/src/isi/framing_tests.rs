@@ -120,6 +120,60 @@ fn canonical_field_decoders_preserve_bounds_and_flags_without_a_frame_identity()
 }
 
 #[test]
+fn instruction_pair_keeps_charged_name_and_sequence_boundaries() {
+    use norito::core::{
+        DecodeLimits, WireLayout, WireLayoutGuard, effective_layout, len_prefix_len_with_flags,
+        seq_len_prefix_len_with_flags, with_decode_limits_measured,
+    };
+
+    // Exercise a multi-byte varint and distinguish the count from both
+    // surrounding field lengths in the compact layout.
+    let frame = [0xa5; 133];
+    let id = "iroha.transfer";
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let flags = super::instruction_tuple_flags();
+        let name_len = id.len() + len_prefix_len_with_flags(id.len(), flags);
+        let payload_len = frame.len() + seq_len_prefix_len_with_flags(frame.len(), flags);
+        let charged = name_len + id.len() + payload_len + frame.len();
+        let limits = |bytes| DecodeLimits::new(500, 500, 500, bytes, 8);
+        let mut pair = Vec::new();
+        super::write_instruction_pair_prefix(&mut pair, id, frame.len()).unwrap();
+        pair.extend_from_slice(&frame);
+        let (decoded, meter) = with_decode_limits_measured(limits(charged), || {
+            super::decode_instruction_pair_fields_from_slice(&pair)
+        });
+        let (wire_id, payload, used) = decoded.unwrap();
+        assert_eq!(wire_id, id);
+        assert_eq!(payload, frame);
+        assert_eq!(used, pair.len());
+        assert_eq!(meter.total_allocated_bytes(), charged);
+        assert_eq!(meter.total_elements(), frame.len());
+        let (refusal, meter) = with_decode_limits_measured(limits(charged - 1), || {
+            super::decode_instruction_pair_fields_from_slice(&pair)
+        });
+        assert!(matches!(
+            refusal,
+            Err(Error::TotalAllocationExceeded { .. })
+        ));
+        assert_eq!(meter.total_elements(), frame.len());
+        assert_eq!(meter.total_allocated_bytes(), charged - frame.len());
+
+        // The name fails before the truncated second field can be inspected.
+        let name_end = len_prefix_len_with_flags(name_len, flags) + name_len;
+        pair.truncate(name_end);
+        pair[name_end - 1] = 0xff;
+        let (bad_name, meter) = with_decode_limits_measured(limits(charged), || {
+            super::decode_instruction_pair_fields_from_slice(&pair)
+        });
+        assert!(matches!(bad_name, Err(Error::InvalidUtf8)));
+        assert_eq!(meter.total_allocated_bytes(), name_len + id.len());
+        assert_eq!(meter.total_elements(), 0);
+        assert_eq!(effective_layout(), layout);
+    }
+}
+
+#[test]
 fn instruction_box_and_const_vec_measure_each_instruction_once() {
     let _registry = RegistryGuard::enter();
     for flags in layouts() {

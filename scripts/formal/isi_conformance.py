@@ -58,6 +58,7 @@ ERRORS = {
     "arithmetic",
     "spec",
     "policy",
+    "invalid_parameter",
     "malformed",
     "verification",
     "closed",

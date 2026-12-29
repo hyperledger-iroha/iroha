@@ -5,10 +5,17 @@ Every reader consumes its whole slice, and every variable count is bounded
 by the bytes still available. A sequence begins with a fixed u64 count.
 Each member has a minimal compact field length. -/
 
--- Rust: crates/iroha_data_model/src/transaction/signed.rs::fn read_aos_field<'a>(
+-- Rust: crates/iroha_data_model/src/transaction/signed.rs::fn read_aos_field(
 -- Rust: crates/iroha_data_model/src/transaction/signed.rs::fn decode_slice_field<T>(
 -- Rust: crates/iroha_data_model/src/transaction/signed.rs::fn decode_codec_field<T>(
 -- Rust: crates/norito/src/core.rs::pub fn read_len_from_slice_with_flags(
+-- Rust: crates/norito/src/core.rs::fn read_charged_field_len(
+-- Rust: crates/iroha_data_model/src/transaction/signed.rs::fn finish(self) -> Result<usize
+-- Rust: crates/norito/src/core.rs::pub fn with_slice_record_decoder<R>(
+-- Rust: crates/norito/src/core.rs::pub fn take_field<'a>(
+-- Rust: crates/norito/src/core.rs::fn take_prefixed_slice(
+-- Rust: crates/norito/src/core.rs::pub fn with_layout<R>(
+-- Rust: crates/norito/src/core.rs::fn decode_field_with_slice_decoder<T>(
 -- Rust: crates/norito/src/core.rs::pub fn write_len_prefixed(
 -- Rust: crates/norito/src/core.rs::pub fn write_element_sequence<
 

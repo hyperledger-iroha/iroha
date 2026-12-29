@@ -594,6 +594,9 @@ fn game_network_builder(accounts: &[AccountId]) -> Result<NetworkBuilder> {
         // the current native default permits 17-MiB plaintext frames.
         .with_config_layer(|layer| {
             layer
+                // Local tests must not poll public chain endpoints or submit keeper traffic.
+                .write(["sccp", "keeper", "enabled"], false)
+                .write(["sccp", "light_client_keeper", "enabled"], false)
                 .write(["network", "max_frame_bytes_tx_gossip"], 8_388_608_i64)
                 // This finite local fixture needs a small explicit budget; automatic
                 // whole-filesystem headroom is not a reservation for test workloads.

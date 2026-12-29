@@ -5,8 +5,9 @@ import Iroha.Isi.Registry.SignatorySafety
 derives, checked before anything else; no registration rekeys. An existing account is reconciled only
 with an identical policy, home and universal identity. A new one is registered under the named
 identity by any signer, with the policy as its controller, which the committed admission policy must
-admit; the nested registration (`register_account` with reserved record gas) charges the signer the
-implicit-creation fee, counts the creation and records the controller. `derived` says whether the root selects the release addition
+admit. Outside initial genesis the nested registration (`register_account` with reserved record gas)
+checks the member count before charging any implicit-creation fee and counting the creation.
+A successful registration records the controller. `derived` says whether the root selects the release addition
 `iroha.multisig.derived_registration.v1`, which keeps only its TTL rule: only the account itself
 changes its TTL. `Native.read` projects the policy of the account's controller record and the TTL of
 its native state. `creation` is refreshed from the shared tables before the nested registration and

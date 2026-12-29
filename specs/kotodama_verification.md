@@ -492,8 +492,24 @@ A `loop-step` obligation starts from an arbitrary state of its own and may be re
 `formal/lean/Kotodama` contains the same logic in Lean, the same certificate checker as a Lean
 function, and the theorem that a checked certificate implies the obligation in every model
 (`Kotodama.check_sound`). `koto verify --emit-lean` writes the theorems for each function to a
-file, with separate files for bytecode comparisons. `koto verify --lean` replays the exports with
-the pinned Lean version. To bound the depth of Lean's command snapshots, the runner starts
+file, with separate files for bytecode comparisons. Export names use ASCII letters,
+digits and underscores. Compare sanitized stems without regard to ASCII case. The first
+ordinary stem is retained. Repeated stems, reserved `KotoUnit_` stems, stems without
+an initial letter and stems over 250 bytes receive a `KotoUnit_` prefix, the zero-based
+report unit index, an underscore and at most 200 bytes of the stem. This keeps module
+names distinct for one invocation even on case-insensitive filesystems.
+When both outputs are requested, the verifier resolves existing path prefixes
+and rejects a `--report` path that matches any planned Lean file, ignoring
+ASCII case. Before writing either output it also checks the directory identities
+on the destination volume. This may create an empty export directory. For a
+non-ASCII report filename in that directory it compares names in a temporary
+child directory using the filesystem’s own normalization rules.
+`koto verify --lean` replays the exports with
+the pinned Lean version. Before writing or replaying any file, both commands require a
+certificate with at least one node and a nonblank Lean export for each proved obligation.
+Unproved obligations carry neither. A checked Lean result covers the exported certificates.
+The command still fails when any obligation is unproved. With no certificates the Lean
+check reports `not_run`. To bound the depth of Lean's command snapshots, the runner starts
 a new batch at the next independent theorem after 8 MiB of certificate text. A single large
 theorem stays together. Each batch gets the same imports and options, and every batch must
 succeed. The original exported files stay intact. The native kernel and the Lean checker
@@ -899,6 +915,45 @@ If a reachable prefix leaves enough to reserve all remaining gas, an
 unmetered body trap can consume the full effective budget. An explicit
 zero charge for that same trap refunds the reserve. A caller-dependent
 bound cannot justify an input-independent `--max-ivm-gas` certificate.
+
+**Ordered Oracle queues.** For a fixed sequence of successful formula-18
+callbacks, let `q` be the current quote and `a` the sum of the prices of
+the actual instructions in its queue. The [Oracle trace proof](../formal/lean/Kotodama/OracleTrace.lean)
+gives the exact initial threshold `5 + max(q, a + threshold(rest))` and the
+net debit `5 + a + debit(rest)`. Both functions return zero on an empty list.
+A mint for the current owner followed by enabling a toggle needs 385 and
+spends 278. Reversing those calls needs 458 and spends the same amount.
+A shorter budget can pay the SCALL and then fail the quote without running
+the body. After a funded prefix, a metered body trap keeps its charge,
+including an explicit zero. An unmetered trap keeps the full reservation.
+A host deferral or an above-quote reply produces no fee row.
+
+This result assumes the supplied argument lengths, conditional transfers
+and callback meters, public dispatch with healthy logging and capture, and
+the direct fee assumptions above. The ceiling identity prices unused gas.
+It does not establish a monetary transfer, selection of the Oracle profile,
+measurement by the Rust host or the set of traces a contract can reach.
+The [Core probe](../crates/iroha_core/src/smartcontracts/ivm/host/oracle_gas_tests.rs)
+uses two one-gas moves between callbacks. After the root prologue its
+thresholds are 385 and 460 respectively. The first order can pay for both
+moves out of the unused mint reservation. The second must pay them before
+reserving the mint. The protected return is measured separately.
+
+For both orders, `restaged_balance` gives the outcome and remaining gas
+for every opening balance within the cap. A balance below five cannot
+pay for the first opcode. Starting with enable, 5 through 73 pay only
+for that opcode. At 74 the first move spends the last unit. From 75
+through 79 both moves finish and the mint opcode cannot run. From 80
+through 459 the mint opcode runs but its reservation fails. Starting
+with mint, 5 through 384 pay only for the opcode. Either successful
+body spends 280, including the two moves. These results assume the
+specified replies whenever a callback runs.
+
+The [qualification script](../scripts/qualify_kotodama.py) requires the
+seven Core gas probes, ten Oracle admission, reading and setup checks, and
+the eleven price and schedule cases from the formal workflow. It runs new
+cases that match the same module filters. A longer test name cannot replace
+a required case.
 
 JSON and schema operations with bounded responses use their codec input and
 output caps. A JSON-valued lookup allows a complete pointer region for both
@@ -1721,9 +1776,16 @@ It checks Lean certificates for the [driver](../integration_tests/tests/threshol
 and its [conditional liveness theorem](kotodama_liveness.md), compares the
 deployed image with the proof, and requires a prepared normal-return bound
 within the signed 10,000,000 gas budget. Both entries must have a reachable
-success case. The script reconciles the reported totals with the individual
-source, bytecode and progress certificates. It publishes locally at the largest
-reported entry bound and compares every byte. Publication checks the exact
+success case. The script compares the verifier's JSON output byte for byte
+with a freshly written regular report file. It checks the four assumptions,
+checker versions and all 20 expected obligations independently of reported
+totals. Two establish conditional progress and driver readiness, two cover
+initialization, four cover `tick` and six per entry compare the bytecode.
+Each summary must identify the expected claim, contain a positive node count
+and a canonical certificate digest, and have no counterexample or failure
+detail. These checks identify the evidence. The kernel and Lean perform the
+proof checks. The script publishes locally at the largest reported entry
+bound and compares every byte. Publication checks the exact
 proof digest and the manifest's domain-separated code hash, ABI, features
 and contract name. Duplicate keys in the proof or manifest fail the gate.
 A second build using the same
@@ -1733,17 +1795,27 @@ reports whole-transaction gas. Do not compare that number directly to the
 prepared-call bound.
 
 The host cases exercise signed calls, charged rollback, exhaustion and
-sponsorship. The network cases require real validator processes. The paid
-scenario uses four permissioned validators, a base fee of one plus 0.00005
-per unit of gas and a genesis block gas budget matching the signed limit. It checks progress and terminal
-rollback, escrow principal, receipts, supply and certified output agreement.
-Replay from genesis checks the deposit, release and charged duplicate release
-against the World views on both sides of each block. The paid fixture uses
-an existing controller and a gas limit of 10,000,000. Its signed fee cap must
-be exactly 501, independent of the check that the burn plus the unused amount
-equals that cap. The checker requires eight ordered calls with distinct marked
-transaction hashes and canonical amounts, followed by three replay records at
-the same final height. The retained replay fixture accepts up to height 32.
+sponsorship. The paid scenario uses two independent networks of four real
+permissioned validators. Both charge one plus 0.00005 per unit of gas with
+a genesis block gas budget matching the signed limit. The first checks
+progress, terminal rollback and release of ten units from escrow. On a fresh
+ledger the payer deposits three against a target of ten and cancels through
+`refund`. The contract returns three units of principal and retains the
+funded amount as history. Both terminal actions reject a charged duplicate.
+
+Both networks restart all validators after deposit and again after rejection.
+They recheck the certified receipts, payer and sink balances, supply, principal
+and all nine escrow fields. Strict replay from each stopped store checks the
+deposit, closure and charged retry against adjacent World views and the original
+signed genesis. The four stores must agree on all three blocks and settlements.
+The runner requires eight ordered paid calls for progress and release and four
+for cancellation, with distinct marked transaction hashes, canonical amounts
+and three replay rows per network. The retained replay limit is height 32.
+The direct calls use an existing controller and a gas limit of 10,000,000.
+The signed fee ceiling must equal 501 and independently match the burn plus
+unused capacity. This remainder establishes neither reserved funds nor a
+credit to the payer.
+
 The counter test requires two signed calls in each of two distinct certified
 blocks. The first pair shares key 7 and the second writes keys 8 and 9.
 Each voter must apply both calls and report the exact counter values,
@@ -1762,7 +1834,11 @@ This tests delayed application at the observer. Validator fault injection
 belongs to the deterministic simulator. The report records selection of this
 Unix-only case, the Git revision, source and lockfile
 digests, stage and hashes of the test inventories. The inventories identify
-selected, filtered and normally ignored cases separately.
+selected, filtered and normally ignored cases separately. The runner
+checks the row counts and unique names in each listing. It recomputes the
+selection from the complete listing, checks each serial start and result
+against the final successes, and reconciles the filtered count. The normally
+ignored IvmProved refusal must run in the mandatory network suite.
 
 Read `qualification.json` together with the proof and transcripts. A passing
 run identifies the tested inputs and binaries on that machine. Its scope is

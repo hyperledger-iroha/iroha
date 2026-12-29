@@ -8,19 +8,18 @@ use iroha_data_model::account::address::ChainDiscriminantGuard;
 use norito::json::{self, JsonDeserialize, JsonKeyCodec, JsonSerialize};
 use std::collections::BTreeMap;
 
-#[path = "contracts/custody.rs"]
-pub(super) mod custody;
+#[path = "contracts/carry.rs"]
+pub(in crate::migration) mod carry;
 #[path = "contracts/manifest.rs"]
 mod manifest;
-pub(super) use manifest::Review;
 #[path = "contracts/privacy.rs"]
 mod privacy;
-#[path = "contracts/projection.rs"]
-mod projection;
 
 type Checked<T> = Result<T, u32>;
 type Addresses = BTreeMap<String, String>;
-const LIMIT: usize = 64 << 20;
+/// Any account can store programs for the fee alone, and one of 16 MiB can have 64 MiB of text here.
+/// So only the limit of the complete State stands here.
+const LIMIT: usize = iroha_adoption_import::OLD_SNAPSHOT_LIMIT;
 
 fn canonical<T: JsonDeserialize + JsonSerialize>(raw: &str, error: u32) -> Checked<T> {
     let value: T = json::from_str(raw).map_err(|_| error)?;
@@ -122,20 +121,6 @@ fn write_image<K: JsonKeyCodec, V: AsRef<str>>(
     Ok(())
 }
 
-/// Verify all immutable signed manifest rows before allowing a projection.
-pub(super) fn convert(
-    name: &str,
-    raw: &str,
-    addresses: &Addresses,
-    review: &mut Review,
-) -> Checked<String> {
-    let _network = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
-    if name != "contract_manifests" {
-        return Err(910);
-    }
-    manifest::convert(raw, addresses, review)
-}
-
 /// Reconcile current and rollback privacy stores under one authenticated account map.
 pub(super) fn privacy(
     commitments: &str,
@@ -154,112 +139,17 @@ mod tests {
     use iroha_core_privacy::privacy_state::{
         PrivacyRootHeadKeyV1, PrivacyRootHeadRecordV1, PrivacyRootKeyV1, PrivacyRootProvenanceV1,
     };
-    use iroha_data_model::smart_contract::{ContractArtifactId, manifest::ContractManifest};
     const EMPTY: &str = r#"{"revert":{},"blocks":{}}"#;
 
     #[test]
-    fn signed_manifest_is_bound_to_its_content_and_artifact_in_both_images() {
-        use iroha_core::state::AllocationBudget;
-        use iroha_crypto::{Algorithm, Hash, KeyPair};
-        use iroha_model_base::topology::DataSpaceId;
-        const LIMIT: usize = 1 << 16;
-        let pool = AllocationBudget::new(2 * LIMIT);
-        let _output = pool.try_reserve_bytes(LIMIT).unwrap();
-        let context = norito::core::DecodeBudgetContext::try_new_owned(
-            norito::DecodeLimits::new(LIMIT, LIMIT, LIMIT, LIMIT, 256),
-            &pool,
-        )
-        .unwrap();
-        let pair = KeyPair::from_seed(vec![12; 32], Algorithm::Ed25519);
-        let hash = Hash::new(b"fixture-code");
-        let mut row = ContractManifest {
-            seiyaku_name: Some("fixture".into()),
-            code_hash: Some(hash),
-            abi_hash: Some(Hash::prehashed(iroha_adoption_import::TAIRA_DRAFT_HOST_ABI)),
-            compiler_fingerprint: None,
-            features_bitmap: Some(0),
-            access_set_hints: None,
-            permissions: vec![],
-            events: vec![],
-            entrypoints: None,
-            states: None,
-            error_types: None,
-            enum_types: vec![],
-            error_messages: None,
-            kotoba: None,
-            provenance: None,
-        }
-        .try_signed(&context, LIMIT, &pair)
-        .unwrap();
-        let encode = |hash, row: &ContractManifest| {
-            let mut key = String::new();
-            ContractArtifactId::new(DataSpaceId::new(8), hash).encode_json_key(&mut key);
-            let value = json::to_json_bounded(row, super::LIMIT).unwrap();
-            format!(r#"{{"revert":{{{key}:{{"value":{value}}}}},"blocks":{{{key}:{value}}}}}"#)
+    fn typed_storage_refuses_every_other_envelope_and_key_order() {
+        use iroha_data_model::smart_contract::ContractArtifactId;
+        let same = |raw: &str| {
+            storage(raw, |_, key: ContractArtifactId, row| {
+                Ok((key, row.map(str::to_owned)))
+            })
         };
-        let verify = |raw: &str| {
-            convert(
-                "contract_manifests",
-                raw,
-                &Addresses::new(),
-                &mut Review::default(),
-            )
-        };
-        let text = encode(hash, &row);
-        assert_eq!(verify(&text).unwrap(), text);
-        let key = ContractArtifactId::new(DataSpaceId::new(8), hash);
-        let signed_raw = json::to_json_bounded(&row, LIMIT).unwrap();
-        assert_eq!(
-            manifest::inspect_metadata(&signed_raw, key, row.abi_hash.unwrap(), &Addresses::new())
-                .unwrap(),
-            (
-                signed_raw.clone(),
-                false,
-                norito::encode_canonical(&row.signature_payload()).unwrap(),
-                pair.public_key().clone(),
-            )
-        );
-        assert_eq!(
-            manifest::inspect_metadata(&signed_raw, key, Hash::new(b"wrong"), &Addresses::new()),
-            Err(1274)
-        );
-        assert_eq!(
-            manifest::inspect_metadata(
-                &signed_raw.replace("fixture", "tampered"),
-                key,
-                row.abi_hash.unwrap(),
-                &Addresses::new()
-            ),
-            Err(918)
-        );
-        assert!(verify(&encode(Hash::new(b"different"), &row)).is_err());
-        assert!(verify(&text.replacen("fixture", "changed", 1)).is_err());
-        let signed = row.provenance.take().unwrap();
-        assert!(verify(&encode(hash, &row)).is_err());
-        row.abi_hash = None;
-        row = row.try_signed(&context, LIMIT, &pair).unwrap();
-        assert!(verify(&encode(hash, &row)).is_err());
-        row.provenance = Some(signed);
-        row.abi_hash = Some(Hash::new(b"other"));
-        assert_eq!(verify(&encode(hash, &row)), Err(918));
-        // A valid signature for an incompatible ABI cannot request approval.
-        // Still check the signature of the later image before reporting 1198.
-        row.provenance = None;
-        row = row.try_signed(&context, LIMIT, &pair).unwrap();
-        let incompatible = encode(hash, &row);
-        assert_eq!(verify(&incompatible), Err(1198));
-        let (first, last) = incompatible.rsplit_once("fixture").unwrap();
-        assert_eq!(verify(&format!("{first}changed{last}")), Err(918));
-    }
-
-    #[test]
-    fn binds_manifest_scope_and_preserves_both_empty_images() {
-        let owners = BTreeMap::new();
-        assert_eq!(
-            convert("contract_manifests", EMPTY, &owners, &mut Review::default()).unwrap(),
-            EMPTY
-        );
-        assert!(convert("contract_code", EMPTY, &owners, &mut Review::default()).is_err());
+        assert_eq!(same(EMPTY).unwrap(), EMPTY);
         for invalid in [
             r#"{"blocks":{},"revert":{}}"#,
             r#"{"revert":{}, "blocks":{}}"#,
@@ -268,15 +158,7 @@ mod tests {
             r#"{"revert":{"bad":null},"blocks":{}}"#,
             r#"{"revert":{},"blocks":{},"other":{}}"#,
         ] {
-            assert!(
-                convert(
-                    "contract_manifests",
-                    invalid,
-                    &owners,
-                    &mut Review::default()
-                )
-                .is_err()
-            );
+            assert!(same(invalid).is_err());
         }
     }
 

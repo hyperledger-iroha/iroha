@@ -2,7 +2,7 @@ import Iroha.Isi.Runtime.Common
 
 /-! Scheduled change sets, containment records and the tables the change-set instructions share.
 Identities, digests and signatures are parameters; so is the projection of a change set on the
-selection it will meet (`successor_from_ordered_records`: the selection algebra of the data model),
+selection it will meet (`successor_under` and `successor_from_ordered_records`),
 which is a pure decision over exactly the arguments it is given here. -/
 
 namespace Iroha.Isi.Runtime.ChangeSets
@@ -156,10 +156,17 @@ structure State where
   /-- Committed account lookup for the bootstrap proposer. -/
   registeredAccount : AccountId → Bool := fun _ => false
 
+/-- Which selection must run the lifecycle engine at each step of a projection. -/
+inductive EngineRule | committed | met deriving DecidableEq
+
+/-- Only genesis can schedule a change that relies on an earlier planned engine installation. -/
+def EngineRule.forHeight (height : Nat) : EngineRule :=
+  if height = 1 then .met else .committed
+
 structure Crypto where
   verify : Attestation → Bool
-  /-- `successor_from_ordered_records` accepts: selection, due records, change set. -/
-  projects : Nat → List (Nat × Record) → ChangeSet → Bool
+  /-- Projection accepts under this engine rule, selection, due records and change set. -/
+  projects : EngineRule → Nat → List (Nat × Record) → ChangeSet → Bool
   /-- Taira certificates require the exact chain and network authorized for this activation
   kind, a decision matching all owner pins, and all signatures over a canonical plan. -/
   certified : Activation → Certificate → Bool

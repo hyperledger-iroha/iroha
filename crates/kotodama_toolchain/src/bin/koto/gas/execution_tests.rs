@@ -67,12 +67,49 @@ fn run(source: &str, arguments: Option<Json>) -> (IVM, u64) {
     }
     let before = vm.remaining_gas();
     vm.run().unwrap_or_else(|e| panic!("{source}: {e:?}"));
-    let actual = before - vm.remaining_gas();
-    assert!(u64::MAX - vm.remaining_gas() <= preparation.checked_add(bound).unwrap());
+    vm.call_result_word_count()
+        .expect("completed root invocation");
+    let prepared = u64::MAX - before;
+    let after = vm.remaining_gas();
+    let actual = before
+        .checked_sub(after)
+        .expect("execution cannot mint gas");
+    let total = u64::MAX - after;
+    assert!(total <= preparation.checked_add(bound).unwrap());
     assert!(
         actual > 0 && actual <= bound,
         "{source}: {actual} spent, {bound} proved"
     );
+
+    // This is a successful root return on the very image loaded above. Its net
+    // charge can have a tighter bound than the all-outcomes execution charge.
+    let returned = bounds(&image, Scope::Returned)
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.name == entry.name)
+        .expect("missing normal-return bound for the selected entry");
+    let net = returned
+        .bound
+        .unwrap_or_else(|error| panic!("{source}: normal return: {error}"));
+    assert_eq!(returned.argument_record_upper_bound, preparation);
+    let covers = |record: u64, execution: u64| {
+        prepared <= record
+            && actual <= execution
+            && record
+                .checked_add(execution)
+                .is_some_and(|limit| total <= limit)
+    };
+    assert!(
+        covers(returned.argument_record_upper_bound, net),
+        "{source}: preparation {prepared}/{preparation}, net execution {actual}/{net}, total {total}"
+    );
+    // Moving one unit between the allowances preserves the total. Neither
+    // preparation nor net execution may borrow slack from the other.
+    assert!(covers(prepared, actual));
+    assert!(!covers(prepared.checked_add(1).unwrap(), actual - 1));
+    if prepared > 0 {
+        assert!(!covers(prepared - 1, actual.checked_add(1).unwrap()));
+    }
     (vm, bound)
 }
 

@@ -15,7 +15,7 @@ use iroha_core::{
 };
 use iroha_crypto::Hash;
 use iroha_data_model::{
-    account::{AccountController, AccountId, address::ChainDiscriminantGuard},
+    account::{AccountClass, AccountController, AccountId, address::ChainDiscriminantGuard},
     asset::{AssetBalanceScope, AssetDefinitionId, AssetId},
     isi::kagemusha_wallet::KagemushaWalletLoadReceiptV1,
     kagemusha::{
@@ -96,17 +96,47 @@ where
     Ok(row)
 }
 
+/// The old address of a controller and its new ID by the published rule.
+fn derived(controller: &AccountController) -> Checked<(String, AccountId)> {
+    let raw = predecessor_id_bytes(controller).map_err(|_| 705u32)?;
+    let old = retired_literal(&raw, TAIRA_DISCRIMINANT).map_err(|_| 706u32)?;
+    let new = controller.account_id().map_err(|_| 707u32)?;
+    if !new.is_bound_to(controller) {
+        return Err(709);
+    }
+    Ok((old, new))
+}
+
+/// The new ID of a reserve. It holds money, so it must be an account now.
 fn target(
     controller: &AccountController,
     addresses: &BTreeMap<String, String>,
 ) -> Checked<AccountId> {
-    let raw = predecessor_id_bytes(controller).map_err(|_| 705u32)?;
-    let old = retired_literal(&raw, TAIRA_DISCRIMINANT).map_err(|_| 706u32)?;
-    let new = controller.account_id().map_err(|_| 707u32)?;
+    let (old, new) = derived(controller)?;
     let literal = norito::json::to_value(&new).map_err(|_| 708u32)?;
     let literal = literal.as_str().ok_or(708u32)?;
-    if addresses.get(&old).map(String::as_str) != Some(literal) || !new.is_bound_to(controller) {
+    if addresses.get(&old).map(String::as_str) != Some(literal) {
         return Err(709);
+    }
+    Ok(new)
+}
+
+/// The new ID of an account that a receipt names.
+///
+/// The receipt binds the controller, so in both releases only the same keys can use it. The
+/// account may have another key since, or it may be gone. Then `addresses` names its successor
+/// or nobody, and neither is bound to the receipt.
+fn party(
+    controller: &AccountController,
+    addresses: &BTreeMap<String, String>,
+) -> Checked<AccountId> {
+    let (old, new) = derived(controller)?;
+    if let Some(listed) = addresses.get(&old) {
+        // A protocol account has no key, so its ID does not follow from the controller.
+        let listed = AccountId::parse_encoded(listed).map_err(|_| 709u32)?;
+        if listed.class() == AccountClass::Protocol {
+            return Err(709);
+        }
     }
     Ok(new)
 }
@@ -218,29 +248,29 @@ fn permanent(key: Key) -> bool {
 // over the original frames even after the reserve itself is rekeyed.
 #[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::kagemusha_wallet_v1::LoadCharge")]
-struct OriginalCharge {
-    quote: KagemushaWalletChargeQuoteV1,
-    beneficiary: AccountController,
+pub(super) struct OriginalCharge {
+    pub(super) quote: KagemushaWalletChargeQuoteV1,
+    pub(super) beneficiary: AccountController,
 }
 
 #[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::kagemusha_wallet_v1::LoadCommand")]
-struct OriginalCommand {
-    scheme: Digest,
-    wallet: Digest,
-    asset: Digest,
-    ordinal: u128,
-    request_id: Digest,
-    amount: u128,
-    charge: Option<OriginalCharge>,
+pub(super) struct OriginalCommand {
+    pub(super) scheme: Digest,
+    pub(super) wallet: Digest,
+    pub(super) asset: Digest,
+    pub(super) ordinal: u128,
+    pub(super) request_id: Digest,
+    pub(super) amount: u128,
+    pub(super) charge: Option<OriginalCharge>,
 }
 
 #[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::kagemusha_wallet_v1::Issuance")]
-struct OriginalIssuance {
-    command: OriginalCommand,
-    payer: AccountController,
-    body: KagemushaWalletLoadReceiptV1,
+pub(super) struct OriginalIssuance {
+    pub(super) command: OriginalCommand,
+    pub(super) payer: AccountController,
+    pub(super) body: KagemushaWalletLoadReceiptV1,
 }
 
 #[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
@@ -278,7 +308,7 @@ impl OriginalIssuance {
         let charge = match &cmd.charge {
             Some(old) => Some(LoadCharge {
                 quote: old.quote,
-                beneficiary: target(&old.beneficiary, addresses)?,
+                beneficiary: party(&old.beneficiary, addresses)?,
             }),
             None => None,
         };
@@ -292,7 +322,7 @@ impl OriginalIssuance {
                 amount: cmd.amount,
                 charge,
             },
-            payer: target(&self.payer, addresses)?,
+            payer: party(&self.payer, addresses)?,
             body: self.body.clone(),
         })
     }
@@ -338,7 +368,7 @@ impl OriginalIssuance {
         {
             return Err(725);
         }
-        target(&self.payer, addresses)?;
+        party(&self.payer, addresses)?;
         if body.payer_account_digest != original_digest(&self.payer)? {
             return Err(726);
         }
@@ -347,7 +377,7 @@ impl OriginalIssuance {
         }
         let registered = registration(rows, cmd.scheme, cmd.asset)?;
         if let Some(charge) = &cmd.charge {
-            target(&charge.beneficiary, addresses)?;
+            party(&charge.beneficiary, addresses)?;
             let quote = &charge.quote;
             if quote.body.beneficiary_account_digest != original_digest(&charge.beneficiary)? {
                 return Err(728);
@@ -460,21 +490,28 @@ fn claims(
 /// The caller pins both original bytes and the projected issue's identity.
 /// Derive *all* custody rows from the original registrations, then compare the
 /// complete issue subset separately. Never extend the ledger with guesses.
+///
+/// `projection` is an independent export of one issue. The conversion of a seat's own State
+/// has none: there every row comes from `original`, and each check below still applies.
 pub(super) fn merge(
     original: &Wallet,
-    projection: &Wallet,
+    projection: Option<&Wallet>,
     addresses: &BTreeMap<String, String>,
     history: &[u8],
     source_snapshot: Digest,
 ) -> Checked<Wallet> {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
-    let (&first, _) = projection.first_key_value().ok_or(713u32)?;
-    if first.components().0 != REGISTRATION {
-        return Err(714);
-    }
-    let issue = Original::read(first, original.get(&first).ok_or(715u32)?)?
-        .asset
-        .asset;
+    let issue = match projection {
+        Some(rows) => {
+            let (&first, _) = rows.first_key_value().ok_or(713u32)?;
+            if first.components().0 != REGISTRATION {
+                return Err(714);
+            }
+            let row = Original::read(first, original.get(&first).ok_or(715u32)?)?;
+            Some(row.asset.asset)
+        }
+        None => None,
+    };
     let mut source = Custody::default();
     let mut selected = Custody::default();
     let mut full = Custody::default();
@@ -486,7 +523,7 @@ pub(super) fn merge(
         let target = target(&row.reserve, addresses)?;
         source.record(key, &row, None)?;
         full.record(key, &row, Some(&target))?;
-        if row.asset.asset == issue {
+        if issue.as_ref() == Some(&row.asset.asset) {
             selected.record(key, &row, Some(&target))?;
         }
     }
@@ -498,7 +535,8 @@ pub(super) fn merge(
         return Err(716);
     }
     let mut merged = full.finish()?;
-    if selected.finish()? != *projection || projection.iter().any(|(k, v)| merged.get(k) != Some(v))
+    if let Some(rows) = projection
+        && (selected.finish()? != *rows || rows.iter().any(|(k, v)| merged.get(k) != Some(v)))
     {
         return Err(717);
     }
@@ -553,6 +591,65 @@ pub(super) fn merge(
     // defect in the source, history, account census or projected issue.
     encoding::wallet_generation(&merged).map_err(|_| 720u32)?;
     Ok(merged)
+}
+
+/// The money of one ledger: rows, units and online charge of the loads for each scheme and
+/// asset, and rows and units of the payouts for each scheme and kind.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Sums {
+    loads: BTreeMap<(Digest, Digest), [u128; 3]>,
+    payouts: BTreeMap<(Digest, u8), [u128; 2]>,
+}
+
+fn sums(
+    rows: &Wallet,
+    load: impl Fn(&[u8]) -> Checked<KagemushaWalletLoadReceiptV1>,
+) -> Checked<Sums> {
+    fn add<const N: usize>(sums: &mut [u128; N], more: [u128; N]) -> Checked<()> {
+        for (sum, more) in sums.iter_mut().zip(more) {
+            *sum = sum.checked_add(more).ok_or(1755u32)?;
+        }
+        Ok(())
+    }
+    let mut found = Sums::default();
+    for (&key, bytes) in rows {
+        let (kind, scheme, _, _) = key.components();
+        match kind {
+            ISSUANCE => {
+                let body = load(bytes)?;
+                let sums = found
+                    .loads
+                    .entry((body.scheme_id, body.asset_digest))
+                    .or_default();
+                add(sums, [1, body.amount, body.online_charge])?;
+            }
+            UNLOAD | FEE => {
+                let payout: KagemushaWalletPayoutRecordV1 = decode(bytes, 1755)?;
+                let sums = found.payouts.entry((scheme, kind)).or_default();
+                add(sums, [1, payout.amount])?;
+            }
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
+/// Compare the money of a finished ledger with its source. This does not use [`merge`].
+///
+/// # Errors
+///
+/// 1755 if a row does not decode or a sum is too large, 1756 if a sum or a count differs.
+pub(super) fn verify_sums(source: &Wallet, target: &Wallet) -> Checked<()> {
+    let before = sums(source, |bytes| {
+        decode::<OriginalIssuance>(bytes, 1755).map(|row| row.body)
+    })?;
+    let after = sums(target, |bytes| {
+        decode::<Issuance>(bytes, 1755).map(|row| row.body)
+    })?;
+    if before != after {
+        return Err(1756);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

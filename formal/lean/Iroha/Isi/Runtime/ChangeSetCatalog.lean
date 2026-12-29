@@ -185,6 +185,11 @@ isi "iroha.runtime.taira_time_ironwood.schedule.v1" where
     "crates/iroha_core/src/runtime/taira_activation.rs::fn validate_context(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
     "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::impl EngineRule",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_under<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn project_ordered_records<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_at_projection<S>(",
     "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
     "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("]
   model := scheduleIronwood
@@ -199,6 +204,11 @@ isi "iroha.runtime.taira_read_scope.schedule.v1" where
     "crates/iroha_core/src/runtime/taira_read_scope.rs::pub(super) fn validate_context(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
     "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::impl EngineRule",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_under<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn project_ordered_records<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_at_projection<S>(",
     "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
     "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("]
   model := scheduleReadScope
@@ -214,6 +224,11 @@ isi "iroha.runtime.taira_keyed_state.schedule.v1" where
     "crates/iroha_core/src/runtime/keyed_state.rs::pub fn taira_next_change_set(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
     "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::impl EngineRule",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_under<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn project_ordered_records<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_at_projection<S>(",
     "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
     "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("]
   model := scheduleKeyed

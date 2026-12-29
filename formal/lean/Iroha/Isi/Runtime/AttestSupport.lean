@@ -64,7 +64,7 @@ def due (s : State) (index : List Nat) (effective : Nat) : List (Nat × Record) 
 def enactGuards (c : Crypto) (index : List Nat) (cs : ChangeSet) (s : State) : Guards :=
   [(cs.network == s.network, .policy), (cs.root == .universal, .policy),
    (decide (satAdd s.height 1 ≤ cs.effective), .policy),
-   (c.projects s.selection (due s index cs.effective) cs, .policy),
+   (c.projects (.forHeight s.height) s.selection (due s index cs.effective) cs, .policy),
    (validWindow cs.effective 1, .policy),
    ((s.records cs.id).isNone, .alreadyExists)]
 
@@ -78,7 +78,7 @@ structure Enactable (c : Crypto) (index : List Nat) (cs : ChangeSet) (s : State)
   network : cs.network = s.network
   root : cs.root = .universal
   later : satAdd s.height 1 ≤ cs.effective
-  projects : c.projects s.selection (due s index cs.effective) cs = true
+  projects : c.projects (.forHeight s.height) s.selection (due s index cs.effective) cs = true
   valid : validWindow cs.effective 1 = true
   fresh : s.records cs.id = none
 

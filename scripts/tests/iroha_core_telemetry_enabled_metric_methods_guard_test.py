@@ -555,7 +555,7 @@ EXPECTED_ROWS = (('StateTelemetry',
   '694f24a9b84a4db0604675decfce44ccbfce39b6f49b0a43831bfdb57a556c87'))
 EXPECTED_PUBLIC_METHODS = {'StateTelemetry': (117, 'd9e6d91dcd824f0591dde1695c3b9cd281724f95e8550bcc2b2f6dfb44e06afd'),
  'StreamingTelemetry': (16, 'e3c87c4656bea8817ad977df0211c5505d70dd214e8b1c34527a80cfd09dad46'),
- 'Telemetry': (121, '05c53ec2f50720bb11611b8c4524028b2f58a0571291842616fee832aa4a00f7')}
+ 'Telemetry': (122, '9c7f5c8c4acecbf9e02bc4d699e536a9fab38ecbd6072f8023d3294d676b70c7')}
 
 RETIRED_CONSENSUS_VRF_METHODS = (
     "inc_vrf_commit_emitted",
@@ -617,7 +617,7 @@ EXCLUDED_DIRECT_METHODS = {
         "record_musubi_cursor_failure",
     },
     "StreamingTelemetry": {"record_content_key_update"},
-    "Telemetry": set(),
+    "Telemetry": {"track_torii_active_conn"},
 }
 
 

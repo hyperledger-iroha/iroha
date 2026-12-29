@@ -51,7 +51,7 @@ def retire (a : AccountId) (k : AssetKey) (q : Nat) : Prog Numeric.State Unit :=
 
 def move (a : AccountId) (s t : AssetKey) (n : Nat) (q : Purpose) : Prog Numeric.State Unit := do
   let _ ← Numeric.read fun w => Numeric.resolvedOwner w a s
-  let p ← Numeric.prepare a s t n false (Numeric.existing t.account) .payment (some q)
+  let p ← Numeric.prepare a s t n true (Numeric.existing t.account) .payment (some q)
   let w ← view
   let call ← expect w.fam.callHash .policy
   Transcript.wrap Numeric.transcriptLens Numeric.maintenanceLens a call [p.toTranscript] (Numeric.applyPlan p false)
@@ -75,7 +75,7 @@ def run (a : AccountId) (op : Operation) : Prog Numeric.State Unit := do
 
 def Moved (a : AccountId) (s t : AssetKey) (n : Nat) (q : Purpose) (w v : W) : Prop :=
   (∃ key, Numeric.resolvedOwner w a s = .ok key) ∧
-  ∃ p m call, Numeric.Prepared a s t n false (Numeric.existing t.account) .payment (some q) w p m ∧
+  ∃ p m call, Numeric.Prepared a s t n true (Numeric.existing t.account) .payment (some q) w p m ∧
     m.fam.callHash = some call ∧ Transcript.Wrapped Numeric.transcriptLens Numeric.maintenanceLens
       a call [p.toTranscript] (Numeric.applyPlan p false) m () v
 
@@ -106,7 +106,7 @@ theorem run_ok (a op w v) : (run a op).run w = .ok ((),v) ↔
 theorem action_within (a q c n) : (action a q c n).Within (classFor q) := by
   have mv (s t q) : (move a s t n q).Within (classFor q) := by
     unfold move
-    have prep := Numeric.prepare_within (classFor q) rfl rfl a s t n false (Numeric.existing t.account)
+    have prep := Numeric.prepare_within (classFor q) rfl rfl a s t n true (Numeric.existing t.account)
       .payment (some q) (Numeric.read_within _ _)
     effects [Numeric.read_within,prep,fun a call ds body => Transcript.wrap_within Numeric.transcriptLens Numeric.maintenanceLens
       a call ds body (classFor q) rfl,Numeric.effects_apply (classFor q) rfl rfl]

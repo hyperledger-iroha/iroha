@@ -10,7 +10,10 @@
 //! A walk resumes from the nearest checkpoint below its first target, verifies every
 //! later height natively and joins every frame it read, so its cost follows its
 //! distance from that checkpoint instead of its height. Successful walks extend the
-//! ladder; a checkpoint whose pinned frame changed is discarded.
+//! ladder; a checkpoint whose pinned frame changed is discarded. An exact
+//! singleton can reuse the completed native verdict for that same original
+//! frame. Its fresh source join still starts below the nearest lower checkpoint,
+//! so a changed intermediate certificate cannot disappear behind the shortcut.
 
 use super::{NativeFinalityProofBudget, ProofDestinationError, proof_destination::OwnedProof};
 #[cfg(not(all(test, sumeragi_core_mutation = "HC211")))]
@@ -24,7 +27,7 @@ use crate::{
     state::BlockHashRead,
     sumeragi::certified_chain::{
         ChainReadError, FinalityPrefixCheckpoints, PrefixCheckpoint, QcVerification,
-        QueryCacheOwner, QueryCertifiedChain,
+        QueryCacheOwner, QueryCertifiedChain, taira_proof_source,
     },
 };
 use iroha_allocation::{AllocationBudget, ChargedBuffer, ChargedBufferError, ChargedShared};
@@ -258,7 +261,10 @@ impl From<ChainReadError> for NativeFinalityProofRefusal {
     fn from(error: ChainReadError) -> Self {
         match error {
             ChainReadError::NotCommitted { height } => Self::NotCommitted { height },
-            ChainReadError::NotInView { height } => Self::NotInView { height },
+            // An interval serves archived heights itself, so only another reader can meet one.
+            ChainReadError::NotInView { height } | ChainReadError::Archived { height } => {
+                Self::NotInView { height }
+            }
             ChainReadError::MissingCertificate { height } => Self::MissingCertificate { height },
             ChainReadError::Malformed { height, reason: _ } => Self::Malformed { height },
             ChainReadError::HeaderMismatch { height } => Self::HeaderMismatch { height },
@@ -364,7 +370,11 @@ impl NativeFinalityProofInterval {
 /// Portable proofs are exact projections of this one native authority path;
 /// consumers independently verify them, as the genuine producer regressions do.
 /// With a State checkpoint ladder the prefix resumes from the nearest retained
-/// height below `from`; the proofs are identical to a walk from signed genesis.
+/// height below `from`. A singleton may reuse an identical completed target's
+/// verdict under that same source join. The returned proof is always constructed
+/// from freshly acquired bytes under the current request's original budget.
+/// On the original Taira network the walk starts after the archive, and archived heights are
+/// served in their original bytes from the audited archive.
 ///
 /// # Errors
 /// Preserves native typed refusals and completed authentication errors. Deadline,
@@ -451,10 +461,33 @@ fn build_interval_in_cache_scope(
                 None => None,
             };
             progress()?;
+            // The startup ladder may already have certified this exact frame.
+            // Intervals always advance the ordinary cursor at every target.
+            let exact = source.checkpoints.and_then(|(points, pool)| {
+                if count == 1 {
+                    points.exact(limits.to, pool)
+                } else {
+                    None
+                }
+            });
+            let mut reused_cut = None;
+            let mut final_verification = None;
             for height in limits.from..=limits.to {
                 progress()?;
-                let retained = reader.with_verified_source(
+                if let Some(frame) = workspace.stage(|| reader.archived_frame(height))? {
+                    let retained = OwnedProof::from_native_frame(
+                        frame.wire,
+                        &frame.header,
+                        &frame.commitment.schedule.current.committee,
+                        budget,
+                        limits.deadline,
+                    )?;
+                    retain_proof(&mut proofs, &mut response_bytes, retained, limits)?;
+                    continue;
+                }
+                let result = reader.with_verified_source(
                     height,
+                    exact.as_ref(),
                     &mut progress,
                     &workspace,
                     |raw, header, members, verification| {
@@ -466,6 +499,7 @@ fn build_interval_in_cache_scope(
                                 NativeFinalityProofRefusal::UnverifiedCommittee(height),
                             ));
                         }
+                        final_verification = Some(verification);
                         OwnedProof::from_native_frame(
                             raw,
                             &header,
@@ -475,20 +509,38 @@ fn build_interval_in_cache_scope(
                         )
                         .map_err(NativeFinalityProofIntervalError::from)
                     },
-                )?;
-                progress()?;
-                let length = norito::canonical_frame_len(&retained.proof)
-                    .map_err(|_| NativeFinalityProofIntervalError::Request)?;
-                response_bytes = response_bytes
-                    .checked_add(length)
-                    .ok_or(NativeFinalityProofIntervalError::Request)?;
-                if response_bytes > limits.maximum_response_bytes {
-                    return Err(NativeFinalityProofIntervalError::Request);
+                );
+                if exact.is_some()
+                    && matches!(result, Err(NativeFinalityProofIntervalError::Native(_)))
+                {
+                    source.forget_from(height);
                 }
-                proofs.push_reserved(retained);
+                let (retained, reused) = result?;
+                progress()?;
+                reused_cut = reused.map(|digest| (height, digest));
+                if exact.is_some() && reused_cut.is_none() {
+                    source.forget_from(height);
+                }
+                retain_proof(&mut proofs, &mut response_bytes, retained, limits)?;
             }
-            let (verified_height, original_digest) = reader
-                .proof_source_cut()
+            // An archived frame is its own join: it equals the proof that the strict audit
+            // verified. An interval that ends in the archive therefore has no walk to fence.
+            let floor = reader
+                .taira_root()
+                .map(|root| (root.last_archived(), taira_proof_source(root)));
+            if floor.is_some_and(|(archived, _)| limits.to <= archived) {
+                after_verified();
+                progress()?;
+                drop(cursor);
+                return Ok(NativeFinalityProofInterval {
+                    proofs,
+                    from: limits.from,
+                    cache_refusal: None,
+                    _owner: owner.clone(),
+                });
+            }
+            let (verified_height, original_digest) = reused_cut
+                .or_else(|| reader.proof_source_cut())
                 .ok_or(NativeFinalityProofIntervalError::Source { height: limits.to })?;
             if verified_height != limits.to {
                 return Err(NativeFinalityProofIntervalError::Source { height: limits.to });
@@ -499,28 +551,40 @@ fn build_interval_in_cache_scope(
             progress()?;
             #[cfg(all(test, sumeragi_core_mutation = "HC211"))]
             let parent_source: Option<Hash> = {
-                let _ = (original_digest, &resumed);
+                let _ = (original_digest, &resumed, floor);
                 None
             };
             #[cfg(not(all(test, sumeragi_core_mutation = "HC211")))]
-            let parent_source = Some(join_source(
-                source,
-                owner,
-                limits,
-                resumed.as_ref().map_or_else(
-                    || (0, proof_source_start()),
-                    |checkpoint| checkpoint.join_start(),
-                ),
-                original_digest,
-                &mut progress,
-                &workspace,
-            )?);
+            let parent_source = Some(
+                join_source(
+                    source,
+                    owner,
+                    limits,
+                    resumed.as_ref().map_or_else(
+                        || floor.unwrap_or_else(|| (0, proof_source_start())),
+                        |checkpoint| checkpoint.join_start(),
+                    ),
+                    original_digest,
+                    &mut progress,
+                    &workspace,
+                )
+                .inspect_err(|error| {
+                    if reused_cut.is_some()
+                        && matches!(error, NativeFinalityProofIntervalError::Source { .. })
+                    {
+                        source.forget_from(limits.to);
+                    }
+                })?,
+            );
             progress()?;
             // Only the original completed verifier/source join can export a checkpoint.
             // Optional persistent retention is independent of this proof's validity.
-            let checkpoint = match parent_source.zip(source.checkpoints) {
-                Some((parent, (checkpoints, budget))) => {
-                    match reader.proof_prefix_checkpoint(parent) {
+            let checkpoint = match parent_source
+                .zip(source.checkpoints)
+                .zip(final_verification)
+            {
+                Some(((parent, (checkpoints, budget)), verification)) if reused_cut.is_none() => {
+                    match reader.proof_prefix_checkpoint(parent, verification) {
                         Ok(original) => original.map(|original| (checkpoints, budget, original)),
                         Err(original) => {
                             reader.refuse_query_cache(original);
@@ -528,7 +592,7 @@ fn build_interval_in_cache_scope(
                         }
                     }
                 }
-                None => None,
+                _ => None,
             };
             let mut cache_refusal = reader.take_query_cache_refusal();
             // Original request graphs retire before returning their workspace credit.
@@ -548,6 +612,23 @@ fn build_interval_in_cache_scope(
             })
         }
     })
+}
+
+// Count one canonical proof against the response bound before the response owns it.
+fn retain_proof(
+    proofs: &mut ChargedBuffer<OwnedProof>,
+    response_bytes: &mut usize,
+    retained: OwnedProof,
+    limits: &NativeFinalityProofIntervalLimits,
+) -> Result<(), NativeFinalityProofIntervalError> {
+    let length = norito::canonical_frame_len(&retained.proof)
+        .map_err(|_| NativeFinalityProofIntervalError::Request)?;
+    *response_bytes = response_bytes
+        .checked_add(length)
+        .filter(|bytes| *bytes <= limits.maximum_response_bytes)
+        .ok_or(NativeFinalityProofIntervalError::Request)?;
+    proofs.push_reserved(retained);
+    Ok(())
 }
 
 fn check(
@@ -576,7 +657,8 @@ fn check(
 // or the resumed checkpoint's parent. A fresh walk over a portable checkpoint store starts
 // at the sealed checkpoint H instead, whose omitted bodies were never read: its fence is
 // recomputed from a fresh rewalk of the durable portable proof against the pinned
-// journal, so a changed proof fails the join. Loss never selects another source/pool or
+// journal, so a changed proof fails the join. On the original Taira network it starts at the
+// archived decision A, whose fence is the audited root itself. Loss never selects another source/pool or
 // returns previously verified graphs. This constant digest is only a local join.
 // Returns the fence through the final frame's parent for that frame's checkpoint.
 #[cfg(not(all(test, sumeragi_core_mutation = "HC211")))]

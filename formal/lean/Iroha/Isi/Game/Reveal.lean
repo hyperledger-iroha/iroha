@@ -25,9 +25,9 @@ def anchored (s : Session) : Option (List Anchor) :=
 def batchOf (s : Session) : Batch :=
   ⟨s.epoch, s.nextTick, s.reveals.map (·.getD []), missing s⟩
 
-/-- The successor of one resolved forced batch. -/
-def batchDone (s : Session) (anchors : List Anchor) (d : Nat) : Session :=
-  let t : Session := { s with
+/-- Record the batch and removals before invoking the selected execution adapter. -/
+def batchDone (s : Session) (anchors : List Anchor) : Session :=
+  { s with
     players := markDnf s
     anchors := anchors
     batches := s.batches ++ [batchOf s]
@@ -35,17 +35,26 @@ def batchDone (s : Session) (anchors : List Anchor) (d : Nat) : Session :=
     epoch := s.epoch + 1
     pending := none
     commitments := s.commitments.map fun _ => none
-    reveals := s.reveals.map fun _ => none
-    deadline := d }
-  { t with phase := if t.manifest.maxTicks ≤ t.nextTick ∨ t.active.length < t.manifest.minPlayers
-      then .proof else .commit }
+    reveals := s.reveals.map fun _ => none }
+
+/-- Stock drives the batch now. It can reject an invalid extension or finish before the tick
+limit even when enough drivers are still responding. Other profiles use the ordinary bounds. -/
+def batchResult (c : Crypto) (t : Session) : Option (Option Bytes × Bool) :=
+  if t.profile = c.stockProfile then
+    (c.advanceStockState t).map fun (state, over) => (some state, over)
+  else some (t.simulationState, decide
+    (t.manifest.maxTicks ≤ t.nextTick ∨ t.active.length < t.manifest.minPlayers))
 
 /-- `advance_batch`; `none` is a rejection. -/
 def advanceBatch (ctx : Ctx A) (s : Session) (expired : Bool) : Option Session :=
   if (missing s).isEmpty ∨ expired = true then
     if (missing s).all (fun i => decide (i ≤ 255)) = true ∧
         s.nextTick + s.manifest.batchTicks ≤ u32Max ∧ s.epoch + 1 ≤ u64Max then
-      (anchored s).bind fun an => (ctx.deadline 15).map fun d => batchDone s an d
+      (anchored s).bind fun an =>
+        let t := batchDone s an
+        (batchResult ctx.crypto t).bind fun (state, over) =>
+          ctx.inputWindow.map fun d =>
+            { t with simulationState := state, phase := if over then .proof else .commit, deadline := d }
     else none
   else none
 
@@ -61,13 +70,13 @@ structure InputReveal where
   deriving DecidableEq
 
 def revealGuards (ctx : Ctx A) (s : Session) (a : InputReveal) : Guards :=
-  [ (s.phase == .reveal && decide (ctx.height ≤ s.deadline) && a.epoch == s.epoch &&
+  [ (s.phase == .reveal && !ctx.passed s.deadline && a.epoch == s.epoch &&
       a.start == s.nextTick && decide (a.payload.length ≤ s.manifest.maxInput), .policy),
     (ctx.crypto.validInput s.manifest a.payload, .malformed),
     ((s.players[a.slot]?).any (fun p => p.dnf.isNone) &&
       (s.commitments[a.slot]?).getD none == some (ctx.crypto.commitment s.network a.session a.epoch
         a.start a.slot a.payload a.salt), .verification),
-    (((s.reveals[a.slot]?).getD none).all (· == a.payload), .policy),
+    (((s.reveals[a.slot]?).getD none).isNone, .policy),
     (ctx.mayRelay s, .policy) ]
 
 def withReveal (s : Session) (a : InputReveal) : Session :=
@@ -119,20 +128,18 @@ theorem reveal_within (ctx : Ctx A) (a : InputReveal) : (reveal ctx a).Within Ef
   step_within (gs := fun s => revealGuards ctx s a) (next := fun s => revealed ctx s a)
 
 /-- Commit/reveal binding: an accepted reveal opens the retained commitment of an active slot,
-before the deadline, and an earlier accepted reveal cannot be changed. -/
+before the deadline, and an earlier accepted reveal can be neither changed nor repeated. -/
 theorem reveal_binding {ctx : Ctx A} {a : InputReveal} {w w' : World (State A)}
     (h : (reveal ctx a).run w = .ok ((), w')) :
-    ∃ s, w.fam.sessions a.session = some s ∧ s.phase = .reveal ∧ ctx.height ≤ s.deadline ∧
+    ∃ s, w.fam.sessions a.session = some s ∧ s.phase = .reveal ∧ ctx.passed s.deadline = false ∧
       a.epoch = s.epoch ∧ a.start = s.nextTick ∧
       (s.commitments[a.slot]?).getD none = some (ctx.crypto.commitment s.network a.session a.epoch
         a.start a.slot a.payload a.salt) ∧
-      ∀ p, (s.reveals[a.slot]?).getD none = some p → p = a.payload := by
+      (s.reveals[a.slot]?).getD none = none := by
   obtain ⟨s, t, hs, hg, _⟩ := reveal_ok.1 h
-  simp only [revealGuards, passed_cons, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hg
+  simp only [revealGuards, passed_cons, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hg
   obtain ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, _⟩, _, ⟨_, h5⟩, h6, _⟩ := hg
-  refine ⟨s, hs, h1, h2, h3, h4, h5, fun p hp => ?_⟩
-  rw [hp] at h6
-  simpa using h6
+  exact ⟨s, hs, h1, h2, h3, h4, h5, Option.isNone_iff_eq_none.1 h6⟩
 
 /-- Any eligible account may relay a matching opening. -/
 theorem reveal_permissionless (ctx : Ctx A) (a : InputReveal) (w : World (State A)) {s t : Session}
@@ -143,7 +150,8 @@ theorem reveal_permissionless (ctx : Ctx A) (a : InputReveal) (w : World (State 
 
 isi "iroha.instruction.v1::game::RevealGameInputsV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for RevealGameInputsV1",
-    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn advance_batch"]
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn advance_batch",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn advance_stock_state_v1"]
   model := reveal
   characterization := [reveal_ok]
   effects := [reveal_within]
@@ -153,7 +161,7 @@ isi "iroha.instruction.v1::game::RevealGameInputsV1" where
 /-! ## Deadlines -/
 
 def deadlineGuards (ctx : Ctx A) (s : Session) : Guards :=
-  [(decide (s.deadline < ctx.height), .policy), (ctx.mayRelay s, .policy)]
+  [(ctx.passed s.deadline, .policy), (ctx.mayRelay s, .policy)]
 
 def frontierCommitments (ctx : Ctx A) (s : Session) (x : Frontier) : List (Option Nat) :=
   (x.commitments.zip s.players).map fun (h, p) =>
@@ -161,14 +169,14 @@ def frontierCommitments (ctx : Ctx A) (s : Session) (x : Frontier) : List (Optio
 
 def afterDeadline (ctx : Ctx A) (s : Session) : Option Session :=
   match s.phase with
-  | .playing => (ctx.deadline 30).map fun d => { s with phase := .selecting, deadline := d }
+  | .playing => ctx.checkpointWindow.map fun d => { s with phase := .selecting, deadline := d }
   | .selecting =>
     if s.checkpoint.any (·.body.terminal) then some { s with phase := .proof }
     else match s.pending with
-      | some x => (ctx.deadline 15).map fun d =>
+      | some x => ctx.inputWindow.map fun d =>
         { s with commitments := frontierCommitments ctx s x, phase := .reveal, deadline := d }
-      | none => (ctx.deadline 15).map fun d => { s with phase := .commit, deadline := d }
-  | .commit => (ctx.deadline 15).map fun d => { s with phase := .reveal, deadline := d }
+      | none => ctx.inputWindow.map fun d => { s with phase := .commit, deadline := d }
+  | .commit => ctx.inputWindow.map fun d => { s with phase := .reveal, deadline := d }
   | .reveal => advanceBatch ctx s true
   | _ => none
 
@@ -189,13 +197,39 @@ theorem advanceDeadline_within (ctx : Ctx A) (id : Nat) :
     (advanceDeadline ctx id).Within Effects.tables :=
   step_within (gs := fun s => deadlineGuards ctx s) (next := fun s => afterDeadline ctx s)
 
-/-- No phase is cut short: the retained deadline has strictly passed. -/
+/-- No phase is cut short: the retained height and any minimum time have strictly passed. -/
 theorem advanceDeadline_expired {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
     (h : (advanceDeadline ctx id).run w = .ok ((), w')) :
-    ∃ s, w.fam.sessions id = some s ∧ s.deadline < ctx.height := by
+    ∃ s, w.fam.sessions id = some s ∧ s.deadline.height < ctx.height ∧
+      (s.deadline.time = 0 ∨ s.deadline.time < ctx.time) := by
   obtain ⟨s, t, hs, hg, _⟩ := advanceDeadline_ok.1 h
-  simp only [deadlineGuards, passed_cons, decide_eq_true_eq] at hg
-  exact ⟨s, hs, hg.1⟩
+  simp only [deadlineGuards, passed_cons] at hg
+  exact ⟨s, hs, Ctx.passed_iff.1 hg.1⟩
+
+/-- Paid blocks cannot cut a forced step short. While the session keeps the window that the block
+`opened` gave it, an advance needs more than 90 seconds of block time and more than 15 blocks. -/
+theorem advanceDeadline_minimum {opened ctx : Ctx A} {id : Nat} {w w' : World (State A)}
+    {s : Session} (selected : opened.policy.stock ≠ .dormant)
+    (hw : opened.inputWindow = some s.deadline) (hs : w.fam.sessions id = some s)
+    (h : (advanceDeadline ctx id).run w = .ok ((), w')) :
+    opened.height + 15 < ctx.height ∧ opened.time + 90000 < ctx.time := by
+  obtain ⟨r, _, hr, hg, _⟩ := advanceDeadline_ok.1 h
+  rw [hs] at hr
+  cases hr
+  simp only [deadlineGuards, passed_cons] at hg
+  exact Ctx.window_minimum selected (by decide) hw hg.1
+
+/-- The same bound for checkpoint selection: more than 180 seconds and more than 30 blocks. -/
+theorem advanceDeadline_selection_minimum {opened ctx : Ctx A} {id : Nat}
+    {w w' : World (State A)} {s : Session} (selected : opened.policy.stock ≠ .dormant)
+    (hw : opened.checkpointWindow = some s.deadline) (hs : w.fam.sessions id = some s)
+    (h : (advanceDeadline ctx id).run w = .ok ((), w')) :
+    opened.height + 30 < ctx.height ∧ opened.time + 180000 < ctx.time := by
+  obtain ⟨r, _, hr, hg, _⟩ := advanceDeadline_ok.1 h
+  rw [hs] at hr
+  cases hr
+  simp only [deadlineGuards, passed_cons] at hg
+  exact Ctx.window_minimum selected (by decide) hw hg.1
 
 theorem advanceDeadline_permissionless (ctx : Ctx A) (id : Nat) (w : World (State A))
     {s t : Session} (hs : w.fam.sessions id = some s) (hg : Passed (deadlineGuards ctx s))
@@ -206,11 +240,19 @@ theorem advanceDeadline_permissionless (ctx : Ctx A) (id : Nat) (w : World (Stat
 isi "iroha.instruction.v1::game::AdvanceGameDeadlineV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for AdvanceGameDeadlineV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn frontier_commitments",
-    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn advance_batch"]
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn advance_batch",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn advance_stock_state_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn terminal(",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn open_window",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn input_window",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn checkpoint_window",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn deadline_passed",
+    "crates/iroha_data_model/src/game.rs::pub const fn deadline_passed"]
   model := advanceDeadline
   characterization := [advanceDeadline_ok]
   effects := [advanceDeadline_within]
   authority := [advanceDeadline_permissionless]
-  invariant := [advanceDeadline_expired]
+  invariant := [advanceDeadline_expired, advanceDeadline_minimum,
+    advanceDeadline_selection_minimum]
 
 end Iroha.Isi.Game

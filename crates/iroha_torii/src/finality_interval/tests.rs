@@ -839,14 +839,12 @@ async fn prefix_ladder_worker_climbs_from_genesis_follows_the_tip_and_stops_at_s
             .is_ok()
         }
     };
-    // Steps to 4 and 7 bring the ladder within one step of the tip; it then waits.
-    assert!(reaches(10, 7).await);
+    // The startup worker finishes the last partial step through the committed tip.
+    assert!(reaches(11, 10).await);
     assert_eq!(state.finality_ladder_floor(10), 7);
-    // Once the tip moves more than one step above the ladder, the worker follows it.
-    for _ in 0..3 {
-        chain.commit(Vec::new());
-    }
-    assert!(reaches(13, 10).await);
+    // A single appended block wakes it without waiting for a whole step.
+    chain.commit(Vec::new());
+    assert!(reaches(12, 11).await);
     shutdown.send();
     assert_eq!(
         worker.await.unwrap(),
@@ -938,4 +936,437 @@ async fn ironwood_discovery_uses_anonymous_public_exact_certified_frames() {
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn adjacent_publication_is_opt_in_one_height_only_and_bounded() {
+    let chain = chain_of(1);
+    let state = chain.state();
+    let slots = tokio::sync::Semaphore::new(1);
+    let mut headers = axum::http::HeaderMap::new();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let single = Selection::Single(2);
+    let started = tokio::time::Instant::now();
+    wait_if_adjacent(state, single, &headers, deadline, &slots).await;
+    let key = "x-iroha-finality-wait";
+    headers.insert(key, "arbitrary".parse().unwrap());
+    wait_if_adjacent(state, single, &headers, deadline, &slots).await;
+    headers.append(key, "next".parse().unwrap());
+    wait_if_adjacent(state, single, &headers, deadline, &slots).await;
+    headers.insert(key, "next".parse().unwrap());
+    for selection in [
+        Selection::Single(1),
+        Selection::Single(3),
+        Selection::Interval { from: 2, to: 2 },
+    ] {
+        wait_if_adjacent(state, selection, &headers, deadline, &slots).await;
+    }
+    wait_if_adjacent(state, single, &headers, Instant::now(), &slots).await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    wait_if_adjacent(state, single, &headers, deadline, &slots).await;
+    assert_eq!(started.elapsed(), Duration::from_millis(400));
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn adjacent_publication_is_cancellable_exclusive_and_wakes_on_commit() {
+    let mut chain = chain_of(1);
+    let state = Arc::clone(chain.state());
+    let slots = tokio::sync::Semaphore::new(1);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-iroha-finality-wait", "next".parse().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let read = || wait_if_adjacent(&state, Selection::Single(2), &headers, deadline, &slots);
+    let started = tokio::time::Instant::now();
+    let mut cancelled = Box::pin(read());
+    tokio::select! {
+        biased;
+        () = &mut cancelled => panic!("an eligible read did not wait"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(slots.available_permits(), 0);
+    read().await;
+    assert_eq!(slots.available_permits(), 0);
+    drop(cancelled);
+    assert_eq!(slots.available_permits(), 1);
+    let mut pending = Box::pin(read());
+    tokio::select! {
+        biased;
+        () = &mut pending => panic!("the second eligible read did not wait"),
+        () = std::future::ready(()) => {}
+    }
+    chain.commit(Vec::new());
+    pending.await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(slots.available_permits(), 1);
+    assert_eq!(state.committed_height(), 2);
+}
+
+async fn single_get(app: &SharedAppState, height: u64, end: Instant, opt_in: bool) -> AxResponse {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::ACCEPT,
+        "application/x-norito".parse().unwrap(),
+    );
+    if opt_in {
+        headers.insert("x-iroha-finality-wait", "next".parse().unwrap());
+    }
+    finite_finality_response(
+        Arc::clone(app),
+        Selection::Single(height),
+        end,
+        headers,
+        ([127, 0, 0, 1], 12345).into(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_credit_queues_behind_ladder_and_keeps_original_proof_until_last_byte() {
+    let chain = chain_of(2);
+    let expected = build_proof(&chain.state().view(), 2).unwrap();
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let fixture = Arc::get_mut(&mut app).unwrap();
+    fixture.state = Arc::clone(chain.state());
+    fixture.kura = Arc::clone(chain.kura());
+    let pool = &app.query_fanout_inflight;
+    assert_eq!(pool.capacity_bytes(), app.finality_working_set_bytes as u64);
+    let waiters = app.app_routed_read_waiters.available_permits();
+    let ladder = try_acquire_bodyless_finality_memory(&app).unwrap();
+    assert!(pool.available_bytes() > 0 && pool.available_bytes() < pool.capacity_bytes());
+    let mut read = Box::pin(single_get(&app, 2, deadline(), false));
+    tokio::select! {
+        biased;
+        response = &mut read => panic!("unexpected immediate response {}", response.status()),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 1);
+    drop(ladder);
+    let response = read.await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+    let bytes = axum::body::to_bytes(response.into_body(), app.torii_proxy_max_response_bytes)
+        .await
+        .unwrap();
+    assert_eq!(
+        norito::decode_canonical::<SumeragiFinalityProof>(&bytes).unwrap(),
+        expected
+    );
+    assert_eq!(pool.available_bytes(), 0);
+    drop(bytes);
+    assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_credit_cancellation_releases_partial_pool_credit_and_both_query_slots() {
+    let chain = chain_of(1);
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let fixture = Arc::get_mut(&mut app).unwrap();
+    fixture.state = Arc::clone(chain.state());
+    fixture.kura = Arc::clone(chain.kura());
+    let ladder = try_acquire_bodyless_finality_memory(&app).unwrap();
+    let pool = &app.query_fanout_inflight;
+    let before = pool.available_bytes();
+    let query = app.query_inflight.available_permits();
+    let heavy = app.query_heavy_inflight.available_permits();
+    let waiters = app.app_routed_read_waiters.available_permits();
+    let mut read = Box::pin(single_get(&app, 1, deadline(), false));
+    tokio::select! {
+        biased;
+        response = &mut read => panic!("unexpected immediate response {}", response.status()),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(app.query_inflight.available_permits(), query);
+    assert_eq!(app.query_heavy_inflight.available_permits(), heavy);
+    assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 1);
+    drop(read);
+    assert_eq!(app.query_inflight.available_permits(), query);
+    assert_eq!(app.query_heavy_inflight.available_permits(), heavy);
+    assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+    assert_eq!(pool.available_bytes(), before);
+    drop(ladder);
+    assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_credit_preserves_zero_queue_refusal_and_the_first_deadline() {
+    for (queue_ms, route_ms, status) in [
+        (0, 500, StatusCode::TOO_MANY_REQUESTS),
+        (50, 500, StatusCode::TOO_MANY_REQUESTS),
+        (500, 50, StatusCode::REQUEST_TIMEOUT),
+    ] {
+        let chain = chain_of(1);
+        let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        let fixture = Arc::get_mut(&mut app).unwrap();
+        fixture.state = Arc::clone(chain.state());
+        fixture.kura = Arc::clone(chain.kura());
+        Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::from_millis(queue_ms);
+        let ladder = try_acquire_bodyless_finality_memory(&app).unwrap();
+        let started = tokio::time::Instant::now();
+        let end = started + Duration::from_millis(route_ms);
+        let response = single_get(&app, 1, end.into_std(), false).await;
+        assert_eq!(response.status(), status);
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(
+                response.headers()["x-iroha-reject-code"],
+                "query_capacity_exceeded"
+            );
+        }
+        let budget = Duration::from_millis(queue_ms.min(route_ms));
+        assert!(started.elapsed() >= budget);
+        assert!(started.elapsed() <= budget + Duration::from_millis(1));
+        drop(ladder);
+        assert_eq!(
+            app.query_fanout_inflight.available_bytes(),
+            app.query_fanout_inflight.capacity_bytes()
+        );
+    }
+}
+
+#[cfg(feature = "app_api")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_credit_one_heavy_slot_allows_both_memory_first_and_cpu_first_readers_to_drain() {
+    let chain = chain_of(2);
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let fixture = Arc::get_mut(&mut app).unwrap();
+    fixture.state = Arc::clone(chain.state());
+    fixture.kura = Arc::clone(chain.kura());
+    fixture.query_heavy_inflight = Arc::new(tokio::sync::Semaphore::new(1));
+    let pool = &app.query_fanout_inflight;
+    let query = app.query_inflight.available_permits();
+    let waiters = app.app_routed_read_waiters.available_permits();
+    let routed = acquire_app_routed_read_http_memory(&app, app.query_fanout_working_set_bytes)
+        .await
+        .unwrap();
+    assert!(pool.available_bytes() > 0 && pool.available_bytes() < pool.capacity_bytes());
+    let mut read = Box::pin(single_get(&app, 2, deadline(), false));
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 1);
+
+    // A previously admitted routed reader must be able to finish immediately.
+    let mut routed_cpu = Box::pin(
+        COLLECTION_READ_MEMORY_RESERVATION.scope(routed, acquire_query_admission(&app, true)),
+    );
+    let std::task::Poll::Ready(Ok(holder)) = futures::poll!(routed_cpu.as_mut()) else {
+        panic!("proof waiter blocked the memory holder from the only heavy slot");
+    };
+    assert!(holder.fanout_memory.is_some());
+    drop(routed_cpu);
+    drop(holder);
+
+    // A CPU-first reader then wins the slot before the proof waiter wakes.
+    // Its own memory acquisition must still make progress without a timeout.
+    let cpu = app.query_heavy_inflight.try_acquire().unwrap();
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+    let ladder = try_acquire_bodyless_finality_memory(&app).unwrap();
+    drop(cpu);
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    assert_eq!(app.query_heavy_inflight.available_permits(), 1);
+    assert_eq!(app.query_inflight.available_permits(), query);
+    assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 1);
+    drop(ladder);
+
+    let response = read.await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(pool.available_bytes(), 0);
+    drop(response);
+    assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+    assert_eq!(app.query_heavy_inflight.available_permits(), 1);
+    assert_eq!(app.query_inflight.available_permits(), query);
+    assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_credit_does_not_restart_the_queue_after_waiting_for_heavy_admission() {
+    let chain = chain_of(1);
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let fixture = Arc::get_mut(&mut app).unwrap();
+    fixture.state = Arc::clone(chain.state());
+    fixture.kura = Arc::clone(chain.kura());
+    let queue = Duration::from_millis(50);
+    Arc::get_mut(&mut app).unwrap().query_queue_timeout = queue;
+    let ladder = try_acquire_bodyless_finality_memory(&app).unwrap();
+    let slots = &app.query_heavy_inflight;
+    let all = u32::try_from(slots.available_permits()).unwrap();
+    let blocked = slots.try_acquire_many(all).unwrap();
+    let started = tokio::time::Instant::now();
+    let mut read = Box::pin(single_get(&app, 1, deadline(), false));
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(20)).await;
+    drop(blocked);
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    let response = read.await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(started.elapsed() >= queue);
+    assert!(started.elapsed() <= queue + Duration::from_millis(1));
+    drop(ladder);
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_credit_saturated_waiter_queue_fails_without_sleep() {
+    let chain = chain_of(1);
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let fixture = Arc::get_mut(&mut app).unwrap();
+    fixture.state = Arc::clone(chain.state());
+    fixture.kura = Arc::clone(chain.kura());
+    let ladder = try_acquire_bodyless_finality_memory(&app).unwrap();
+    let limit = u32::try_from(app.app_routed_read_waiters.available_permits()).unwrap();
+    let occupied = app.app_routed_read_waiters.try_acquire_many(limit).unwrap();
+    let started = tokio::time::Instant::now();
+    let response = single_get(&app, 1, deadline(), false).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        response.headers()["x-iroha-reject-code"],
+        "query_capacity_exceeded"
+    );
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    drop(occupied);
+    drop(ladder);
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_credit_notice_does_not_pin_the_shared_fanout_pool() {
+    let chain = chain_of(1);
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let fixture = Arc::get_mut(&mut app).unwrap();
+    fixture.state = Arc::clone(chain.state());
+    fixture.kura = Arc::clone(chain.kura());
+    let pool = &app.query_fanout_inflight;
+    let before = app.query_heavy_inflight.available_permits();
+    let mut read = Box::pin(single_get(&app, 2, deadline(), true));
+    tokio::select! {
+        biased;
+        response = &mut read => panic!("expected publication wait, got {}", response.status()),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(app.query_heavy_inflight.available_permits(), before - 1);
+    assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+    let ladder = try_acquire_bodyless_finality_memory(&app).unwrap();
+    drop(read);
+    assert_eq!(app.query_heavy_inflight.available_permits(), before);
+    drop(ladder);
+    assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+}
+
+#[cfg(feature = "app_api")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_credit_never_replaces_an_inherited_smaller_owner() {
+    let chain = chain_of(2);
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let fixture = Arc::get_mut(&mut app).unwrap();
+    fixture.state = Arc::clone(chain.state());
+    fixture.kura = Arc::clone(chain.kura());
+    let pool = &app.query_fanout_inflight;
+    let inherited = try_acquire_bodyless_finality_memory(&app).unwrap();
+    let before = pool.available_bytes();
+    assert!(before > 0 && before < app.finality_working_set_bytes as u64);
+    let response = COLLECTION_READ_MEMORY_RESERVATION
+        .scope(inherited, single_get(&app, 2, deadline(), false))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(pool.available_bytes(), before);
+    drop(response);
+    assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreground_priority_is_scoped_exclusive_and_bounded() {
+    let slot = ForegroundSlot::new();
+    let chain = chain_of(2);
+    let state = chain.state();
+    let other = chain_of(2);
+    let start = tokio::time::Instant::now();
+    let guard = slot.register(state, 2).unwrap();
+    assert!(slot.register(state, 2).is_none());
+    assert!(slot.register(other.state(), 2).is_none());
+    assert!(!slot.retained_after_reader(other.state(), 2).await);
+    assert!(!slot.retained_after_reader(state, 3).await);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(!slot.retained_after_reader(state, 2).await);
+    assert_eq!(start.elapsed(), Duration::from_millis(400));
+    drop(guard);
+    assert!(!slot.retained_after_reader(state, 2).await);
+    assert_eq!(start.elapsed(), Duration::from_millis(400));
+    assert!(slot.register(other.state(), 2).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreground_publication_cancellation_wakes_warmer_without_retained_progress() {
+    let slot = ForegroundSlot::new();
+    let slots = tokio::sync::Semaphore::new(1);
+    let mut chain = chain_of(1);
+    let state = Arc::clone(chain.state());
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-iroha-finality-wait", "next".parse().unwrap());
+    let mut reader = Box::pin(wait_adjacent_with(
+        &state,
+        Selection::Single(2),
+        &headers,
+        deadline(),
+        &slots,
+        |height| slot.register(&state, height),
+    ));
+    let start = tokio::time::Instant::now();
+    assert!(futures::poll!(&mut reader).is_pending());
+    assert_eq!(slots.available_permits(), 0);
+    chain.commit(Vec::new());
+    let mut warmer = Box::pin(slot.retained_after_reader(&state, 2));
+    assert!(futures::poll!(&mut warmer).is_pending());
+    drop(reader);
+    assert_eq!(slots.available_permits(), 1);
+    assert!(!warmer.await);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(slot.register(&state, 2).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_reader_retains_exact_proof_before_warmer_and_owns_egress() {
+    let mut chain = chain_of(1);
+    let state = Arc::clone(chain.state());
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let fixture = Arc::get_mut(&mut app).unwrap();
+    fixture.state = Arc::clone(&state);
+    fixture.kura = Arc::clone(chain.kura());
+    let pool = &app.query_fanout_inflight;
+    let slot = ForegroundSlot::new();
+    let slots = tokio::sync::Semaphore::new(1);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-iroha-finality-wait", "next".parse().unwrap());
+    let mut reader = Box::pin(wait_adjacent_with(
+        &state,
+        Selection::Single(2),
+        &headers,
+        deadline(),
+        &slots,
+        |height| slot.register(&state, height),
+    ));
+    assert!(futures::poll!(&mut reader).is_pending());
+    assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+    chain.commit(Vec::new());
+    let mut warmer = Box::pin(slot.retained_after_reader(&state, 2));
+    assert!(futures::poll!(&mut warmer).is_pending());
+    assert_eq!(state.finality_ladder_floor(3), 1);
+    let guard = reader.await.unwrap().unwrap();
+    assert_eq!(slots.available_permits(), 1);
+    let response = single_get(&app, 2, deadline(), false).await;
+    drop(guard);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(warmer.await);
+    assert_eq!(state.finality_ladder_floor(3), 2);
+    assert_eq!(pool.available_bytes(), 0);
+    let bytes = axum::body::to_bytes(response.into_body(), app.torii_proxy_max_response_bytes)
+        .await
+        .unwrap();
+    let expected = build_proof(&state.view(), 2).unwrap();
+    assert_eq!(
+        norito::decode_canonical::<SumeragiFinalityProof>(&bytes).unwrap(),
+        expected
+    );
+    assert_eq!(pool.available_bytes(), 0);
+    drop(bytes);
+    assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+    // A waiter registered after completion must consult retained progress too.
+    assert!(slot.retained_after_reader(&state, 2).await);
 }

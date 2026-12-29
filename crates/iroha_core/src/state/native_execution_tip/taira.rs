@@ -14,6 +14,10 @@ use iroha_data_model::{
     },
 };
 
+#[cfg(feature = "taira-cut")]
+#[path = "../taira_successor/source_walk.rs"]
+mod source_walk;
+
 /// Only this module can provide an authenticated observation to committee recovery.
 pub(in crate::state) struct TairaCertifiedBlock<'a> {
     header: &'a BlockHeader,
@@ -124,6 +128,9 @@ pub(crate) fn advance_taira_current(
         block_wire: block.encode_wire().map_err(|e| e.to_string())?,
         committee,
     };
+    // Chain readers: a test can name the keys that it signed A+1 with. No release has this.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
+    crate::sumeragi::certified_chain::taira_test_committee(walk, boundary);
     if boundary.last_archived.checked_add(1) == Some(proof.height()) {
         boundary
             .advance_first_current(walk, &proof)

@@ -1,12 +1,47 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   buildMarkdownSummary,
   buildPrometheusMetrics,
   sanitizeLabel,
 } from "../scripts/release-matrix.mjs";
+
+const scriptPath = fileURLToPath(new URL("../scripts/release-matrix.mjs", import.meta.url));
+
+test("matrix CLI accepts mixed option forms and the last name overrides the config", async (t) => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "iroha-matrix-"));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  await fs.writeFile(path.join(cwd, "config.json"), '{"matrixName":"config","targets":[]}');
+  const run = spawnSync(process.execPath, [
+    scriptPath, "--config", "config.json", "--out-dir=runs",
+    "--matrix-name", "first", "--matrix-name=final name",
+    "--metrics-out", "report.prom", "--textfile-dir=mirror",
+  ], { cwd, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const [directory] = await fs.readdir(path.join(cwd, "runs"));
+  assert.match(directory, /^final_name_/u);
+  const report = await fs.readFile(path.join(cwd, "report.prom"), "utf8");
+  assert.match(report, /js_release_matrix_targets_total\{matrix_name="final name",git_rev="[^"]*"\} 0/u);
+  assert.equal(await fs.readFile(path.join(cwd, "mirror", "js_release_matrix.prom"), "utf8"), report);
+});
+
+test("matrix CLI distinguishes missing paths, missing names and unknown arguments", () => {
+  for (const [arg, message] of [
+    ["--config", "--config requires a path"],
+    ["--matrix-name", "--matrix-name requires a value"],
+    ["--unknown=test", "Unknown argument: --unknown=test"],
+  ]) {
+    const run = spawnSync(process.execPath, [scriptPath, arg], { encoding: "utf8" });
+    assert.equal(run.status, 1);
+    assert.ok(run.stderr.includes(message), run.stderr);
+  }
+});
 
 test("sanitizeLabel normalizes whitespace and punctuation", () => {
   assert.equal(sanitizeLabel(" Node 20 / Linux "), "Node_20_Linux");
@@ -92,10 +127,7 @@ test("buildPrometheusMetrics emits gauges and target details", () => {
 });
 
 test("release matrix timeout path does not use SIGKILL escalation", async () => {
-  const script = await fs.readFile(
-    new URL("../scripts/release-matrix.mjs", import.meta.url),
-    "utf8",
-  );
+  const script = await fs.readFile(scriptPath, "utf8");
   assert.ok(script.includes('child.kill("SIGTERM")'));
   assert.ok(!script.includes("SIGKILL"));
 });

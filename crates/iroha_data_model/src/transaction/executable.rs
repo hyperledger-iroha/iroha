@@ -370,36 +370,20 @@ impl norito::json::JsonDeserialize for ContractArgumentRecord {
 impl<'a> norito::core::DecodeFromSlice<'a> for Executable {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
         const INSTRUCTIONS_TAG: u32 = 0;
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
         // A `u32` word in minor-0 layouts, a varint in the dense layout.
         let (tag, tag_len) = norito::core::read_enum_tag_from_slice(bytes)?;
         if tag != INSTRUCTIONS_TAG {
             // The other variants use the derived payload decoder under the active layout.
             return norito::core::decode_field_canonical::<Self>(bytes);
         }
-        let mut offset = tag_len;
-        let remaining = bytes
-            .get(offset..)
-            .ok_or(norito::core::Error::LengthMismatch)?;
-        let (field_len, hdr) = norito::core::read_len_from_slice_with_flags(remaining, flags)?;
-        let field_start = offset
-            .checked_add(hdr)
-            .ok_or(norito::core::Error::LengthMismatch)?;
-        let field_end = field_start
-            .checked_add(field_len)
-            .ok_or(norito::core::Error::LengthMismatch)?;
-        let field = bytes
-            .get(field_start..field_end)
-            .ok_or(norito::core::Error::LengthMismatch)?;
-        let (instructions, used) =
-            norito::core::decode_field_canonical_from_slice::<ConstVec<InstructionBox>>(field)?;
-        if used != field.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        offset = field_end;
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self::Instructions(instructions), offset))
+        norito::core::with_slice_record_decoder(|decoder| {
+            let mut offset = tag_len;
+            let field = decoder.take_field(bytes, &mut offset)?;
+            let instructions = decoder.decode_slice::<ConstVec<InstructionBox>>(field)?;
+            // The enclosing transaction checks the executable's own extent.
+            norito::core::note_payload_access(bytes, offset);
+            Ok((Self::Instructions(instructions), offset))
+        })
     }
 }
 // Collect any iterator of instructions into an executable. The identity
@@ -1175,6 +1159,29 @@ mod tests {
                 .expect("decode executable instructions");
         assert_eq!(used, bytes.len());
         assert_eq!(decoded, executable);
+    }
+
+    #[test]
+    fn executable_instructions_require_exact_child_and_report_outer_extent() {
+        use norito::core::{Error, WireLayout, WireLayoutGuard};
+        let empty = Executable::from_iter(Vec::<InstructionBox>::new());
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            let mut bytes = norito::codec::encode_bare_with_layout(&empty, layout).unwrap();
+            let used = bytes.len();
+            bytes.push(1);
+            let (value, consumed) = Executable::decode_from_slice(&bytes).unwrap();
+            assert_eq!(value, empty);
+            assert_eq!(consumed, used);
+            // Enlarge the vector's declared length by one, moving the same
+            // surplus byte inside the field. The empty sequence is now short.
+            bytes[norito::core::enum_tag_len(0)] += 1;
+            assert!(matches!(
+                Executable::decode_from_slice(&bytes),
+                Err(Error::LengthMismatch)
+            ));
+            assert_eq!(norito::core::effective_layout(), layout);
+        }
     }
 
     #[test]

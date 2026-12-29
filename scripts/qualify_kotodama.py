@@ -31,6 +31,40 @@ TEST_ARGS = ("test --locked --no-fail-fast -p iroha_core -p integration_tests "
              "--test iroha_core_group_03 --test core_api --test sumeragi --no-run")
 TRANSPORT_HOLD = "observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality"
 COUNTER = "contracts::dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers"
+# Keep the module filter broad enough to run new probes. Libtest filters match
+# substrings, so verify the required full paths independently of discovery.
+ORACLE_GAS_TESTS = frozenset(
+    "smartcontracts::ivm::host::tests::oracle_gas_tests::" + case for case in (
+        "oracle_batch_preflights_the_aggregate_price_before_queueing",
+        "oracle_bounded_quotes_match_core_preparation",
+        "oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv",
+        "oracle_native_reservations_cover_metered_queues_and_refund_the_difference",
+        "oracle_ordered_queue_matches_the_lean_threshold_and_net_charge",
+        "oracle_reserve_minimum_agrees_with_production_preparation",
+        "oracle_sysvar_payload_uses_the_schedule_and_saturates",
+    )
+)
+ORACLE_PROFILE_TESTS = frozenset({
+    "executor::oracle_profile_admission_tests::aggregation_tracks_the_current_root_and_never_runs_at_genesis",
+    "runtime::catalog::oracle_profile::tests::oracle_host_is_reviewable_but_neither_advertised_nor_selectable",
+    "smartcontracts::ivm::profile::tests::oracle_candidate_is_distinct_and_unavailable_for_execution",
+    "smartcontracts::ivm::host::oracle_reading::tests::oracle_clocks_follow_the_execution_class_on_a_shared_host",
+    "smartcontracts::ivm::host::oracle_reading::tests::oracle_registry_and_native_instruction_prices_agree",
+    "smartcontracts::ivm::host::oracle_reading::tests::oracle_view_requires_a_header_and_generic_host_stays_closed",
+    "smartcontracts::ivm::host::oracle_reading::tests::reading_follows_registration_history_and_active_version",
+    "smartcontracts::ivm::host::oracle_reading::tests::reading_is_refused_without_state_or_with_a_future_event",
+    "smartcontracts::ivm::host::tests::authenticated_test_probe_completes_unit_and_preserves_syscall_observation",
+    "smartcontracts::ivm::host::tests::authenticated_test_probe_setup_gas_matches_real_root_and_staging_work",
+})
+IVM_PROVED_REFUSAL = "contracts::ivm_proved::four_validator_ivm_proved_rejects_unavailable_execution_and_preserves_state"
+CONTRACT_TESTS = (
+    "contracts::contract_v1_executes_and_survives_four_peer_native_finality_restart",
+    "contracts::contract_v1_genesis_registered_artifact_executes_and_survives_four_peer_native_finality_restart",
+    "contracts::contract_owner_lifecycle_cas_and_transfer_converge_on_four_peers",
+    COUNTER,
+    "contracts::typed_core_query_pagination_is_deterministic_on_four_peers",
+    IVM_PROVED_REFUSAL,
+)
 SCENARIOS = {
     "ivm": ("schedule_hash_binds_", "oracle_schedule_", "state_scan::tests::",
             "state_map_key_at_", "state_map_path_", "value_record::capture::tests::",
@@ -50,9 +84,13 @@ SCENARIOS = {
         "koto_test_driver::tests::a_literal_argument_in_one_file_does_not_replace_a_value_passed_in_another",
     ),
     "koto": ("gas::", "gas_bound_gates_verification_and_publication_on_the_same_image",
+             "verify::tests::lean_requires_a_term_for_every_proved_goal",
+             "verify::tests::lean_exports_only_certified_goals_of_partial_reports",
+             "verify::tests::lean_source_and_bytecode_with_the_same_stem_both_survive",
+             "verify::tests::lean_names_are_unique_after_sanitization_and_case_folding",
              "gas_limits_distinguish_normal_return_from_traps_in_verify_and_build"),
     "iroha_core": (
-        "oracle_gas_tests::", "executor::kotodama_settlement::tests::",
+        "oracle_gas_tests::", *sorted(ORACLE_PROFILE_TESTS), "executor::kotodama_settlement::tests::",
         "zk_vote_tally_syscall_", "from_state_hydrates_zk_snapshots", "zk_roots_prepare_reserves_gas_",
         "fixed_context_preflight_matches_canonical_publication",
         "native_event_",
@@ -83,12 +121,7 @@ SCENARIOS = {
                             "ivm_syscall_policy::", "ivm_pointer_abi_"),
     "core_api": (
         "threshold_escrow::settlement::", "threshold_escrow::threshold_escrow_",
-        "contracts::contract_v1_executes_and_survives_four_peer_native_finality_restart",
-        "contracts::contract_v1_genesis_registered_artifact_executes_and_survives_four_peer_native_finality_restart",
-        "contracts::contract_owner_lifecycle_cas_and_transfer_converge_on_four_peers",
-        COUNTER,
-        "contracts::typed_core_query_pagination_is_deterministic_on_four_peers",
-        "contracts::ivm_proved::four_validator_ivm_proved_rejects_unavailable_execution_and_preserves_state",
+        *CONTRACT_TESTS,
     ),
     "sumeragi": ("four_validators_commit_a_transaction", "validators_restart_one_and_all",
                  "a_crashed_leader_is_replaced") + ((TRANSPORT_HOLD,) if os.name == "posix" else ()),
@@ -161,6 +194,34 @@ PREPARED_INPUTS = {
     "max_json_bytes": 1_048_576,
 }
 PAID = "threshold_escrow::settlement::paid_progress_and_escrow_settle_on_four_validators"
+# A prefix can still match after one of its obligations disappears. Bind the
+# price cases from formal_lean.yml and both contract and escrow suites by name.
+REQUIRED_TESTS = {
+    "ivm": {
+        "gas::prepared::tests::schedule_hash_binds_every_prepared_input_and_its_name",
+        "gas::tests::oracle_schedule_binds_prepared_and_measured_inputs",
+        "gas::tests::oracle_schedule_binds_each_extra_price_and_limit",
+        "gas::tests::oracle_schedule_binds_all_native_rates_and_quote_fields",
+        "gas::tests::oracle_schedule_rejects_registry_without_native_prices",
+        "core_host::tests::oracle_schedule_json_reservation_and_debit_include_the_prepared_option_size",
+        "value_utilities::tests::oracle_schedule_utility_bounds_match_the_prepared_inputs",
+    },
+    "ivm_group_03": {
+        "gas_schedule_hash::candidate_metering_cannot_replace_a_live_schedule",
+        "gas_schedule_hash::candidate_classifies_the_read_and_every_changed_quote",
+        "gas_schedule_hash::schedule_hash_matches_expected_digest",
+        "gas_schedule_hash::schedule_opcode_set_has_no_duplicates",
+    },
+    "core_api": {
+        *CONTRACT_TESTS, PAID,
+        "threshold_escrow::threshold_escrow_refunds_when_unresolved",
+        "threshold_escrow::threshold_escrow_releases_when_fully_funded",
+        "threshold_escrow::settlement::deployed_driver_uses_the_image_checked_for_progress",
+        "threshold_escrow::settlement::replay::retained_state::retained_replay_requires_genesis_complete_success_and_exact_state_height",
+    },
+    "iroha_core": ORACLE_GAS_TESTS | ORACLE_PROFILE_TESTS,
+    "sumeragi": set(SCENARIOS["sumeragi"]),
+}
 CHARGES = [("hajimari", "Applied"), ("tick", "Applied"), ("tick", "Applied"),
            ("tick", "Rejected"), ("open_escrow", "Applied"), ("deposit", "Applied"),
            ("release_if_ready", "Applied"), ("release_if_ready", "Rejected")]
@@ -236,33 +297,92 @@ def programs(cargo: list[str], args: str, target: Path, required: set[str]) -> d
     return selection
 
 
+# This release probe has one fixed driver. Derive its expected work independently
+# of the counts and titles asserted in the report. A missing goal can otherwise
+# disappear from both the entry counts and the proof totals.
+DRAIN_COMPARISONS = (
+    "the bytecode returns wherever the source returns",
+    "the bytecode returns only where the source returns",
+    "the bytecode rejects with the error of the source",
+    "the result is the source result",
+    "`pending` is left as the source leaves it",
+    "the queued ledger effects are those of the source",
+)
+DRAIN_UNITS = {
+    ("progress", "finishes"): (
+        ("progress", "unfolded tick decreases pending without going negative"),
+        ("driver-return", "tick returns successfully and satisfies modeled commit conditions whenever pending > 0"),
+    ),
+    ("hajimari", "hajimari"): (("ensures", "pending == 2"), ("invariant", "finishes: pending >= 0")),
+    ("kotoage", "tick"): (
+        ("arithmetic", "subtraction stays in the `int` domain"),
+        ("ensures", "pending == old(pending) - 1"),
+        ("invariant", "finishes: pending >= 0"),
+        ("progress", "finishes: pending decreases when positive and stays zero"),
+    ),
+    **{("bytecode", name): tuple(("bytecode", title) for title in DRAIN_COMPARISONS)
+       for name in ("hajimari", "tick")},
+}
+DRAIN_ASSUMPTIONS = [
+    "progress `finishes` for rank `pending` assumes a fixed active code selection. While work remains, "
+    "authorized `tick` submissions must eventually be scheduled with enough resources "
+    "and their effects must eventually settle. Rejections and rollbacks do not count. "
+    "Under these assumptions the rank reaches zero within its starting value in settled "
+    "driver calls and stays zero",
+    "invariants cover fresh deployment only. For replacement, supply --upgrade-from "
+    "to check retained state or define a kaizen that establishes the invariants",
+    "executable ledger reads use the invocation snapshot. Ledger postconditions project "
+    "queued principal effects conditional on successful settlement. Host authorization, "
+    "admission fees, network fees, triggers and final settlement need separate checks",
+    "the bytecode comparison covers executions that do not run out of gas, memory, stack "
+    "or state size, and assumes that every durable scalar exists at the entries other than "
+    "`hajimari`",
+]
+
+
+def exact_counts(actual: dict, expected: dict[str, int]) -> bool:
+    """Require the exact integer fields, excluding equivalent floats and booleans."""
+    return actual == expected and all(type(n) is int for n in actual.values())
+
+
 def validate_driver_units(document: dict) -> None:
-    """Reconcile the source and bytecode coverage with the individual certificates."""
-    entries = document["entries"]
-    if sorted((e["kind"], e["name"]) for e in entries) != [("hajimari", "hajimari"), ("kotoage", "tick")]:
-        raise ValueError("missing Drain entry")
-    # Progress is erased from the deployed image. Check both progress goals
-    # separately from the per-entry coverage recorded by the compiler.
-    counts = {("progress", "finishes"): 2}
-    for entry in entries:
-        if (entry["success"] != "model" or entry.get("implicit_faults") is not True
-                or type(entry["nontrivial_ensures"]) is not int or entry["nontrivial_ensures"] < 1):
-            raise ValueError("missing nonvacuous Drain postcondition")
-        counts[entry["kind"], entry["name"]] = entry["source_obligations"]
-        counts["bytecode", entry["name"]] = entry["bytecode_obligations"]
-    units = document["units"]
-    if (len(units) != len(counts)
-            or any(type(count) is not int or count <= 0 for count in counts.values())
-            or {(u["kind"], u["name"]): len(u["obligations"]) for u in units} != counts):
-        raise ValueError("incomplete Drain proof units")
-    progress = next(u for u in units if u["kind"] == "progress")
-    if sorted(o["kind"] for o in progress["obligations"]) != ["driver-return", "progress"]:
-        raise ValueError("missing certified descent or driver readiness")
-    goals = [goal for unit in units for goal in unit["obligations"]]
-    if (len({g["id"] for g in goals}) != len(goals)
-            or any(g["status"] != "proved" or not g["certificate"] for g in goals)
-            or document["totals"] != {"proved": len(goals), "refuted": 0, "unknown": 0, "unsupported": 0}):
-        raise ValueError("inconsistent Drain proof certificates")
+    """Match every Drain claim and certificate summary emitted by the checked process."""
+    pending = {("hajimari", "hajimari"): 0, ("kotoage", "tick"): 1}
+    for entry in document["entries"]:
+        key = (entry["kind"], entry["name"])
+        if key not in pending or entry["success"] != "model" or entry.get("implicit_faults") is not True:
+            raise ValueError("missing or invalid Drain entry")
+        counts = {k: v for k, v in entry.items() if k not in {"name", "kind", "success", "implicit_faults"}}
+        if not exact_counts(counts, {
+            "requires": pending.pop(key), "ensures": 1, "nontrivial_ensures": 1,
+            "invariants": 1, "transitions": 0, "source_obligations": len(DRAIN_UNITS[key]),
+            "bytecode_obligations": len(DRAIN_COMPARISONS),
+        }):
+            raise ValueError("incomplete Drain entry coverage")
+    if pending or document.get("assumptions") != DRAIN_ASSUMPTIONS:
+        raise ValueError("missing Drain entry or changed proof assumptions")
+
+    remaining = DRAIN_UNITS.copy()
+    for unit in document["units"]:
+        name = unit["name"]
+        claims = remaining.pop((unit["kind"], name), None)
+        goals = unit["obligations"]
+        if not claims or len(goals) != len(claims):
+            raise ValueError("incomplete Drain proof units")
+        for index, ((kind, title), goal) in enumerate(zip(claims, goals, strict=True)):
+            certificate = goal.get("certificate")
+            if (goal.get("id") != f"Drain::{name}/{kind}/{index}"
+                    or goal.get("kind") != kind or goal.get("title") != title
+                    or goal.get("status") != "proved"
+                    or goal.get("counterexample", False) is not None or goal.get("detail", False) is not None
+                    or not isinstance(certificate, dict) or set(certificate) != {"nodes", "digest"}
+                    or type(certificate["nodes"]) is not int or certificate["nodes"] <= 0
+                    or not isinstance(certificate["digest"], str)
+                    or not re.fullmatch(r"[0-9a-f]{63}[13579bdf]", certificate["digest"])):
+                raise ValueError(f"inconsistent Drain certificate for {name} goal {index}")
+    totals = {"proved": sum(map(len, DRAIN_UNITS.values())), "refuted": 0, "unknown": 0, "unsupported": 0}
+    if remaining or not exact_counts(document["totals"], totals):
+        raise ValueError("inconsistent Drain proof totals")
 
 
 def driver_proof(document: dict) -> str:
@@ -270,7 +390,7 @@ def driver_proof(document: dict) -> str:
     subject = document["subject"]
     if (document["schema"] != "iroha.proof_report.v1" or document["specified"] is not True
             or document["proved"] is not True or subject["require_coverage"] is not True
-            or subject["name"] != "Drain" or subject["host_profile"] != "iroha.ivm.c10.v1"
+            or subject.get("kind") != "seiyaku" or subject["name"] != "Drain" or subject["host_profile"] != "iroha.ivm.c10.v1"
             or subject.get("compiler_policy") != POLICY or subject.get("queued_ledger") is not False
             or subject.get("invariant_scope") != "fresh_only"
             or subject.get("imports") != [] or subject.get("callees") != []):
@@ -290,7 +410,9 @@ def driver_proof(document: dict) -> str:
     if (set(checks) != {"kotodama-kernel", "lean", "ivm-bytecode", "ivm-return-gas"}
             or len(checks) != len(document["checkers"])
             or any(row["status"] != "checked" for row in checks.values())
-            or checks["ivm-bytecode"]["functions"] != {"total": 2, "validated": 2}):
+            or checks["lean"].get("version") != "4.30.0"
+            or any(checks[name].get("version") != "1" for name in ("kotodama-kernel", "ivm-bytecode"))
+            or not exact_counts(checks["ivm-bytecode"]["functions"], {"total": 2, "validated": 2})):
         raise ValueError("incomplete proof or bytecode comparison")
     gas = checks["ivm-return-gas"]
     fields = {"name", "version", "status", "scope", "outcomes", "limit", "schedule_hash",
@@ -304,7 +426,8 @@ def driver_proof(document: dict) -> str:
             or any(type(gas[key]) is not int or gas[key] != value
                    for key, value in PREPARED_INPUTS.items())
             or sorted(row["name"] for row in gas["entries"]) != ["hajimari", "tick"]
-            or any(row["status"] != "checked" or type(row["upper_bound"]) is not int
+            or any(set(row) != {"name", "status", "upper_bound", "argument_record_upper_bound"}
+                   or row["status"] != "checked" or type(row["upper_bound"]) is not int
                    or not 0 < row["upper_bound"] <= GAS_LIMIT
                    or type(row.get("argument_record_upper_bound")) is not int
                    or row["argument_record_upper_bound"] != 0
@@ -363,17 +486,24 @@ def prove(koto: Path, output: Path, env: dict[str, str]) -> tuple[str, str]:
     project = ROOT / "formal/lean"
     source = ROOT / "integration_tests/tests/threshold_escrow/drain.ko"
     report = output / "driver.proof.json"
-    with (output / "proof.log").open("x") as stream:
+    if os.path.lexists(report):
+        raise ValueError("Drain proof report already exists")
+    with (output / "proof.log").open("xb") as stream:
         for command in [["lake", "build", "Kotodama"], ["lake", "env", "leanchecker", "Kotodama"]]:
             subprocess.run(command, cwd=project, env=env, check=True,
                            stdout=stream, stderr=subprocess.STDOUT)
-        subprocess.run(
-            [koto, "verify", "--bytecode", "--require-coverage", "--include-artifacts", "--max-ivm-return-gas",
+        result = subprocess.run(
+            [koto, "verify", "--format", "json", "--bytecode", "--require-coverage", "--include-artifacts", "--max-ivm-return-gas",
              str(GAS_LIMIT), "--lean", project, "--report", report, source.name],
-            cwd=source.parent, env=env, check=True,
-            stdout=stream, stderr=subprocess.STDOUT,
+            cwd=source.parent, env=env, stdout=subprocess.PIPE, stderr=stream,
         )
-    raw = report.read_bytes()
+        stream.write(result.stdout)
+        result.check_returncode()
+    # koto renders the document once for both outputs. Bind the result to this
+    # process before trusting even a structurally valid summary in the file.
+    if report.is_symlink() or not report.is_file() or report.read_bytes() != result.stdout:
+        raise ValueError("Drain proof report differs from the verifier output")
+    raw = result.stdout
     document = evidence_json(raw)
     subject = document["subject"]
     # BuildDriver::for_current_executable fingerprints the entire compiler.
@@ -469,21 +599,25 @@ def validate_counter(planned: set[str], log: str, paid_ids: set[str]) -> None:
         raise ValueError("reused counter transaction or invalid block order")
 
 
-def validate(name: str, planned: set[str], log: str, driver: str | None = None) -> None:
-    """A skipped process or missing observation must never count as acceptance."""
+def validate(name: str, planned: set[str], log: str, driver: str | None = None) -> int:
+    """Require every selected observation and return libtest's filtered count."""
     # The logger may write to stderr between the test name and its "ok".
     # --show-output ends with a separate list of every successful test.
     _, marker, closing = log.rpartition("\nsuccesses:\n")
     names, _, summary = closing.partition("\n\ntest result: ")
     observed = names.splitlines()
+    result = re.fullmatch(
+        rf"ok\. {len(planned)} passed; 0 failed; 0 ignored; 0 measured; "
+        r"(0|[1-9][0-9]*) filtered out; finished in [0-9]+(?:\.[0-9]+)?s", summary.strip())
     if (not planned or not marker or len(observed) != len(planned)
-            or set(observed) != {f"    {test}" for test in planned}
-            or not re.fullmatch(
-                rf"ok\. {len(planned)} passed; 0 failed; 0 ignored; 0 measured; "
-                r"\d+ filtered out; finished in [0-9.]+s", summary.strip())):
+            or set(observed) != {f"    {test}" for test in planned} or not result):
         raise ValueError(f"{name} did not pass every selected test")
     if "skipping network startup" in log or "sandboxed network restriction" in log:
         raise ValueError("network startup was skipped")
+    if name == "iroha_core" and (missing := ORACLE_GAS_TESTS - planned):
+        raise ValueError(f"missing required Oracle gas tests: {sorted(missing)}")
+    if name == "iroha_core" and (missing := ORACLE_PROFILE_TESTS - planned):
+        raise ValueError(f"missing required Oracle profile tests: {sorted(missing)}")
     if name == "sumeragi":
         # The restart case boots one validator twice more and the other three
         # once more. A clean exit from a different network cannot replace it.
@@ -498,15 +632,20 @@ def validate(name: str, planned: set[str], log: str, driver: str | None = None) 
                 raise ValueError(f"missing validator process closure for {test}")
         if TRANSPORT_HOLD in planned or os.name == "posix":
             captured = captured_output(log, TRANSPORT_HOLD)
-            held = re.findall(r"^RS16_TRANSPORT_HOLD height=([0-9]+) held_ms=([0-9]+) observer_pid=([0-9]+) "
-                              r"admitted_rows=([0-9]+) audit_lines=([0-9]+)$", captured, re.M)
+            number = r"([1-9][0-9]{0,19})"
+            held = re.findall(rf"^RS16_TRANSPORT_HOLD height={number} held_ms={number} observer_pid={number} "
+                              rf"admitted_rows={number} audit_lines={number}$", captured, re.M)
             closed = re.findall(r"^RS16_TRANSPORT_HOLD_CLEAN_EXITS\b.*$", captured, re.M)
             if (TRANSPORT_HOLD not in planned or len(held) != 1
                     or log.count("RS16_TRANSPORT_HOLD") != 2
                     or closed != ["RS16_TRANSPORT_HOLD_CLEAN_EXITS 5"]):
                 raise ValueError("missing delayed observer or process closure")
             height, duration, pid, rows, audit = map(int, held[0])
-            if height < 3 or duration < 1000 or min(pid, rows, audit) <= 0:
+            # The original 60-second deadline spans hold, release and the
+            # final audit. Each admitted row needs its own line in addition
+            # to the unique custody completion and the application record.
+            if not (3 <= height < 2**64 and 1000 <= duration < 60_000 and pid < 2**32
+                    and rows + 2 <= audit < 2**64):
                 raise ValueError("incomplete delayed observer evidence")
         elif "RS16_TRANSPORT_HOLD" in log:
             raise ValueError("unexpected delayed observer evidence")
@@ -525,46 +664,132 @@ def validate(name: str, planned: set[str], log: str, driver: str | None = None) 
         if (not driver or images != [(driver, str(GAS_LIMIT))]
                 or len(re.findall(r"^KOTODAMA_DRIVER\b", paid, re.M)) != 1):
             raise ValueError("deployed driver differs from the proof")
-        # The paid fixture emits profile and image, all live calls, then the
-        # stopped-store audit. Hash::from_marked_bytes requires an odd low byte.
-        markers = re.findall(r"^KOTODAMA_(PROFILE|DRIVER|SETTLED|REPLAYED)\b", paid, re.M)
-        if markers != ["PROFILE", "DRIVER"] + ["SETTLED"] * len(CHARGES) + ["REPLAYED"] * 3:
-            raise ValueError("paid and replayed observations are out of order")
-        # Quantity displays canonical decimal. The fixture's only nonintegral
-        # price has scale five, so all fees and residuals have at most five places.
-        quantity = r"((?:0|[1-9][0-9]{0,2})(?:\.[0-9]{0,4}[1-9])?)"
-        rows = re.findall(r"^KOTODAMA_SETTLED method=(\w+) tx=([a-f0-9]{63}[13579bdf]) "
-                          r"height=([1-9][0-9]?) status=(\w+) validators=4 fee=" + quantity
-                          + r" gas=([1-9][0-9]{0,7})$", paid, re.M)
-        if (PAID not in planned or [(r[0], r[3]) for r in rows] != CHARGES
-                or len(re.findall(r"^KOTODAMA_SETTLED\b", paid, re.M)) != len(rows)):
+        if PAID not in planned:
+            raise ValueError("missing paid fixture")
+        validate_counter(planned, log, validate_escrow(log, paid))
+    return int(result[1])
+
+
+def validate_escrow(log: str, paid: str) -> set[str]:
+    """Reconcile both paid networks, including each restart and stopped validator."""
+    # The single-use escrow cannot both release and refund. Require a fresh genesis
+    # and distinct signed calls, retaining the original eight-call release history.
+    refunds = [("open_escrow", "Applied"), ("deposit", "Applied"),
+               ("refund", "Applied"), ("refund", "Rejected")]
+    flows = [("KOTODAMA", CHARGES, "10"), ("ESCROW_REFUND", refunds, "3")]
+    expected = ["KOTODAMA_PROFILE", "KOTODAMA_DRIVER"]
+    for prefix, calls, _ in flows:
+        settled = prefix + "_SETTLED"
+        expected += ([settled] * (len(calls) - 2) + ["ESCROW_RESTART", settled, settled, "ESCROW_RESTART"]
+                     + ["ESCROW_STORE"] * 4 + [prefix + "_REPLAYED"] * 3)
+    tagged = [line for line in paid.splitlines() if line.startswith(("KOTODAMA_", "ESCROW_"))]
+    if ([line.partition(" ")[0] for line in tagged] != expected
+            or any(log.count(tag) != expected.count(tag) for tag in set(expected))):
+        raise ValueError("misplaced or missing paid calls, recovery evidence or replay")
+    marked = r"([a-f0-9]{63}[13579bdf])"
+    # Canonical quantities have at most five decimal places under this tariff.
+    quantity = r"((?:0|[1-9][0-9]{0,2})(?:\.[0-9]{0,4}[1-9])?)"
+    identities: set[str] = set()
+    genesis_hashes: set[str] = set()
+    remaining = tagged[2:]
+    for prefix, calls, amount in flows:
+        # Partition by production order so exchanged store or restart records
+        # cannot authenticate another fixture, even when their fields match.
+        count = len(calls) + 2 + 4 + 3
+        flow = "\n".join(remaining[:count])
+        remaining = remaining[count:]
+        action = calls[-1][0]
+        rows = re.findall(rf"^{prefix}_SETTLED method=([a-z_]+) tx={marked} "
+                          rf"height=([1-9][0-9]?) status=(Applied|Rejected) validators=4 fee={quantity} "
+                          r"gas=([1-9][0-9]{0,7})$", flow, re.M)
+        if [(r[0], r[3]) for r in rows] != calls:
             raise ValueError("missing authenticated paid call")
-        for *_, fee, gas in rows:
+        last = 1
+        for _, tx, height, _, fee, gas in rows:
+            if tx in identities or not last < int(height) <= 32:  # retained_state::replay_inputs
+                raise ValueError("reused transaction or invalid retained height")
             if not 0 < int(gas) <= GAS_LIMIT or Decimal(fee) != 1 + int(gas) * Decimal("0.00005"):
                 raise ValueError("fee inconsistent with certified gas")
-        heights = [int(r[2]) for r in rows]
-        if len({r[1] for r in rows}) != len(rows) or heights != sorted(set(heights)) or min(heights) <= 1:
-            raise ValueError("duplicate or out-of-order paid transaction")
-        validate_counter(planned, log, {r[1] for r in rows})
-        if heights[-1] > 32:  # retained_state::replay_inputs
-            raise ValueError("escrow tip exceeds the retained replay bound")
-        replay = re.findall(r"^KOTODAMA_REPLAYED method=(\w+) tx=([a-f0-9]{64}) height=(\d+) "
-                            r"tip=(\d+) principal=(\d+) fee=" + quantity
-                            + " limit=" + quantity + " unused=" + quantity + "$", paid, re.M)
-        payments = [row for row in rows if row[0] in ("deposit", "release_if_ready")]
-        if len(replay) != len(payments) or len(re.findall(r"^KOTODAMA_REPLAYED\b", paid, re.M)) != len(replay):
-            raise ValueError("incomplete or unexpected escrow replay")
-        for receipt, audit in zip(payments, replay, strict=True):
+            identities.add(tx)
+            last = int(height)
+        deposit, close, retry = rows[-3:]
+        tip = retry[2]
+        boots = re.findall(rf"^ESCROW_RESTART method={action} genesis={marked} tx={marked} "
+                           r"height=([1-9][0-9]?) validators=4 exits=4$", flow, re.M)
+        if len(boots) != 2:
+            raise ValueError("missing full restarts on funded and terminal escrow")
+        genesis = boots[0][0]
+        if genesis in genesis_hashes or boots != [(genesis, r[1], r[2]) for r in (deposit, retry)]:
+            raise ValueError("restart belongs to another network or paid call")
+        genesis_hashes.add(genesis)
+        stores = re.findall(rf"^ESCROW_STORE method={action} genesis={genesis} peer={marked} "
+                            rf"tip={tip} block={marked} deposit={deposit[1]} close={close[1]} "
+                            rf"retry={retry[1]} rows=3 exits=1$", flow, re.M)
+        if len(stores) != 4 or len({p for p, _ in stores}) != 4 or len({b for _, b in stores}) != 1:
+            raise ValueError("missing or inconsistent stopped validator replay")
+        replay = re.findall(rf"^{prefix}_REPLAYED method=([a-z_]+) tx={marked} height=([1-9][0-9]?) "
+                            rf"tip=([1-9][0-9]?) principal=([0-9]{{1,2}}) fee={quantity} "
+                            rf"limit={quantity} unused={quantity}$", flow, re.M)
+        if len(replay) != 3:
+            raise ValueError("incomplete escrow replay")
+        for receipt, audit in zip((deposit, close, retry), replay, strict=True):
             method, tx, height, status, fee, _ = receipt
-            principal = "10" if status == "Applied" else "0"
-            if audit[:6] != (method, tx, height, rows[-1][2], principal, fee):
+            principal = amount if status == "Applied" else "0"
+            if audit[:6] != (method, tx, height, tip, principal, fee):
                 raise ValueError("replayed payment differs from the certified receipt or tip")
             # Alice already signed the deployment. These direct calls have
             # no first-use record, instruction price, byte price or pipeline fee.
-            # Check Torii's exact recommended cap independently of its remainder.
+            # The remainder is unused signed capacity. A refund returns principal.
             limit = 1 + GAS_LIMIT * Fraction("0.00005")
             if Fraction(audit[6]) != limit or limit - Fraction(audit[7]) != Fraction(fee):
                 raise ValueError("unused fee limit does not reconcile with the burn")
+    return identities
+
+
+def listed_tests(output: str) -> set[str]:
+    """Read one complete libtest listing without silently dropping or merging rows."""
+    rows = output.splitlines()
+    if not rows:
+        raise ValueError("missing libtest inventory")
+    total = rows.pop()
+    if rows and rows[-1] == "":
+        rows.pop()
+    unit = "test" if len(rows) == 1 else "tests"
+    if total != f"{len(rows)} {unit}, 0 benchmarks" or any(
+            not re.fullmatch(r"\S+: test", row) for row in rows):
+        raise ValueError("invalid libtest inventory")
+    tests = {row.removesuffix(": test") for row in rows}
+    if len(tests) != len(rows):
+        raise ValueError("duplicate libtest case")
+    return tests
+
+
+def validate_execution(planned: set[str], log: str) -> None:
+    """Match one serial start and successful outcome to each selected case."""
+    progress, marker, captures = log.partition("\nsuccesses:\n")
+    unit = "test" if len(planned) == 1 else "tests"
+    if (not marker or captures.count("\nsuccesses:\n") != 1
+            or re.findall(r"^running .*", progress, re.M) != [f"running {len(planned)} {unit}"]):
+        raise ValueError("missing or inconsistent libtest execution header")
+    remaining = planned.copy()
+    pending = False
+    for row in progress.splitlines():
+        # Stderr can interleave the start line and its final 'ok'.
+        if row.startswith("test "):
+            start = re.fullmatch(r"test (\S+) \.\.\. (.*)", row)
+            if pending or not start or start[1] not in remaining:
+                raise ValueError("invalid or duplicate libtest execution")
+            remaining.remove(start[1])
+            pending = True
+            row = start[2]
+        if row == "ok":
+            if not pending:
+                raise ValueError("unexpected libtest success")
+            pending = False
+        elif row == "FAILED" or row.startswith("ignored"):
+            raise ValueError("unsuccessful libtest execution")
+    if pending or remaining:
+        raise ValueError("missing libtest executions")
 
 
 def suite(name: str, binary: Path, env: dict[str, str], output: Path,
@@ -579,17 +804,25 @@ def suite(name: str, binary: Path, env: dict[str, str], output: Path,
     include = ["--include-ignored"] if name == "core_api" else []
     discovery = subprocess.check_output([binary, "--list", *include, *selectors],
                                         env=env, cwd=cwd, text=True)
-    planned = set(re.findall(r"^(\S+): test$", discovery, re.M))
+    planned = listed_tests(discovery)
     for selector in selectors:
         if not any(selector in test for test in planned):
             raise ValueError(f"no test found for {selector}")
+    if missing := REQUIRED_TESTS.get(name, set()) - planned:
+        raise ValueError(f"missing required {name} tests: {sorted(missing)}")
     inventory = subprocess.check_output([binary, "--list", "--include-ignored"],
                                         env=env, cwd=cwd, text=True)
-    all_tests = set(re.findall(r"^(\S+): test$", inventory, re.M))
+    all_tests = listed_tests(inventory)
     ignored = subprocess.check_output([binary, "--list", "--ignored"], env=env, cwd=cwd, text=True)
-    normally_ignored = set(re.findall(r"^(\S+): test$", ignored, re.M))
-    if not (planned | normally_ignored) <= all_tests:
+    normally_ignored = listed_tests(ignored)
+    # A partial listing could still contain at least one hit for every selector.
+    expected = {test for test in all_tests if any(selector in test for selector in selectors)}
+    if planned != expected or not normally_ignored <= all_tests:
         raise ValueError(f"{name} changed during discovery")
+    if name == "core_api" and IVM_PROVED_REFUSAL not in normally_ignored:
+        raise ValueError("IvmProved refusal missing from the normally ignored inventory")
+    if not include and planned & normally_ignored:
+        raise ValueError(f"{name} selected ignored tests without --include-ignored")
     (output / f"{name}.inventory.json").write_text(json.dumps({
         "selected": sorted(planned), "filtered": sorted(all_tests - planned),
         "normally_ignored": sorted(normally_ignored),
@@ -599,7 +832,11 @@ def suite(name: str, binary: Path, env: dict[str, str], output: Path,
     with log.open("x") as stream:
         subprocess.run([binary, "--show-output", "--test-threads=1", *include, *selectors],
                        env=env, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, check=True)
-    validate(name, planned, log.read_text(), driver)
+    transcript = log.read_text()
+    validate_execution(planned, transcript)
+    filtered = validate(name, planned, transcript, driver)
+    if filtered != len(all_tests - planned):
+        raise ValueError(f"{name} reported an inconsistent filtered count")
     return len(planned)
 
 

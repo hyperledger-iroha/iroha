@@ -33,6 +33,7 @@ pub(super) fn world_live_bytes() -> usize {
         + initialized_cell_bytes::<Option<u64>>()
         + initialized_cell_bytes::<RetainedSccpAnchors>()
         + initialized_cell_bytes::<RetainedNativeAmx>()
+        + initialized_cell_bytes::<crate::sumeragi::amx::RetainedGlobalAmx>()
         + initialized_cell_bytes::<RetainedStateParameters>()
 }
 
@@ -50,6 +51,7 @@ pub(super) fn world_retired_bytes() -> usize {
         + retired_cell_bytes::<Option<u64>>()
         + retired_cell_bytes::<RetainedSccpAnchors>()
         + retired_cell_bytes::<RetainedNativeAmx>()
+        + retired_cell_bytes::<crate::sumeragi::amx::RetainedGlobalAmx>()
         + retired_cell_bytes::<RetainedStateParameters>()
 }
 
@@ -62,7 +64,9 @@ fn retired_cell_bytes<T: mv::CellValue>() -> usize {
 
 /// Fresh State readmits AMX and publishes the explicit free-fee parameter fixture.
 pub(super) fn fresh_state_constructor_retired_bytes() -> usize {
-    retired_cell_bytes::<RetainedNativeAmx>() + retired_cell_bytes::<RetainedStateParameters>()
+    retired_cell_bytes::<RetainedNativeAmx>()
+        + retired_cell_bytes::<crate::sumeragi::amx::RetainedGlobalAmx>()
+        + retired_cell_bytes::<RetainedStateParameters>()
 }
 
 /// Restore replaces these initialized SCCP shells with the admitted snapshot cut.

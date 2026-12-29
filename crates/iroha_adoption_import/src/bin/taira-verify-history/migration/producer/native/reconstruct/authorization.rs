@@ -1,52 +1,28 @@
 use super::*;
 
-fn source_addresses(world: &Parts<'_>) -> Checked<BTreeMap<String, String>> {
+/// What the authenticated accounts of a source World determine.
+pub(in crate::migration) struct Accounts {
+    /// New identifier of every known account, by its old spelling.
+    pub(in crate::migration) addresses: BTreeMap<String, String>,
+    /// The contract lifecycle table under the new identifiers.
+    pub(super) bindings: String,
+}
+
+/// Recompute the account map from the signed source. No caller can supply one.
+pub(in crate::migration) fn source_accounts(world: &Parts<'_>) -> Checked<Accounts> {
     use iroha_data_model::account::protocol_domains::LOCALNET_GAS_CUSTODY;
     let _network = super::super::ChainDiscriminantGuard::enter(super::super::TAIRA_DISCRIMINANT);
     let seed = super::super::genesis_escrow_seed().map_err(|_| 1340u32)?;
     let escrow = AccountId::protocol(LOCALNET_GAS_CUSTODY, &[&seed]);
-    account_projection(world, &escrow).map(|(_, addresses)| addresses)
-}
-
-/// Recompute the signed source and native callbacks before requesting any
-/// author action. Do not trust an address map or an unsigned replacement
-/// supplied by the party collecting endorsements.
-pub(in crate::migration) fn author_review(
-    source: &str,
-    approvals: Option<&str>,
-    target: Option<&Parts<'_>>,
-) -> Checked<String> {
-    let state = parts(source)?;
-    let world = parts(state.get("world").ok_or(1340u32)?)?;
-    let addresses = source_addresses(&world)?;
-    let expected = hex::decode("b605b1bd670e72fdefc1e6747db073d2031533dbdc571f86da52e7e107367540")
-        .map_err(|_| 1340u32)?
-        .try_into()
-        .map_err(|_| 1340u32)?;
-    use super::super::contracts::custody;
-    if let Some(target) = target {
-        return custody::verify_author_target(
-            world.get("contract_code").ok_or(1270u32)?,
-            world.get("contract_manifests").ok_or(1270u32)?,
-            world.get("contract_instances").ok_or(1270u32)?,
-            &addresses,
-            expected,
-            approvals.ok_or(1341u32)?,
-            [
-                target.get("contract_code").ok_or(1341u32)?,
-                target.get("contract_manifests").ok_or(1341u32)?,
-                target.get("contract_instances").ok_or(1341u32)?,
-            ],
-        );
-    }
-    custody::authors(
-        world.get("contract_code").ok_or(1270u32)?,
-        world.get("contract_manifests").ok_or(1270u32)?,
-        world.get("contract_instances").ok_or(1270u32)?,
-        &addresses,
-        expected,
-        approvals,
-    )
+    let (data, addresses) = account_projection(world, &escrow)?;
+    let bindings = data
+        .as_object()
+        .and_then(|tables| tables.get("contract_subject_bindings"))
+        .ok_or(1340u32)?;
+    Ok(Accounts {
+        bindings: both_images(bindings)?,
+        addresses,
+    })
 }
 
 /// A ratification request must reproduce the selection from the actual
@@ -85,9 +61,8 @@ pub(in crate::migration) fn review_cut(
         source_sha256: String,
         proposed_change_sha256: String,
         journal_sha256: String,
-        author_requests_sha256: String,
+        contracts: carry::Summary,
         reserved_ids: usize,
-        originals: usize,
         executable: bool,
         authorized: bool,
     }
@@ -103,36 +78,34 @@ pub(in crate::migration) fn review_cut(
     let (_, draft) = projected_runtime(&world, height)?;
     let proposed_change_sha256 =
         super::super::runtime::boundary::review(&retained, &draft, height)?;
-    let tip = parts(state.get("native_execution_tip").ok_or(1357u32)?)?;
-    let current = parts(tip.get("blocks").ok_or(1357u32)?)?;
-    let time = json::from_str::<u64>(current.get("creation_time_ms").ok_or(1357u32)?)
-        .map_err(|_| 1357u32)?;
-    let addresses = source_addresses(&world)?;
-    let (storage, evidence) = super::super::asset_state::custody(
+    let accounts = source_accounts(&world)?;
+    let (storage, evidence, _) = super::super::asset_state::custody(
         world.get("smart_contract_state").ok_or(1358u32)?,
-        &addresses,
+        &accounts.addresses,
+        &super::super::asset_state::Sources::read(&world)?,
         height,
-        time,
+        source_time(&state)?,
         snapshot,
     )?;
     super::super::asset_state::verify_reservations(&storage)?;
     evidence.recheck()?;
-    let requests = author_review(source, None, None)?;
-    let originals = parts(&requests)?.len();
-    if originals != 13 {
-        return Err(1359);
-    }
+    // Nobody has decided anything yet. Keep every program and refuse every call.
+    let contracts = carry_contracts(&world, &accounts.bindings, &accounts.addresses, None)
+        .map_err(|refusal| {
+            eprintln!("contracts_refused={refusal}");
+            refusal.code
+        })?
+        .summary;
     let report = Report {
         height,
         proposed_height: draft.effective_height,
         source_sha256: hex::encode(snapshot),
         proposed_change_sha256,
         journal_sha256: hex::encode(hash(retained.as_bytes())),
-        author_requests_sha256: hex::encode(hash(requests.as_bytes())),
+        contracts,
         reserved_ids: evidence.reservation_count(),
-        originals,
         executable: false,
         authorized: false,
     };
-    json::to_json_bounded(&report, 4096).map_err(|_| 1359)
+    json::to_json_bounded(&report, REPORT_LIMIT).map_err(|_| 1359)
 }

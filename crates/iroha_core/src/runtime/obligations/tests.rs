@@ -767,10 +767,15 @@ fn only_a_live_amx_participation_of_the_world_is_acted_on() {
         "no participant is installed"
     );
 
-    *stx.world.sumeragi_amx.get_mut() = coordinator(vec![
+    let source = coordinator(vec![
         global_entry(1, None),
         global_entry(2, Some(AmxOutcomeV1::Abort)),
     ]);
+    *stx.world.sumeragi_amx.get_mut() = crate::sumeragi::amx::RetainedGlobalAmx::admit(
+        &source,
+        stx.pipeline_ivm_prepared_cache.execution_budget(),
+    )
+    .unwrap();
     let native = native_participant(&[(3, None), (4, Some(AmxOutcomeV1::Commit))]);
     *stx.world.sumeragi_amx_participant.get_mut() = crate::sumeragi::amx::RetainedNativeAmx::admit(
         &native,
@@ -892,6 +897,50 @@ fn an_amx_completion_cannot_rebind_while_participations_are_live() {
             ),
             None,
             "rebinding is no longer blocked once participations complete"
+        );
+    }
+}
+
+#[test]
+fn a_change_cannot_strand_stock_stakes_or_claims() {
+    let mut world = crate::state::World::default();
+    crate::runtime::stock_replay::install_for_test(&mut world);
+    let selection = world.runtime_selection.view().get().clone();
+    let catalog = release_catalog().expect("catalog");
+    let check = |successor: &RootSelectionV1, live: &LiveObligations| {
+        stranded(&selection, successor, &catalog.definitions, live)
+    };
+    let (races, claims) = (
+        LiveObligations::with_stock(2, 0),
+        LiveObligations::with_stock(0, 1),
+    );
+    assert!(!races.is_empty() && !claims.is_empty());
+    assert_eq!(check(&selection, &races), None);
+    let wires = stock_race_completions();
+    assert_eq!(wires.len(), 9);
+    for wire in wires {
+        let bound = binding(&selection, wire).expect("a selected Stock operation");
+        let restricted = |restriction| {
+            let mut next = selection.clone();
+            next.restrictions = vec![RestrictionEntryV1 {
+                definition: bound.interface,
+                restriction,
+            }];
+            next
+        };
+        let disabled = restricted(RestrictionV1::Disabled(9));
+        let reason = check(&disabled, &races).expect("a live race needs every operation");
+        assert!(reason.contains("2 live Escrow obligations held by Stock races"));
+        // The closure of a claim is wider than its own operation. It keeps every
+        // interface that the native bundle of the claim declares.
+        if stock_claim_completions().contains(&wire) {
+            let reason = check(&disabled, &claims).expect("an award needs its claim");
+            assert!(reason.contains("1 live Escrow obligations"), "{reason}");
+        }
+        assert_eq!(check(&disabled, &LiveObligations::default()), None);
+        assert_eq!(
+            check(&restricted(RestrictionV1::CompletionOnly(9)), &races),
+            None
         );
     }
 }

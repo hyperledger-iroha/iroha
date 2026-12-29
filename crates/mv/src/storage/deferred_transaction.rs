@@ -36,7 +36,10 @@ impl<'store, K: Key, V: Value> Block<'store, K, V> {
     pub fn deferred_transaction(&mut self) -> DeferredTransaction<'_, 'store, K, V> {
         // An unopened apply can poison the parent by exhausting its counter
         // without borrowing either writer. Always check the parent separately.
-        if self.failed || !self.has_checked_deferred_pair() {
+        // Both checks inspect only inline state. Combine them into a
+        // single branch in the wide World constructor. The slow path
+        // still checks failure before accessing either writer.
+        if self.failed | !self.has_checked_deferred_pair() {
             self.check_deferred_pair();
         }
         DeferredTransaction {
@@ -172,7 +175,8 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
     /// A wide owner can release each child in place without partially moving
     /// hundreds of fields. If a later child panics, unvisited journals still
     /// roll back in the owner's original field order. The only operation on
-    /// an applied slot is to drop it.
+    /// an applied slot is to discard it. On success neither field holds
+    /// resources, so wide aggregates may elide its destructor.
     ///
     /// # Panics
     /// Panics on a second apply or on the same parent failures as [`Self::apply`].
@@ -189,7 +193,12 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
         } else {
             Self::apply_initialized(self.journal.take().expect("original deferred map parent"));
         }
+        // The World aggregate relies on every successful slot being inert.
+        let Self { parent, journal } = self;
+        debug_assert!(parent.is_none() && journal.is_none());
     }
+
+    #[cold]
     #[inline(never)]
     #[expect(
         clippy::boxed_local,

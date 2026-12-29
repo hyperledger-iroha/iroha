@@ -354,14 +354,23 @@ fn peer_reference_template_matches_runtime_defaults() {
     use iroha_config::parameters::user::Root;
 
     let parse = |include_defaults| {
+        let template = peer_reference_template(include_defaults);
+        let relay = template["amx_relay"].as_table().expect("relay settings");
+        for key in [
+            "journal_dir",
+            "poll_interval_ms",
+            "max_source_heights_per_pass",
+            "max_finality_proof_reads",
+            "max_pending_finality_walks",
+        ] {
+            assert_eq!(relay.contains_key(key), include_defaults, "amx_relay.{key}");
+        }
+        assert!(!relay.contains_key("routes"));
         // A filename in the working directory resolves the same relative paths
         // as built-in defaults. Inline sources synthesize a test source directory.
         ConfigReader::new()
             .without_env()
-            .with_toml_source(TomlSource::new(
-                "peer.toml".into(),
-                peer_reference_template(include_defaults),
-            ))
+            .with_toml_source(TomlSource::new("peer.toml".into(), template))
             .read_and_complete::<Root>()
             .expect("the peer reference must match the production schema")
             .parse()
@@ -369,6 +378,8 @@ fn peer_reference_template_matches_runtime_defaults() {
     };
     let minimal = parse(false);
     let mut explicit = parse(true);
+    assert!(minimal.amx_relay.routes.is_empty());
+    assert!(explicit.amx_relay.routes.is_empty());
 
     // File and default origins differ by construction. Check these values first,
     // then use the same origin for the full redacted runtime comparison.

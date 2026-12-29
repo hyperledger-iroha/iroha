@@ -257,6 +257,178 @@ fn links_and_added_files_are_refused() {
     assert!(source.payload.read_to_end(&mut bytes).is_err());
 }
 
+/// Three files of which `b` is read in several parts, with an empty file between the others.
+#[cfg(unix)]
+fn multi_read_site(site: &Path) -> Vec<u8> {
+    fs::create_dir_all(site.join("nested")).unwrap();
+    let files = [bytes(1_000), bytes(300_000), Vec::new(), bytes(2_000)];
+    for (name, content) in ["a", "nested/b", "nested/c", "z"].iter().zip(&files) {
+        fs::write(site.join(name), content).unwrap();
+    }
+    files.concat()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_changed_between_reads_is_refused_by_the_next_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    type Change = fn(&Path);
+    let changes: [(&str, Change); 7] = [
+        ("rewritten in place", |file| {
+            let mut content = fs::read(file).unwrap();
+            // Only bytes that were already read change; the length does not.
+            content[0] ^= 1;
+            let mut target = fs::File::options().write(true).open(file).unwrap();
+            io::Write::write_all(&mut target, &content).unwrap();
+        }),
+        ("grown", |file| {
+            let mut target = fs::File::options().append(true).open(file).unwrap();
+            io::Write::write_all(&mut target, b"!").unwrap();
+        }),
+        ("truncated", |file| {
+            let target = fs::File::options().write(true).open(file).unwrap();
+            target.set_len(299_999).unwrap();
+        }),
+        ("replaced by an equal file", |file| {
+            let copy = file.with_extension("copy");
+            fs::copy(file, &copy).unwrap();
+            fs::rename(copy, file).unwrap();
+        }),
+        ("removed", |file| fs::remove_file(file).unwrap()),
+        ("hard linked", |file| {
+            fs::hard_link(file, file.with_extension("link")).unwrap();
+        }),
+        ("made writable by others", |file| {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o666)).unwrap();
+        }),
+    ];
+    for (description, change) in changes {
+        let directory = tempfile::tempdir().unwrap();
+        let site = directory.path().join("site");
+        let payload = multi_read_site(&site);
+        let mut source = SourceCarInput::open(&site, ChunkProfile::DEFAULT).unwrap();
+        // Stop inside `nested/b`, after a read that continued an earlier one.
+        let mut observed = vec![0; 101_000];
+        for part in observed.chunks_mut(20_200) {
+            source.payload.read_exact(part).unwrap();
+        }
+        assert_eq!(observed, payload[..observed.len()], "{description}");
+        change(&site.join("nested/b"));
+        assert!(
+            source.payload.read_exact(&mut [0; 16]).is_err(),
+            "{description}"
+        );
+        // The refusal is not consumed by the read that reported it.
+        assert!(
+            source.payload.read_exact(&mut [0; 16]).is_err(),
+            "{description}"
+        );
+        assert!(source.payload.revalidate().is_err(), "{description}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_ancestor_is_refused_before_the_file_is_complete() {
+    // The held file is unchanged and its replacement is equal, so only a path check can object.
+    for read_from_start in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let site = directory.path().join("site");
+        let payload = multi_read_site(&site);
+        let mut source = SourceCarInput::open(&site, ChunkProfile::DEFAULT).unwrap();
+        if read_from_start {
+            source.payload.read_exact(&mut vec![0; 101_000]).unwrap();
+        }
+        fs::rename(&site, directory.path().join("moved")).unwrap();
+        multi_read_site(&site);
+        if !read_from_start {
+            assert!(source.payload.read_exact(&mut [0; 1]).is_err());
+            continue;
+        }
+        let mut position = 101_000;
+        let refused = loop {
+            let mut part = [0; 10_000];
+            if source.payload.read_exact(&mut part).is_err() {
+                break position;
+            }
+            // Bytes returned before the refusal are the admitted original's.
+            assert_eq!(part, payload[position..position + part.len()]);
+            position += part.len();
+        };
+        // `nested/b` ends at 301,000: its last read must not succeed.
+        assert!(refused < 301_000, "refused only at {refused}");
+        assert!(source.payload.revalidate().is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_seek_away_from_a_replaced_ancestor_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let site = directory.path().join("site");
+    multi_read_site(&site);
+    let mut source = SourceCarInput::open(&site, ChunkProfile::DEFAULT).unwrap();
+    source.payload.read_exact(&mut vec![0; 101_000]).unwrap();
+    fs::rename(site.join("nested"), directory.path().join("moved")).unwrap();
+    // `a` itself is untouched; the check that `nested/b` still owes refuses.
+    source.payload.rewind().unwrap();
+    assert!(source.payload.read_exact(&mut [0; 1]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn files_changed_before_or_after_their_turn_are_refused_by_the_pass() {
+    for (changed, refused_at) in [("z", 301_000), ("nested/c", 303_000), ("a", 303_000)] {
+        let directory = tempfile::tempdir().unwrap();
+        let site = directory.path().join("site");
+        multi_read_site(&site);
+        let mut source = SourceCarInput::open(&site, ChunkProfile::DEFAULT).unwrap();
+        source.payload.read_exact(&mut vec![0; 101_000]).unwrap();
+        fs::write(site.join(changed), "changed").unwrap();
+        source.payload.read_exact(&mut vec![0; 200_000]).unwrap();
+        let rest = source.payload.read_exact(&mut [0; 2_000]);
+        assert_eq!(rest.is_err(), refused_at == 301_000, "{changed}");
+        // Reaching the end checks the complete inventory again.
+        assert!(source.payload.read(&mut [0; 1]).is_err(), "{changed}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn path_checks_do_not_grow_with_the_number_of_reads() {
+    use iroha_fs::CustodyWorkV1;
+    let directory = tempfile::tempdir().unwrap();
+    let site = directory.path().join("site");
+    let payload = multi_read_site(&site);
+    let mut source = SourceCarInput::open(&site, ChunkProfile::DEFAULT).unwrap();
+    let mut walks = Vec::new();
+    for read_size in [303_000, 10_000, 100] {
+        source.payload.rewind().unwrap();
+        let before = CustodyWorkV1::current_thread();
+        let mut observed = vec![0; payload.len()];
+        for part in observed.chunks_mut(read_size) {
+            source.payload.read_exact(part).unwrap();
+        }
+        assert_eq!(observed, payload);
+        walks.push(CustodyWorkV1::current_thread().since(before).ancestry_walks);
+    }
+    assert!(walks[0] > 0);
+    // A sequential pass pays for each file's path once, whatever its read size.
+    assert_eq!(walks, vec![walks[0]; 3]);
+
+    // Reads that do not follow one another keep their own complete checks.
+    let before = CustodyWorkV1::current_thread();
+    for offset in [200_000, 100_000, 150_000] {
+        source.payload.seek(SeekFrom::Start(offset)).unwrap();
+        let mut part = [0; 10];
+        source.payload.read_exact(&mut part).unwrap();
+        let offset = usize::try_from(offset).unwrap();
+        assert_eq!(part, payload[offset..offset + 10]);
+    }
+    let scattered = CustodyWorkV1::current_thread().since(before);
+    assert!(scattered.ancestry_walks >= 3 * 2);
+}
+
 #[test]
 #[ignore = "release qualification: streams more than the eager 512 MiB bound"]
 fn planning_crosses_the_eager_directory_bound() {

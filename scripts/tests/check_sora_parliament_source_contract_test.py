@@ -3768,7 +3768,7 @@ def test_native_fee_boundary_rejects_changed_live_authority_or_assessment(
             _check_fee_boundary({**sources, path: changed})
 
 
-@pytest.mark.parametrize("method", ("fn apply(", "fn apply_after_batch_preflight("))
+@pytest.mark.parametrize("method", ("fn apply_in_place(", "fn apply_after_batch_preflight("))
 def test_native_fee_boundary_requires_each_common_asset_payment_hook(method: str) -> None:
     sources = _fee_boundary_sources()
     path = FEE_BOUNDARY_PATHS[3]
@@ -3780,6 +3780,55 @@ def test_native_fee_boundary_requires_each_common_asset_payment_hook(method: str
     sources[path] = sources[path].replace(outer, changed, 1) + "\n/* " + original + " */\n"
     with pytest.raises(RuntimeError):
         _check_fee_boundary(sources)
+
+
+@pytest.fixture(scope="module")
+def prepared_transfer_plan() -> str:
+    path = FEE_BOUNDARY_PATHS[3]
+    plan = guard.rust_item(guard.read(path), "impl PreparedNumericTransferPlan {", path)
+    guard.require_transfer_payment_order(plan, path)
+    return plan
+
+
+@pytest.mark.parametrize("replacement", (
+    "let _ = self.apply_in_place(state_transaction);",
+    "if false { self.apply_in_place(state_transaction)?; }",
+    "self.apply_in_place(state_transaction)?; self.apply_in_place(state_transaction)?;",
+))
+def test_native_fee_boundary_requires_checked_transfer_delegation(
+    prepared_transfer_plan: str, replacement: str,
+) -> None:
+    """A successful wrapper always consumes the result of exactly one application."""
+    original = "self.apply_in_place(state_transaction)?;"
+    assert prepared_transfer_plan.count(original) == 1
+    changed = prepared_transfer_plan.replace(original, replacement + " /* " + original + " */")
+    with pytest.raises(RuntimeError, match="propagate in-place apply"):
+        guard.require_transfer_payment_order(changed, FEE_BOUNDARY_PATHS[3])
+
+
+@pytest.mark.parametrize("method", ("fn apply_in_place(", "fn apply_after_batch_preflight("))
+@pytest.mark.parametrize("mutation", ("late", "bypass", "ignore", "double", "wrong_delta"))
+def test_native_fee_boundary_requires_one_checked_payment_before_each_write(
+    prepared_transfer_plan: str, method: str, mutation: str,
+) -> None:
+    """The live assessment and the exact transfer must remain in the same checked path."""
+    path = FEE_BOUNDARY_PATHS[3]
+    body = guard.rust_item(prepared_transfer_plan, method, path)
+    start = body.index("if self.retail_payment {")
+    middle = body.index("state_transaction", body.index(")?;", start))
+    end = body.index(")?;", middle) + 3
+    payment, write = body[start:middle], body[middle:end]
+    changed = {
+        "late": write + payment,
+        "bypass": "if false {" + payment + "}" + write,
+        "ignore": payment.replace(")?;", ").ok();") + write,
+        "double": payment + write + payment,
+        "wrong_delta": payment + write.replace("&self.amount,", "&other.amount,"),
+    }[mutation]
+    assert changed != body[start:end]
+    mutated = body[:start] + changed + body[end:]
+    with pytest.raises(RuntimeError, match="native assessment must precede"):
+        guard.require_transfer_payment_order(prepared_transfer_plan.replace(body, mutated, 1), path)
 
 
 CORE_MODULE_LINT = "#[cfg_attr(test, deny(clippy::large_stack_arrays))]\n"

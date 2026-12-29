@@ -33,6 +33,30 @@ def test_repository_target_inventory() -> None:
     assert TARGET_INVENTORY.check_metadata(metadata) == []
 
 
+def test_iroha_rustdoc_preserves_both_public_libraries() -> None:
+    """Reserve doc/iroha for the client and doc/iroha_cli for the CLI implementation."""
+    client = tomllib.loads((ROOT / "crates/iroha/Cargo.toml").read_text())
+    cli = ROOT / "crates/iroha_cli"
+    implementation = tomllib.loads((cli / "Cargo.toml").read_text())
+    executables = tomllib.loads((cli / "bins/Cargo.toml").read_text())
+    assert client["package"]["name"] == "iroha"
+    assert client.get("lib", {}).get("name", "iroha") == "iroha"
+    assert client.get("lib", {}).get("doc", True)
+    assert implementation["lib"]["name"] == "iroha_cli"
+    assert implementation["lib"].get("doc", True)
+
+    launcher, = (target for target in executables["bin"] if target["name"] == "iroha")
+    assert launcher.get("doc", True) is False
+    assert launcher.get("test", True) is True
+    assert launcher["required-features"] == ["cli"]
+    # Any new API or example in the entry point requires a fresh documentation decision.
+    assert (cli / "bins" / launcher["path"]).read_text().split() == (
+        "//! Iroha client CLI executable.\n"
+        "fn main() -> std::process::ExitCode { "
+        "iroha_cli::main_entry(iroha_core::compiled_build_metadata!()) }"
+    ).split()
+
+
 def test_kaigi_hub_keeps_its_declared_owner_behind_hub_cli() -> None:
     metadata = TARGET_INVENTORY.load_metadata(ROOT)
     owner = ("iroha_kaigi_route", "kaigi-hub")
@@ -62,13 +86,21 @@ def test_operator_and_adoption_tools_require_their_own_build_selection() -> None
         ("iroha_kaigi_route", "hub-cli", ["dep:clap", "dep:tracing-subscriber"], {"kaigi-hub"}),
         ("iroha_torii", "taira-connect-bin", ["connect"], {"iroha-taira-connect"}),
         ("iroha_adoption_import", "adoption-tools", [], {
-            "taira-observe-boundary", "taira-proof-export", "taira-replay-parliament",
+            "taira-checkpoint-check", "taira-observe-boundary", "taira-proof-export", "taira-replay-parliament",
             "taira-review-manifests", "taira-verify-history", "taira-verify-snapshot",
         }),
         ("iroha_adoption_import", "native-successor", [
             "adoption-tools", "dep:base64", "dep:iroha_core", "dep:iroha_core_privacy",
             "dep:ivm_abi", "dep:ivm_artifact_admission",
-        ], {"taira-review-runtime"}),
+        ], {"taira-cut-transactions", "taira-review-runtime"}),
+        ("iroha_adoption_import", "seat-sign", [
+            "adoption-tools", "dep:iroha_config", "dep:iroha_config_base", "dep:rustix",
+        ], {"taira-seat-sign"}),
+        ("iroha_adoption_import", "cut-run", [
+            "native-successor", "dep:iroha_config", "dep:iroha_config_base", "dep:iroha_futures",
+            "dep:iroha_p2p", "dep:rustix", "dep:tempfile", "dep:tokio", "dep:tracing-subscriber",
+            "iroha_core/taira-cut", "rustix/fs",
+        ], {"taira-cut-run"}),
     ):
         package = packages[owner]
         assert package["features"][feature] == requires

@@ -115,6 +115,11 @@ isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn validate(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
     "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::impl EngineRule",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_under<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn project_ordered_records<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_at_projection<S>(",
     "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
     "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("]
   model := scheduleBootstrap

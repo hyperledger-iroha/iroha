@@ -1,4 +1,4 @@
-import Fastpq.Security.Payment
+import Fastpq.Security.ValidationFee
 
 /-! Structural replay of the authority-paid, replay-key-only profile.
 The companion Rust oracle checks the real signatures and hash calls. -/
@@ -36,7 +36,8 @@ def payment (raw : Bytes) : Option String := do
   let amount := view.call.amount.units
   let limits := p.charges.map fun c => s!"{c.kind.val}={c.amount}"
   let read := fun name => (p.metadata.lookup name).bind ReplayFields.unsigned
-  return String.intercalate "\t" [hex body,toString n,hex (TransactionAuth.external body),
+  return String.intercalate "\t" [hex body,toString n,toString (ValidationFee.metered tx),
+    hex (TransactionAuth.external body),
     toString amount,shown view.call.scope,shown p.nonce,shown p.gas,
     shown (read "tx_sequence"),shown (read "expires_at_height"),
     if limits.isEmpty then "-" else String.intercalate "," limits]

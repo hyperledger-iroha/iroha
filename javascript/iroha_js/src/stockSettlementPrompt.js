@@ -125,7 +125,7 @@ function renderReview(review) {
   const cost = node("div");
   const maximum = node("dd");
   maximum.append(node("strong", `${review.maxFee} XOR`));
-  cost.append(node("dt", "Your fee limit"), maximum);
+  cost.append(node("dt", review.feeSponsor ? "Fee limit, paid by a sponsor" : "Your fee limit"), maximum);
   const pool = node("div");
   const total = node("dd");
   total.append(node("strong", `${claim ? review.amount : review.pool} XOR`));
@@ -144,6 +144,9 @@ function renderReview(review) {
     field(binding, "Verified result", `${result} · ${review.entrants.length} entrants`);
   }
   field(binding, "Your signing account", review.authority);
+  if (review.feeSponsor) {
+    field(binding, "Fee sponsor", `${review.feeSponsor.programId} · revision ${review.feeSponsor.programRevision}`);
+  }
   field(binding, "Network", review.networkId);
   field(binding, "Session", review.sessionId);
   field(binding, "Finalized revision", review.revision);

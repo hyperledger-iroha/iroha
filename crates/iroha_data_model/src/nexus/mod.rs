@@ -41,6 +41,7 @@ mod private_settlement;
 mod private_swap;
 mod relay;
 mod runtime_catalog;
+mod stock_race_fees;
 pub use amx_context::*;
 pub use axt::*;
 pub use committee::*;
@@ -66,6 +67,7 @@ pub use runtime_catalog::*;
 pub use staking::*;
 mod staking_preparation;
 pub use staking_preparation::*;
+pub use stock_race_fees::*;
 /// Consensus-wide maximum number of simultaneously active execution lanes.
 ///
 /// This is a protocol admission bound shared by lifecycle catalogs, merge

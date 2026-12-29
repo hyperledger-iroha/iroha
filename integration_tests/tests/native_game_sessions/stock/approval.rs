@@ -117,6 +117,7 @@ pub(super) async fn sign_from_policy(
                 revision: source.revision,
                 xor_asset: source.asset_definition.clone(),
                 max_fee,
+                sponsor: None,
                 creation_time_ms: u64::try_from(creation_time.as_millis())?,
                 ttl_ms: u64::try_from(ttl.as_millis())?,
                 action,

@@ -155,6 +155,7 @@ impl Charges {
         ensure!(
             receipt.debit_source == FeeDebitSource::Account(payer.clone())
                 && receipt.settlement == NexusFeeSettlementV1::Burn
+                && !receipt.fee_amount.is_zero()
                 && receipt.fee_amount == self.root.per_instruction_fee
                 && receipt.schedule.per_instruction_fee == self.root.per_instruction_fee
                 && receipt.schedule.instruction_count == 1

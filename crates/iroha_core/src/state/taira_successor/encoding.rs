@@ -16,7 +16,10 @@ use mv::storage::{Storage, StorageReadOnly};
 use norito::json::{self, JsonDeserialize, JsonSerialize, Value};
 use std::collections::BTreeMap;
 
-const LIMIT: usize = 64 << 20;
+/// One table may fill the whole snapshot. On the original network anybody can register an account
+/// with 16 MB of metadata for a fixed fee, so a lower limit would let a stranger stop the
+/// conversion.
+const LIMIT: usize = crate::snapshot::TAIRA_SNAPSHOT_BOUND;
 const CAPACITY_OWNER: &str = "sorafs.owner_account_id";
 
 /// Check a complete, ordered ledger using the node's reserve, spent-claim,
@@ -35,13 +38,14 @@ pub fn wallet_generation(
 
 fn encode<T: JsonDeserialize + JsonSerialize>(
     input: &str,
+    limit: usize,
     _: fn(&WorldData) -> &T,
 ) -> Result<String, &'static str> {
-    if input.is_empty() || input.len() > LIMIT {
+    if input.is_empty() || input.len() > limit {
         return Err("invalid owner table length");
     }
     let rows = json::from_str::<T>(input).map_err(|_| "owner table rejected")?;
-    let canonical = json::to_json_bounded(&rows, LIMIT).map_err(|_| "owner table overflow")?;
+    let canonical = json::to_json_bounded(&rows, limit).map_err(|_| "owner table overflow")?;
     if canonical != input {
         let parse = |s: &str| json::from_str::<Value>(s).map_err(|_| "invalid owner table");
         if parse(input)? != parse(&canonical)? {
@@ -58,10 +62,14 @@ fn encode<T: JsonDeserialize + JsonSerialize>(
 /// Rejects unsupported stores, unparseable keys, an excessive length or
 /// a mismatch between the converted input and its native representation.
 pub fn owner_table(name: &str, input: &str) -> Result<String, &'static str> {
+    owner_table_within(name, input, LIMIT)
+}
+
+fn owner_table_within(name: &str, input: &str, limit: usize) -> Result<String, &'static str> {
     macro_rules! owners {
         ($($field:ident),+ $(,)?) => {
             match name {
-                $(stringify!($field) => encode(input, |world| &world.$field),)+
+                $(stringify!($field) => encode(input, limit, |world| &world.$field),)+
                 _ => Err("not a rekeyed owner table"),
             }
         };
@@ -393,6 +401,17 @@ mod tests {
     fn taira_native_wallet_generation_refuses_broken_records() {
         let key = KagemushaWalletLedgerKeyV1::from_parts(1, [1; 32], [2; 32], [0; 32]);
         assert!(wallet_generation(&BTreeMap::from([(key, vec![0])])).is_err());
+    }
+
+    #[test]
+    fn taira_native_owner_table_may_fill_the_whole_snapshot() {
+        const EMPTY: &str = r#"{"revert":{},"blocks":{}}"#;
+        assert_eq!(LIMIT, crate::snapshot::TAIRA_SNAPSHOT_BOUND);
+        for table in ["domains", "assets", "asset_definitions", "accounts"] {
+            let within = |limit| owner_table_within(table, EMPTY, limit);
+            assert_eq!(within(EMPTY.len()).unwrap(), EMPTY);
+            assert!(within(EMPTY.len() - 1).is_err());
+        }
     }
 
     #[test]

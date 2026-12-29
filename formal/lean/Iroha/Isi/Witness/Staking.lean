@@ -123,8 +123,23 @@ theorem key_lead_and_proof_shape :
     let late := {s with keyLead := 6}
     (candidateAdmission late candidate).isOk = false ∧
       (candidateAdmission late {candidate with activation := 47}).isOk = true ∧
-      (candidateAdmission {s with allowedSuites := [.bls]} candidate).isOk = false ∧
       (candidateAdmission {s with schedule := {s.schedule with popBytes := fun _ => 96}} candidate).isOk = false := by
+  decide +kernel
+
+/-- A BLS-only list admits a new global ML-DSA peer during the order and
+after the handoff. Neither path extends the list for a committee peer. -/
+theorem unlisted_suite_requires_global_staking_admission :
+    let ordered := {globalState (.ok (some order)) with allowedSuites := [.bls]}
+    let absent := {globalState (.ok none) with allowedSuites := [.bls]}
+    let keys := [100,101,102,103]
+    let incumbent := {globalState (.ok none) {epoch with beacon := .pqV1} ⟨keys,keys⟩ with
+      allowedSuites := [.bls]}
+    let committee := {candidate with registration := {candidate.registration with key := (1,⟨8⟩)}}
+    (registerCandidate ⟨8⟩ candidate).succeeds (world ordered) = true ∧
+      (preparePeer absent candidate 21).isOk = false ∧
+      (preparePeer incumbent candidate 21).isOk = true ∧
+      (preparePeer ordered committee 21).isOk = false ∧
+      (preparePeer incumbent committee 21).isOk = false := by
   decide +kernel
 
 theorem pq_roster_requires_uniform_ml_dsa :

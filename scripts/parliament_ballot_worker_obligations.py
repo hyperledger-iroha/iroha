@@ -891,6 +891,9 @@ def single_entry(image: worker_image.Image, sites: list[counts.Site]) -> dict:
                 "thread entry may escape or be overwritten")
     else:
         raise ValueError("no straight-line call to pthread_create")
+    # The native stub has no function body in the call graph. Retain the
+    # launch block so a cleanup cannot enter it without calling the wrapper.
+    launch_block = block
     # One chain of calls from the thread entry down to the verifier, outside any loop.
     chain, current = [], verify
     while current != entry:
@@ -914,6 +917,8 @@ def single_entry(image: worker_image.Image, sites: list[counts.Site]) -> dict:
     for owner in image.functions.values():
         pads += len(owner.pads)
         blocks = worker_image.reachable(owner, owner.pads)
+        if owner.start == function.start:
+            require(launch_block not in blocks, "a landing pad reaches the thread launch block")
         for site, target, _ in owner.calls:
             if target not in image.stubs and image.block_of(site)[1] in blocks:
                 visit(target)
@@ -929,6 +934,7 @@ def single_entry(image: worker_image.Image, sites: list[counts.Site]) -> dict:
                 visit(target)
     require(not after & kernels, "a landing pad leads to a kernel")
     require(entry not in after, "a landing pad leads to the thread entry")
+    require(not after & visited, "a landing pad leads to a thread launcher")
     require(not indirect, "unresolved indirect calls reachable after a landing pad")
     return {"call_chain": chain[::-1], "thread_entry": image.functions[entry].name, "landing_pads": pads,
             "functions_after_a_landing_pad": len(after), "indirect_calls_after_a_landing_pad": indirect}
@@ -957,10 +963,9 @@ def native_storage(evidence: Evidence) -> dict:
         charges = []
         for report in rows:
             values = report["native_malloc_bytes"], report["native_mapping_bytes"]
-            allowance = (64 << 20) - report["workspace_reserved_bytes"]
-            require(all(type(v) is int and v >= 0 for v in values)
-                    and report["native_allowance_bytes"] == allowance and sum(values) <= allowance
-                    and report["native_storage_enforced"] is False, "missing or inconsistent native observation")
+            allowance = probe.native_allowance(report)
+            require(all(type(v) is int and v >= 0 for v in values) and sum(values) <= allowance,
+                    "missing or inconsistent native observation")
             charges.append(sum(values))
         sweep = mode.stamp_sweep
         require(sweep["stamp_native_observations"] == sweep["shapes"] > 0,
@@ -1008,8 +1013,10 @@ def stack_graph(image: worker_image.Image) -> dict:
             cycles += 1
             continue
         head, = group
-        if graph[head] <= depths.keys():
-            depths[head] = image.functions[head].frame + max((depths[c] for c in graph[head]), default=0)
+        # Components arrive callees first. A recursive sibling leaves its
+        # own path unresolved but cannot erase a finite direct path.
+        finite = (depths[c] for c in graph[head] if c in depths)
+        depths[head] = image.functions[head].frame + max(finite, default=0)
     return {"recursive_components": cycles, "indirect_sites": sum(len(f.indirect) for f in image.functions.values()),
             "native_sites": sum(target in image.stubs for f in image.functions.values() for _, target, _ in f.calls),
             "maximum_acyclic_direct_bytes": max(depths.values(), default=0)}

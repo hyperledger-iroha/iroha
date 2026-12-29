@@ -258,7 +258,11 @@ fn sumeragi_amx_deadline_step_aborts_in_the_first_block_after_the_deadline() {
     let state = blank_state();
     for (height, expected) in [(5, vec![]), (6, vec![expiring.id().unwrap()])] {
         let mut block = state.block(header(height));
-        *block.world.sumeragi_amx.get_mut() = seeded.clone();
+        *block.world.sumeragi_amx.get_mut() = super::RetainedGlobalAmx::admit(
+            &seeded,
+            block.pipeline_ivm_prepared_cache.execution_budget(),
+        )
+        .unwrap();
         let _guard = crate::exec_witness::exec_witness_guard();
         crate::exec_witness::start_block();
         let count = block.advance_sumeragi_amx().unwrap();
@@ -300,7 +304,11 @@ fn sumeragi_amx_deadline_step_aborts_in_the_first_block_after_the_deadline() {
     }
     // Nothing to expire leaves the cell untouched.
     let mut idle = state.block(header(3));
-    *idle.world.sumeragi_amx.get_mut() = seeded;
+    *idle.world.sumeragi_amx.get_mut() = super::RetainedGlobalAmx::admit(
+        &seeded,
+        idle.pipeline_ivm_prepared_cache.execution_budget(),
+    )
+    .unwrap();
     assert_eq!(idle.advance_sumeragi_amx().unwrap(), 0);
 }
 
@@ -528,7 +536,11 @@ fn amx_relay_decode_refusal_keeps_original_undecided_record_and_retries_proof() 
     seeded.begin(1, 4000, 1_000, &tx).unwrap();
     let state = blank_state();
     let mut block = state.block(header(2));
-    *block.world.sumeragi_amx.get_mut() = seeded.clone();
+    *block.world.sumeragi_amx.get_mut() = super::RetainedGlobalAmx::admit(
+        &seeded,
+        block.pipeline_ivm_prepared_cache.execution_budget(),
+    )
+    .unwrap();
     let mut transaction = block.transaction();
     norito::with_decode_limits_scope(refused_decode_limits(), || {
         RelayAmxPreparedV1 { proof }.execute(&authority(7), &mut transaction)
@@ -537,12 +549,16 @@ fn amx_relay_decode_refusal_keeps_original_undecided_record_and_retries_proof() 
     let error = transaction.require_storage_admission().unwrap_err();
     assert!(matches!(error, StateStorageAdmissionError::AmxDecode(_)));
     drop(transaction);
-    assert_eq!(block.world.sumeragi_amx.get(), &seeded);
+    assert_eq!(&**block.world.sumeragi_amx.get(), &seeded);
     assert!(
         matches!(block.commit_world_overlay_for_testing(), Err(TransactionsBlockError::LocalStateStorage(local)) if local == error)
     );
     let mut retry = state.block(header(2));
-    *retry.world.sumeragi_amx.get_mut() = seeded;
+    *retry.world.sumeragi_amx.get_mut() = super::RetainedGlobalAmx::admit(
+        &seeded,
+        retry.pipeline_ivm_prepared_cache.execution_budget(),
+    )
+    .unwrap();
     execute(&mut retry, RelayAmxPreparedV1 { proof: original }).unwrap();
     assert!(retry.require_storage_admission().is_ok());
     let record = retry
@@ -660,7 +676,11 @@ fn amx_deadline_record_refusal_keeps_original_pending_state_and_typed_retry() {
     }
     let state = blank_state();
     let mut block = state.block(header(6));
-    *block.world.sumeragi_amx.get_mut() = seeded.clone();
+    *block.world.sumeragi_amx.get_mut() = super::RetainedGlobalAmx::admit(
+        &seeded,
+        block.pipeline_ivm_prepared_cache.execution_budget(),
+    )
+    .unwrap();
     let original_pointer = block.world.sumeragi_amx.get().transactions.as_ptr();
     let original_capacity = block.world.sumeragi_amx.get().transactions.capacity();
     let expected = norito::core::DecodeResourceError::AllocationFailed { bytes: 57 };
@@ -672,23 +692,27 @@ fn amx_deadline_record_refusal_keeps_original_pending_state_and_typed_retry() {
     );
     let _guard = crate::exec_witness::exec_witness_guard();
     crate::exec_witness::start_block();
+    let budget = block.pipeline_ivm_prepared_cache.execution_budget().clone();
     let mut calls = 0;
     // Refuse the record callback after one genuine witness write. This is a typed
     // local boundary control, not a claim of physical allocator fault injection.
-    let error = block
+    let super::AmxWriteError::Record(error) = block
         .advance_sumeragi_amx_with(|record| {
             calls += 1;
             if calls == 2 {
-                return Err(super::AmxError::Resource(original.take().unwrap()));
+                return Err(super::AmxError::Resource(original.take().unwrap()).into());
             }
-            super::write(record)
+            super::write(record, &budget)
         })
-        .expect_err("unfinished witness output cannot prune the original source");
+        .expect_err("unfinished witness output cannot prune the original source")
+    else {
+        panic!("the original codec owner was lost")
+    };
     assert_eq!(
         super::classified_decode_refusal(&error).map(|owner| owner.resource_error()),
         Some(expected)
     );
-    assert_eq!(block.world.sumeragi_amx.get(), &seeded);
+    assert_eq!(&**block.world.sumeragi_amx.get(), &seeded);
     assert_eq!(
         block.world.sumeragi_amx.get().transactions.as_ptr(),
         original_pointer
@@ -735,4 +759,258 @@ fn amx_deadline_record_refusal_keeps_original_pending_state_and_typed_retry() {
             .is_some()
     );
     assert_eq!(block.advance_sumeragi_amx().unwrap(), 0);
+}
+
+fn registered_coordinator() -> SumeragiAmxState {
+    let mut source = SumeragiAmxState::default();
+    for ds in [Dataspace::new(DS1), Dataspace::new(DS2)] {
+        source
+            .register_dataspace(
+                ds.id,
+                AmxForeignInstanceV1::new(
+                    ds.instance(),
+                    authenticated_genesis(ds.chain.genesis())
+                        .unwrap()
+                        .into_parts()
+                        .0,
+                    iroha_data_model::sumeragi_finality::CertifiedResultScope::NonGlobal,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    source
+}
+
+#[test]
+fn global_amx_graph_charges_the_complete_generation_and_shares_its_lifetime() {
+    use super::{RetainedGlobalAmx, native::Edit};
+    use iroha_allocation::AllocationBudget;
+
+    let mut source = registered_coordinator();
+    source.begin(1, 4_000, 1_000, &transaction(9, 84)).unwrap();
+    source.transactions[0]
+        .yes
+        .push(iroha_data_model::sumeragi_amx::AmxYesV1 {
+            participant: DS1,
+            effects_hash: [0x29; 32],
+        });
+    source.validate().unwrap();
+    let pool = AllocationBudget::new(4 << 20);
+    let cut = RetainedGlobalAmx::admit(&source, &pool).unwrap();
+    let demand = pool.reserved_bytes();
+    assert_eq!(cut.allocation_bytes(), Some(demand));
+    assert_eq!(
+        norito::encode_canonical(&cut).unwrap(),
+        norito::encode_canonical(&source).unwrap()
+    );
+    assert_eq!(
+        norito::json::to_json(&cut).unwrap(),
+        norito::json::to_json(&source).unwrap()
+    );
+    let raw = norito::json::to_json(&source).unwrap();
+    let mut parser = norito::json::Parser::new(&raw);
+    let restored = RetainedGlobalAmx::decode_snapshot(&mut parser, &pool).unwrap();
+    parser.finish_document().unwrap();
+    assert_eq!(restored, cut);
+    assert_eq!(pool.reserved_bytes(), 2 * demand);
+    drop(restored);
+    assert_eq!(&*cut, &source);
+    assert!(cut.belongs_to(&pool));
+    let other = AllocationBudget::new(pool.limit_bytes());
+    assert!(!cut.belongs_to(&other));
+    let view = cut.clone();
+    assert_eq!(view.transactions.as_ptr(), cut.transactions.as_ptr());
+    assert_eq!(
+        view.dataspaces[1].tracker.current.committee.as_ptr(),
+        cut.dataspaces[1].tracker.current.committee.as_ptr()
+    );
+    drop(cut);
+    assert_eq!(pool.reserved_bytes(), demand);
+    pool.set_limit_bytes(2 * demand - 1);
+    assert!(RetainedGlobalAmx::admit(&view, &pool).is_err());
+    assert_eq!(pool.reserved_bytes(), demand);
+    pool.set_limit_bytes(2 * demand);
+    let copy = RetainedGlobalAmx::admit(&view, &pool).unwrap();
+    assert_eq!(pool.reserved_bytes(), 2 * demand);
+    assert_ne!(view.transactions.as_ptr(), copy.transactions.as_ptr());
+    assert_eq!(view, copy);
+    assert_ne!(view, RetainedGlobalAmx::default());
+    drop(copy);
+    pool.set_limit_bytes(4 << 20);
+    // Exercise storage projection in isolation. Authentication of the next context
+    // is tested by the certified handoff tests.
+    let next_context = &source.dataspaces[1].tracker.current;
+    let advanced =
+        RetainedGlobalAmx::project(&view, Edit::Handoff(0, next_context), &pool).unwrap();
+    assert_eq!(
+        advanced.dataspaces[0].tracker.previous.as_ref(),
+        Some(&view.dataspaces[0].tracker.current)
+    );
+    assert_eq!(&advanced.dataspaces[0].tracker.current, next_context);
+    assert_eq!(
+        pool.reserved_bytes(),
+        advanced.allocation_bytes().unwrap() + demand
+    );
+    drop(advanced);
+    assert_eq!(&*view, &source);
+    drop(view);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn global_amx_caught_graph_refusal_preserves_reader_and_blocks_publication() {
+    use crate::state::{StateStorageAdmissionError, storage_transactions::TransactionsBlockError};
+    let _pin = crossbeam_epoch::pin();
+    let state = blank_state();
+    let registration = Dataspace::new(DS1);
+    let pool = state.ivm_execution_budget();
+    let mut block = state.block(header(1));
+    let mut tx = block.transaction();
+    let before = tx.world.sumeragi_amx.get().clone();
+    let occupied = pool
+        .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())
+        .unwrap();
+    assert!(
+        registration
+            .register()
+            .execute(&authority(7), &mut tx)
+            .is_err()
+    );
+    let local = tx.require_storage_admission().unwrap_err();
+    assert!(matches!(
+        &local,
+        StateStorageAdmissionError::NativeAmx(super::NativeAmxAdmissionError::Admission(
+            iroha_allocation::AllocationRefusal::Capacity { .. }
+        ))
+    ));
+    assert!(local.release_wait().is_some());
+    drop(occupied);
+    assert_eq!(tx.world.sumeragi_amx.get(), &before);
+    tx.apply();
+    assert_eq!(block.require_storage_admission(), Err(local.clone()));
+    assert!(matches!(
+        block.commit_world_overlay_for_testing(),
+        Err(TransactionsBlockError::LocalStateStorage(error)) if error == local
+    ));
+    let mut retry = state.block(header(1));
+    execute(&mut retry, registration.register()).unwrap();
+    assert_eq!(retry.world.sumeragi_amx.get().dataspaces.len(), 1);
+    assert!(before.dataspaces.is_empty());
+}
+
+#[test]
+fn global_amx_second_deadline_frame_refusal_discards_the_whole_batch_and_candidate() {
+    use super::{AmxWriteError, NativeAmxAdmissionError, RetainedGlobalAmx, native::Edit};
+    use crate::state::StateStorageAdmissionError;
+    let mut source = registered_coordinator();
+    for tx in [transaction(5, 85), transaction(5, 86), transaction(9, 87)] {
+        source.begin(2, 8_000, 1_000, &tx).unwrap();
+    }
+    let _pin = crossbeam_epoch::pin();
+    let state = blank_state();
+    let pool = state.ivm_execution_budget();
+    let original = RetainedGlobalAmx::admit(&source, &pool).unwrap();
+    let mut block = state.block(header(6));
+    *block.world.sumeragi_amx.get_mut() = original.clone();
+    let baseline = pool.reserved_bytes();
+    let pruned = RetainedGlobalAmx::project(&original, Edit::Prune(6, 24_000), &pool).unwrap();
+    let mut batch = crate::exec_witness::AmxWrites::default();
+    let mut expected = Vec::new();
+    for entry in source
+        .transactions
+        .iter()
+        .filter(|row| row.begin.is_due(6, 24_000))
+    {
+        let record = AmxRecordV1::Decision(iroha_data_model::sumeragi_amx::AmxDecisionV1 {
+            tx: entry.begin.tx,
+            outcome: AmxOutcomeV1::Abort,
+        });
+        batch.record(&record, &pool).unwrap();
+        expected.push(record);
+    }
+    assert_eq!(expected.len(), 2);
+    let demand = pool.reserved_bytes() - baseline;
+    drop((batch, pruned));
+    assert_eq!(pool.reserved_bytes(), baseline);
+    let occupied = pool
+        .try_reserve_bytes(pool.limit_bytes() - baseline - demand + 1)
+        .unwrap();
+    let guard = crate::exec_witness::begin_exec_witness_capture().unwrap();
+    let failure = block.advance_sumeragi_amx().unwrap_err();
+    let AmxWriteError::Graph(
+        error @ NativeAmxAdmissionError::Admission(iroha_allocation::AllocationRefusal::Capacity {
+            ..
+        }),
+    ) = failure
+    else {
+        panic!("deadline batch must keep its original capacity refusal")
+    };
+    assert_eq!(
+        block.require_storage_admission(),
+        Err(StateStorageAdmissionError::NativeAmx(error))
+    );
+    assert_eq!(
+        block.world.sumeragi_amx.get().transactions.as_ptr(),
+        original.transactions.as_ptr()
+    );
+    assert!(crate::exec_witness::drain_exec_witness().writes.is_empty());
+    drop(guard);
+    drop(occupied);
+    assert_eq!(pool.reserved_bytes(), baseline);
+    drop(block);
+    let mut retry = state.block(header(6));
+    *retry.world.sumeragi_amx.get_mut() = original;
+    let _guard = crate::exec_witness::begin_exec_witness_capture().unwrap();
+    assert_eq!(retry.advance_sumeragi_amx().unwrap(), 2);
+    assert_eq!(
+        amx_records(&crate::exec_witness::drain_exec_witness().writes),
+        expected
+    );
+    assert_eq!(retry.world.sumeragi_amx.get().transactions.len(), 1);
+}
+
+#[test]
+fn global_amx_constructor_readmits_both_shells_without_copying_immutable_graphs() {
+    use super::{RetainedGlobalAmx, RetainedNativeAmx, admit_world_state};
+    use iroha_allocation::AllocationBudget;
+    use mv::cell::CellInitialization;
+    let _pin = crossbeam_epoch::pin();
+    let pool = AllocationBudget::new(1 << 28);
+    let mut world = crate::state::World::try_with_execution_budget([], [], [], &pool).unwrap();
+    let foreign = AllocationBudget::new(1 << 20);
+    let original = RetainedGlobalAmx::admit(&registered_coordinator(), &pool).unwrap();
+    world.sumeragi_amx = CellInitialization::try_reserve(&foreign)
+        .unwrap()
+        .initialize(original.clone(), Some(original.clone()));
+    let prior = std::ptr::from_ref(world.sumeragi_amx.view().get());
+    assert!(admit_world_state(&mut world, &foreign).is_err());
+    let pair_bytes = CellInitialization::<RetainedGlobalAmx>::allocation_layouts()
+        .into_iter()
+        .chain(CellInitialization::<RetainedNativeAmx>::allocation_layouts())
+        .map(|layout| layout.size())
+        .sum::<usize>();
+    let baseline = pool.reserved_bytes();
+    pool.set_limit_bytes(baseline + pair_bytes - 1);
+    assert!(admit_world_state(&mut world, &pool).is_err());
+    assert_eq!(pool.reserved_bytes(), baseline);
+    assert!(std::ptr::eq(world.sumeragi_amx.view().get(), prior));
+    pool.set_limit_bytes(baseline + pair_bytes);
+    admit_world_state(&mut world, &pool).unwrap();
+    assert!(!std::ptr::eq(world.sumeragi_amx.view().get(), prior));
+    assert_eq!(
+        world.sumeragi_amx.view().get().dataspaces.as_ptr(),
+        original.dataspaces.as_ptr()
+    );
+    assert_eq!(
+        world
+            .sumeragi_amx
+            .predecessor_view()
+            .get()
+            .as_ref()
+            .unwrap()
+            .dataspaces
+            .as_ptr(),
+        original.dataspaces.as_ptr()
+    );
 }

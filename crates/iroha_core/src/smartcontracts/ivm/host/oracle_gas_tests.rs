@@ -29,7 +29,11 @@ pub(super) fn probe(number: Option<u32>) -> IVM {
     if let Some(number) = number {
         code.extend_from_slice(&encoding::wide::encode_scall(number).to_le_bytes());
     }
-    let template = build_authenticated_test_contract_program(&code, false);
+    oracle_program(&code)
+}
+
+fn oracle_program(code: &[u8]) -> IVM {
+    let template = build_authenticated_test_contract_program(code, false);
     let parsed = ivm::ProgramMetadata::parse(&template).unwrap();
     let profile = ivm::IvmProfileId::of_policy(POLICY);
     let mut interface = parsed.contract_interface.unwrap();
@@ -43,7 +47,7 @@ pub(super) fn probe(number: Option<u32>) -> IVM {
     program.extend_from_slice(&template[parsed.code_offset..]);
     let mut vm = IVM::new(LIMIT);
     vm.load_program_for_profile(&program, profile)
-        .unwrap_or_else(|error| panic!("load {number:?}: {error:?}"));
+        .unwrap_or_else(|error| panic!("load Oracle probe {code:?}: {error:?}"));
     vm
 }
 
@@ -714,6 +718,111 @@ fn oracle_native_reservations_cover_metered_queues_and_refund_the_difference() {
     }
     assert_eq!(by_charge.values().map(Vec::len).sum::<usize>(), 51 + 7);
     assert_eq!(cases, 51 + 7 + CONTROLS.len() + 3);
+}
+
+/// Exercise both orders in Kotodama.OracleTrace.restaged. The two argument
+/// moves belong to the VM program, outside the abstract list of callbacks.
+#[test]
+fn oracle_ordered_queue_matches_the_lean_threshold_and_net_charge() {
+    let address = ContractAddress::derive(
+        &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+            .parse()
+            .unwrap(),
+        &ALICE_ID,
+        222,
+        DataSpaceId::UNIVERSAL,
+    )
+    .unwrap();
+    let definition =
+        AssetDefinitionId::derive_from_components(fixture_domain_id(), "rose".parse().unwrap());
+    let state = scoped_transfer_state(
+        &ALICE_ID,
+        &BOB_ID,
+        definition.clone(),
+        "rose",
+        AssetBalancePolicy::Global,
+        Some(fixture_domain_id()),
+    );
+    let view = state.view();
+    let mut baseline = probe(None);
+    baseline.run().unwrap();
+    // The baseline has the same root, two moves and protected Unit return.
+    let overhead = LIMIT - baseline.remaining_gas();
+    let setup = authenticated_test_probe_setup_gas();
+    let mint = SYSCALL_NFT_MINT_ASSET;
+    let toggle = SYSCALL_SET_TRIGGER_ENABLED;
+    for (first, second, threshold, charged_on_short, partial_count) in [
+        (mint, toggle, 385, 5, 0),
+        // Enabling costs 5 + 68. Restaging costs 2 before the mint's 385.
+        (toggle, mint, 458 + 2, 73 + 2 + 5, 1),
+    ] {
+        let body = [
+            encoding::wide::encode_scall(first),
+            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 10, 19, 0),
+            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 11, 20, 0),
+            encoding::wide::encode_scall(second),
+        ]
+        .map(u32::to_le_bytes)
+        .concat();
+        let mut expected = expected_native_queue(first, &address, &definition, true, None);
+        expected.extend(expected_native_queue(
+            second,
+            &address,
+            &definition,
+            true,
+            None,
+        ));
+        assert_eq!(expected.len(), 2);
+        for available in [4, threshold - 1, threshold, threshold + 1] {
+            let mut vm = oracle_program(&body);
+            let mut host = CoreHostImpl::new(ALICE_ID.clone());
+            host.set_query_state(&view);
+            host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
+                contract_address: address.clone(),
+                contract_subject: address.subject_id(),
+                contract_alias: None,
+                entrypoint: "main".to_owned(),
+            }));
+            for (number, reg) in [(first, 14), (second, 19)] {
+                let (args, reserve, actual) =
+                    arguments(&mut vm, number, &address, &definition, true, &mut None);
+                assert_eq!(args.len(), 2);
+                assert_eq!(
+                    (reserve, actual),
+                    if number == mint { (380, 200) } else { (69, 68) }
+                );
+                vm.set_register(reg, args[0]);
+                vm.set_register(reg + 1, args[1]);
+            }
+            let budget = setup + available;
+            vm.set_gas_limit(budget);
+            let result = vm.run_with_host(&mut host);
+            let (spent, completed) = if available < threshold {
+                assert!(
+                    matches!(result, Err(ivm::VMError::Trap(VmTrap::OutOfGas))),
+                    "{result:?}"
+                );
+                if available < 5 {
+                    (setup, 0)
+                } else {
+                    (setup + charged_on_short, partial_count)
+                }
+            } else {
+                result.unwrap();
+                assert_eq!(vm.call_result_word_count().unwrap(), 1);
+                assert_eq!(vm.public_call_result_word(0).unwrap(), 0);
+                (overhead + 278, 2)
+            };
+            assert_eq!(vm.remaining_gas(), budget - spent);
+            assert_eq!(vm.syscall_reserved_gas(), 0);
+            // Only completed callbacks may have staged effects at this boundary.
+            assert!(matches_native_queue(
+                &host.queued,
+                &expected[..completed],
+                &address
+            ));
+        }
+    }
 }
 
 #[test]

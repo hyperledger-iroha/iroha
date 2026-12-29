@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Run a reproducible Cargo build profile and emit a machine-readable report."""
+"""Run a reproducible Cargo build profile and emit a machine-readable report.
+
+Requires Python 3.11+, Git and a populated offline Cargo/Rustup toolchain on
+Linux or macOS. Isolated runs take external cache, target and report paths
+on the command line, copy inputs privately and refuse existing reports.
+"""
 
 from __future__ import annotations
 
@@ -20,7 +25,7 @@ import stat
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
@@ -1752,6 +1757,7 @@ def minimal_environment(
     rustup_home: Path,
     state_dir: Path,
     rustc: Path,
+    sealed_revision: str,
 ) -> dict[str, str]:
     """Return the closed, source-safe environment used for one Cargo profile."""
 
@@ -1760,7 +1766,9 @@ def minimal_environment(
         environment["CARGO_BUILD_JOBS"] = str(jobs)
     environment["CARGO_TARGET_DIR"] = str(target_dir)
     environment["GIT_CEILING_DIRECTORIES"] = str(source_root.parent)
+    environment["IROHA_GIT_COMMIT_HASH"] = sealed_revision
     environment["RUSTC"] = str(rustc)
+    environment["VERGEN_GIT_SHA"] = sealed_revision
     return environment
 
 
@@ -2598,7 +2606,7 @@ def artifact_unit(message: dict[str, Any]) -> dict[str, Any] | None:
 
 @dataclass
 class CargoMessages:
-    """Local profile units and the original messages needed to validate the sample."""
+    """Cargo units and original messages used by both profiling modes."""
 
     units: list[dict[str, Any]] = field(default_factory=list)
     fresh: int = 0
@@ -2610,29 +2618,32 @@ class CargoMessages:
     def compiled(self) -> int:
         return len(self.units) - self.fresh
 
+    def consume(self, line: str) -> None:
+        """Collect one line, keeping incomplete artifacts for reconciliation."""
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(message, dict):
+            return
+        reason = message.get("reason")
+        if reason == "build-finished":
+            self.finishes.append(message)
+        elif reason == "build-script-executed":
+            self.build_scripts.append(message)
+        elif reason == "compiler-artifact":
+            self.artifacts.append(message)
+            unit = artifact_unit(message)
+            if unit is not None:
+                self.units.append(unit)
+                self.fresh += bool(message.get("fresh", False))
+
 
 def parse_cargo_messages(lines: Iterable[str]) -> CargoMessages:
     """Decode a local Cargo log once, retaining source order except for sorted units."""
     result = CargoMessages()
     for line in lines:
-        try:
-            message = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(message, dict):
-            continue
-        reason = message.get("reason")
-        if reason == "build-finished":
-            result.finishes.append(message)
-        elif reason == "build-script-executed":
-            result.build_scripts.append(message)
-        elif reason == "compiler-artifact":
-            # Keep incomplete artifacts too, so a missing unit remains detectable.
-            result.artifacts.append(message)
-            unit = artifact_unit(message)
-            if unit is not None:
-                result.units.append(unit)
-                result.fresh += bool(message.get("fresh", False))
+        result.consume(line)
     result.units.sort(key=canonical_json_bytes)
     return result
 
@@ -2758,95 +2769,67 @@ def closed_git_revision(
     )
 
 
-def capture_input_manifest(
-    root: Path,
-    cargo_args: Sequence[str],
-    jobs: int,
-    label: str,
-    reuse_target: bool,
-    environment: dict[str, str],
-    cargo_tool: dict[str, str],
-    rustc_tool: dict[str, str],
-    git_tool: dict[str, str],
-    *,
-    safe_cwd: Path | None = None,
-    source_paths: Sequence[str] | None = None,
-    source: SourceFingerprint | None = None,
-    git_revision: str | None = None,
-    cargo_cache: TreeFingerprint | None = None,
-    rustup_tree: TreeFingerprint | None = None,
-    target_initial: TreeFingerprint | None = None,
-    path_identity: str | None = None,
-    cargo_version: str | None = None,
-    rustc_version: str | None = None,
-    cargo_lock_sha256: str | None = None,
-) -> dict[str, Any]:
-    """Capture every repository and toolchain input used by a profile."""
-    cargo_lock = root / "Cargo.lock"
-    if not cargo_lock.is_file():
-        raise ValueError("Cargo.lock is missing")
-    if safe_cwd is None:
-        raise ValueError("input capture requires an external safe working directory")
-    capture_cwd = safe_cwd
-    paths = (
-        list(source_paths)
-        if source_paths is not None
-        else tracked_and_untracked_paths(
-            root, environment, tool_invocation_path(git_tool), capture_cwd
+def _toolchain_snapshot(
+    tools: dict[str, dict[str, str]], cwd: Path, environment: dict[str, str]
+) -> dict[str, dict[str, str]]:
+    """Probe both compiler tools with the discovery environment, outside the checkout."""
+    identities = {name: public_tool_identity(tool) for name, tool in tools.items()}
+    for name in ("cargo", "rustc"):
+        identities[name]["version"] = command_output(
+            [tool_invocation_path(tools[name]), "-Vv"], cwd, environment
         )
-    )
-    captured_source = source or source_fingerprint(root, paths)
-    revision = git_revision or closed_git_revision(
-        root, environment, tool_invocation_path(git_tool), capture_cwd
-    )
-    return {
-        "cargo_args": list(cargo_args),
-        "cargo_lock_sha256": cargo_lock_sha256
-        if cargo_lock_sha256 is not None
-        else sha256_bytes(_read_regular_stable(cargo_lock, cargo_lock.lstat())),
-        "git_revision": revision,
-        "jobs": jobs,
-        "label": label,
-        "path": path_identity if path_identity is not None else environment["PATH"],
-        "profile_mode": "warm" if reuse_target else "cold",
-        "selected_env": selected_profile_environment(environment),
-        "source": {
-            "bytes": captured_source.bytes,
-            "deleted": captured_source.deleted,
-            "files": captured_source.files,
-            "sha256": captured_source.sha256,
-        },
-        "cargo_cache": (
-            tree_fingerprint_json(cargo_cache) if cargo_cache is not None else None
-        ),
-        "rustup_tree": (
-            tree_fingerprint_json(rustup_tree) if rustup_tree is not None else None
-        ),
-        "target_initial": (
-            tree_fingerprint_json(target_initial)
-            if target_initial is not None
-            else None
-        ),
-        "toolchain": {
-            "cargo": {
-                **public_tool_identity(cargo_tool),
-                "version": cargo_version
-                if cargo_version is not None
-                else command_output(
-                    [tool_invocation_path(cargo_tool), "-Vv"], capture_cwd, environment
-                ),
-            },
-            "rustc": {
-                **public_tool_identity(rustc_tool),
-                "version": rustc_version
-                if rustc_version is not None
-                else command_output(
-                    [tool_invocation_path(rustc_tool), "-Vv"], capture_cwd, environment
-                ),
-            },
-            "git": public_tool_identity(git_tool),
-        },
-    }
+    return identities
+
+
+@dataclass(frozen=True)
+class ProfileInputs:
+    """Settings shared by the before and after snapshots of one isolated run."""
+
+    root: Path
+    cargo_args: Sequence[str]
+    jobs: int
+    label: str
+    reuse_target: bool
+    environment: dict[str, str]
+    git: str
+    safe_cwd: Path
+    target_initial: TreeFingerprint
+    search_path: str
+
+    def manifest(
+        self,
+        *,
+        source: SourceFingerprint,
+        git_revision: str,
+        cargo_cache: TreeFingerprint,
+        rustup_tree: TreeFingerprint,
+        toolchain: dict[str, dict[str, str]],
+        cargo_lock_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Use the frozen lock before the run and reread the caller's lock afterward."""
+        cargo_lock = self.root / "Cargo.lock"
+        if not cargo_lock.is_file():
+            raise ValueError("Cargo.lock is missing")
+        revision = git_revision or closed_git_revision(
+            self.root, self.environment, self.git, self.safe_cwd
+        )
+        if cargo_lock_sha256 is None:
+            cargo_lock_sha256 = sha256_bytes(_read_regular_stable(cargo_lock, cargo_lock.lstat()))
+        return {
+            "cargo_args": list(self.cargo_args),
+            "cargo_lock_sha256": cargo_lock_sha256,
+            "git_revision": revision,
+            "jobs": self.jobs,
+            "label": self.label,
+            "path": self.search_path,
+            "profile_mode": "warm" if self.reuse_target else "cold",
+            "selected_env": selected_profile_environment(self.environment),
+            "source": asdict(source),
+            "cargo_cache": tree_fingerprint_json(cargo_cache),
+            "rustup_tree": tree_fingerprint_json(rustup_tree),
+            "target_initial": tree_fingerprint_json(self.target_initial),
+            "toolchain": toolchain,
+        }
 
 
 def changed_input_fields(
@@ -2858,6 +2841,16 @@ def changed_input_fields(
         for key in before.keys() | after.keys()
         if before.get(key) != after.get(key)
     )
+
+
+def _compiler_launcher(state: PrivateState, python: str, compiler: str) -> bytes:
+    """Build the exact launcher bytes used for both installation and verification."""
+    command = [
+        python, "-I", "-S", str(state.tools / "profile_rustc.py"),
+        "--record-dir", str(state.root / "compiler-records"),
+        "--expected-compiler", compiler, compiler,
+    ]
+    return ("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n').encode()
 
 
 def prepare_compiler_measurement(
@@ -2873,13 +2866,10 @@ def prepare_compiler_measurement(
         if any(resolve_inside(executable, root) for root in (state.source, *forbidden_roots)):
             raise ValueError("measurement interpreter must be outside the source snapshot")
     helper_payload = _read_regular_stable(_HELPER_PATH, _HELPER_PATH.lstat())
-    record_dir = state.root / "compiler-records"
     os.mkdir("compiler-records", 0o700, dir_fd=state.root_fd)
     helper = state.tools / "profile_rustc.py"
     wrapper = state.tools / "rustc"
-    command = [str(python), "-I", "-S", str(helper), "--record-dir", str(record_dir),
-               "--expected-compiler", compiler, compiler]
-    launcher = ("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n').encode()
+    launcher = _compiler_launcher(state, str(python), compiler)
     tools_fd = _open_child_directory_at(state.root_fd, "tools", display=state.tools)
     try:
         for path, payload, mode in ((helper, helper_payload, 0o400), (wrapper, launcher, 0o500)):
@@ -2926,10 +2916,7 @@ def verify_compiler_measurement(
         if RUSTC_PROFILE.stable_file_identity(Path(identity["path"])) != {
                 "bytes": identity["bytes"], "sha256": identity["sha256"]}:
             raise ValueError(f"compiler measurement {tool} changed")
-    command = [expected["python"]["path"], "-I", "-S", str(helper),
-               "--record-dir", str(state.root / "compiler-records"),
-               "--expected-compiler", compiler, compiler]
-    launcher = ("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n').encode()
+    launcher = _compiler_launcher(state, expected["python"]["path"], compiler)
     wrapper = state.tools / "rustc"
     if _read_regular_stable(wrapper, wrapper.lstat()) != launcher:
         raise ValueError("compiler measurement launcher changed")
@@ -3039,36 +3026,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if not _path_still_names(root, caller_root_identity):
             raise ValueError("repository source root changed during Git revision read")
-        cargo_tool = resolve_isolated_tool(
-            "cargo",
-            root,
-            search_path,
-            discovery_environment,
-            state,
-            rustup_home,
-            state.source,
-            forbidden_tools,
-        )
-        rustc_tool = resolve_isolated_tool(
-            "rustc",
-            root,
-            search_path,
-            discovery_environment,
-            state,
-            rustup_home,
-            state.source,
-            forbidden_tools,
-        )
-        cargo_version = command_output(
-            [tool_invocation_path(cargo_tool), "-Vv"],
-            state.home,
-            discovery_environment,
-        )
-        rustc_version = command_output(
-            [tool_invocation_path(rustc_tool), "-Vv"],
-            state.home,
-            discovery_environment,
-        )
+        tools = {
+            name: resolve_isolated_tool(
+                name, root, search_path, discovery_environment, state,
+                rustup_home, state.source, forbidden_tools,
+            )
+            for name in ("cargo", "rustc")
+        }
+        tools["git"] = git_tool
+        compiler = tool_invocation_path(tools["rustc"])
+        toolchain = _toolchain_snapshot(tools, state.home, discovery_environment)
         environment = minimal_environment(
             root,
             state.source,
@@ -3077,17 +3044,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             state.cargo_home,
             state.rustup_home,
             state.root,
-            Path(tool_invocation_path(rustc_tool)),
+            Path(compiler),
+            git_revision,
         )
-        environment["IROHA_GIT_COMMIT_HASH"] = git_revision
-        environment["VERGEN_GIT_SHA"] = git_revision
         expose_private_tools(
             state,
-            {"cargo": cargo_tool, "git": git_tool},
+            {"cargo": tools["cargo"], "git": git_tool},
             environment,
         )
         measurement_identity = prepare_compiler_measurement(
-            state, tool_invocation_path(rustc_tool), environment, (root, cargo_home, rustup_home)
+            state, compiler, environment, (root, cargo_home, rustup_home)
         )
         target_initial = validate_writable_tree(
             target_dir, label="--target-dir"
@@ -3106,26 +3072,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             _read_regular_stable(snapshot_lock, snapshot_lock.lstat())
         )
         make_source_read_only(state.source)
-        input_manifest = capture_input_manifest(
-            root,
-            cargo_args,
-            args.jobs,
-            args.label,
-            args.reuse_target,
-            environment,
-            cargo_tool,
-            rustc_tool,
-            git_tool,
+        inputs = ProfileInputs(
+            root=root,
+            cargo_args=cargo_args,
+            jobs=args.jobs,
+            label=args.label,
+            reuse_target=args.reuse_target,
+            environment=environment,
+            git=tool_invocation_path(git_tool),
             safe_cwd=state.source,
-            source_paths=source_paths,
+            target_initial=target_initial,
+            search_path=search_path,
+        )
+        input_manifest = inputs.manifest(
             source=captured_source,
             git_revision=git_revision,
             cargo_cache=cargo_cache_input,
             rustup_tree=rustup_input,
-            target_initial=target_initial,
-            path_identity=search_path,
-            cargo_version=cargo_version,
-            rustc_version=rustc_version,
+            toolchain=toolchain,
             cargo_lock_sha256=snapshot_lock_sha256,
         )
         input_manifest["execution_source"] = tree_fingerprint_json(
@@ -3141,7 +3105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reserved_descriptors = reserve_report_paths(out)
         reserved_identities = reserved_report_identities(reserved_descriptors)
         execution_args = cargo_execution_args(cargo_args, root, state.source)
-        command = [tool_invocation_path(cargo_tool), *execution_args]
+        command = [tool_invocation_path(tools["cargo"]), *execution_args]
         report_descriptor, message_descriptor, stderr_descriptor = reserved_descriptors
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         if reserved_descriptors is not None:
@@ -3192,12 +3156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     started_ns = time.monotonic_ns()
-    units: list[dict[str, Any]] = []
-    artifact_messages: list[dict[str, Any]] = []
-    build_script_messages: list[dict[str, Any]] = []
-    build_finished: list[dict[str, Any]] = []
-    fresh_units = 0
-    compiled_units = 0
+    cargo_messages = CargoMessages()
     messages = None
     errors = None
     try:
@@ -3247,26 +3206,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             assert process.stdout is not None
             for line in process.stdout:
                 messages.write(line)
-                try:
-                    message = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(message, dict):
-                    continue
-                if message.get("reason") == "build-finished":
-                    build_finished.append(message)
-                if message.get("reason") == "compiler-artifact":
-                    artifact_messages.append(message)
-                if message.get("reason") == "build-script-executed":
-                    build_script_messages.append(message)
-                unit = artifact_unit(message)
-                if unit is None:
-                    continue
-                units.append(unit)
-                if bool(message.get("fresh", False)):
-                    fresh_units += 1
-                else:
-                    compiled_units += 1
+                cargo_messages.consume(line)
             waited_pid, wait_status, cargo_usage = os.wait4(process.pid, 0)
             process.returncode = os.waitstatus_to_exitcode(wait_status)
             if waited_pid != process.pid:
@@ -3295,16 +3235,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     compiler_measurements: dict[str, Any] | None = None
     compiler_records: list[dict[str, Any]] | None = None
     try:
+        build_finished = cargo_messages.finishes
         if (len(build_finished) != 1 or type(build_finished[0].get("success")) is not bool
                 or build_finished[0]["success"] != (returncode == 0)):
             raise ValueError("Cargo completion evidence is missing or mismatched")
-        verify_compiler_measurement(state, measurement_identity, tool_invocation_path(rustc_tool))
+        verify_compiler_measurement(state, measurement_identity, compiler)
         compiler_records = RUSTC_PROFILE.read_records(state.root / "compiler-records")
         compiler_measurements = RUSTC_PROFILE.reconcile_measurements(
-            artifact_messages, compiler_records,
+            cargo_messages.artifacts, compiler_records,
             {"source": state.source, "target": target_dir, "cargo-home": state.cargo_home,
              "rustup-home": state.rustup_home}, artifact_unit,
-            build_script_messages=build_script_messages,
+            build_script_messages=cargo_messages.build_scripts,
         )
         if returncode == 0 and compiler_measurements["failed"]:
             raise ValueError("successful Cargo build contains failed compiler measurements")
@@ -3314,9 +3255,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     post_input_manifest: dict[str, Any] | None = None
     input_capture_error: str | None = None
     try:
-        verify_isolated_tool("cargo", cargo_tool, search_path)
-        verify_isolated_tool("rustc", rustc_tool, search_path)
-        verify_isolated_tool("git", git_tool, search_path)
+        for name, tool in tools.items():
+            verify_isolated_tool(name, tool, search_path)
         validate_git_worktree(
             root,
             environment,
@@ -3349,39 +3289,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_identity=caller_rustup_identity,
             reject_hardlinks=True,
         )
-        post_cargo_version = command_output(
-            [tool_invocation_path(cargo_tool), "-Vv"],
-            state.home,
-            discovery_environment,
-        )
-        post_rustc_version = command_output(
-            [tool_invocation_path(rustc_tool), "-Vv"],
-            state.home,
-            discovery_environment,
-        )
-        post_input_manifest = capture_input_manifest(
-            root,
-            cargo_args,
-            args.jobs,
-            args.label,
-            args.reuse_target,
-            environment,
-            cargo_tool,
-            rustc_tool,
-            git_tool,
-            safe_cwd=state.source,
-            source_paths=post_source_paths,
+        post_input_manifest = inputs.manifest(
             source=post_source,
             git_revision=post_revision,
             cargo_cache=post_cargo_cache,
             rustup_tree=post_rustup_tree,
-            target_initial=target_initial,
-            path_identity=search_path,
-            cargo_version=post_cargo_version,
-            rustc_version=post_rustc_version,
+            toolchain=_toolchain_snapshot(tools, state.home, discovery_environment),
         )
         post_input_manifest["compiler_measurement"] = verify_compiler_measurement(
-            state, measurement_identity, tool_invocation_path(rustc_tool)
+            state, measurement_identity, compiler
         )
         post_input_manifest["execution_source"] = tree_fingerprint_json(
             bounded_tree_fingerprint(
@@ -3417,6 +3333,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             changed_fields.sort()
         input_stable = False
 
+    units = cargo_messages.units
     units.sort(key=canonical_json_bytes)
     unit_inventory_sha256 = sha256_bytes(canonical_json_bytes(units))
     try:
@@ -3435,9 +3352,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "stable": input_stable,
             },
             "result": {
-                "compiled_units": compiled_units,
+                "compiled_units": cargo_messages.compiled,
                 "elapsed_ns": elapsed_ns,
-                "fresh_units": fresh_units,
+                "fresh_units": cargo_messages.fresh,
                 "cargo_process_peak_rss_bytes": RUSTC_PROFILE.peak_rss_bytes(cargo_usage.ru_maxrss, sys.platform),
                 "compiler_measurements": compiler_measurements,
                 "compiler_measurement_error": measurement_error,
@@ -3492,7 +3409,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         "profile_cargo_build: "
         f"returncode={returncode} elapsed_ns={elapsed_ns} "
-        f"compiled={compiled_units} fresh={fresh_units} "
+        f"compiled={cargo_messages.compiled} fresh={cargo_messages.fresh} "
         f"units={unit_inventory_sha256} input_stable={input_stable} report={out}",
         file=sys.stderr,
     )

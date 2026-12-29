@@ -36,6 +36,8 @@ required-features = ["stock-operator-bin"]
 [[bin]]
 name = "iroha"
 path = "src/bin/iroha.rs"
+# This private entry point shares doc/iroha with the client. The CLI API lives in iroha_cli.
+doc = false
 required-features = ["cli"]
 
 [[bin]]
@@ -51,6 +53,11 @@ required-features = ["dev-tools"]
 [[bin]]
 name = "taira_fee_sponsor_program"
 path = "src/bin/taira_fee_sponsor_program.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "taira_stock_race_fees"
+path = "src/bin/taira_stock_race_fees.rs"
 required-features = ["dev-tools"]
 
 [dependencies]

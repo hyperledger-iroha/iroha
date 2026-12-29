@@ -15,25 +15,20 @@ use iroha_data_model::ram_lfe::RamLfeReceiptV1;
 use iroha_fhe::bgv::{BgvProfile, CenteredPhase, Ciphertext, PublicKey, SlotEncoding};
 use iroha_fhe::modular::{add_mod_u64, mul_mod_u64, sub_mod_u64};
 use iroha_fhe::natural::Natural;
-use rand::{rand_core::TryRng as _, rngs::SysRng};
 
-use sha3::{Digest as _, Sha3_384};
 use zeroize::Zeroizing;
 
+use super::transition::{self, Block, CARRY_BYTES, EQUATIONS, Images, Private, random_bytes};
 use super::{DerivationProof, Error, IdentifierKey, OpeningContext, backend};
-use relation::{
-    BLOCK_BYTES, BLOCK_DOMAIN, Block, CARRY_BYTES, CARRY_DOMAIN, EQUATIONS, Images, Private,
-    RECORD, WIDTH, Weights,
-};
-
-pub(super) mod arithmetic;
+use relation::{BLOCK_BYTES, RECORD, WIDTH, Weights};
+mod arithmetic;
 mod relation;
 #[cfg(test)]
 pub(super) mod tests;
 
-pub(super) const BLOCK_PROOF_BYTES: usize = 13_168_286;
-pub(super) const WITNESS_BITS: usize = relation::WITNESS_BITS;
-pub(super) const EMITTED: usize = relation::EMITTED;
+pub(super) const BLOCK_PROOF_BYTES: usize = 6_127_312;
+pub(super) const WITNESS_BITS: usize = Block::<Weights>::WITNESS_BITS;
+pub(super) const EMITTED: usize = Block::<Weights>::EMITTED;
 const N: usize = 32_768;
 pub(super) const BLOCKS: usize = N / WIDTH;
 
@@ -189,14 +184,6 @@ impl Equations {
     }
 }
 
-fn endpoint() -> [u8; 48] {
-    Sha3_384::new()
-        .chain_update(CARRY_DOMAIN)
-        .chain_update([0; CARRY_BYTES])
-        .finalize()
-        .into()
-}
-
 struct Binding {
     digest: [u8; 48],
     commitments: Vec<[u8; 48]>,
@@ -228,41 +215,26 @@ impl Binding {
         })
     }
 
-    fn block(&self, index: usize) -> Block<'_> {
+    fn block(&self, index: usize) -> Block<'_, Weights> {
         Block {
             index,
             weights: &self.weights[index],
-            error_bound: self.error_bound,
-            phase_bound: self.phase_bound,
+            bounds: (self.error_bound, self.phase_bound),
         }
     }
 
-    fn statement(&self, index: usize, images: &Images) -> Vec<u8> {
-        let mut address = [0; 48];
-        address[..8].copy_from_slice(&(index as u64).to_le_bytes());
-        [
-            self.digest,
-            address,
-            images.block,
-            images.packed,
-            images.previous,
-            images.next,
-        ]
-        .concat()
-    }
-
-    fn prove(&self, index: usize, trace: relation::Trace) -> Result<DecryptionBlock, Error> {
+    fn prove(&self, index: usize, trace: transition::Trace) -> Result<DecryptionBlock, Error> {
         let images = trace.images;
         if self.commitments[index] != images.block
-            || self.packed != images.packed
-            || (index == 0 && images.previous != endpoint())
-            || (index + 1 == BLOCKS && images.next != endpoint())
+            || self.packed != images.message
+            || (index == 0 && images.previous != transition::endpoint::<Weights>())
+            || (index + 1 == BLOCKS && images.next != transition::endpoint::<Weights>())
         {
             return Err(Error::Opening);
         }
         let proof = backend::prove_decryption(
             &self.block(index),
-            &self.statement(index, &images),
+            &images.statement(self.digest, index),
             &images,
             &trace.bytes,
         )
@@ -280,20 +252,20 @@ impl Binding {
         part: &DecryptionBlock,
     ) -> Result<(), Error> {
         if part.proof.len() != BLOCK_PROOF_BYTES
-            || (index == 0 && previous != endpoint())
-            || (index + 1 == BLOCKS && part.next != endpoint())
+            || (index == 0 && previous != transition::endpoint::<Weights>())
+            || (index + 1 == BLOCKS && part.next != transition::endpoint::<Weights>())
         {
             return Err(Error::Rejected);
         }
         let images = Images {
             block: self.commitments[index],
-            packed: self.packed,
+            message: self.packed,
             previous,
             next: part.next,
         };
         backend::verify_decryption(
             &self.block(index),
-            &self.statement(index, &images),
+            &images.statement(self.digest, index),
             &images,
             &part.proof,
         )
@@ -302,15 +274,6 @@ impl Binding {
 }
 
 type Records = Zeroizing<[u8; BLOCK_BYTES]>;
-
-fn commitment(index: usize, block: &Records) -> [u8; 48] {
-    Sha3_384::new()
-        .chain_update(BLOCK_DOMAIN)
-        .chain_update((index as u64).to_le_bytes())
-        .chain_update(&block[..])
-        .finalize()
-        .into()
-}
 
 struct ProverInputs<'a> {
     blinding: &'a [u8; 32],
@@ -369,7 +332,7 @@ impl ProverInputs<'_> {
         self.records
             .iter()
             .enumerate()
-            .map(|(i, b)| commitment(i, b))
+            .map(|(i, b)| transition::commitment::<Weights>(i, &b[..]))
             .collect()
     }
     fn trace(
@@ -377,32 +340,21 @@ impl ProverInputs<'_> {
         binding: &Binding,
         index: usize,
         previous: &[u8; CARRY_BYTES],
-    ) -> Result<relation::Trace, Error> {
+    ) -> Result<transition::Trace, Error> {
         let next_salt = if index + 1 == BLOCKS {
             Zeroizing::new([0; 32])
         } else {
             random_bytes()?
         };
         binding.block(index).trace(&Private {
-            block: &self.records[index],
+            block: &self.records[index][..],
             blinding: self.blinding,
-            packed: &self.packed,
+            message: &self.packed[..],
             previous,
             next_salt: &next_salt,
         })
     }
 }
-fn random_bytes() -> Result<Zeroizing<[u8; 32]>, Error> {
-    let mut bytes = Zeroizing::new([0; 32]);
-    SysRng
-        .try_fill_bytes(&mut bytes[..])
-        .map_err(|_| Error::Construction)?;
-    if *bytes == [0; 32] {
-        return Err(Error::Construction);
-    }
-    Ok(bytes)
-}
-
 impl OpeningContext<'_> {
     fn with_prover<T>(
         &self,
@@ -538,20 +490,6 @@ impl OpeningContext<'_> {
             parts,
         })
     }
-
-    /// Return the identifier only after verifying every transition, both
-    /// endpoints and exact stream termination. Execution is a separate relation.
-    ///
-    /// # Errors
-    /// Rejects incorrect authority, keys, profile, output or expiry and any
-    /// missing, reordered, extra or inconsistent proof.
-    pub fn verify_opening(
-        &self,
-        material: OpeningMaterial<'_>,
-        parts: impl IntoIterator<Item = OpeningPart>,
-    ) -> Result<[u8; 48], Error> {
-        self.begin_opening(material, parts)?.finish()
-    }
 }
 
 pub(super) struct PendingOpening<I> {
@@ -562,7 +500,7 @@ pub(super) struct PendingOpening<I> {
 
 impl<I: Iterator<Item = OpeningPart>> PendingOpening<I> {
     pub(super) fn finish(mut self) -> Result<[u8; 48], Error> {
-        let mut previous = endpoint();
+        let mut previous = transition::endpoint::<Weights>();
         for start in (0..BLOCKS).step_by(WINDOW) {
             run_window(
                 WINDOW.min(BLOCKS - start),

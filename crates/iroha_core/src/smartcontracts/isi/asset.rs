@@ -3,7 +3,7 @@
 use super::prelude::*;
 use iroha_data_model::{
     asset::definition::ConfidentialPolicyMode,
-    fastpq::{TransferDeltaTranscript, TransferSmtWitness, normalized_numeric_to_u64},
+    fastpq::{TransferDeltaTranscript, TransferSmtWitness},
     isi::error::{
         AssetTransferAdmissionError, InstructionExecutionError, MathError, Mismatch, TypeError,
     },
@@ -73,17 +73,24 @@ pub mod isi {
             amount: &Quantity,
         ) -> Result<(), Error> {
             let (resolved_id, candidate) =
-                self.precheck_numeric_asset_debit(network_id, id, amount)?;
+                self.precheck_numeric_asset_debit(network_id, id.clone(), amount, None)?;
             self.apply_prechecked_numeric_asset_debit_exact(&resolved_id, candidate)
         }
         /// Retain the original debit calculation after every source and reserve check.
         fn precheck_numeric_asset_debit(
             &mut self,
             network_id: &iroha_data_model::NetworkId,
-            id: &AssetId,
+            id: AssetId,
             amount: &Quantity,
+            custody_after: Option<Quantity>,
         ) -> Result<(AssetId, Quantity), Error> {
-            let resolved_id = self.resolve_asset_id_for_current_scope(id)?;
+            // Keep the live scope validation but move the existing canonical id.
+            let scope = self.resolve_asset_scope_for_hint(&id, None)?;
+            let resolved_id = if *id.scope() == scope {
+                id
+            } else {
+                AssetId::with_scope(id.definition().clone(), id.account().clone(), scope)
+            };
             if privacy_public_reserve_owner_v1(&self.privacy_commitments, &resolved_id)
                 .map_err(|message| InstructionExecutionError::InvariantViolation(message.into()))?
                 .is_some()
@@ -126,9 +133,14 @@ pub mod isi {
                 .ok_or_else(|| FindError::Asset(resolved_id.clone().into()))?
                 .as_ref();
             assert_numeric_spec_with(quantity.as_numeric(), spec)?;
-            let candidate = quantity
-                .checked_sub(amount)
-                .map_err(|_| MathError::NotEnoughQuantity)?;
+            // Retail settlement can change the balance after the early custody check.
+            // Reuse only its arithmetic, never the reserve or policy verdict.
+            let candidate = match custody_after {
+                Some(after) if after.checked_add_equals(amount, quantity) => after,
+                _ => quantity
+                    .checked_sub(amount)
+                    .map_err(|_| MathError::NotEnoughQuantity)?,
+            };
             assert_numeric_spec_with(candidate.as_numeric(), spec)?;
             crate::smartcontracts::isi::staking::ensure_public_lane_reserves_after_debit(
                 self,
@@ -2202,10 +2214,12 @@ pub mod isi {
         Ambient,
         ExplicitBilateral,
     }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum NumericAssetTransferAuthorityPolicy {
+    enum NumericAssetTransferAuthorityPolicy<'a> {
         UserSource,
         ProtocolAuthorized,
+        /// The debit principal can differ from the transcript authority.
+        /// Keep it with the current-scope key through final route resolution.
+        AuthorizedSource(AssetId, &'a NumericMovementDebitAuthorization),
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum NumericAssetTransferControlPolicy {
@@ -3096,16 +3110,18 @@ pub mod isi {
         fn authority_policy(
             &self,
             state_transaction: &StateTransaction<'_, '_>,
-            source_id: &AssetId,
-        ) -> Result<NumericAssetTransferAuthorityPolicy, Error> {
+            event_source_id: &AssetId,
+        ) -> Result<NumericAssetTransferAuthorityPolicy<'_>, Error> {
+            let source_id = state_transaction
+                .world
+                .resolve_asset_id_for_current_scope(event_source_id)?;
             match &self.debit {
                 NumericMovementDebitAuthorization::ExactUser(authority) => {
                     ensure_user_numeric_asset_source_authority(
                         state_transaction,
                         authority,
-                        source_id,
+                        &source_id,
                     )?;
-                    Ok(NumericAssetTransferAuthorityPolicy::ProtocolAuthorized)
                 }
                 NumericMovementDebitAuthorization::InitialGenesisBootstrap(source_authority) => {
                     if !crate::executor::is_initial_genesis_context(state_transaction)
@@ -3116,12 +3132,13 @@ pub mod isi {
                                 .into(),
                         ));
                     }
-                    Ok(NumericAssetTransferAuthorityPolicy::ProtocolAuthorized)
                 }
-                NumericMovementDebitAuthorization::Protocol => {
-                    Ok(NumericAssetTransferAuthorityPolicy::ProtocolAuthorized)
-                }
+                NumericMovementDebitAuthorization::Protocol => {}
             }
+            Ok(NumericAssetTransferAuthorityPolicy::AuthorizedSource(
+                source_id,
+                &self.debit,
+            ))
         }
         /// Hash the actual already-checked typed authorization without deriving source ownership.
         /// Unlike the legacy transcript identity, this retains purpose when a call hash exists.
@@ -3654,11 +3671,7 @@ pub mod isi {
             scope_policy: NumericAssetTransferScopePolicy,
         ) -> Result<Self, Error> {
             authorization.ensure_admits_bond_units(state_transaction, source_id.definition())?;
-            let resolved_source = state_transaction
-                .world
-                .resolve_asset_id_for_current_scope(&source_id)?;
-            let authority_policy =
-                authorization.authority_policy(state_transaction, &resolved_source)?;
+            let authority_policy = authorization.authority_policy(state_transaction, &source_id)?;
             let plan = PreparedNumericTransferPlan::prepare(
                 state_transaction,
                 &authorization.transcript_authority,
@@ -3717,10 +3730,10 @@ pub mod isi {
             self.apply_with_capture(state_transaction, true, Some(receipt))
         }
         fn apply_with_capture(
-            self,
+            mut self,
             state_transaction: &mut StateTransaction<'_, '_>,
             record_observability: bool,
-            receipt: Option<crate::state::asset_fi::receipt::Capture>,
+            mut receipt: Option<crate::state::asset_fi::receipt::Capture>,
         ) -> Result<(), Error> {
             if !record_observability && receipt.is_some() {
                 return Err(InstructionExecutionError::InvariantViolation(
@@ -3728,10 +3741,12 @@ pub mod isi {
                 ));
             }
             let transcript_identity = self.transcript_identity(state_transaction)?;
-            let applied = if record_observability {
+            if record_observability {
                 // The precheck owns the exact full-quantity delta. Finish transcript and
                 // source-context preparation before the main movement writes balances;
                 // stage that same occurrence only when the existing plan succeeds.
+                // Borrow the plan through both callbacks to avoid moving the complete
+                // delta, control records and retail policy into each closure.
                 state_transaction.apply_with_prepared_transfer_transcripts(
                     &self.authorization.transcript_authority,
                     transcript_identity,
@@ -3747,35 +3762,35 @@ pub mod isi {
                             transcript_identity,
                             &legs,
                             |state_transaction| {
-                                if let Some(receipt) = receipt {
+                                // Borrow the optional FI snapshots across both callbacks.
+                                // Only the admitted FI movement consumes them here.
+                                if let Some(receipt) = receipt.take() {
                                     receipt.insert_before_movement(
                                         state_transaction,
                                         transcript_identity,
                                         &self.plan.prechecked_delta,
                                     )?;
                                 }
-                                self.plan.apply(state_transaction)
+                                self.plan.apply_in_place(state_transaction)
                             },
                         )
                     },
-                )?
+                )?;
             } else {
-                self.plan.apply(state_transaction)?
-            };
+                self.plan.apply_in_place(state_transaction)?;
+            }
             #[allow(clippy::float_arithmetic)]
             #[cfg(feature = "telemetry")]
             if record_observability {
                 state_transaction
                     .telemetry
-                    .observe_tx_amount(applied.amount.as_numeric().clone().to_f64_lossy());
+                    .observe_tx_amount(self.plan.amount.as_numeric().clone().to_f64_lossy());
             }
-            #[cfg(not(feature = "telemetry"))]
-            let _ = record_observability;
             emit_numeric_asset_transfer_events(
                 state_transaction,
-                applied.source_id,
-                applied.destination_id,
-                applied.amount,
+                self.plan.event_source_id,
+                self.plan.event_destination_id,
+                self.plan.amount,
             );
             Ok(())
         }
@@ -3896,10 +3911,9 @@ pub mod isi {
         .apply(state_transaction)
     }
     /// Independent authorization policies for one checked numeric transfer.
-    #[derive(Clone, Copy)]
-    struct NumericAssetTransferPolicy {
+    struct NumericAssetTransferPolicy<'a> {
         scope_policy: NumericAssetTransferScopePolicy,
-        authority_policy: NumericAssetTransferAuthorityPolicy,
+        authority_policy: NumericAssetTransferAuthorityPolicy<'a>,
         source_policy: NumericAssetTransferSourcePolicy,
         control_policy: NumericAssetTransferControlPolicy,
         destination_admission: NumericAssetDestinationAdmissionPolicy,
@@ -4292,9 +4306,9 @@ pub mod isi {
             ));
         }
         let captured_source = source_id.clone();
-        let captured_amount = amount.clone();
         let apply = |state_transaction: &mut StateTransaction<'_, '_>,
-                     original: PreparedNumericSupplyChange| {
+                     original: PreparedNumericSupplyChange,
+                     amount: Quantity| {
             original
                 .apply_balance(&mut state_transaction.world)?
                 .apply(&mut state_transaction.world, &amount)?;
@@ -4314,9 +4328,9 @@ pub mod isi {
                 apply_with_supply_quantity_candidate(
                     state_transaction,
                     authority,
-                    &captured_source,
-                    &captured_amount,
-                    false,
+                    captured_source,
+                    amount,
+                    NumericSupplyOperation::Burn(None),
                     (
                         "account-admission-fee-burn",
                         Some(quantity_authorization::SupplyBinding::Bytes(&[])),
@@ -4328,9 +4342,9 @@ pub mod isi {
                 apply_with_supply_quantity_candidate(
                     state_transaction,
                     authority,
-                    &captured_source,
-                    &captured_amount,
-                    false,
+                    captured_source,
+                    amount,
+                    NumericSupplyOperation::Burn(None),
                     (
                         "bond-redemption-burn",
                         Some(quantity_authorization::SupplyBinding::Bytes(&[])),
@@ -4342,9 +4356,9 @@ pub mod isi {
                 apply_with_supply_quantity_candidate(
                     state_transaction,
                     authority,
-                    &captured_source,
-                    &captured_amount,
-                    false,
+                    captured_source,
+                    amount,
+                    NumericSupplyOperation::Burn(None),
                     (
                         "bond-treasury-retirement",
                         Some(quantity_authorization::SupplyBinding::Bytes(&[])),
@@ -4358,9 +4372,9 @@ pub mod isi {
                 apply_with_supply_quantity_candidate(
                     state_transaction,
                     &owner.authority,
-                    &captured_source,
-                    &captured_amount,
-                    false,
+                    captured_source,
+                    amount,
+                    NumericSupplyOperation::Burn(None),
                     (
                         "verified-fee-sponsor-burn",
                         Some(quantity_authorization::SupplyBinding::Bytes(&owner.binding)),
@@ -4372,11 +4386,11 @@ pub mod isi {
                 state_transaction.poison_quantity_candidate_owner();
                 let original = PreparedNumericSupplyChange::prepare(
                     state_transaction,
-                    &captured_source,
-                    &captured_amount,
-                    false,
+                    captured_source,
+                    &amount,
+                    NumericSupplyOperation::Burn(None),
                 )?;
-                apply(state_transaction, original)
+                apply(state_transaction, original, amount)
             }
         }
     }
@@ -6863,6 +6877,7 @@ pub mod isi {
             &leg.amount,
             NumericAssetTransferSourcePolicy::User,
             NumericAssetTransferScopePolicy::ExplicitBilateral,
+            None,
         )?;
         if source != leg.source || destination != receiver {
             return Err(InstructionExecutionError::InvariantViolation(
@@ -8093,8 +8108,6 @@ pub mod isi {
         control_update: Option<AssetTransferControlRecord>,
         retail_usage_update: Option<PreparedRetailDailyUsageUpdate>,
         numeric_spec: NumericSpec,
-        normalized_scale: u32,
-        normalized_amount: Option<u64>,
         prechecked_delta: TransferDeltaTranscript,
     }
     struct AppliedNumericTransfer {
@@ -8162,7 +8175,7 @@ pub mod isi {
                 source_policy,
                 control_policy,
                 destination_admission,
-            }: NumericAssetTransferPolicy,
+            }: NumericAssetTransferPolicy<'_>,
         ) -> Result<Self, Error> {
             // Reject no-op transfers before account admission, control usage, transcripts,
             // balances, or events can be staged.
@@ -8192,16 +8205,28 @@ pub mod isi {
                     "transfer",
                 )?;
             }
-            if authority_policy == NumericAssetTransferAuthorityPolicy::UserSource {
-                let resolved_source_id = state_transaction
-                    .world
-                    .resolve_asset_id_for_current_scope(&event_source_id)?;
-                ensure_user_numeric_asset_source_authority(
-                    state_transaction,
-                    authority,
-                    &resolved_source_id,
-                )?;
-            }
+            let (authorized_source, debit_user) = match authority_policy {
+                NumericAssetTransferAuthorityPolicy::UserSource => {
+                    let resolved_source_id = state_transaction
+                        .world
+                        .resolve_asset_id_for_current_scope(&event_source_id)?;
+                    ensure_user_numeric_asset_source_authority(
+                        state_transaction,
+                        authority,
+                        &resolved_source_id,
+                    )?;
+                    (Some(resolved_source_id), Some(authority))
+                }
+                NumericAssetTransferAuthorityPolicy::AuthorizedSource(id, debit) => {
+                    let user = match debit {
+                        NumericMovementDebitAuthorization::ExactUser(user) => Some(user),
+                        NumericMovementDebitAuthorization::InitialGenesisBootstrap(_)
+                        | NumericMovementDebitAuthorization::Protocol => None,
+                    };
+                    (Some(id), user)
+                }
+                NumericAssetTransferAuthorityPolicy::ProtocolAuthorized => (None, None),
+            };
             // A batch leg can be rejected without rolling back successful sibling legs.
             // Refuse protected sources before implicit destination admission can create an
             // account for a leg that will never move value.
@@ -8216,9 +8241,33 @@ pub mod isi {
                     }
                 }
             };
-            let resolved_source_id = state_transaction
-                .world
-                .resolve_asset_id_for_scope_hint(&event_source_id, source_dataspace)?;
+            // Both authority paths resolved this leg without a hint. Only read-only
+            // gates intervene. Keep the hint lookup (including metered aliases and
+            // route refusals), and resolve again if it can change a restricted key.
+            let resolved_source_id = match authorized_source {
+                Some(id)
+                    if source_dataspace.is_none() || *id.scope() == AssetBalanceScope::Global =>
+                {
+                    id
+                }
+                checked => {
+                    let routed = state_transaction
+                        .world
+                        .resolve_asset_id_for_scope_hint(&event_source_id, source_dataspace)?;
+                    // A grant on one holding is specific to its balance scope.
+                    // Check a changed key before admitting the destination.
+                    if let (Some(user), Some(id)) = (debit_user, checked)
+                        && id != routed
+                    {
+                        ensure_user_numeric_asset_source_authority(
+                            state_transaction,
+                            user,
+                            &routed,
+                        )?;
+                    }
+                    routed
+                }
+            };
             if source_policy != NumericAssetTransferSourcePolicy::FeeSponsorCustody {
                 ensure_not_private_fee_custody(
                     &state_transaction.world,
@@ -8270,21 +8319,27 @@ pub mod isi {
                     (PreparedTransferControl::NotRequired, None)
                 }
             };
-            match destination_admission {
+            let created = match destination_admission {
                 NumericAssetDestinationAdmissionPolicy::ImplicitReceive => {
-                    let _created = ensure_receiving_account(
+                    ensure_receiving_account(
                         authority,
                         event_destination_id.account(),
                         Some((event_destination_id.definition(), &amount)),
                         state_transaction,
-                    )?;
+                    )?
                 }
                 NumericAssetDestinationAdmissionPolicy::ExistingAccount => {
                     state_transaction
                         .world
                         .account(event_destination_id.account())?;
+                    false
                 }
-            }
+            };
+            // Apart from implicit creation, all steps since validating the
+            // ambient route and source key above are read-only. A bilateral
+            // transfer always validates its explicit committed partition.
+            let reuse_source = !created && scope_policy == NumericAssetTransferScopePolicy::Ambient;
+            let unchanged_source = reuse_source.then_some(resolved_source_id);
             let (source_id, destination_id) = ensure_numeric_asset_transfer_policies_with_scope(
                 state_transaction,
                 &event_source_id,
@@ -8292,7 +8347,13 @@ pub mod isi {
                 &amount,
                 source_policy,
                 scope_policy,
+                unchanged_source,
             )?;
+            // Re-resolution after account creation or bilateral partition
+            // validation must authorize the exact key passed to settlement.
+            if !reuse_source && let Some(user) = debit_user {
+                ensure_user_numeric_asset_source_authority(state_transaction, user, &source_id)?;
+            }
             crate::retail_fee::settle_balance(&mut state_transaction.world, &source_id)?;
             crate::retail_fee::settle_balance(&mut state_transaction.world, &destination_id)?;
             // The common transfer precheck below protects all additive reserves
@@ -8304,6 +8365,8 @@ pub mod isi {
                 &amount,
                 source_policy,
             )?;
+            // Keep the second read here. It promotes the definition from
+            // the last-used slot to the transaction-local spec map.
             let numeric_spec = state_transaction
                 .numeric_spec_for(source_id.definition())
                 .map_err(Error::from)?;
@@ -8311,11 +8374,6 @@ pub mod isi {
                 numeric_spec.check(amount.as_numeric()).is_ok(),
                 "prepared numeric transfer amount must satisfy cached spec",
             );
-            let normalized_scale = numeric_spec
-                .scale()
-                .unwrap_or_else(|| amount.as_numeric().scale());
-            let normalized_amount =
-                normalized_numeric_to_u64(amount.as_numeric(), normalized_scale);
             // Keep the typed control exception through the balance precheck so
             // mandatory debits cannot be vetoed by ordinary outbound availability.
             // Source custody, scope, usage, and privacy policies remain independent
@@ -8328,15 +8386,12 @@ pub mod isi {
                     &amount,
                     control_policy,
                 )?;
-            asset_uid::precheck_movements(
+            asset_uid::precheck_transfer(
                 state_transaction,
-                &[asset_uid::Movement {
-                    source: &source_id,
-                    destination: &destination_id,
-                    amount: &amount,
-                    activity: source_policy.uid_activity(),
-                }],
-                state_transaction.block_unix_timestamp_ms(),
+                &source_id,
+                &destination_id,
+                source_policy.uid_activity(),
+                &prechecked_delta,
             )?;
             if !source_policy.is_moderation_challenge_settlement() {
                 let source_balance_after = if source_id == destination_id {
@@ -8362,8 +8417,6 @@ pub mod isi {
                 control_update,
                 retail_usage_update,
                 numeric_spec,
-                normalized_scale,
-                normalized_amount,
                 prechecked_delta,
                 retail_payment: matches!(
                     source_policy,
@@ -8373,18 +8426,31 @@ pub mod isi {
             })
         }
         fn apply(
-            self,
+            mut self,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<AppliedNumericTransfer, Error> {
-            self.ensure_current(state_transaction)?;
+            self.apply_in_place(state_transaction)?;
+            Ok(AppliedNumericTransfer {
+                source_id: self.event_source_id,
+                destination_id: self.event_destination_id,
+                amount: self.amount,
+                #[cfg(test)]
+                delta: self.prechecked_delta,
+            })
+        }
+        // Each caller consumes the plan. Keep the charged retail update alive for
+        // the live comparison and release it before leaving the business callback,
+        // including on an error. Event identities stay with the caller until success.
+        fn apply_in_place(
+            &mut self,
+            state_transaction: &mut StateTransaction<'_, '_>,
+        ) -> Result<(), Error> {
+            let current = self.ensure_current(state_transaction);
+            let retail_usage_update = self.retail_usage_update.take();
+            current?;
             debug_assert!(
                 self.numeric_spec.check(self.amount.as_numeric()).is_ok(),
                 "prepared numeric transfer amount must still satisfy cached spec",
-            );
-            debug_assert_eq!(
-                self.normalized_amount,
-                normalized_numeric_to_u64(self.amount.as_numeric(), self.normalized_scale),
-                "prepared numeric transfer normalization must be stable",
             );
             if self.retail_payment {
                 crate::retail_fee::record_payment(
@@ -8403,21 +8469,15 @@ pub mod isi {
                     &self.prechecked_delta,
                     self.source_policy,
                 )?;
-            if let Some(record) = self.control_update {
+            if let Some(record) = self.control_update.take() {
                 update_control_record(state_transaction, self.source_id.account(), record)?;
             }
-            if let Some(update) = self.retail_usage_update {
+            if let Some(update) = retail_usage_update {
                 retail_state::put_usage(&mut state_transaction.world, &update.after).map_err(
                     |reason| InstructionExecutionError::InvariantViolation(reason.into()),
                 )?;
             }
-            Ok(AppliedNumericTransfer {
-                source_id: self.event_source_id,
-                destination_id: self.event_destination_id,
-                amount: self.amount,
-                #[cfg(test)]
-                delta: self.prechecked_delta,
-            })
+            Ok(())
         }
         fn apply_after_batch_preflight(
             self,
@@ -8431,11 +8491,6 @@ pub mod isi {
             debug_assert!(
                 self.numeric_spec.check(self.amount.as_numeric()).is_ok(),
                 "prepared numeric transfer amount must still satisfy cached spec",
-            );
-            debug_assert_eq!(
-                self.normalized_amount,
-                normalized_numeric_to_u64(self.amount.as_numeric(), self.normalized_scale),
-                "prepared numeric transfer normalization must be stable",
             );
             if self.retail_payment {
                 crate::retail_fee::record_payment(
@@ -8748,11 +8803,7 @@ pub mod isi {
         ) -> Result<Self, Error> {
             let mut plans = Vec::with_capacity(entries.len());
             for (source, destination, amount) in entries {
-                let resolved_source = state_transaction
-                    .world
-                    .resolve_asset_id_for_current_scope(source)?;
-                let authority_policy =
-                    authorization.authority_policy(state_transaction, &resolved_source)?;
+                let authority_policy = authorization.authority_policy(state_transaction, source)?;
                 plans.push(PreparedNumericTransferPlan::prepare(
                     state_transaction,
                     &authorization.transcript_authority,
@@ -9644,6 +9695,7 @@ pub mod isi {
             amount,
             source_policy,
             NumericAssetTransferScopePolicy::Ambient,
+            None,
         )
     }
     fn ensure_privacy_public_reserve_source_policy(
@@ -9686,12 +9738,14 @@ pub mod isi {
         amount: &Quantity,
         source_policy: NumericAssetTransferSourcePolicy,
         scope_policy: NumericAssetTransferScopePolicy,
+        unchanged_source: Option<AssetId>,
     ) -> Result<(AssetId, AssetId), Error> {
         let (source_id, destination_id) = resolve_numeric_asset_transfer_scope(
             state_transaction,
             source_id,
             destination_id,
             scope_policy,
+            unchanged_source,
         )?;
         let spec = state_transaction
             .numeric_spec_for(source_id.definition())
@@ -9736,19 +9790,27 @@ pub mod isi {
         source_id: &AssetId,
         destination_id: &AssetId,
         scope_policy: NumericAssetTransferScopePolicy,
+        unchanged_source: Option<AssetId>,
     ) -> Result<(AssetId, AssetId), Error> {
         Ok(match scope_policy {
             NumericAssetTransferScopePolicy::Ambient => {
-                ensure_global_asset_write_on_authoritative_route(
-                    state_transaction,
-                    source_id.definition(),
-                    "transfer",
-                )?;
+                if unchanged_source.is_none() {
+                    ensure_global_asset_write_on_authoritative_route(
+                        state_transaction,
+                        source_id.definition(),
+                        "transfer",
+                    )?;
+                }
+                // Alias resolution may decode metered lease records. Keep
+                // every such read and refusal at its original point.
                 let source_dataspace =
                     transfer_source_dataspace_hint(state_transaction, source_id)?;
-                let source_id = state_transaction
-                    .world
-                    .resolve_asset_id_for_scope_hint(source_id, source_dataspace)?;
+                let source_id = match unchanged_source {
+                    Some(resolved) => resolved,
+                    None => state_transaction
+                        .world
+                        .resolve_asset_id_for_scope_hint(source_id, source_dataspace)?,
+                };
                 let destination_dataspace = transfer_destination_dataspace_for_source(
                     state_transaction,
                     *source_id.scope(),
@@ -10400,6 +10462,12 @@ pub mod isi {
         })
     }
 
+    /// A burn may carry the balance calculated by its early custody check.
+    enum NumericSupplyOperation {
+        Mint,
+        Burn(Option<Quantity>),
+    }
+
     /// TODO: admit retained retail-policy binding, initial closure capture and original
     /// arithmetic scratch before claiming complete physical capture coverage.
     /// Original business preparation: no capture-only quantity calculation is retained.
@@ -10414,16 +10482,18 @@ pub mod isi {
     impl PreparedNumericSupplyChange {
         fn prepare(
             state: &mut StateTransaction<'_, '_>,
-            id: &AssetId,
+            id: AssetId,
             amount: &Quantity,
-            mint: bool,
+            operation: NumericSupplyOperation,
         ) -> Result<Self, Error> {
-            let (id, balance_after) = if mint {
-                state.world.precheck_numeric_asset_credit(id, amount)?
-            } else {
-                state
+            let mint = matches!(operation, NumericSupplyOperation::Mint);
+            let (id, balance_after) = match operation {
+                NumericSupplyOperation::Mint => {
+                    state.world.precheck_numeric_asset_credit(&id, amount)?
+                }
+                NumericSupplyOperation::Burn(custody_after) => state
                     .world
-                    .precheck_numeric_asset_debit(&state.network_id, id, amount)?
+                    .precheck_numeric_asset_debit(&state.network_id, id, amount, custody_after)?,
             };
             let supply_after =
                 state
@@ -10526,18 +10596,22 @@ pub mod isi {
 
     /// Observe supply only under the exact existing invocation; unsupported direct
     /// protocol supply keeps business semantics and poisons this candidate export.
+    /// Borrow the quantity for the frame and both prechecks, then move that
+    /// same exact value to the business callback for supply and event emission.
     fn apply_with_supply_quantity_candidate<T>(
         state: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
-        id: &AssetId,
-        amount: &Quantity,
-        mint: bool,
+        id: AssetId,
+        amount: Quantity,
+        operation: NumericSupplyOperation,
         purpose: (&str, Option<quantity_authorization::SupplyBinding<'_>>),
         apply: impl FnOnce(
             &mut StateTransaction<'_, '_>,
             PreparedNumericSupplyChange,
+            Quantity,
         ) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        let mint = matches!(operation, NumericSupplyOperation::Mint);
         let context = purpose.1.and_then(|binding| {
             supply_frame_digest(
                 state.prepared_transfer_digests,
@@ -10546,12 +10620,12 @@ pub mod isi {
                     purpose: purpose.0,
                     binding,
                     authority,
-                    id,
-                    amount,
+                    id: &id,
+                    amount: &amount,
                 },
             )
         });
-        let original = PreparedNumericSupplyChange::prepare(state, id, amount, mint);
+        let original = PreparedNumericSupplyChange::prepare(state, id, &amount, operation);
         let prepared = match (state.tx_call_hash, context, &original) {
             (Some(entry_hash), Some(context), Ok(original)) => {
                 original.supply_after.as_ref().map_or_else(
@@ -10561,7 +10635,7 @@ pub mod isi {
                             authority,
                             (entry_hash, context),
                             &original.id,
-                            amount,
+                            &amount,
                             mint,
                             (&original.balance_after, supply_after),
                         )
@@ -10571,7 +10645,7 @@ pub mod isi {
             (_, _, Err(_)) => Err(crate::state::QuantityCaptureIssue::InvalidFacts),
             _ => Err(crate::state::QuantityCaptureIssue::UnsupportedOwner),
         };
-        state.apply_with_quantity_candidate(prepared, |state| apply(state, original?))
+        state.apply_with_quantity_candidate(prepared, |state| apply(state, original?, amount))
     }
     impl Execute for Mint<Quantity, Asset> {
         fn execute(
@@ -10637,18 +10711,17 @@ pub mod isi {
                 Some(&quantity),
             )?;
             let flipped = assert_can_mint_cached(state_transaction, asset_id.definition())?;
-            let captured_quantity = quantity.clone();
             apply_with_supply_quantity_candidate(
                 state_transaction,
                 authority,
-                &resolved_asset_id,
-                &captured_quantity,
-                true,
+                resolved_asset_id,
+                quantity,
+                NumericSupplyOperation::Mint,
                 (
                     "ordinary-mint",
                     Some(quantity_authorization::SupplyBinding::Bytes(&[])),
                 ),
-                |state_transaction, original| {
+                |state_transaction, original, quantity| {
                     // Deposit into destination asset balance, creating if needed
                     #[cfg(feature = "telemetry")]
                     let amount_f64 = quantity.as_numeric().clone().to_f64_lossy();
@@ -10703,7 +10776,7 @@ pub mod isi {
             ensure_not_private_fee_custody(&state_transaction.world, &resolved_asset_id, false)?;
             reject_uncovered_retail_asset_mutation(state_transaction, &resolved_asset_id, "burn")?;
             let quantity = self.object;
-            crate::validation_fee_rewards::ensure_reward_custody_debit(
+            let custody_after = crate::validation_fee_rewards::ensure_reward_custody_debit(
                 state_transaction,
                 &resolved_asset_id,
                 &quantity,
@@ -10726,18 +10799,17 @@ pub mod isi {
             ensure_not_sorafs_reserve_custody_source(state_transaction, &resolved_asset_id)?;
             ensure_not_kagemusha_reserve_source(state_transaction.world(), &resolved_asset_id)?;
             ensure_not_sccp_escrow_source(state_transaction, &resolved_asset_id)?;
-            let captured_quantity = quantity.clone();
             apply_with_supply_quantity_candidate(
                 state_transaction,
                 authority,
-                &resolved_asset_id,
-                &captured_quantity,
-                false,
+                resolved_asset_id,
+                quantity,
+                NumericSupplyOperation::Burn(Some(custody_after)),
                 (
                     "ordinary-burn",
                     Some(quantity_authorization::SupplyBinding::Bytes(&[])),
                 ),
-                |state_transaction, original| {
+                |state_transaction, original, quantity| {
                     // Withdraw from source asset balance and remove if it reaches zero
                     let total = original.apply_balance(&mut state_transaction.world)?;
                     #[allow(clippy::float_arithmetic)]
@@ -10848,21 +10920,20 @@ pub mod isi {
             Some(&quantity),
         )?;
         let flipped = assert_can_mint_cached(state_transaction, asset_id.definition())?;
-        let captured_quantity = quantity.clone();
         let captured_id = asset_id.clone();
         apply_with_supply_quantity_candidate(
             state_transaction,
             authority,
-            &captured_id,
-            &captured_quantity,
-            true,
+            captured_id,
+            quantity,
+            NumericSupplyOperation::Mint,
             (
                 "retail-reserve-mint",
                 Some(quantity_authorization::SupplyBinding::RetailPolicy(
                     &authorized_policy,
                 )),
             ),
-            |state_transaction, original| {
+            |state_transaction, original, quantity| {
                 original
                     .apply_balance(&mut state_transaction.world)?
                     .apply(&mut state_transaction.world, &quantity)?;
@@ -10945,21 +11016,20 @@ pub mod isi {
         ensure_not_sorafs_reserve_custody_source(state_transaction, &asset_id)?;
         ensure_not_kagemusha_reserve_source(state_transaction.world(), &asset_id)?;
         ensure_not_sccp_escrow_source(state_transaction, &asset_id)?;
-        let captured_quantity = quantity.clone();
         let captured_id = asset_id.clone();
         apply_with_supply_quantity_candidate(
             state_transaction,
             authority,
-            &captured_id,
-            &captured_quantity,
-            false,
+            captured_id,
+            quantity,
+            NumericSupplyOperation::Burn(None),
             (
                 "retail-reserve-burn",
                 Some(quantity_authorization::SupplyBinding::RetailPolicy(
                     &authorized_policy,
                 )),
             ),
-            |state_transaction, original| {
+            |state_transaction, original, quantity| {
                 original
                     .apply_balance(&mut state_transaction.world)?
                     .apply(&mut state_transaction.world, &quantity)?;
@@ -11940,6 +12010,206 @@ pub mod isi {
                 different.quantity_authorization_context(&legs, u64::MAX)
             );
         }
+        #[test]
+        fn typed_movement_rechecks_scope_hint_after_authority_resolution() {
+            let (state, bare_source, bare_destination, source, destination) = routed_debit_state();
+            let space = DataSpaceId::new(7);
+            let mut block = state.block(occurrence_header());
+            let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"typed movement"));
+            tx.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+            tx.world.current_dataspace_id = tx.current_dataspace_id;
+            assert_eq!(
+                transfer_source_dataspace_hint(&tx, &bare_source).unwrap(),
+                Some(space)
+            );
+            let authorization =
+                NumericAssetMovementAuthorization::transaction_user(&ALICE_ID, "asset transfer");
+            assert!(matches!(
+                authorization.authority_policy(&tx, &bare_source).unwrap(),
+                NumericAssetTransferAuthorityPolicy::AuthorizedSource(
+                    id, NumericMovementDebitAuthorization::ExactUser(user)
+                ) if *id.scope() == AssetBalanceScope::Dataspace(DataSpaceId::UNIVERSAL)
+                    && user == &*ALICE_ID
+            ));
+            let movement = PreparedNumericAssetMovement::prepare(
+                &mut tx,
+                bare_source,
+                bare_destination,
+                Quantity::one(),
+                authorization,
+            )
+            .unwrap();
+            assert_eq!(movement.plan.source_id, source);
+            assert_eq!(movement.plan.destination_id, destination);
+            movement.apply(&mut tx).unwrap();
+            assert_eq!(asset_balance_or_zero(&tx, &source), Quantity::from(2_u32));
+            assert_eq!(asset_balance_or_zero(&tx, &destination), Quantity::one());
+            assert_eq!(tx.pending_transfer_transcript_count_for_testing(), 1);
+        }
+
+        #[test]
+        fn ordinary_burn_moves_fractional_quantity_into_exact_supply_and_event() {
+            let (state, definition, source) = build_asset_transfer_control_test_state(10);
+            let mut block = state.block(occurrence_header());
+            let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"fractional fee burn"));
+            let amount: Quantity = "0.125".parse().unwrap();
+            let after: Quantity = "9.875".parse().unwrap();
+            Burn::asset_quantity(amount.clone(), source.clone())
+                .execute(&ALICE_ID, &mut tx)
+                .unwrap();
+            assert_eq!(asset_balance_or_zero(&tx, &source), after);
+            assert_eq!(
+                tx.world
+                    .asset_definition(&definition)
+                    .unwrap()
+                    .total_quantity(),
+                &after
+            );
+            assert!(tx.world.internal_event_buf.iter().any(|event| matches!(
+                event.as_ref(),
+                DataEvent::Asset(AssetEvent::Removed(change)) if change.asset() == &source
+                    && change.amount() == &amount
+            )));
+            let emitted = tx.world.internal_event_buf.len();
+            assert_eq!(
+                tx.world
+                    .precheck_asset_total_amount_change(&definition, &after, false)
+                    .unwrap(),
+                Quantity::zero()
+            );
+            assert_eq!(
+                tx.world
+                    .precheck_asset_total_amount_change(&definition, &Quantity::from(10_u32), false)
+                    .unwrap_err(),
+                Error::Math(MathError::NotEnoughQuantity)
+            );
+            let refusal = Burn::asset_quantity(10_u32, source.clone())
+                .execute(&ALICE_ID, &mut tx)
+                .expect_err("custody check must reject the overdraft before any write");
+            assert_eq!(
+                refusal,
+                Error::InvariantViolation("insufficient fee custody balance".into())
+            );
+            assert_eq!(tx.world.internal_event_buf.len(), emitted);
+            assert_eq!(asset_balance_or_zero(&tx, &source), after);
+            assert_eq!(
+                tx.world
+                    .asset_definition(&definition)
+                    .unwrap()
+                    .total_quantity(),
+                &after
+            );
+        }
+
+        #[test]
+        fn prepared_movement_borrowed_plan_charges_controls_once_with_or_without_capture() {
+            let _suppression = crate::exec_witness::suppress_recording_for_current_thread();
+            for capture in [false, true] {
+                let (state, definition, source) = build_asset_transfer_control_test_state(10);
+                let destination = AssetId::new(definition.clone(), BOB_ID.clone());
+                let mut block = state.block(occurrence_header());
+                let hash = Hash::new(b"borrowed movement");
+                let mut tx = block.transaction_for_fastpq_testing(hash);
+                SetAssetTransferControl::new(
+                    ALICE_ID.clone(),
+                    definition.clone(),
+                    vec![AssetTransferLimit {
+                        window: AssetTransferControlWindow::Day,
+                        cap_amount: Some(Quantity::from(5_u32)),
+                    }],
+                )
+                .execute(&ALICE_ID, &mut tx)
+                .unwrap();
+                let amount = Quantity::from(3_u32);
+                let movement = PreparedNumericAssetMovement::prepare(
+                    &mut tx,
+                    source.clone(),
+                    destination.clone(),
+                    amount.clone(),
+                    NumericAssetMovementAuthorization::transaction_user(
+                        &ALICE_ID,
+                        "asset transfer",
+                    ),
+                )
+                .unwrap();
+                let delta = movement.plan.prechecked_delta.clone();
+                let expected = movement.plan.control_update.clone().unwrap();
+                assert_eq!(expected.usages.len(), 1);
+                assert_eq!(expected.usages[0].spent_amount, amount);
+                movement.apply_with_observability(&mut tx, capture).unwrap();
+                assert_eq!(
+                    asset_balance_or_zero(&tx, &source),
+                    delta.from_balance_after
+                );
+                assert_eq!(
+                    asset_balance_or_zero(&tx, &destination),
+                    delta.to_balance_after
+                );
+                assert_eq!(
+                    active_control_record(&tx, &ALICE_ID, &definition).unwrap(),
+                    Some(expected)
+                );
+                assert!(tx.world.internal_event_buf.iter().any(|event| matches!(
+                    event.as_ref(),
+                    DataEvent::Asset(AssetEvent::Transferred(change))
+                        if change.source() == &source && change.destination() == &destination
+                            && change.amount() == &amount
+                )));
+                assert_eq!(
+                    tx.pending_transfer_transcript_count_for_testing(),
+                    usize::from(capture)
+                );
+                if capture {
+                    tx.apply();
+                    let transcripts = block.drain_transfer_transcripts();
+                    assert_eq!(
+                        transcripts[&hash],
+                        vec![expected_occurrence(hash, vec![delta])]
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn prepared_transfer_preserves_scoped_balances_and_spec_cache() {
+            let (state, definition, source) = build_asset_transfer_control_test_state(100);
+            let destination = AssetId::new(definition.clone(), BOB_ID.clone());
+            let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+            let mut tx = block.transaction();
+            tx.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+            tx.world.current_dataspace_id = tx.current_dataspace_id;
+            let amount = Quantity::from(25_u32);
+            let expected = tx
+                .world
+                .precheck_numeric_asset_transfer_delta_exact(&source, &destination, &amount)
+                .unwrap();
+            let plan = PreparedNumericTransferPlan::prepare_user(
+                &mut tx,
+                &ALICE_ID,
+                source.clone(),
+                destination.clone(),
+                amount,
+            )
+            .unwrap();
+            assert_eq!(plan.source_id, source);
+            assert_eq!(plan.destination_id, destination);
+            assert_eq!(plan.prechecked_delta, expected);
+            assert_eq!(
+                tx.numeric_spec_cache.get(&definition),
+                Some(&plan.numeric_spec)
+            );
+            let applied = plan.apply(&mut tx).unwrap();
+            assert_eq!(applied.delta, expected);
+            assert_eq!(
+                tx.world.assets.get(&source).unwrap().as_ref(),
+                &expected.from_balance_after
+            );
+            assert_eq!(
+                tx.world.assets.get(&destination).unwrap().as_ref(),
+                &expected.to_balance_after
+            );
+        }
+
         #[test]
         fn prepared_transfer_rechecks_public_lane_reserves_before_consumption() {
             let (state, definition_id, source) = build_asset_transfer_control_test_state(100);

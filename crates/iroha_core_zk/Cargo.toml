@@ -102,5 +102,4 @@ iroha_sumeragi = { workspace = true }
 ivm_abi = { workspace = true }
 tempfile = { workspace = true }
 iroha_allocation = { workspace = true }
-iroha_zkp_poseidon = { workspace = true }
 iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "test-fixtures"] }

@@ -12,7 +12,6 @@ use iroha_data_model::{
         json::PredicateJson,
     },
 };
-use iroha_primitives::nonzero;
 use iroha_telemetry::metrics;
 use norito::json::Value;
 use std::{collections::BTreeSet, num::NonZeroUsize};
@@ -106,6 +105,18 @@ fn enforce_emergency_fast_block_query_bound(
         return Err(QueryExecutionFail::GasBudgetExceeded);
     }
     Ok(())
+}
+/// Refuse a list that names an archived block, before its body is called unavailable.
+///
+/// Such a refusal is final: the caller must not ask again. Nothing is archived on a network
+/// without the signed Taira boundary.
+fn require_readable_blocks(
+    state_ro: &impl StateReadOnly,
+    candidate_heights: &BTreeSet<NonZeroUsize>,
+) -> Result<(), QueryExecutionFail> {
+    candidate_heights
+        .first()
+        .map_or(Ok(()), |lowest| state_ro.kura().require_readable(*lowest))
 }
 fn predicate_value_equals_hash(value: &Value, expected: HashOf<BlockHeader>) -> bool {
     value
@@ -321,6 +332,7 @@ impl ValidQuery<crate::execution_attempt::ExecutionAttemptError<QueryExecutionFa
         });
         enforce_emergency_fast_block_query_bound(state_ro, candidate_heights.as_ref())?;
         if let Some(candidate_heights) = candidate_heights {
+            require_readable_blocks(state_ro, &candidate_heights)?;
             let blocks = candidate_heights
                 .into_iter()
                 .filter(|height| height.get() <= state_ro.height())
@@ -340,8 +352,10 @@ impl ValidQuery<crate::execution_attempt::ExecutionAttemptError<QueryExecutionFa
                 }));
             return Ok(iter);
         }
+        // CONSENSUS RULE CHANGE: the list ends at the first block this release can read. That is
+        // block 1 on every network without the signed Taira boundary.
         let blocks = state_ro
-            .all_blocks(nonzero!(1_usize))
+            .all_blocks(state_ro.kura().first_readable_height())
             .rev()
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.map_rejection(QueryExecutionFail::CanonicalHistory))?;
@@ -384,6 +398,7 @@ impl ValidQuery<crate::execution_attempt::ExecutionAttemptError<QueryExecutionFa
         });
         enforce_emergency_fast_block_query_bound(state_ro, candidate_heights.as_ref())?;
         if let Some(candidate_heights) = candidate_heights {
+            require_readable_blocks(state_ro, &candidate_heights)?;
             let blocks = candidate_heights
                 .into_iter()
                 .filter(|height| height.get() <= state_ro.height())
@@ -402,8 +417,10 @@ impl ValidQuery<crate::execution_attempt::ExecutionAttemptError<QueryExecutionFa
                 }));
             return Ok(iter);
         }
+        // CONSENSUS RULE CHANGE: the list ends at the first block this release can read. That is
+        // block 1 on every network without the signed Taira boundary.
         let blocks = state_ro
-            .all_blocks(nonzero!(1_usize))
+            .all_blocks(state_ro.kura().first_readable_height())
             .rev()
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.map_rejection(QueryExecutionFail::CanonicalHistory))?;
@@ -422,6 +439,7 @@ impl ValidQuery<crate::execution_attempt::ExecutionAttemptError<QueryExecutionFa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroha_primitives::nonzero;
     #[test]
     fn block_candidate_heights_are_intersected() {
         let mut candidates = None;

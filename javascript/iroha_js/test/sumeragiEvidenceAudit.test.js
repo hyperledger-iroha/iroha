@@ -360,6 +360,24 @@ test("listSumeragiEvidence enforces its JSON media type and byte ceiling", async
   }
 });
 
+test("listSumeragiEvidence reads offenders of an ML-DSA-65 committee", async () => {
+  const record = structuredClone(canonicalSumeragiEvidenceRecord({ class: "proposal" }));
+  record.value.offenders[0].peer_id = "ee01a00f" + "AB".repeat(1952);
+  const read = async (value) => {
+    const body = { total: 1, items: [value] };
+    const client = new ToriiClient(BASE_URL, {
+      fetchImpl: async () => createResponse({ status: 200, jsonData: body, headers: { "content-type": "application/json" } }),
+    });
+    return client.listSumeragiEvidence();
+  };
+  assert.equal((await read(record)).items[0].value.offenders[0].peer_id, record.value.offenders[0].peer_id);
+  for (const peer of ["ee01a00f" + "ab".repeat(1952), "ee01a00f" + "AB".repeat(1951), "ea0130" + "AB".repeat(1952)]) {
+    const changed = structuredClone(record);
+    changed.value.offenders[0].peer_id = peer;
+    await assert.rejects(() => read(changed), /peer_id must be a canonical/);
+  }
+});
+
 test("listSumeragiEvidence rejects malformed exact evidence shapes", async () => {
   const equivocation = canonicalSumeragiEvidenceRecord({ class: "proposal" });
   const missingContext = structuredClone(equivocation);

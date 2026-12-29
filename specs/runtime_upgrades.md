@@ -1144,7 +1144,10 @@ scope, instance and current certified cursor in registry order; missing, extra, 
 future child views refuse the join. Genesis-only child state supplies no retirement authority.
 
 The candidate streams the union of compiled and every root's retained aliases for each exact
-reviewed native owner, validates descriptor identities, and refuses retained migrations. Every
+reviewed native owner, validates descriptor identities, and refuses retained migrations.
+The immutable release map spans all compiled service profiles. The verifier checks every
+descriptor in that map. The 65,536-entry limit applies separately to each root's history and
+to the union of aliases for each reviewed owner. Every
 alias needs its permanent current receipt on every root, including roots without a history claim
 for that alias, which exclude it by identity. Each supplied proof must match its root's original certified carrier and ordinary
 write inclusion. Source preimages are checked before and after the join, and their original file

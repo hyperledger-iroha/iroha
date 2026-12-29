@@ -49,8 +49,7 @@ example :
     accepts 10 false = false ∧ accepts 13 true = false ∧
     accepts 13 false = true ∧ accepts 99 true = true := by decide +kernel
 
-/-- A valid replacement cannot establish compatibility with a predecessor whose
-advertised ABI no longer authenticates its stored artifact. -/
+/-- An unknown ABI fails authentication even when the replacement is valid. -/
 theorem upgrade_rejects_unverified_predecessor :
     let verify := {instArtifacts.verify with
       advertisedHash := fun b => if b = [6] then some 99 else some 1}
@@ -58,6 +57,20 @@ theorem upgrade_rejects_unverified_predecessor :
     (match Activation.upgrade {instContext with core} 100 6 7 with
       | .error .verification => true
       | _ => false) = true := by decide +kernel
+
+/-- Only a stored, recognized retired header can skip predecessor admission.
+The replacement must authenticate even when no schema comparison is possible. -/
+theorem retired_predecessor_requires_admitted_replacement :
+    let accepts := fun (prior : Option Code.Bytes) (next : Code.Bytes) =>
+      let verify := {instArtifacts.verify with retiredStamp := fun b => b == [6, 0]}
+      let artifacts := {instArtifacts with verify, code := fun k =>
+        if k.hash == 6 then prior else some next}
+      let core := {instCore with artifacts}
+      match Activation.upgrade {instContext with core} 100 6 7 with
+      | .ok () => true
+      | .error _ => false
+    accepts (some [6, 0]) [7] = true ∧ accepts (some [6, 0]) [8] = false ∧
+    accepts (some [6, 1]) [7] = false ∧ accepts none [7] = false := by decide +kernel
 
 def activated (v : World Activation.Context) : Bool :=
   let s := v.fam

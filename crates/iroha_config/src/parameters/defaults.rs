@@ -268,6 +268,26 @@ pub mod taira {
     /// Effective `SoraFS` component cap derived from the aggregate budget.
     pub const SORAFS_STORAGE_CAP_BYTES: u64 =
         NEXUS_STORAGE_BUDGET_BYTES * NEXUS_SORAFS_BPS as u64 / STORAGE_WEIGHT_BASIS_POINTS as u64;
+    /// Routine update for retained, non-provider seats. The additional GiB is
+    /// reserved for Kura's shared block and FASTPQ store alone.
+    pub const EXPANDED_NEXUS_STORAGE_BUDGET_BYTES: u64 =
+        NEXUS_STORAGE_BUDGET_BYTES + 1024 * 1024 * 1024;
+    /// Two GiB for Kura after the update.
+    pub const EXPANDED_NEXUS_KURA_BLOCKS_BPS: u16 = 4_000;
+    /// Keep the original 512 MiB for WSV snapshots.
+    pub const EXPANDED_NEXUS_WSV_SNAPSHOTS_BPS: u16 = 1_000;
+    /// Keep the original 2.5 GiB for guest and bundle storage.
+    pub const EXPANDED_NEXUS_SORAFS_BPS: u16 = 5_000;
+    const _: () = assert!(
+        EXPANDED_NEXUS_KURA_BLOCKS_BPS
+            + EXPANDED_NEXUS_WSV_SNAPSHOTS_BPS
+            + EXPANDED_NEXUS_SORAFS_BPS
+            == STORAGE_WEIGHT_BASIS_POINTS
+            && EXPANDED_NEXUS_STORAGE_BUDGET_BYTES * EXPANDED_NEXUS_SORAFS_BPS as u64
+                == SORAFS_STORAGE_CAP_BYTES * STORAGE_WEIGHT_BASIS_POINTS as u64
+            && EXPANDED_NEXUS_STORAGE_BUDGET_BYTES * EXPANDED_NEXUS_WSV_SNAPSHOTS_BPS as u64
+                == NEXUS_STORAGE_BUDGET_BYTES * NEXUS_WSV_SNAPSHOTS_BPS as u64
+    );
     /// Aggregate SORA Nexus disk budget for a validator that also runs a `SoraFS` provider.
     ///
     /// With the fixed weights its `SoraFS` share holds a 4 GiB provider store beside the
@@ -307,6 +327,19 @@ pub mod taira {
             const {
                 assert!(NEXUS_MAX_WSV_MEMORY_BYTES < VALIDATOR_MEMORY_BYTES);
             };
+        }
+        #[test]
+        fn expanded_storage_adds_one_gib_only_to_kura() {
+            let share = |weight: u16| {
+                EXPANDED_NEXUS_STORAGE_BUDGET_BYTES * u64::from(weight)
+                    / u64::from(STORAGE_WEIGHT_BASIS_POINTS)
+            };
+            assert_eq!(
+                share(EXPANDED_NEXUS_KURA_BLOCKS_BPS),
+                2 * 1024 * 1024 * 1024
+            );
+            assert_eq!(share(EXPANDED_NEXUS_WSV_SNAPSHOTS_BPS), 512 * 1024 * 1024);
+            assert_eq!(share(EXPANDED_NEXUS_SORAFS_BPS), SORAFS_STORAGE_CAP_BYTES);
         }
         #[test]
         fn nexus_storage_contains_the_complete_admitted_preseed() {

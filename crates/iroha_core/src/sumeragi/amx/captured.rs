@@ -1,57 +1,16 @@
-//! Selected AMX global transitions prepare exact edits before producing a decision witness.
-//!
-//! The frozen global model API remains unchanged. These selected operations move the original
-//! affected vector into a preallocated destination after the writer accepts the witness; they
-//! never clone a global tracker graph as an execution candidate.
+//! All Global AMX transitions stage funded generations before accepting any witness.
+//! Selected runtime captures publish alongside the generation after the final fallible step.
 
-use std::alloc::Layout;
-
-use iroha_allocation::{AllocationRefusal, AllocatorRefusal};
 use iroha_data_model::sumeragi_amx::{
-    AmxDecidedV1, AmxDecisionV1, AmxError, AmxGlobalEntryV1, AmxOutcomeV1, AmxRecordProofV1,
-    AmxRecordV1, AmxRelayOutcome, AmxTransactionV1, AmxVoteV1, AmxYesV1, MAX_AMX_DEADLINE_WINDOW,
-    MAX_AMX_PENDING, amx_max_time_window_ms,
+    AmxBeginV1, AmxDecidedV1, AmxDecisionV1, AmxError, AmxGlobalEntryV1, AmxOutcomeV1,
+    AmxRecordProofV1, AmxRecordV1, AmxRelayOutcome, AmxTransactionV1, AmxVoteV1, AmxYesV1,
+    MAX_AMX_DEADLINE_WINDOW, MAX_AMX_PENDING, amx_max_time_window_ms,
 };
 
-use super::{Error, StateTransaction, WorldReadOnly, amx_error, write};
-use crate::{
-    execution_attempt::{ExecutionAttemptError, ExecutionDeferred},
-    runtime::native_amx_capture,
+use super::{
+    AmxWriteError, Error, StateTransaction, WorldReadOnly, amx_error, native::Edit, project, write,
 };
-
-/// A physical destination for exactly one insertion, holding no copied payload graph.
-struct Destination<T>(Option<Vec<T>>);
-impl<T> Destination<T> {
-    fn prepare(current: &Vec<T>) -> Result<Self, ExecutionDeferred> {
-        if current.capacity() > current.len() {
-            return Ok(Self(None));
-        }
-        let capacity = current
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| ExecutionDeferred::from(AllocationRefusal::DemandOverflow))?;
-        let layout = Layout::array::<T>(capacity)
-            .map_err(|_| ExecutionDeferred::from(AllocationRefusal::DemandOverflow))?;
-        let mut replacement = Vec::new();
-        replacement
-            .try_reserve_exact(capacity)
-            .map_err(|original| {
-                ExecutionDeferred::from(AllocatorRefusal::from_vec_reserve(original, layout))
-            })?;
-        Ok(Self(Some(replacement)))
-    }
-    fn insert(self, current: &mut Vec<T>, slot: usize, value: T) {
-        if let Some(mut replacement) = self.0 {
-            replacement.append(current);
-            *current = replacement;
-        }
-        current.insert(slot, value);
-    }
-}
-
-fn deferred(tx: &mut StateTransaction<'_, '_>, original: ExecutionDeferred) -> Error {
-    tx.attempt_error_to_instruction_error(ExecutionAttemptError::Deferred(original))
-}
+use crate::runtime::native_amx_capture;
 
 pub(super) fn begin(
     tx: &mut StateTransaction<'_, '_>,
@@ -60,7 +19,10 @@ pub(super) fn begin(
     time_ms: u64,
     cadence_ms: u64,
 ) -> Result<(), Error> {
-    begin_with(tx, transaction, height, time_ms, cadence_ms, write)
+    let budget = tx.pipeline_ivm_prepared_cache.execution_budget().clone();
+    begin_with(tx, transaction, height, time_ms, cadence_ms, |record| {
+        write(record, &budget)
+    })
 }
 
 pub(super) fn begin_with(
@@ -69,10 +31,49 @@ pub(super) fn begin_with(
     height: u64,
     time_ms: u64,
     cadence_ms: u64,
-    record: impl FnOnce(&AmxRecordV1) -> Result<(), AmxError>,
+    record: impl FnOnce(&AmxRecordV1) -> Result<(), AmxWriteError>,
 ) -> Result<(), Error> {
-    let capture = native_amx_capture::prepare_begin(tx, transaction, height, time_ms, cadence_ms)?;
-    let begin = transaction.begin().map_err(|error| amx_error(&error, tx))?;
+    // Validate the original transaction before planning an allocation from its leg count.
+    let id = transaction.id().map_err(|error| amx_error(&error, tx))?;
+    let mut participants = iroha_allocation::ChargedBuffer::new(
+        transaction.legs.len(),
+        tx.pipeline_ivm_prepared_cache.execution_budget(),
+    )
+    .map_err(|error| super::native::graph_error(&error.into(), tx))?;
+    for leg in &transaction.legs {
+        participants.push_reserved(leg.dataspace);
+    }
+    // Keep the sole temporary participant allocation inside a move-only owner.
+    // Its only transition moves that same Vec from the entry into the Begin record.
+    struct Funded<T> {
+        value: T,
+        charge: iroha_allocation::AllocationCharge,
+    }
+    #[allow(
+        unsafe_code,
+        reason = "move-only Begin staging drops the exact Vec before its backing charge"
+    )]
+    // SAFETY: the vector and original charge are immediately bound together below.
+    // Nothing can mutate, grow or extract the backing through either borrowed view.
+    let (participants, charge) = unsafe { participants.into_allocation_parts() };
+    let entry = Funded {
+        value: AmxGlobalEntryV1 {
+            begin: AmxBeginV1 {
+                tx: id,
+                participants,
+                deadline: transaction.deadline,
+                expires_at_ms: transaction.expires_at_ms,
+            },
+            begun_at: height,
+            begun_time_ms: time_ms,
+            original_cadence_ms: cadence_ms,
+            yes: Vec::new(),
+            decided: None,
+        },
+        charge,
+    };
+    let capture = native_amx_capture::prepare_begin(tx, &entry.value)?;
+    let begin = &entry.value.begin;
     let time_window = amx_max_time_window_ms(cadence_ms).map_err(|error| amx_error(&error, tx))?;
     let invalid = if begin.expires_at_ms <= time_ms || begin.expires_at_ms - time_ms > time_window {
         Some("the expiry is not within the admitted time window")
@@ -110,27 +111,13 @@ pub(super) fn begin_with(
             tx,
         ));
     }
-    // Make the existing cell overlay writable before the witness, then prepare its exact
-    // physical destination. TODO: replace the preexisting global Cell graph with funded custody.
-    let destination = Destination::prepare(&tx.world.sumeragi_amx.get_mut().transactions)
-        .map_err(|original| deferred(tx, original))?;
-    let witness = AmxRecordV1::Begin(begin);
-    record(&witness).map_err(|error| amx_error(&error, tx))?;
-    let AmxRecordV1::Begin(begin) = witness else {
-        unreachable!("constructed Begin witness")
+    let next = project(tx, Edit::Begin(slot, &entry.value))?;
+    let witness = Funded {
+        value: AmxRecordV1::Begin(entry.value.begin),
+        charge: entry.charge,
     };
-    destination.insert(
-        &mut tx.world.sumeragi_amx.get_mut().transactions,
-        slot,
-        AmxGlobalEntryV1 {
-            begin,
-            begun_at: height,
-            begun_time_ms: time_ms,
-            original_cadence_ms: cadence_ms,
-            yes: Vec::new(),
-            decided: None,
-        },
-    );
+    record(&witness.value).map_err(|error| error.into_instruction(tx))?;
+    *tx.world.sumeragi_amx.get_mut() = next;
     capture.publish(&mut tx.world);
     Ok(())
 }
@@ -141,7 +128,10 @@ pub(super) fn expire(
     height: u64,
     time_ms: u64,
 ) -> Result<(), Error> {
-    expire_with(tx, transaction, height, time_ms, write)
+    let budget = tx.pipeline_ivm_prepared_cache.execution_budget().clone();
+    expire_with(tx, transaction, height, time_ms, |record| {
+        write(record, &budget)
+    })
 }
 
 pub(super) fn expire_with(
@@ -149,7 +139,7 @@ pub(super) fn expire_with(
     transaction: [u8; 32],
     height: u64,
     time_ms: u64,
-    record: impl FnOnce(&AmxRecordV1) -> Result<(), AmxError>,
+    record: impl FnOnce(&AmxRecordV1) -> Result<(), AmxWriteError>,
 ) -> Result<(), Error> {
     let completion = native_amx_capture::prepare_completion(
         tx,
@@ -177,13 +167,20 @@ pub(super) fn expire_with(
         tx: transaction,
         outcome: AmxOutcomeV1::Abort,
     };
-    let _ = tx.world.sumeragi_amx.get_mut();
-    record(&AmxRecordV1::Decision(decision)).map_err(|error| amx_error(&error, tx))?;
-    tx.world.sumeragi_amx.get_mut().transactions[slot].decided = Some(AmxDecidedV1 {
-        outcome: decision.outcome,
-        height,
-        time_ms,
-    });
+    let next = project(
+        tx,
+        Edit::Update {
+            index: slot,
+            vote: None,
+            decision: Some(AmxDecidedV1 {
+                outcome: decision.outcome,
+                height,
+                time_ms,
+            }),
+        },
+    )?;
+    record(&AmxRecordV1::Decision(decision)).map_err(|error| error.into_instruction(tx))?;
+    *tx.world.sumeragi_amx.get_mut() = next;
     completion.publish(&mut tx.world);
     Ok(())
 }
@@ -194,7 +191,8 @@ pub(super) fn relay(
     height: u64,
     time_ms: u64,
 ) -> Result<(), Error> {
-    relay_with(tx, proof, height, time_ms, write)
+    let budget = tx.pipeline_ivm_prepared_cache.execution_budget().clone();
+    relay_with(tx, proof, height, time_ms, |record| write(record, &budget))
 }
 
 pub(super) fn relay_with(
@@ -202,7 +200,7 @@ pub(super) fn relay_with(
     proof: &AmxRecordProofV1,
     height: u64,
     time_ms: u64,
-    record: impl FnOnce(&AmxRecordV1) -> Result<(), AmxError>,
+    record: impl FnOnce(&AmxRecordV1) -> Result<(), AmxWriteError>,
 ) -> Result<(), Error> {
     let AmxRecordV1::Prepared(prepared) = &proof.record else {
         return Err(amx_error(
@@ -279,28 +277,26 @@ pub(super) fn relay_with(
             )
         }
     };
-    let writable = tx.world.sumeragi_amx.get_mut();
-    let destination = if vote.is_some() {
-        Some(
-            Destination::prepare(&writable.transactions[index].yes)
-                .map_err(|original| deferred(tx, original))?,
-        )
-    } else {
-        None
-    };
+    let next = project(
+        tx,
+        Edit::Update {
+            index,
+            vote: vote.map(|vote| (slot, vote)),
+            decision: match outcome {
+                AmxRelayOutcome::Decided(decision) => Some(AmxDecidedV1 {
+                    outcome: decision.outcome,
+                    height,
+                    time_ms,
+                }),
+                _ => None,
+            },
+        },
+    )?;
     if let AmxRelayOutcome::Decided(decision) = outcome {
-        record(&AmxRecordV1::Decision(decision)).map_err(|error| amx_error(&error, tx))?;
+        record(&AmxRecordV1::Decision(decision)).map_err(|error| error.into_instruction(tx))?;
     }
-    let entry = &mut tx.world.sumeragi_amx.get_mut().transactions[index];
-    if let Some((destination, vote)) = destination.zip(vote) {
-        destination.insert(&mut entry.yes, slot, vote);
-    }
-    if let AmxRelayOutcome::Decided(decision) = outcome {
-        entry.decided = Some(AmxDecidedV1 {
-            outcome: decision.outcome,
-            height,
-            time_ms,
-        });
+    *tx.world.sumeragi_amx.get_mut() = next;
+    if matches!(outcome, AmxRelayOutcome::Decided(_)) {
         completion.publish(&mut tx.world);
     }
     Ok(())

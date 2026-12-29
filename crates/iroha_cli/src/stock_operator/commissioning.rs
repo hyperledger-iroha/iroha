@@ -1,6 +1,6 @@
 //! One-time private custody and independently authenticated deployment pins.
 use super::*;
-use iroha_core::runtime::keyed_state::genesis_recipe;
+use iroha_core::runtime::keyed_state::{StockFounding, genesis_recipe_with};
 use iroha_data_model::{
     account::AccountId,
     parameter::CustomParameters,
@@ -110,6 +110,13 @@ pub(super) struct GenesisPlan {
     /// Distinct cutover qualification digest, 64 lowercase hex digits.
     #[arg(long, value_parser = parse_digest)]
     cutover_qualification: [u8; 32],
+    /// Also select the Stock race profile: heights of the lifecycle tables, the start of the
+    /// session migration and its cutover, in that order and after the keyed cutover.
+    #[arg(long, num_args = 3, value_names = ["LIFECYCLE", "START", "CUTOVER"], requires = "stock_qualifications")]
+    stock_heights: Option<Vec<u64>>,
+    /// Three further distinct qualification digests, one per Stock step, 64 lowercase hex digits.
+    #[arg(long, num_args = 3, value_parser = parse_digest, value_names = ["LIFECYCLE", "START", "CUTOVER"], requires = "stock_heights")]
+    stock_qualifications: Option<Vec<[u8; 32]>>,
     /// Owner-only destination for genesis-custom.json, parameter.norito and schema.hex.
     #[arg(long)]
     output: PathBuf,
@@ -117,9 +124,26 @@ pub(super) struct GenesisPlan {
 
 impl GenesisPlan {
     pub(super) fn create(self) -> Result<()> {
-        let (parameter, schema) = genesis_recipe(
+        let stock = match (self.stock_heights, self.stock_qualifications) {
+            (Some(heights), Some(qualifications)) => Some(StockFounding {
+                heights: heights
+                    .try_into()
+                    .map_err(|_| eyre!("expected three Stock heights"))?,
+                qualifications: qualifications
+                    .try_into()
+                    .map_err(|_| eyre!("expected three Stock qualifications"))?,
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(eyre!(
+                    "give both the Stock heights and their qualifications"
+                ));
+            }
+        };
+        let (parameter, schema) = genesis_recipe_with(
             [self.kernel_height, self.cutover_height],
             [self.kernel_qualification, self.cutover_qualification],
+            stock,
         )
         .map_err(|reason| eyre!("invalid keyed State genesis plan: {reason}"))?;
         let bytes = norito::encode_canonical(&parameter)?;

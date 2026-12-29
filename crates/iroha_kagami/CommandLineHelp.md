@@ -854,6 +854,8 @@ Generate a Sora network bundle without starting validators
     The baseline and the complete SoraFS reliability rules
   - `citizen-referenda`:
     The baseline and public referenda that citizens create
+  - `local-time-ironwood`:
+    Four disposable Nexus validators on 127.0.0.1 with an Ed25519 faucet
 
 
 

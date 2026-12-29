@@ -5,10 +5,35 @@ removes the retired `zk.halo2` table and the unused `soracloud_runtime.egress`
 table shipped on Taira. The latter must contain exactly `default_allow = false`,
 `allowed_hosts = []`, `rate_per_minute = 600` and `max_bytes_per_minute = 104857600`.
 Other egress policies require operator review. The node continues to reject
-the retired settings. Every other TOML value survives unchanged. The updater
-refuses `extends` and `profile` and validates the result against the current
-environment-free schema. A config without either table keeps its original
-bytes, inode and metadata.
+the retired settings.
+
+On a retained Taira validator the same operation expands the original
+non-provider disk profile. Blocks and FASTPQ records share the Kura limit.
+Once their combined size reaches the limit, a validator can keep retrying a
+block append even when the host still has free space.
+
+| Setting | Original | Expanded |
+| --- | ---: | ---: |
+| Nexus local budget in bytes | 4294967296 | 5368709120 |
+| Kura basis points | 2500 | 4000 |
+| WSV snapshot basis points | 1250 | 1000 |
+| SoraFS basis points | 6250 | 5000 |
+
+The projection requires the canonical Taira chain ID and discriminant 369,
+the exact original budget and weights, 256 MiB WSV memory, an explicitly
+disabled SoraFS provider and a 2.5 GiB SoraFS cap. It raises the Kura share
+from 1 to 2 GiB. The snapshot allocation stays at 512 MiB and SoraFS stays at
+2.5 GiB. An explicit lower Kura cap still applies. Provider profiles, custom
+splits and already expanded profiles keep their storage settings. The launcher
+checks the complete selected profile, including both configured and effective
+limits. A mixed profile fails admission.
+
+Every other TOML value survives unchanged. The updater refuses `extends` and
+`profile` and validates the result against the current environment-free schema.
+If neither retirement nor expansion applies, the config keeps its original
+bytes, inode and metadata. Use the CLI from the installed release to verify its
+private projection before switching versions. The update chain checks previous
+public receipts and revalidates private files only for the terminal release.
 
 The inherited root-private request has schema
 `taira.validator-config-retirement.request.v1` and exactly

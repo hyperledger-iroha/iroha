@@ -11,7 +11,7 @@ import pytest
 @pytest.fixture(
     params=[
         "query", "argument", "subscription", "subscription_entry", "subscription_return",
-        "trace", "core_return", "return_budget",
+        "trace", "oracle_trace", "core_return", "return_budget",
     ]
 )
 def checker(monkeypatch, request):
@@ -36,6 +36,7 @@ def checker(monkeypatch, request):
         "subscription_entry": (9, "ReplaceFault"),
         "subscription_return": (10, "UnmeteredRefund"),
         "trace": (16, "Controller"),
+        "oracle_trace": (15, "IgnorePeak"),
         "core_return": (16, "FreeProof"),
         "return_budget": (11, "CutReserve"),
     }[request.param]
@@ -108,6 +109,7 @@ def test_formal_ci_checks_measured_core_paths():
         ("subscription_entry", "SubscriptionEntry"),
         ("dispatch", "Dispatch"),
         ("trace", "TraceBudget"),
+        ("oracle_trace", "OracleTrace"),
         ("counted", "CountedBudget"),
         ("return", "CoreReturn"),
         ("return", "ReturnBudget"),
@@ -128,6 +130,7 @@ def test_formal_ci_checks_measured_core_paths():
         "fixed_context_preflight_matches_canonical_publication",
         "oracle_balance_query_matches_the_measured_budget_and_refund",
         "oracle_native_reservations_cover_metered_queues_and_refund_the_difference",
+        "oracle_ordered_queue_matches_the_lean_threshold_and_net_charge",
         "subscription_bill_fixed_plan_transfers_and_reschedules",
         "subscription_usage_recording_and_billing_use_nominal_quantities",
         "subscription_bill_failed_reschedules_and_records_invoice",
@@ -147,15 +150,97 @@ def test_formal_ci_requires_prepared_gas_regressions():
         "crates/kotodama_lang/src/samples/subscription_*.to",
     ):
         assert f'      - "{path}"' in workflow
-    step = workflow.split("- name: Replay prepared Kotodama prices", 1)[1].split("- name:", 1)[0]
-    assert "cargo test --locked -p kotodama_toolchain --bin koto -- gas::" in step
-    for case in (
-        "gas::tests::returned_core_quotes_keep_peak_unknown_and_charge_each_scall",
+    _assert_named_results(workflow, "prepared Kotodama prices",
+                          "kotodama_toolchain --bin koto -- gas:: verify::tests::lean_", (
         "gas::counted::tests::transfer_and_break_preserve_the_saved_index_and_common_exit",
+        "gas::execution_tests::gas_bound_covers_numeric_calls_sums_and_counted_loops",
+        "verify::tests::lean_report_checks_directory_and_filename_aliases_on_the_output_volume",
+        "verify::tests::lean_report_cannot_replace_an_export",
+        "verify::tests::lean_requires_a_term_for_every_proved_goal",
+        "verify::tests::lean_exports_only_certified_goals_of_partial_reports",
+        "verify::tests::lean_source_and_bytecode_with_the_same_stem_both_survive",
+        "verify::tests::lean_names_are_unique_after_sanitization_and_case_folding",
         "gas::page::tests::integer_reduction_uses_fresh_bytes_instead_of_the_guest_count",
         "gas::execution_tests::fixed_context_replies_bound_the_preflight_and_the_return",
         "gas::execution_tests::prepared_inputs_name_each_subscription_charge",
+        "gas::tests::returned_core_quotes_keep_peak_unknown_and_charge_each_scall",
         "gas::execution_tests::subscription_documents_and_optional_effects_are_bounded_only_on_return",
+    ))
+
+
+def test_formal_ci_tracks_oracle_and_proof_inputs():
+    root = Path(__file__).resolve().parents[2]
+    workflow = (root / ".github/workflows/formal_lean.yml").read_text(encoding="utf-8")
+    paths = workflow.split("  pull_request:\n    paths:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
+    for name in (
+        "crates/ivm/src/core_host.rs", "crates/ivm/src/json.rs", "crates/ivm/src/oracle.rs",
+        "crates/ivm/src/gas.rs", "crates/ivm/src/gas/**", "crates/ivm/src/value_utilities.rs",
+        "crates/ivm/src/value_utilities/**", "crates/ivm_abi/src/json.rs",
+        "crates/ivm/tests/gas_schedule_hash.rs", "crates/ivm/tests/grouped/group_03.rs",
+        "crates/kotodama_toolchain/src/bin/koto/verify.rs", "crates/kotodama_verify/**",
+        "crates/kotodama_toolchain/src/koto_test_driver.rs",
+        "crates/kotodama_toolchain/src/koto_test_driver_tests.rs",
+        "crates/kotodama_toolchain/src/koto_test_driver_source_set.rs",
+        "crates/kotodama_lang/src/session.rs", "crates/kotodama_lang/src/linker.rs",
+        "crates/kotodama_lang/src/driver.rs", "crates/kotodama_lang/src/linker/multifile_tests.rs",
+        "scripts/qualify_kotodama.py", "scripts/tests/qualify_kotodama_test.py",
     ):
-        assert case in step
-    assert 'grep -Fx "test $case_name ... ok" "$log"' in step
+        assert f'      - "{name}"' in paths.splitlines()
+    assert "          python3 -B -m pytest -q scripts/tests/qualify_kotodama_test.py" in workflow.splitlines()
+
+
+@pytest.mark.parametrize("title, command, cases", [
+    ("Oracle prices", "ivm --lib -- oracle_schedule_ schedule_hash_binds_", (
+        "gas::prepared::tests::schedule_hash_binds_every_prepared_input_and_its_name",
+        "gas::tests::oracle_schedule_binds_prepared_and_measured_inputs",
+        "gas::tests::oracle_schedule_binds_each_extra_price_and_limit",
+        "gas::tests::oracle_schedule_binds_all_native_rates_and_quote_fields",
+        "gas::tests::oracle_schedule_rejects_registry_without_native_prices",
+        "core_host::tests::oracle_schedule_json_reservation_and_debit_include_the_prepared_option_size",
+        "value_utilities::tests::oracle_schedule_utility_bounds_match_the_prepared_inputs",
+    )),
+    ("Oracle schedule golden", "ivm --test ivm_group_03 -- gas_schedule_hash::", (
+        "gas_schedule_hash::candidate_metering_cannot_replace_a_live_schedule",
+        "gas_schedule_hash::candidate_classifies_the_read_and_every_changed_quote",
+        "gas_schedule_hash::schedule_hash_matches_expected_digest",
+        "gas_schedule_hash::schedule_opcode_set_has_no_duplicates",
+    )),
+    ("Kotodama test discovery", 'kotodama_toolchain --lib -- --exact "${cases[@]}"', (
+        "koto_test_driver::tests::target_and_standalone_discovery_agree_on_nested_test_fragments",
+        "koto_test_driver::tests::target_discovery_keeps_plain_modules_and_diagnoses_invalid_sources",
+        "koto_test_driver::tests::target_discovery_separates_sibling_suites_and_rejects_unowned_fragments",
+    )),
+    ("Kotodama runtime projections", 'kotodama_lang --lib -- --exact "${cases[@]}"', (
+        "driver::tests::output_name_check_uses_the_retained_parent",
+        "linker::multifile_tests::linked_projection_keeps_standalone_test_helpers_in_the_harness",
+        "linker::multifile_tests::linked_projection_excludes_test_includes_imports_and_error_metadata",
+        "session::named_host_session_tests::test_frontends_check_the_production_projection_in_each_host_profile",
+        "session::named_host_session_tests::test_runtime_uses_requested_coverage_and_compares_the_deployable_image",
+    )),
+    ("isolated Kotodama certificates", "kotodama_verify --test obligations -- --show-output", (
+        "certificate_checks_have_private_lake_projects",
+        "lean_accepts_the_exported_certificates",
+    )),
+])
+def test_formal_ci_requires_each_named_rust_result(title, command, cases):
+    root = Path(__file__).resolve().parents[2]
+    workflow = (root / ".github/workflows/formal_lean.yml").read_text(encoding="utf-8")
+    _assert_named_results(workflow, title, command, cases)
+
+
+def _assert_named_results(workflow, title, command, cases):
+    marker = f"      - name: Replay {title}\n"
+    assert workflow.count(marker) == 1
+    step = workflow.split(marker, 1)[1].split("\n      - ", 1)[0]
+    assert "shell: bash\n        run: |\n          set -euo pipefail\n" in step
+    names = step.split("          cases=(\n", 1)[1].split("\n          )", 1)[0]
+    assert tuple(names.split()) == cases
+    invocation = f'cargo test --locked -p {command} --test-threads=1 --format=pretty --color=never | tee "$log"'
+    assert f"          {invocation}" in step.splitlines()
+    assert '          for case_name in "${cases[@]}"; do' in step.splitlines()
+    assert '            test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1' in step.splitlines()
+    if title == "isolated Kotodama certificates":
+        assert workflow.index("lake build --wfail Kotodama") < workflow.index(marker) < workflow.index("\n  conformance:")
+        assert "          (cd formal/lean && lake --version)" in step.splitlines()
+        assert '          if grep -Fq "the exported certificates were not checked" "$log"; then' in step.splitlines()
+        assert "          grep -Ex '[1-9][0-9]* exported certificates' \"$log\"" in step.splitlines()

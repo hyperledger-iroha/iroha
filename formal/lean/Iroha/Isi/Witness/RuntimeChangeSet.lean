@@ -16,7 +16,7 @@ def emptyLedger : Ledger := ⟨fun _ => none, fun _ => none, fun _ => 0, fun _ =
 def emptyAuthz : Authz := ⟨fun _ => [], fun _ => [], fun _ => none⟩
 
 def crypto : Crypto :=
-  ⟨fun _ => true, fun _ _ _ => true, fun _ _ => true, 0, fun _ _ _ => true, fun _ => true⟩
+  ⟨fun _ => true, fun _ _ _ _ => true, fun _ _ => true, 0, fun _ _ _ => true, fun _ => true⟩
 
 def keys : Keys := ⟨fun _ => 1, fun _ _ => true, fun _ => true, fun _ => 5, fun _ => 9⟩
 
@@ -92,6 +92,18 @@ def armed (kind : Activation) : World State :=
 
 theorem ironwood_succeeds :
     (scheduleIronwood crypto [] ⟨1⟩ certificate).succeeds (armed .timeIronwood) = true := by decide +kernel
+
+/-- A plan that requires the projected engine passes at genesis only. Child schedules
+use the engine already committed, including when the height is one. -/
+theorem projected_engine_only_at_genesis :
+    let planned := {crypto with projects := fun rule _ _ _ => decide (rule = .met)}
+    let accepts := fun (height : Nat) =>
+      let w := armed .timeIronwood
+      (scheduleIronwood planned [] ⟨1⟩ certificate).succeeds {w with fam := {w.fam with height}}
+    accepts 1 = true ∧ accepts 2 = false ∧
+      (scheduleChild planned keys [] ⟨1⟩ (cert (.cancel 0)) (childSet 8) []).succeeds
+        (authorizing ⟨emptyLedger, emptyAuthz, {baseState with height := 1}⟩) = false := by
+  decide +kernel
 
 witness "iroha.runtime.taira_time_ironwood.schedule.v1" := ironwood_succeeds
 

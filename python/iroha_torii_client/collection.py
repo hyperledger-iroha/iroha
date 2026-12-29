@@ -101,59 +101,7 @@ def _object(value: Any, context: str) -> Mapping[str, Any]:
     return value
 
 
-def _string(row: Mapping[str, Any], name: str, context: str) -> str:
-    value = row.get(name)
-    if not isinstance(value, str):
-        raise ValueError(f"{context} `{name}` must be a string")
-    return value
-
-
-def _optional_string(row: Mapping[str, Any], name: str, context: str) -> Optional[str]:
-    value = row.get(name)
-    if value is not None and not isinstance(value, str):
-        raise ValueError(f"{context} `{name}` must be a string or null")
-    return value
-
-
-def _optional_int(row: Mapping[str, Any], name: str, context: str) -> Optional[int]:
-    value = row.get(name)
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{context} `{name}` must be an integer")
-    return value
-
-
-def _optional_bool(row: Mapping[str, Any], name: str, context: str) -> Optional[bool]:
-    value = row.get(name)
-    if value is not None and not isinstance(value, bool):
-        raise ValueError(f"{context} `{name}` must be a boolean")
-    return value
-
-
 _U64_MAX = (1 << 64) - 1
-
-
-def _u64(row: Mapping[str, Any], name: str, context: str) -> int:
-    value = row.get(name)
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= _U64_MAX:
-        raise ValueError(f"{context} `{name}` must be an unsigned 64-bit integer")
-    return value
-
-
-def _optional_u64(row: Mapping[str, Any], name: str, context: str) -> Optional[int]:
-    return None if row.get(name) is None else _u64(row, name, context)
-
-
-def _string_list(row: Mapping[str, Any], name: str, context: str) -> Tuple[str, ...]:
-    value = row.get(name)
-    if value is None:
-        return ()
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise ValueError(f"{context} `{name}` must be an array of strings")
-    return tuple(value)
-
-
 _QUANTITY_TEXT = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?")
 _QUANTITY_TEXT_MAX_CHARS = 155
 _QUANTITY_MAX_SCALE = 28
@@ -185,17 +133,74 @@ def _quantity(value: Any, context: str) -> Decimal:
     return Decimal(value)
 
 
-def _optional_quantity(value: Any, context: str) -> Optional[Decimal]:
-    return None if value is None else _quantity(value, context)
+class _Row:
+    """Read fields from one JSON object, keeping the row name for diagnostics."""
 
+    __slots__ = ("data", "context")
 
-def _metadata(row: Mapping[str, Any], context: str) -> Dict[str, Any]:
-    value = row.get("metadata")
-    if value is None:
-        return {}
-    if not isinstance(value, Mapping):
-        raise ValueError(f"{context} `metadata` must be a JSON object")
-    return dict(value)
+    def __init__(self, value: Any, context: str) -> None:
+        self.data = _object(value, context)
+        self.context = context
+
+    def _field(self, name: str) -> str:
+        return f"{self.context} `{name}`"
+
+    def string(self, name: str) -> str:
+        value = self.data.get(name)
+        if not isinstance(value, str):
+            raise ValueError(f"{self._field(name)} must be a string")
+        return value
+
+    def optional_string(self, name: str) -> Optional[str]:
+        value = self.data.get(name)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{self._field(name)} must be a string or null")
+        return value
+
+    def optional_int(self, name: str) -> Optional[int]:
+        value = self.data.get(name)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            raise ValueError(f"{self._field(name)} must be an integer")
+        return value
+
+    def optional_bool(self, name: str) -> Optional[bool]:
+        value = self.data.get(name)
+        if value is not None and not isinstance(value, bool):
+            raise ValueError(f"{self._field(name)} must be a boolean")
+        return value
+
+    def u64(self, name: str) -> int:
+        value = self.data.get(name)
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= _U64_MAX:
+            raise ValueError(f"{self._field(name)} must be an unsigned 64-bit integer")
+        return value
+
+    def optional_u64(self, name: str) -> Optional[int]:
+        return None if self.data.get(name) is None else self.u64(name)
+
+    def string_list(self, name: str) -> Tuple[str, ...]:
+        value = self.data.get(name)
+        if value is None:
+            return ()
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError(f"{self._field(name)} must be an array of strings")
+        return tuple(value)
+
+    def quantity(self) -> Decimal:
+        return _quantity(self.data.get("quantity"), self._field("quantity"))
+
+    def optional_quantity(self) -> Optional[Decimal]:
+        value = self.data.get("quantity")
+        return None if value is None else _quantity(value, self._field("quantity"))
+
+    def metadata(self) -> Dict[str, Any]:
+        value = self.data.get("metadata")
+        return {} if value is None else dict(_object(value, self._field("metadata")))
+
+    def controller(self) -> AccountControllerRead:
+        if "controller" not in self.data:
+            raise ValueError(f"{self.context} must carry `controller`")
+        return AccountControllerRead.from_json(self.data["controller"], self._field("controller"))
 
 
 def _raw() -> Any:
@@ -219,13 +224,13 @@ class Domain:
 
     @classmethod
     def from_json(cls, value: Any) -> "Domain":
-        row = _object(value, "domain row")
+        row = _Row(value, "domain row")
         return cls(
-            id=_string(row, "id", "domain row"),
-            owned_by=_optional_string(row, "owned_by", "domain row"),
-            logo=_optional_string(row, "logo", "domain row"),
-            metadata=_metadata(row, "domain row"),
-            raw=dict(row),
+            id=row.string("id"),
+            owned_by=row.optional_string("owned_by"),
+            logo=row.optional_string("logo"),
+            metadata=row.metadata(),
+            raw=dict(row.data),
         )
 
 
@@ -274,12 +279,6 @@ class AccountControllerRead:
         return cls(status=status, record=dict(record))
 
 
-def _account_controller(row: Mapping[str, Any], context: str) -> AccountControllerRead:
-    if "controller" not in row:
-        raise ValueError(f"{context} must carry `controller`")
-    return AccountControllerRead.from_json(row["controller"], f"{context} `controller`")
-
-
 @dataclass(frozen=True)
 class Account:
     """A ``/v1/accounts`` row: canonical I105 ``id``, its ``controller`` and optional ``label``/``uaid``."""
@@ -293,14 +292,14 @@ class Account:
 
     @classmethod
     def from_json(cls, value: Any) -> "Account":
-        row = _object(value, "account row")
+        row = _Row(value, "account row")
         return cls(
-            id=_string(row, "id", "account row"),
-            label=_optional_string(row, "label", "account row"),
-            uaid=_optional_string(row, "uaid", "account row"),
-            controller=_account_controller(row, "account row"),
-            metadata=_metadata(row, "account row"),
-            raw=dict(row),
+            id=row.string("id"),
+            label=row.optional_string("label"),
+            uaid=row.optional_string("uaid"),
+            controller=row.controller(),
+            metadata=row.metadata(),
+            raw=dict(row.data),
         )
 
 
@@ -316,14 +315,13 @@ class AliasBinding:
 
     @classmethod
     def from_json(cls, value: Any) -> "AliasBinding":
-        row = _object(value, "asset definition `alias_binding`")
-        context = "asset definition `alias_binding`"
+        row = _Row(value, "asset definition `alias_binding`")
         return cls(
-            alias=_optional_string(row, "alias", context),
-            status=_optional_string(row, "status", context),
-            lease_expiry_ms=_optional_int(row, "lease_expiry_ms", context),
-            grace_until_ms=_optional_int(row, "grace_until_ms", context),
-            bound_at_ms=_optional_int(row, "bound_at_ms", context),
+            alias=row.optional_string("alias"),
+            status=row.optional_string("status"),
+            lease_expiry_ms=row.optional_int("lease_expiry_ms"),
+            grace_until_ms=row.optional_int("grace_until_ms"),
+            bound_at_ms=row.optional_int("bound_at_ms"),
         )
 
 
@@ -347,19 +345,18 @@ class AssetDefinition:
 
     @classmethod
     def from_json(cls, value: Any) -> "AssetDefinition":
-        context = "asset definition row"
-        row = _object(value, context)
-        binding = row.get("alias_binding")
+        row = _Row(value, "asset definition row")
+        binding = row.data.get("alias_binding")
         return cls(
-            id=_string(row, "id", context),
-            name=_optional_string(row, "name", context),
-            alias=_optional_string(row, "alias", context),
-            owned_by=_optional_string(row, "owned_by", context),
-            owning_domain=_optional_string(row, "owning_domain", context),
-            mintable=_optional_string(row, "mintable", context),
+            id=row.string("id"),
+            name=row.optional_string("name"),
+            alias=row.optional_string("alias"),
+            owned_by=row.optional_string("owned_by"),
+            owning_domain=row.optional_string("owning_domain"),
+            mintable=row.optional_string("mintable"),
             alias_binding=None if binding is None else AliasBinding.from_json(binding),
-            metadata=_metadata(row, context),
-            raw=dict(row),
+            metadata=row.metadata(),
+            raw=dict(row.data),
         )
 
 
@@ -374,12 +371,12 @@ class Nft:
 
     @classmethod
     def from_json(cls, value: Any) -> "Nft":
-        row = _object(value, "NFT row")
+        row = _Row(value, "NFT row")
         return cls(
-            id=_string(row, "id", "NFT row"),
-            owned_by=_optional_string(row, "owned_by", "NFT row"),
-            metadata=_metadata(row, "NFT row"),
-            raw=dict(row),
+            id=row.string("id"),
+            owned_by=row.optional_string("owned_by"),
+            metadata=row.metadata(),
+            raw=dict(row.data),
         )
 
 
@@ -398,17 +395,16 @@ class RwaLot:
 
     @classmethod
     def from_json(cls, value: Any) -> "RwaLot":
-        context = "RWA lot row"
-        row = _object(value, context)
+        row = _Row(value, "RWA lot row")
         return cls(
-            id=_string(row, "id", context),
-            quantity=_optional_quantity(row.get("quantity"), f"{context} `quantity`"),
-            owned_by=_optional_string(row, "owned_by", context),
-            primary_reference=_optional_string(row, "primary_reference", context),
-            status=_optional_string(row, "status", context),
-            is_frozen=_optional_bool(row, "is_frozen", context),
-            metadata=_metadata(row, context),
-            raw=dict(row),
+            id=row.string("id"),
+            quantity=row.optional_quantity(),
+            owned_by=row.optional_string("owned_by"),
+            primary_reference=row.optional_string("primary_reference"),
+            status=row.optional_string("status"),
+            is_frozen=row.optional_bool("is_frozen"),
+            metadata=row.metadata(),
+            raw=dict(row.data),
         )
 
 
@@ -426,16 +422,15 @@ class AccountAsset:
 
     @classmethod
     def from_json(cls, value: Any) -> "AccountAsset":
-        context = "account asset row"
-        row = _object(value, context)
+        row = _Row(value, "account asset row")
         return cls(
-            asset=_string(row, "asset", context),
-            scope=_string(row, "scope", context),
-            account_id=_string(row, "account_id", context),
-            quantity=_quantity(row.get("quantity"), f"{context} `quantity`"),
-            asset_name=_optional_string(row, "asset_name", context),
-            asset_alias=_optional_string(row, "asset_alias", context),
-            raw=dict(row),
+            asset=row.string("asset"),
+            scope=row.string("scope"),
+            account_id=row.string("account_id"),
+            quantity=row.quantity(),
+            asset_name=row.optional_string("asset_name"),
+            asset_alias=row.optional_string("asset_alias"),
+            raw=dict(row.data),
         )
 
 
@@ -452,15 +447,14 @@ class AssetHolder:
 
     @classmethod
     def from_json(cls, value: Any) -> "AssetHolder":
-        context = "asset holder row"
-        row = _object(value, context)
+        row = _Row(value, "asset holder row")
         return cls(
-            account_id=_string(row, "account_id", context),
-            asset=_string(row, "asset", context),
-            scope=_string(row, "scope", context),
-            quantity=_quantity(row.get("quantity"), f"{context} `quantity`"),
-            asset_alias=_optional_string(row, "asset_alias", context),
-            raw=dict(row),
+            account_id=row.string("account_id"),
+            asset=row.string("asset"),
+            scope=row.string("scope"),
+            quantity=row.quantity(),
+            asset_alias=row.optional_string("asset_alias"),
+            raw=dict(row.data),
         )
 
 
@@ -491,21 +485,20 @@ class CommittedTransaction:
 
     @classmethod
     def from_json(cls, value: Any) -> "CommittedTransaction":
-        context = "transaction row"
-        row = _object(value, context)
+        row = _Row(value, "transaction row")
         return cls(
-            entrypoint_hash=_string(row, "entrypoint_hash", context),
-            block_height=_u64(row, "block_height", context),
-            block_index=_u64(row, "block_index", context),
-            block_hash=_optional_string(row, "block_hash", context),
-            authority=_optional_string(row, "authority", context),
-            timestamp_ms=_optional_u64(row, "timestamp_ms", context),
-            entrypoint_kind=_optional_string(row, "entrypoint_kind", context),
-            result_ok=_optional_bool(row, "result_ok", context),
-            asset_ids=_string_list(row, "asset_ids", context),
-            asset_definition_ids=_string_list(row, "asset_definition_ids", context),
-            metadata=_metadata(row, context),
-            raw=dict(row),
+            entrypoint_hash=row.string("entrypoint_hash"),
+            block_height=row.u64("block_height"),
+            block_index=row.u64("block_index"),
+            block_hash=row.optional_string("block_hash"),
+            authority=row.optional_string("authority"),
+            timestamp_ms=row.optional_u64("timestamp_ms"),
+            entrypoint_kind=row.optional_string("entrypoint_kind"),
+            result_ok=row.optional_bool("result_ok"),
+            asset_ids=row.string_list("asset_ids"),
+            asset_definition_ids=row.string_list("asset_definition_ids"),
+            metadata=row.metadata(),
+            raw=dict(row.data),
         )
 
 
@@ -514,9 +507,9 @@ def _json_object_row(value: Any) -> JsonObject:
 
 
 def _explorer_account_row(value: Any) -> JsonObject:
-    row = _object(value, "Explorer account row")
-    _account_controller(row, "Explorer account row")
-    return dict(row)
+    row = _Row(value, "Explorer account row")
+    row.controller()
+    return dict(row.data)
 
 
 # ---------------------------------------------------------------------------

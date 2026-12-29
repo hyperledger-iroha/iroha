@@ -1,7 +1,7 @@
 //! Actual generated Global execution and original paid wallet/carrier controls. The child
 //! anchor is a private certificate fixture; this does not qualify a running private network.
 
-use super::native_fixture::{NativeFixture, NativeReadHttp, balance, quote_instructions};
+use super::native_fixture::{NativeFixture, balance, quote_instructions};
 use crate::{
     localnet::{LocalnetServiceProfile, prepare_localnet_at},
     managed::{
@@ -34,7 +34,6 @@ use iroha_wallet::operations::{
 };
 use std::{
     collections::BTreeMap,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -92,10 +91,11 @@ fn fixture() -> (
         None,
     )
     .unwrap();
-    drop(ports);
     let authority =
         ServiceAuthority::open_network(&prepared, NetworkPurpose::InitialReservePolicy).unwrap();
-    let native = NativeFixture::from_generated(&prepared, &authority);
+    let mut native = NativeFixture::from_generated(&prepared, &authority);
+    // Keep the original loopback sockets through preparation and the wallet read.
+    native.retain_http_listeners(&prepared, &ports);
     (root, prepared, authority, native)
 }
 
@@ -118,6 +118,27 @@ fn certified_parent(native: &mut NativeFixture, authority: &ServiceAuthority) ->
     parent
 }
 
+// Both registration outcomes follow the certified parent at height two. A
+// rejected instruction still pays for the original admitted transaction.
+fn assert_registration_fee(native: &NativeFixture, payer: &AssetId, before: &Quantity) {
+    let committed = native.chain.committed(3);
+    let block = committed.block();
+    assert_eq!(block.network_entrypoint_count(), 1);
+    let input = block.network_entrypoint_at(0).unwrap();
+    let receipt = block
+        .network_output_at(0)
+        .unwrap()
+        .1
+        .result
+        .nexus_fee_receipt()
+        .expect("registration must pay its actual native fee");
+    receipt.validate_for_network_input(input, 3).unwrap();
+    assert_eq!(&receipt.fee_asset_id, payer.definition());
+    let after = balance(native.chain.state(), payer);
+    assert!(before > &after);
+    assert_eq!(before.checked_sub(&after).unwrap(), receipt.fee_amount);
+}
+
 /// Lend genuine wallet-produced bytes to attachment custody controls without inventing a proof.
 pub fn with_signed_amx_preparation(
     inspect: impl FnOnce(&iroha::config::Config, &AmxDataspaceRegistrationRequest, &std::path::Path),
@@ -127,8 +148,7 @@ pub fn with_signed_amx_preparation(
     let request = request(&authority.config);
     let journal = root.path().join("original-admin-prefix");
     let wallet = AccountService::new(authority.config.clone()).unwrap();
-    let mut http =
-        NativeReadHttp::start_config(&authority.config, Arc::clone(native.chain.state()));
+    let mut http = native.read_http(&authority.config);
     wallet
         .prepare_amx_dataspace_registration(&request, &journal)
         .unwrap();
@@ -161,8 +181,7 @@ fn administrative_amx_native_paid_original_wire_is_registered_and_carrier_reopen
     let before = balance(native.chain.state(), &payer);
     let journal = root.path().join("original-admin");
     let wallet = AccountService::new(authority.config.clone()).unwrap();
-    let mut http =
-        NativeReadHttp::start_config(&authority.config, Arc::clone(native.chain.state()));
+    let mut http = native.read_http(&authority.config);
     wallet
         .prepare_amx_dataspace_registration(&request, &journal)
         .unwrap();
@@ -176,10 +195,7 @@ fn administrative_amx_native_paid_original_wire_is_registered_and_carrier_reopen
     assert!(verify_carrier(&original, &signed).is_err());
     assert!(super::super::verify_carrier_execution(&original, &signed, false).is_err());
     assert_eq!(native.chain.commit(vec![signed.clone()]), vec![true]);
-    assert!(
-        balance(native.chain.state(), &payer) < before,
-        "original registration pays its actual native fee"
-    );
+    assert_registration_fee(&native, &payer, &before);
     let view = native.chain.state().view();
     let tracker = view
         .world()
@@ -286,9 +302,20 @@ fn administrative_amx_native_missing_permission_is_authenticated_failure_after_l
     let selected = owner.issuer_operator_config().unwrap();
     assert_ne!(selected.account, authority.config.account);
     let request = request(&selected);
+    let payer = AssetId::new(
+        request
+            .options
+            .max_total_fees
+            .keys()
+            .next()
+            .unwrap()
+            .clone(),
+        selected.account.clone(),
+    );
+    let before = balance(native.chain.state(), &payer);
     let wallet = AccountService::new(selected.clone()).unwrap();
     let journal = root.path().join("failed-admin");
-    let mut http = NativeReadHttp::start_config(&selected, Arc::clone(native.chain.state()));
+    let mut http = native.read_http(&selected);
     wallet
         .prepare_amx_dataspace_registration(&request, &journal)
         .unwrap();
@@ -298,6 +325,7 @@ fn administrative_amx_native_missing_permission_is_authenticated_failure_after_l
     let wire = signed.encode_wire_v1().unwrap();
     http.finish();
     assert_eq!(native.chain.commit(vec![signed.clone()]), vec![false]);
+    assert_registration_fee(&native, &payer, &before);
     let failed = native.observe(&authority);
     assert_eq!(failed.checkpoint().height(), 3);
     failed

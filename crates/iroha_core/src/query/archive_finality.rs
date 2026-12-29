@@ -458,7 +458,9 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedArchiveView<'v, V> {
             // Kura could not supply the frame, which may be transient, or this view does not
             // reach it. A fresh walk would need the same frame, so keep the points for a retry.
             Err(ExecutionAttemptError::Rejected(
-                error @ (ChainReadError::NotInView { .. } | ChainReadError::NotCommitted { .. }),
+                error @ (ChainReadError::NotInView { .. }
+                | ChainReadError::NotCommitted { .. }
+                | ChainReadError::Archived { .. }),
             )) => Err(error.into()),
             Err(ExecutionAttemptError::Rejected(_)) => {
                 // A retained prefix never owns a rejection's diagnosis. The original fresh

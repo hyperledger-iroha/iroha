@@ -28,10 +28,13 @@ const MAX_CERTIFICATE: usize = 8192;
 
 /// Commitments independently computed by each validator. Each digest
 /// covers an entire canonical artifact, never an unframed list of fields.
+///
+/// The names of the three types in their frames begin with `TairaCut`. An earlier layout, which
+/// nobody signed, had other names. So no reader of one layout takes a frame of the other.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema,
 )]
-#[norito_schema(name = "iroha_data_model::sumeragi_finality::TairaMigrationEvidenceV1")]
+#[norito_schema(name = "iroha_data_model::sumeragi_finality::TairaCutEvidenceV1")]
 pub struct TairaMigrationEvidenceV1 {
     /// SHA-256 of the predecessor snapshot payload, authenticated by each seat.
     pub source_snapshot: [u8; 32],
@@ -57,6 +60,20 @@ pub struct TairaMigrationEvidenceV1 {
     pub target_snapshot: [u8; 32],
     /// Published target World recomputed from restored A+1 storage.
     pub published_target: [u8; 32],
+    /// SHA-256 of the canonical native-context record of A+1, which every seat installs.
+    /// The certified result of A+1 fixes the last write of each key, but not the order of the
+    /// writes nor an earlier write of the same key. So two records can fit it.
+    pub target_context: [u8; 32],
+    /// The one block A+2 that all four seats hold. Its parent root alone does not select it:
+    /// another valid A+2 over the same A+1 names the same root.
+    pub successor_block: HashOf<BlockHeader>,
+    /// Execution result certified for that block A+2.
+    pub successor_result: [u8; 32],
+    /// Number of finished multisig proposals of the predecessor whose names stay reserved.
+    /// Never 0. A node cannot read the signed choices, so the statement repeats this pair.
+    pub reservations_count: u32,
+    /// Digest over those proposals, as in the signed choices.
+    pub reservations_sha256: [u8; 32],
 }
 
 impl TairaMigrationEvidenceV1 {
@@ -74,8 +91,12 @@ impl TairaMigrationEvidenceV1 {
             self.release,
             self.target_snapshot,
             self.published_target,
+            self.target_context,
+            self.successor_result,
+            self.reservations_sha256,
         ]
         .contains(&[0; 32])
+            || self.reservations_count == 0
             || self.source_snapshot == self.target_snapshot
             || self.published_source == self.published_target
         {
@@ -83,11 +104,29 @@ impl TairaMigrationEvidenceV1 {
         }
         Ok(())
     }
+
+    /// Require exactly the certified block A+2 that these facts name.
+    ///
+    /// The caller has verified the block itself. Every reader of this evidence that sees A+2
+    /// calls this in addition to the comparison of its parent block and parent root.
+    ///
+    /// # Errors
+    /// Refuses the A+2 of another run, and the same block with another execution result.
+    pub fn check_successor(
+        &self,
+        block: HashOf<BlockHeader>,
+        result: [u8; 32],
+    ) -> Result<(), MigrationError> {
+        if block != self.successor_block || result != self.successor_result {
+            return Err(MigrationError::Successor);
+        }
+        Ok(())
+    }
 }
 
 /// A single, non-transferable transition from the authenticated archived tip A.
 #[derive(Debug, Clone, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
-#[norito_schema(name = "iroha_data_model::sumeragi_finality::TairaMigrationPlanV1")]
+#[norito_schema(name = "iroha_data_model::sumeragi_finality::TairaCutStatementV1")]
 pub struct TairaMigrationPlanV1 {
     boundary: TairaEncodingBoundaryV1,
     source_consensus: [u8; 32],
@@ -99,7 +138,7 @@ pub struct TairaMigrationPlanV1 {
 
 /// A complete set of signatures over one canonical plan in finalizing committee order.
 #[derive(Debug, Clone, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
-#[norito_schema(name = "iroha_data_model::sumeragi_finality::TairaMigrationCertificateV1")]
+#[norito_schema(name = "iroha_data_model::sumeragi_finality::TairaCutCertificateV1")]
 pub struct TairaMigrationCertificateV1 {
     plan: TairaMigrationPlanV1,
     signatures: [Signature; 4],
@@ -178,6 +217,15 @@ impl TairaMigrationPlanV1 {
             .map_err(|_| MigrationError::Source)?;
         self.evidence.validate()?;
         if [
+            self.boundary.foundation_block,
+            self.boundary.archived_block,
+            self.boundary.current_block,
+        ]
+        .contains(&self.evidence.successor_block)
+        {
+            return Err(MigrationError::Evidence);
+        }
+        if [
             self.source_consensus,
             self.source_execution_world,
             self.source_state,
@@ -203,7 +251,8 @@ impl TairaMigrationPlanV1 {
     ///
     /// # Errors
     /// Refuses a mismatched source, noncontiguous decision, changed consensus mode,
-    /// invalid plan or either inconsistent published World root.
+    /// invalid plan, either inconsistent published World root, or an A+2 that the evidence
+    /// does not name.
     pub fn prepare_handoff(
         before_last: &TairaHistoryV1,
         last: &SumeragiFinalityProof,
@@ -242,6 +291,7 @@ impl TairaMigrationPlanV1 {
         {
             return Err(MigrationError::Successor);
         }
+        local.check_successor(second.header().hash(), second.result().0)?;
         let boundary = expected.boundary;
         Ok((expected, boundary))
     }
@@ -258,6 +308,56 @@ impl TairaMigrationPlanV1 {
             &norito::encode_canonical(self).map_err(|_| MigrationError::Encoding)?,
         );
         Ok(bytes)
+    }
+
+    /// Read back a statement that [`Self::signing_bytes`] wrote, for the program that signs it.
+    /// This proves the form only. The signer still compares every value with its own files.
+    ///
+    /// # Errors
+    /// Refuses another domain or chain, trailing or noncanonical bytes, and an invalid plan.
+    pub fn from_signing_bytes(bytes: &[u8]) -> Result<Self, MigrationError> {
+        let frame = bytes
+            .strip_prefix(DOMAIN)
+            .and_then(|rest| rest.strip_prefix(TAIRA_CHAIN_ID_V1.as_bytes()))
+            .filter(|frame| !frame.is_empty() && frame.len() <= MAX_CERTIFICATE)
+            .ok_or(MigrationError::Encoding)?;
+        let plan: Self = norito::decode_canonical_with_limits(
+            frame,
+            norito::canonical_decode_limits(frame.len()),
+        )
+        .map_err(|_| MigrationError::Encoding)?;
+        if plan.signing_bytes()? != bytes {
+            return Err(MigrationError::Encoding);
+        }
+        Ok(plan)
+    }
+
+    /// The foundation, A and A+1, each with its height or result.
+    #[must_use]
+    pub fn boundary(&self) -> &TairaEncodingBoundaryV1 {
+        &self.boundary
+    }
+
+    /// Consensus hash, execution World root and State root of A, in this order.
+    #[must_use]
+    pub fn source_commitments(&self) -> [[u8; 32]; 3] {
+        [
+            self.source_consensus,
+            self.source_execution_world,
+            self.source_state,
+        ]
+    }
+
+    /// The four validators that finalized A, in the order of their signatures.
+    #[must_use]
+    pub fn committee(&self) -> &[PublicKey; 4] {
+        &self.committee
+    }
+
+    /// The values that this statement certifies.
+    #[must_use]
+    pub fn evidence(&self) -> &TairaMigrationEvidenceV1 {
+        &self.evidence
     }
 
     /// Collect signatures without accepting a roster selected by the submitter.

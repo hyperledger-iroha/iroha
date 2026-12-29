@@ -16,24 +16,37 @@ def transferClass : Effects := {fam := true, moves := true, burns := true, authz
 theorem prepareUser_within (a s t q) : (prepareUser a s t q).Within transferClass :=
   prepare_within transferClass rfl rfl _ _ _ _ _ _ _ _ (admit_within transferClass rfl rfl rfl rfl rfl a t.account (some (t.definition,q)))
 
-/-- The executor's `can_transfer_asset` before the handler: the holder may move its balance;
-anyone else needs a grant, whose lookup reads the authority's account
-(`authority_has_direct_permission`), so an unregistered authority is refused as not found. -/
+/-- The Initial executor checks the submitted source with `can_transfer_asset`.
+A matching signed swap uses the source owner as the effective debit authority.
+Other non-owners need a registered account for the grant lookup. The numeric
+handler then checks the current-scope key before applying its routing hint. -/
 def transferOwner (w : W) (a : AccountId) (src : AssetKey) : Except Err AssetKey := do
   check (a == src.account || w.ledger.account a) .notFound
+  check (sourceAuthority w a src) .unauthorized
   resolvedOwner w a src
+
+theorem transferOwner_ok (w a src key) :
+    transferOwner w a src = .ok key ↔
+      (a = src.account ∨ w.ledger.account a = true) ∧ sourceAuthority w a src = true ∧
+      Routing.resolve w.fam.routing w.ledger src = .ok key ∧ sourceAuthority w a key = true := by
+  have step {α β : Type} {r : Except Err α} {f : α → Except Err β} {x : β} :
+      (r >>= f) = .ok x ↔ ∃ y, r = .ok y ∧ f y = .ok x := by
+    cases r <;> simp [Bind.bind,Except.bind]
+  have gate {b : Bool} {e : Err} {u : Unit} : check b e = .ok u ↔ b = true := by
+    cases b <;> simp [check]
+  simp [transferOwner,resolvedOwner,step,gate,Pure.pure,Except.pure]
 
 def Transfer.exec (a : AccountId) (src : AssetKey) (to : AccountId) (q : Nat) : Prog State Unit := do
   let dst := AssetKey.mk to src.definition .global
   let _ ← read (fun w => transferOwner w a src)
-  let p ← prepare a src dst q false (ordinaryReceive a dst q) .payment none
+  let p ← prepare a src dst q true (ordinaryReceive a dst q) .payment none
   let hash ← read (fun w => lookup w.fam.callHash .policy)
   wrap a hash p
 
 def Transfer.Transition (a : AccountId) (src : AssetKey) (to : AccountId) (q : Nat) (w v : W) : Prop :=
   let dst := AssetKey.mk to src.definition .global
   ∃ key p m hash, transferOwner w a src = .ok key ∧
-    Prepared a src dst q false (ordinaryReceive a dst q) .payment none w p m ∧
+    Prepared a src dst q true (ordinaryReceive a dst q) .payment none w p m ∧
     lookup m.fam.callHash .policy = .ok hash ∧
     Transcript.Wrapped transcriptLens maintenanceLens a hash [p.toTranscript] (applyPlan p false) m () v
 
@@ -41,9 +54,18 @@ theorem Transfer.ok (a s t q w v) :
     (Transfer.exec a s t q).run w = .ok ((),v) ↔ Transfer.Transition a s t q w v := by
   isi_ok [Transfer.exec,Transfer.Transition,read_ok,prepare_ok,wrap,Transcript.wrap_ok]
 
+/-- Every user plan settles the holding authorized in the receiver hook's successor. -/
+theorem prepared_user_authority {a s t q receive act purpose w p v}
+    (ok : Prepared a s t q true receive act purpose w p v) :
+    ∃ m, receive.run w = .ok ((),m) ∧ sourceAuthority m a p.source = true := by
+  obtain ⟨_,m,⟨src,dst⟩,_,_,admitOk,keys,_,_,plan⟩ := ok
+  refine ⟨m,admitOk,?_⟩
+  rw [(prepared_endpoints plan).1]
+  exact ((routedMovement_ok ..).mp keys).2 rfl
+
 theorem Transfer.within (a s t q) : (Transfer.exec a s t q).Within transferClass := by
   let dst := AssetKey.mk t s.definition .global
-  have hp := prepare_within transferClass rfl rfl a s dst q false (ordinaryReceive a dst q) .payment none
+  have hp := prepare_within transferClass rfl rfl a s dst q true (ordinaryReceive a dst q) .payment none
     (admit_within transferClass rfl rfl rfl rfl rfl a t (some (s.definition,q)))
   unfold Transfer.exec
   effects [read_within,hp,wrap_within transferClass rfl rfl]
@@ -51,14 +73,7 @@ theorem Transfer.within (a s t q) : (Transfer.exec a s t q).Within transferClass
 theorem Transfer.authority (a s t q w v) (h : (Transfer.exec a s t q).run w = .ok ((),v)) :
     ∃ k, Routing.resolve w.fam.routing w.ledger s = .ok k ∧ sourceAuthority w a k := by
   obtain ⟨k,_,_,_,hk,_⟩ := (Transfer.ok ..).mp h
-  cases hr : Routing.resolve w.fam.routing w.ledger s with
-  | error e =>
-    simp only [transferOwner,resolvedOwner,hr,check,Bind.bind,Except.bind] at hk
-    split at hk <;> simp_all
-  | ok v =>
-    refine ⟨v,rfl,?_⟩
-    cases hs : sourceAuthority w a v <;>
-      simp_all [transferOwner,resolvedOwner,check,Bind.bind,Except.bind] <;> split at hk <;> simp_all
+  exact ⟨k,((transferOwner_ok ..).mp hk).2.2⟩
 
 /-- Admission can burn a configured creation fee. Supply conservation therefore includes all
 actually executed burns in the shared event trace. The principal itself has zero supply delta. -/
@@ -99,7 +114,7 @@ theorem Transfer.no_stale_fee_delta {a s t q w v} (ok : (Transfer.exec a s t q).
     (keyed : ∀ m, (ordinaryReceive a ⟨t,s.definition,.global⟩ q).run w = .ok ((),m) →
       Maintenance.Keyed m.fam.maintenance) :
     ∃ p prepared call entered r n applied m,
-      Prepared a s ⟨t,s.definition,.global⟩ q false (ordinaryReceive a ⟨t,s.definition,.global⟩ q)
+      Prepared a s ⟨t,s.definition,.global⟩ q true (ordinaryReceive a ⟨t,s.definition,.global⟩ q)
         .payment none w p prepared ∧
       lookup prepared.fam.callHash .policy = .ok call ∧ ReservedFor a call p prepared entered ∧
       Recorded p entered r ∧
@@ -124,8 +139,82 @@ theorem Transfer.positive {a s t q w v} (ok : (Transfer.exec a s t q).run w = .o
   intro zero
   simp [preAdmission,zero,check,Bind.bind,Except.bind] at pre
 
+namespace Transfer
+
+/-- Projection of a successful `signed_debit` resolution for a direct SoraSwap call.
+The signer, global asset, amount and address come from the checked call. The subject is
+derived from the address. Signed-call authentication, image, ABI and custody checks are
+assumptions of this projection. A completed mismatch supplies no debit. -/
+structure SignedDebit where
+  address : Nat
+  subject : AccountId
+  selector : String
+  signer : AccountId
+  definition : AssetDefId
+  amount : Nat
+
+/-- Initial executor inputs after the host has validated the effect's live binding.
+Snapshot IDs represent equality of the complete authorization snapshots. The instruction
+index counts only queued instructions, since each consumes the slot even on a mismatch.
+The optional runtime context records the address, entrypoint and subject. -/
+structure Origin where
+  debit : Option SignedDebit
+  genesis : Bool
+  instructionIndex : Nat
+  rootSnapshot : Option Nat
+  effectSnapshot : Option Nat
+  rootAnyone : Bool
+  context : Option (Nat × String × AccountId)
+
+def usesDebit (o : Origin) (a : AccountId) (s : AssetKey) (t : AccountId) (q : Nat) : Bool :=
+  !o.genesis && o.instructionIndex == 0 && o.rootSnapshot.isSome &&
+    o.effectSnapshot == o.rootSnapshot && o.rootAnyone && o.debit.any fun d =>
+      o.context == some (d.address, d.selector, a) && a == d.subject &&
+      s == ⟨d.signer, d.definition, .global⟩ && t == a && q != 0 &&
+      (q == d.amount || (d.selector == "swap_exact_in" && q < d.amount))
+
+/-- Only the native movement changes authority. Both branches use the same registered
+transfer program, including receiver admission, custody, controls and the transcript. -/
+def debitAuthority (o : Origin) (a : AccountId) (s : AssetKey) (t : AccountId) (q : Nat) :=
+  if usesDebit o a s t q then s.account else a
+
+theorem later_instruction (o : Origin) (a s t q) (later : o.instructionIndex ≠ 0) :
+    exec (debitAuthority o a s t q) s t q = exec a s t q := by
+  simp [debitAuthority, usesDebit, later]
+
+/-- When the contract has no ordinary source authority, the signed input must match
+and the owner's transfer must itself succeed. Only `swap_exact_in` permits a partial fill. -/
+theorem grant_free_iff (o : Origin) (a s t q w v)
+    (missing : ¬ ∃ k, Routing.resolve w.fam.routing w.ledger s = .ok k ∧ sourceAuthority w a k) :
+    (exec (debitAuthority o a s t q) s t q).run w = .ok ((),v) ↔
+      o.genesis = false ∧ o.instructionIndex = 0 ∧ o.rootSnapshot.isSome = true ∧
+      o.effectSnapshot = o.rootSnapshot ∧ o.rootAnyone = true ∧
+      (∃ d, o.debit = some d ∧ o.context = some (d.address, d.selector, a) ∧ a = d.subject ∧
+        s = ⟨d.signer, d.definition, .global⟩ ∧ t = a ∧ q ≠ 0 ∧
+        (q = d.amount ∨ d.selector = "swap_exact_in" ∧ q < d.amount)) ∧
+      Transition s.account s t q w v := by
+  have ordinary : (exec a s t q).run w ≠ .ok ((),v) := fun h => missing (authority a s t q w v h)
+  have guarded : (exec (debitAuthority o a s t q) s t q).run w = .ok ((),v) ↔
+      usesDebit o a s t q = true ∧ Transition s.account s t q w v := by
+    by_cases h : usesDebit o a s t q = true
+    · simp [debitAuthority, h, ok]
+    · simp [debitAuthority, h, ordinary]
+  rw [guarded]
+  cases hd : o.debit <;> simp [usesDebit, hd, and_assoc]
+
+end Transfer
+
 isi "iroha.transfer" / "Asset" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Transfer<Asset, Quantity, Account>",
+    "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(",
+    "crates/iroha_core/src/executor.rs::fn extract_transfer_asset(",
+    "crates/iroha_core/src/executor/swap_output.rs::pub(super) fn signed_debit(",
+    "crates/iroha_core/src/executor/swap_output.rs::fn resolve(",
+    "crates/iroha_core/src/executor/swap_output.rs::fn input(",
+    "crates/iroha_core/src/executor/swap_output.rs::pub(super) fn authorizes(",
+    "crates/iroha_core/src/smartcontracts/ivm/host.rs::pub(crate) fn apply_to_transaction_with_lifecycle(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_user_numeric_asset_transfer(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn transaction_user(",
     "crates/iroha_core/src/state.rs::fn stored_asset_definition<'world>(",
     "crates/iroha_core/src/state.rs::pub(crate) fn asset_quantity_fields<'world>(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericTransferPlan {",
@@ -170,7 +259,7 @@ isi "iroha.transfer" / "Asset" where
   model := Transfer.exec
   characterization := [Transfer.ok]
   effects := [Transfer.within]
-  authority := [Transfer.authority]
+  authority := [Transfer.authority,Transfer.grant_free_iff,Transfer.later_instruction]
   conservation := [Transfer.conservation]
   property := [Transfer.no_stale_fee_delta,Transfer.positive]
 

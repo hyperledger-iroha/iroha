@@ -243,7 +243,7 @@ async fn restart_at_handoff(network: &Network, boundary: u64) -> Result<()> {
 #[test]
 #[ignore = "requires Chromium, independent desktop wallet and eight local PQ daemons"]
 fn browser_race_across_pq_handoff_from_signed_genesis() -> Result<()> {
-    run_game_gate(|| race::run(Pricing::Standard))
+    run_game_gate(|| race::run(Pricing::DeferredDesktop))
 }
 
 #[test]

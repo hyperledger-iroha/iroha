@@ -236,6 +236,8 @@ fn keyed_lobby(network_id: NetworkId) -> ReplayGameSessionV1 {
         epoch: 0,
         deadline_height: 100,
         checkpoint: None,
+        deadline_ms: 0,
+        simulation_state: vec![],
         pending_certificate: None,
         next_tick: 0,
         input_commitments: vec![],

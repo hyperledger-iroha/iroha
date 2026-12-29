@@ -180,13 +180,20 @@ impl<'a> BudgetLayers<'a> {
 }
 
 pub(super) fn with_active<R>(body: impl for<'a> FnOnce(BudgetLayers<'a>) -> R) -> R {
-    ACTIVE.with(|slot| {
-        // SAFETY: only `with_layers` installs this pointer. Its stack node and
-        // borrowed context remain live until the closure ends; the unwind guard
-        // unlinks before either can drop. HRTB prevents returning a borrowed node.
-        let head = unsafe { slot.get().as_ref() };
-        body(BudgetLayers { head })
-    })
+    DECODE.with(|tls| with_active_in(tls, body))
+}
+
+/// Borrow the current layers when the field reader already has the thread state.
+#[inline]
+pub(super) fn with_active_in<R>(
+    tls: &DecodeTls,
+    body: impl for<'a> FnOnce(BudgetLayers<'a>) -> R,
+) -> R {
+    // SAFETY: only `with_layers` installs this pointer. Its stack node and
+    // borrowed context remain live until the closure ends; the unwind guard
+    // unlinks before either can drop. HRTB prevents returning a borrowed node.
+    let head = unsafe { tls.budget.get().as_ref() };
+    body(BudgetLayers { head })
 }
 
 /// Run `body` with `layers` appended to the active scope chain.

@@ -12194,6 +12194,14 @@ pub mod tests {
         assert_ne!(defaults.per_byte_fee, Quantity::zero());
         assert_eq!(defaults.per_instruction_fee, Quantity::zero());
         assert_ne!(defaults.per_gas_unit_fee, Quantity::zero());
+        // A separately authored instruction charge must also survive routing.
+        let mut instruction_fees = fees.clone();
+        instruction_fees.per_instruction_fee = Quantity::one();
+        let priced = nexus_routing_fixture_with_nexus(Nexus::default(), instruction_fees.clone());
+        assert_eq!(
+            priced.state.world.parameters.view().get().root_fees(),
+            Some(&instruction_fees)
+        );
         let fixture = nexus_routing_fixture_with_nexus(Nexus::default(), fees.clone());
         assert_eq!(
             fixture.state.world.parameters.view().get().root_fees(),

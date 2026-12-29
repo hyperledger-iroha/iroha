@@ -1054,6 +1054,87 @@ fn affine_proof_plan_pins_review_geometry_and_exact_schedule() {
 }
 
 #[test]
+fn affine_proof_input_binds_the_native_ciphertext_and_rejects_before_sampling() {
+    use crate::{RamLfePrfKeyCommitmentV1, RamLfeQueryLimitV1, RamLfeRelationIdV1};
+
+    let profile = BgvProfile::new(BgvCandidate::AffineF257.review_parameters().unwrap()).unwrap();
+    let plan = RamLfeBgvAffinePlanV1::for_proof(&profile).unwrap();
+    let secret = SecretKey::generate(&profile).unwrap();
+    let public = PublicKey::generate(&profile, &secret).unwrap();
+    let frame = public.to_bytes(&profile).unwrap();
+    let policy = RamLfePolicyV1 {
+        function: RamLfeFunctionIdentityV1::commit(
+            RamLfeClassV1::Affine,
+            &RamLfeProgramKeyV1::from_bytes([0x19; 32]).unwrap(),
+            &tape([Op::LoadInput(0, 0), Op::Output(0)]),
+            RamLfeQueryLimitV1::new(1, 1).unwrap(),
+        )
+        .unwrap(),
+        profile: RamLfeProfileIdV1::from_descriptor(&profile.parameters().canonical_bytes())
+            .unwrap(),
+        encryption_key: RamLfeEncryptionKeyCommitmentV1::commit(&frame).unwrap(),
+        opening_key: RamLfeOpeningKeyCommitmentV1::commit(&frame).unwrap(),
+        evaluation_key: RamLfeEvaluationKeyCommitmentV1::commit(b"evaluation").unwrap(),
+        prf_key: RamLfePrfKeyCommitmentV1::commit(b"prf").unwrap(),
+        relation: RamLfeRelationIdV1::from_descriptor(b"input relation").unwrap(),
+    };
+    let encoding = SlotEncoding::new(&profile, profile.master_plaintext()).unwrap();
+    for bytes in [&[][..], &[255; 63][..]] {
+        let input = RamLfeReferenceInputV1::from_bytes(bytes).unwrap();
+        let plaintext = pack_reference_input(&profile, &encoding, &input).unwrap();
+        let (encrypted, replay) = plan
+            .encrypt_for_proof(
+                &policy,
+                &profile,
+                &public,
+                &input,
+                |encrypted, mask, e0, e1| {
+                    assert_eq!(encrypted.policy, policy.commitment().unwrap());
+                    assert_eq!(encrypted.ciphertext().shape(), plan.input);
+                    fixtures::encrypt_from_coins(&profile, &public, &plaintext, mask, e0, e1)
+                        .unwrap()
+                },
+            )
+            .unwrap();
+        assert_eq!(encrypted.ciphertext(), &replay);
+        let decrypted = secret.decrypt(&profile, encrypted.ciphertext()).unwrap();
+        assert_eq!(decrypted.coefficients(), plaintext.coefficients());
+    }
+
+    let input = RamLfeReferenceInputV1::from_bytes(&[1]).unwrap();
+    let refuse = |candidate: &RamLfeBgvAffinePlanV1, policy: &RamLfePolicyV1| {
+        let before = cleared_cells();
+        let result =
+            candidate.encrypt_for_proof(policy, &profile, &public, &input, |_, _, _, _| -> () {
+                panic!("invalid input reached the prover")
+            });
+        assert!(result.is_err());
+        assert_eq!(cleared_cells(), before, "rejected input reached packing");
+    };
+    refuse(
+        &RamLfeBgvAffinePlanV1::new(&profile, profile.master_plaintext()).unwrap(),
+        &policy,
+    );
+    let mut lowered = plan.clone();
+    lowered.input = profile.plan_switch_to_level(&plan.input, 1).unwrap();
+    refuse(&lowered, &policy);
+    refuse(
+        &plan,
+        &RamLfePolicyV1 {
+            encryption_key: RamLfeEncryptionKeyCommitmentV1::commit(b"wrong key").unwrap(),
+            ..policy
+        },
+    );
+    refuse(
+        &plan,
+        &RamLfePolicyV1 {
+            profile: RamLfeProfileIdV1::from_descriptor(b"wrong profile").unwrap(),
+            ..policy
+        },
+    );
+}
+
+#[test]
 fn affine_proof_broadcasts_match_native_column_evaluation_and_reference() {
     let profile = arithmetic_profile(4);
     let plan = RamLfeBgvAffinePlanV1::plan_proof(&profile).unwrap();

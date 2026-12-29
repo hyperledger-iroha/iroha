@@ -113,7 +113,19 @@ pub fn capabilities(app: &SharedAppState) -> Response {
     });
     let view = app.state.view();
     let mut profiles = iroha_core_privacy::execution_proofs::compiled_execution_profiles_v1();
-    if !iroha_core::runtime::stock_replay::selected(view.world().runtime_selection()) {
+    let stock_selected =
+        iroha_core::runtime::stock_replay::selected(view.world().runtime_selection());
+    // A new dispute phase lasts for the block count and for the minimum time.
+    // The original session row has no minimum time.
+    let (input_ms, checkpoint_ms) = if stock_selected {
+        (
+            iroha_data_model::game::GAME_INPUT_WINDOW_MS_V1,
+            iroha_data_model::game::GAME_CHECKPOINT_WINDOW_MS_V1,
+        )
+    } else {
+        (0, 0)
+    };
+    if !stock_selected {
         let stock = iroha_data_model::game::stock_replay_profile_id_v1();
         profiles.retain(|profile| profile.profile_id != stock);
     }
@@ -123,6 +135,10 @@ pub fn capabilities(app: &SharedAppState) -> Response {
         "enabled":true,"native_game_sessions":true,"profiles":profiles,
         "execution_transport_ready":transport_ready,
         "connect_transport":connect_transport,
+        "input_window_blocks":(iroha_data_model::game::GAME_INPUT_WINDOW_BLOCKS_V1),
+        "input_window_ms":input_ms,
+        "checkpoint_window_blocks":(iroha_data_model::game::GAME_CHECKPOINT_WINDOW_BLOCKS_V1),
+        "checkpoint_window_ms":checkpoint_ms,
         "max_participants":32,"max_input_bytes":4096,"max_participant_data_bytes":4096,
         "max_application_parameter_bytes":65536,"max_batch_ticks":256,"max_ticks":1_000_000,"max_batches":4096,"max_retained_input_bytes":4_194_304,
         "wallet_funds_required_only_for_entry":true,"stake_balance_scope":"Global","payout_claims":true,"max_item_stakes_per_slot":1,"item_tie_policy":"return_to_original_owners",

@@ -75,9 +75,14 @@ authorization boundary independently of the concrete replay implementation. -/
 def stockCtx : Ctx Unit :=
   { ctx with policy := ⟨none, .admitting⟩, crypto := { crypto with
       compiled := fun i => some ⟨i, false⟩
-      validStockPrefix := fun _ b data => b.tick == 6 && data == List.replicate 12 1
-      verifyStockReplay := fun p s o =>
-        p.payload == List.replicate 52 7 && s.profile == 1 && o.tick == 6 } }
+      initialStockState := fun _ _ => [0]
+      acceptStockCheckpoint := fun _ b data =>
+        if b.tick == 6 && data == List.replicate 12 1 then some [6] else none
+      advanceStockState := fun s =>
+        if s.simulationState == some [0] && s.nextTick == 6 then some ([6], true) else none
+      settleStock := fun p s o =>
+        p.payload == List.replicate 52 7 && s.profile == 1 && o.tick == 6 &&
+        s.simulationState == some [6] } }
 
 def stockLobbyWith (stake : Nat) : World (State Unit) :=
   let m := { manifest with profile := 1, maxTicks := 8100, batchTicks := 6, maxInput := 12 }
@@ -126,6 +131,15 @@ def stockStarted : World (State Unit) :=
 def stockPrefix (signature : Sig) : StockCheckpointArgs :=
   ⟨3, ⟨⟨3, 0, 6, 11, 21, false⟩, [⟨0, signature⟩, ⟨1, signature⟩], List.replicate 12 1⟩, none⟩
 
+/-- A rival buys a thousand blocks within the minimum time and still cannot end the selection.
+Time alone does not end it either. Both limits together do. -/
+theorem stock_blocks_cannot_cut_selection :
+    let w := after (challenge stockCtx 3 0 0 ⟨3309, 0⟩) stockStarted
+    (advanceDeadline { stockCtx with height := 1040, time := 180000 } 3).succeeds w = false ∧
+    (advanceDeadline { stockCtx with height := 40, time := 180001 } 3).succeeds w = false ∧
+    (advanceDeadline { stockCtx with height := 41, time := 180001 } 3).succeeds w = true := by
+  decide +kernel
+
 /-- A nonparticipant can submit the Stock prefix with both ML-DSA-65 signatures. -/
 theorem stock_checkpoint_succeeds :
     (commitStockCheckpoint stockCtx (stockPrefix ⟨3309, 0⟩)).succeeds stockStarted = true := by
@@ -166,6 +180,30 @@ def stockProving : World (State Unit) :=
 
 def stockProof : Proof := { theProof with profile := 1, payload := List.replicate 52 7 }
 def stockOutcome : Outcome := { outcome with tick := 6 }
+
+/-- A forced race ends after six ticks with both drivers still active. The last reveal must
+advance the retained state and open settlement. A rejected adapter step cannot be saved. -/
+theorem stock_forced_finish :
+    let c := { stockCtx with height := 41, time := 180001 }
+    let challenged := after (challenge stockCtx 3 0 0 ⟨3309, 0⟩) stockStarted
+    let forced := after (advanceDeadline c 3) challenged
+    let commit := fun i => commitInputs c { inputOf i with sig := ⟨3309, 0⟩ }
+    let both := after (commit 1) (after (commit 0) forced)
+    let controls := fun i => InputReveal.mk 3 0 0 i (List.replicate 12 1) 0
+    let first := after (reveal c (controls 0)) both
+    let done := after (reveal c (controls 1)) first
+    let refusing := { c with crypto := { c.crypto with advanceStockState := fun _ => none } }
+    (reveal refusing (controls 1)).succeeds first = false ∧
+    (settleStockSession c 3 stockProof stockOutcome).succeeds done = true := by
+  decide +kernel
+
+/-- Even a matching retained result cannot settle an open phase or understate the tick bound. -/
+theorem stock_requires_sealed_and_covered :
+    (stockProving.fam.sessions 3).any (fun s =>
+      let accepted := fun t => verifiedHistory stockCtx.crypto t stockProof stockOutcome
+      accepted s && !accepted { s with phase := .commit } && !accepted { s with phase := .reveal } &&
+        !accepted { s with simulationState := none } && !accepted { s with nextTick := 13 }) = true := by
+  decide +kernel
 
 /-- The proof of a selected terminal history can still settle after admission closes. -/
 theorem stock_settlement_succeeds :

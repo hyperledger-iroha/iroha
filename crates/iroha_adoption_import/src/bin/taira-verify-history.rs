@@ -25,11 +25,23 @@ mod migration;
 mod receipts;
 const LIMIT: usize = MAX_FINALITY_BLOCK_BYTES + 1024 * 1024;
 
+/// Name what cannot be read. The usual cause is the folder above the right one, because
+/// `taira-cut-run` takes that one.
+fn unreadable(path: &Path, reason: impl std::fmt::Display) -> String {
+    format!(
+        "{}: {reason}. The folder must hold the numbered proof files itself, 1.norito and \
+         on. For the old blocks this is `pq-finality/taira-history`, not `pq-finality`",
+        path.display()
+    )
+}
+
 fn proof(root: &Path, height: u64) -> Result<SumeragiFinalityProof> {
     let path = root.join(format!("{height}.norito"));
-    let metadata = path.symlink_metadata()?;
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|error| unreadable(&path, error))?;
     if !metadata.is_file() || !(1..=LIMIT as u64).contains(&metadata.len()) {
-        return Err("expected bounded regular proof file".into());
+        return Err(unreadable(&path, "expected bounded regular proof file").into());
     }
     let mut bytes = Vec::new();
     File::open(path)?
@@ -62,7 +74,10 @@ fn audit(
     result: [u8; 32],
     crossing: Option<&Crossing<'_>>,
 ) -> Result<String> {
-    if last < 2 || !root.symlink_metadata()?.is_dir() || root.join("INCOMPLETE").try_exists()? {
+    let folder = root
+        .symlink_metadata()
+        .map_err(|error| unreadable(root, error))?;
+    if last < 2 || !folder.is_dir() || root.join("INCOMPLETE").try_exists()? {
         return Err("expected a complete archive with a genesis successor".into());
     }
     if let Some(pin) = crossing
@@ -234,6 +249,35 @@ mod tests {
         assert!(audit(&path, 2, hash, [0; 32], None).is_err());
         assert!(audit(&path, 2, [0; 32], result, None).is_err());
         assert!(audit(&path, 31, hash, result, None).is_err());
+    }
+
+    /// Two programs take two folders of the same seat, one inside the other.
+    #[test]
+    fn a_wrong_archive_is_named_with_the_right_one() {
+        let archive =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");
+        let above = archive.parent().unwrap();
+        let missing = archive.join("no-such-folder");
+        for (error, named) in [
+            (
+                audit(above, 2, [0; 32], [0; 32], None).unwrap_err(),
+                above.join("1.norito"),
+            ),
+            (
+                audit(&missing, 2, [0; 32], [0; 32], None).unwrap_err(),
+                missing.clone(),
+            ),
+            (
+                proof(&archive, 999).unwrap_err(),
+                archive.join("999.norito"),
+            ),
+        ] {
+            let text = error.to_string();
+            assert!(text.contains(named.to_str().unwrap()), "{text}");
+            assert!(text.contains("`pq-finality/taira-history`"), "{text}");
+        }
+        let error = migration::directory(&missing).unwrap_err().to_string();
+        assert!(error.contains(missing.to_str().unwrap()), "{error}");
     }
 
     #[test]

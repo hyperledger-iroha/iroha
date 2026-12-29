@@ -198,6 +198,51 @@ fn next_deadline(st: &StateTransaction<'_, '_>, blocks: u64) -> Result<u64, Erro
         .checked_add(blocks)
         .ok_or_else(|| invalid("session deadline height overflow"))
 }
+/// Start a dispute phase that lasts for both a block count and a minimum time.
+/// Before the Stock release is active, the original row has only a height deadline.
+fn open_window(
+    session: &mut ReplayGameSessionV1,
+    st: &StateTransaction<'_, '_>,
+    blocks: u64,
+    minimum_ms: u64,
+) -> Result<(), Error> {
+    let height = next_deadline(st, blocks)?;
+    let time = if replay_selected(&st.world) {
+        st.block_unix_timestamp_ms()
+            .checked_add(minimum_ms)
+            .ok_or_else(|| invalid("session deadline time overflow"))?
+    } else {
+        0
+    };
+    session.deadline_height = height;
+    session.deadline_ms = time;
+    Ok(())
+}
+fn input_window(
+    session: &mut ReplayGameSessionV1,
+    st: &StateTransaction<'_, '_>,
+) -> Result<(), Error> {
+    open_window(
+        session,
+        st,
+        GAME_INPUT_WINDOW_BLOCKS_V1,
+        GAME_INPUT_WINDOW_MS_V1,
+    )
+}
+fn checkpoint_window(
+    session: &mut ReplayGameSessionV1,
+    st: &StateTransaction<'_, '_>,
+) -> Result<(), Error> {
+    open_window(
+        session,
+        st,
+        GAME_CHECKPOINT_WINDOW_BLOCKS_V1,
+        GAME_CHECKPOINT_WINDOW_MS_V1,
+    )
+}
+fn deadline_passed(session: &ReplayGameSessionV1, st: &StateTransaction<'_, '_>) -> bool {
+    session.deadline_passed(st.block_height(), st.block_unix_timestamp_ms())
+}
 fn active_slots(session: &ReplayGameSessionV1) -> Vec<usize> {
     session
         .participants
@@ -433,10 +478,12 @@ fn save(st: &mut StateTransaction<'_, '_>, mut session: ReplayGameSessionV1) -> 
     }
     Ok(())
 }
+/// Check a proposed certificate. For Stock, return the race state at its tick.
+/// The ledger keeps that state, so settlement never replays the race again.
 fn validate_checkpoint(
     session: &ReplayGameSessionV1,
     checkpoint: &SignedStockCheckpointV1,
-) -> Result<(), Error> {
+) -> Result<Vec<u8>, Error> {
     let cp = &checkpoint.checkpoint;
     let tick_in_range = (session.next_tick..=session.manifest.max_ticks).contains(&cp.tick);
     if cp.session_id != session.session_id
@@ -458,12 +505,15 @@ fn validate_checkpoint(
         return Err(invalid("conflicting session checkpoint at same tick"));
     }
     if session.profile_id == stock_replay_profile_id_v1() {
-        if session.pending_certificate.is_some()
+        if session
+            .pending_certificate
+            .as_ref()
+            .is_some_and(|frontier| cp.tick <= frontier.start_tick)
             || checkpoint.replay.is_empty()
             || checkpoint.replay.len() > GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1
         {
             return Err(invalid(
-                "Stock checkpoint requires a bounded replay and no pending controls",
+                "Stock checkpoint requires a bounded replay beyond any pending controls",
             ));
         }
         verify_joint(
@@ -471,9 +521,8 @@ fn validate_checkpoint(
             &checkpoint.signatures,
             &stock::stock_checkpoint_message_v1(session, checkpoint),
         )?;
-        crate::execution_proofs::validate_stock_checkpoint_v1(session, checkpoint)
-            .map_err(|error| invalid(format!("invalid Stock checkpoint: {error}")))?;
-        return Ok(());
+        return crate::execution_proofs::accept_stock_checkpoint_v1(session, checkpoint)
+            .map_err(|error| invalid(format!("invalid Stock checkpoint: {error}")));
     }
     if !checkpoint.replay.is_empty() {
         return Err(invalid("unexpected checkpoint replay for this profile"));
@@ -482,7 +531,8 @@ fn validate_checkpoint(
         session,
         &checkpoint.signatures,
         game_message_hash_v1(&session.network_id, "checkpoint", cp).as_ref(),
-    )
+    )?;
+    Ok(Vec::new())
 }
 fn validate_frontier(
     session: &ReplayGameSessionV1,
@@ -543,6 +593,7 @@ pub(crate) fn validate_restored_game_history(session: &ReplayGameSessionV1) -> R
             || session.pending_certificate.is_some()
             || session.next_tick != 0
             || session.epoch != 0
+            || !session.simulation_state.is_empty()
             || !session.input_commitments.is_empty()
             || !session.input_reveals.is_empty()
             || !session.transcript_anchors.is_empty()
@@ -729,6 +780,8 @@ impl Execute for OpenGameSessionV1 {
             epoch: 0,
             deadline_height: self.join_deadline_height,
             checkpoint: None,
+            deadline_ms: 0,
+            simulation_state: Vec::new(),
             pending_certificate: None,
             next_tick: 0,
             input_commitments: Vec::new(),
@@ -897,8 +950,17 @@ impl Execute for StartGameSessionV1 {
             signatures: Vec::new(),
             replay: Vec::new(),
         });
+        if session.profile_id == stock_replay_profile_id_v1() {
+            session.simulation_state = crate::execution_proofs::initial_stock_state_v1(
+                &session.manifest,
+                u8::try_from(session.participants.len())
+                    .map_err(|_| invalid("game participant count exceeds its wire bound"))?,
+            )
+            .map_err(|e| invalid(format!("initial race state rejected: {e}")))?;
+        }
         session.phase = GamePhaseV1::Playing;
         session.deadline_height = next_deadline(st, 300)?;
+        session.deadline_ms = 0;
         session.input_commitments = vec![None; session.participants.len()];
         session.input_reveals = vec![None; session.participants.len()];
         save(st, session)
@@ -943,19 +1005,30 @@ fn commit_checkpoint(
         ));
     }
     check_authority(&session.manifest, authority)?;
-    if !matches!(
+    let forced = matches!(
         session.phase,
-        GamePhaseV1::Playing | GamePhaseV1::SelectingCheckpoint | GamePhaseV1::ForcedCommit
-    ) || (session.phase == GamePhaseV1::SelectingCheckpoint
-        && st.block_height() > session.deadline_height)
+        GamePhaseV1::ForcedCommit | GamePhaseV1::ForcedReveal
+    );
+    if !forced
+        && !matches!(
+            session.phase,
+            GamePhaseV1::Playing | GamePhaseV1::SelectingCheckpoint
+        )
+        || (session.phase == GamePhaseV1::SelectingCheckpoint && deadline_passed(&session, st))
     {
         return Err(invalid("session checkpoint phase is sealed"));
     }
-    if session.phase == GamePhaseV1::ForcedCommit {
-        // Resumption must certify newly resolved controls in a new epoch. A
-        // pre-dispute certificate must never restart the same deadline cycle.
-        let tick = incoming.checkpoint.checkpoint.tick;
+    // Every original driver signed a later tick of the current epoch, including
+    // the controls that this dispute asks for. It therefore supersedes unresolved
+    // forced controls. Otherwise a driver could challenge during live play, or
+    // withhold a lost result, and collect the pool when another driver misses a
+    // deadline. Each such certificate advances the race, so the number of
+    // restarted deadlines is bounded and the newest certificate ends them.
+    let tick = incoming.checkpoint.checkpoint.tick;
+    if forced && tick <= session.next_tick {
+        // Otherwise resumption must certify newly resolved controls in a new epoch.
         if tick != session.next_tick
+            || session.phase != GamePhaseV1::ForcedCommit
             || !session.forced_batches.last().is_some_and(|batch| {
                 batch
                     .start_tick
@@ -974,7 +1047,11 @@ fn commit_checkpoint(
             ));
         }
     }
-    validate_checkpoint(&session, &incoming.checkpoint)?;
+    // A repeat would change nothing except the revision that other receipts name.
+    if stock && !forced && tick == session.next_tick && incoming.frontier.is_none() {
+        return Err(invalid("Stock checkpoint must advance the session"));
+    }
+    let simulation_state = validate_checkpoint(&session, &incoming.checkpoint)?;
     if let Some(frontier) = &incoming.frontier {
         validate_frontier(&session, &incoming.checkpoint.checkpoint, frontier)?;
     }
@@ -988,10 +1065,14 @@ fn commit_checkpoint(
     }
     session.next_tick = incoming.checkpoint.checkpoint.tick;
     session.checkpoint = Some(incoming.checkpoint);
+    session.simulation_state = simulation_state;
     session.pending_certificate = incoming.frontier;
-    if session.phase == GamePhaseV1::ForcedCommit {
+    if forced {
+        session.input_commitments.fill(None);
+        session.input_reveals.fill(None);
         session.phase = GamePhaseV1::Playing;
         session.deadline_height = next_deadline(st, 300)?;
+        session.deadline_ms = 0;
     }
     // A challenge window always remains fixed even when a terminal certificate arrives.
     if session.phase == GamePhaseV1::Playing
@@ -1034,7 +1115,7 @@ impl Execute for ChallengeGameSessionV1 {
             .as_ref(),
         )?;
         session.phase = GamePhaseV1::SelectingCheckpoint;
-        session.deadline_height = next_deadline(st, GAME_CHECKPOINT_WINDOW_BLOCKS_V1)?;
+        checkpoint_window(&mut session, st)?;
         save(st, session)
     }
 }
@@ -1048,9 +1129,8 @@ impl Execute for CommitGameInputsV1 {
         let mut session = get(st, &input.session_id)?;
         check_authority(&session.manifest, authority)?;
         if session.phase != GamePhaseV1::ForcedCommit
-            || st.block_height() > session.deadline_height
-            || input.epoch != session.epoch
-            || input.start_tick != session.next_tick
+            || deadline_passed(&session, st)
+            || (input.epoch, input.start_tick) != (session.epoch, session.next_tick)
         {
             return Err(invalid(
                 "session input commitment is stale or outside its phase",
@@ -1070,7 +1150,8 @@ impl Execute for CommitGameInputsV1 {
             &input.signature,
             game_input_message_hash_v1(&session.network_id, &input).as_ref(),
         )?;
-        if session.input_commitments[slot].is_some_and(|old| old != input.commitment) {
+        // An unchanged repeat must not move the revision that a settlement binds.
+        if session.input_commitments[slot].is_some() {
             return Err(invalid("session input commitment cannot be replaced"));
         }
         session.input_commitments[slot] = Some(input.commitment);
@@ -1079,7 +1160,7 @@ impl Execute for CommitGameInputsV1 {
             .all(|slot| session.input_commitments[*slot].is_some())
         {
             session.phase = GamePhaseV1::ForcedReveal;
-            session.deadline_height = next_deadline(st, GAME_INPUT_WINDOW_BLOCKS_V1)?;
+            input_window(&mut session, st)?;
         }
         save(st, session)
     }
@@ -1094,9 +1175,8 @@ impl Execute for RevealGameInputsV1 {
         let mut session = get(st, &input.session_id)?;
         check_authority(&session.manifest, authority)?;
         if session.phase != GamePhaseV1::ForcedReveal
-            || st.block_height() > session.deadline_height
-            || input.epoch != session.epoch
-            || input.start_tick != session.next_tick
+            || deadline_passed(&session, st)
+            || (input.epoch, input.start_tick) != (session.epoch, session.next_tick)
             || input.payload.len() > usize::from(session.manifest.max_input_bytes)
         {
             return Err(invalid(
@@ -1115,11 +1195,8 @@ impl Execute for RevealGameInputsV1 {
                 "session reveal does not match exact retained commitment",
             ));
         }
-        if session.input_reveals[slot]
-            .as_ref()
-            .is_some_and(|old| old != &input.payload)
-        {
-            return Err(invalid("session reveal conflicts with retained controls"));
+        if session.input_reveals[slot].is_some() {
+            return Err(invalid("session reveal is already retained"));
         }
         session.input_reveals[slot] = Some(input.payload);
         if active_slots(&session)
@@ -1183,14 +1260,21 @@ fn advance_batch(
     session.pending_certificate = None;
     session.input_commitments.fill(None);
     session.input_reveals.fill(None);
-    session.phase = if session.next_tick >= session.manifest.max_ticks
-        || active_slots(session).len() < usize::from(session.manifest.min_participants)
-    {
+    // Drive the six new ticks now. A race that is over leaves the dispute at once,
+    // so nobody pays for further steps that cannot change its result.
+    let over = if session.profile_id == stock_replay_profile_id_v1() {
+        crate::execution_proofs::advance_stock_state_v1(session)
+            .map_err(|error| invalid(format!("invalid Stock batch: {error}")))?
+    } else {
+        session.next_tick >= session.manifest.max_ticks
+            || active_slots(session).len() < usize::from(session.manifest.min_participants)
+    };
+    session.phase = if over {
         GamePhaseV1::AwaitingProof
     } else {
         GamePhaseV1::ForcedCommit
     };
-    session.deadline_height = next_deadline(st, GAME_INPUT_WINDOW_BLOCKS_V1)?;
+    input_window(session, st)?;
     Ok(())
 }
 impl Execute for AdvanceGameDeadlineV1 {
@@ -1201,13 +1285,13 @@ impl Execute for AdvanceGameDeadlineV1 {
     ) -> Result<(), Error> {
         let mut session = get(st, &self.session_id)?;
         check_authority(&session.manifest, authority)?;
-        if st.block_height() <= session.deadline_height {
+        if !deadline_passed(&session, st) {
             return Err(invalid("session deadline has not expired"));
         }
         match session.phase {
             GamePhaseV1::Playing => {
                 session.phase = GamePhaseV1::SelectingCheckpoint;
-                session.deadline_height = next_deadline(st, GAME_CHECKPOINT_WINDOW_BLOCKS_V1)?;
+                checkpoint_window(&mut session, st)?;
             }
             GamePhaseV1::SelectingCheckpoint => {
                 if session
@@ -1219,15 +1303,15 @@ impl Execute for AdvanceGameDeadlineV1 {
                 } else if let Some(frontier) = &session.pending_certificate {
                     session.input_commitments = frontier_commitments(&session, frontier);
                     session.phase = GamePhaseV1::ForcedReveal;
-                    session.deadline_height = next_deadline(st, GAME_INPUT_WINDOW_BLOCKS_V1)?;
+                    input_window(&mut session, st)?;
                 } else {
                     session.phase = GamePhaseV1::ForcedCommit;
-                    session.deadline_height = next_deadline(st, GAME_INPUT_WINDOW_BLOCKS_V1)?;
+                    input_window(&mut session, st)?;
                 }
             }
             GamePhaseV1::ForcedCommit => {
                 session.phase = GamePhaseV1::ForcedReveal;
-                session.deadline_height = next_deadline(st, GAME_INPUT_WINDOW_BLOCKS_V1)?;
+                input_window(&mut session, st)?;
             }
             GamePhaseV1::ForcedReveal => advance_batch(st, &mut session, true)?,
             _ => return Err(invalid("session has no advanceable deadline")),
@@ -1496,11 +1580,16 @@ fn settle_session(
     }
     validate_statement(&session, &incoming.proof, &incoming.outcome)?;
     if session.profile_id == stock_replay_profile_id_v1() {
-        crate::execution_proofs::verify_stock_settlement_v1(
-            &session,
-            &incoming.proof,
-            &incoming.outcome,
-        )
+        // The gas charge covers the declared race length and the winners it pays.
+        // Refuse a longer retained history before reading it.
+        let covered = incoming
+            .outcome
+            .terminal_tick
+            .checked_add(u32::from(session.manifest.batch_ticks));
+        if covered.is_none_or(|tick| session.next_tick > tick) {
+            return Err(invalid("Stock settlement declares a shorter race"));
+        }
+        crate::execution_proofs::settle_stock_v1(&session, &incoming.proof, &incoming.outcome)
     } else {
         crate::execution_proofs::verify_game_proof_for_history_v1(
             &incoming.proof,
@@ -1856,6 +1945,8 @@ mod tests {
             revision: 0,
             epoch: 0,
             deadline_height: 30,
+            deadline_ms: 0,
+            simulation_state: Vec::new(),
             checkpoint: None,
             pending_certificate: None,
             next_tick: 0,
@@ -2716,6 +2807,25 @@ mod tests {
             commitment: Hash::new(b"forced controls"),
             signature: Signature::from_bytes(&[]),
         };
+        for (epoch, start_tick) in [
+            (input.epoch + 1, input.start_tick),
+            (input.epoch, input.start_tick + 1),
+        ] {
+            let mut future = GameInputCommitmentV1 {
+                epoch,
+                start_tick,
+                ..input.clone()
+            };
+            future.signature = Signature::new(
+                stock_key(0).private_key(),
+                game_input_message_hash_v1(&session.network_id, &future).as_ref(),
+            );
+            assert!(
+                CommitGameInputsV1::new(future)
+                    .execute(&relayer, &mut st)
+                    .is_err()
+            );
+        }
         let message = game_input_message_hash_v1(&session.network_id, &input);
         for wrong in [key(0), stock_key(1), stock_key(32)] {
             input.signature = Signature::new(wrong.private_key(), message.as_ref());
@@ -2785,7 +2895,7 @@ mod tests {
         );
         session.pending_certificate = Some(frontier.clone());
         let error = validate_checkpoint(&session, &signed).unwrap_err();
-        assert!(error.to_string().contains("no pending controls"));
+        assert!(error.to_string().contains("beyond any pending controls"));
         frontier.signatures[0].signature =
             Signature::new(key(0).private_key(), frontier_message.as_ref());
         assert!(validate_frontier(&session, &signed.checkpoint, &frontier).is_err());
@@ -2795,14 +2905,20 @@ mod tests {
         assert!(validate_checkpoint(&generic, &ordinary).is_err());
     }
 
+    /// Advance the test block clock only. All retained session data passes through native ISIs.
+    fn pass_stock_deadline(st: &mut StateTransaction<'_, '_>, session_id: Hash) {
+        let row = get(st, &session_id).unwrap();
+        let height = row.deadline_height + 1;
+        let time = (height * 1000).max(row.deadline_ms + 1);
+        st._curr_block = BlockHeader::new(height.try_into().unwrap(), None, None, time, 0);
+    }
+
     fn advance_stock_deadline(
         st: &mut StateTransaction<'_, '_>,
         session_id: Hash,
         relayer: &AccountId,
     ) {
-        let height = get(st, &session_id).unwrap().deadline_height + 1;
-        // Advance the test block clock only. All retained session data passes through native ISIs.
-        st._curr_block = BlockHeader::new(height.try_into().unwrap(), None, None, height * 1000, 0);
+        pass_stock_deadline(st, session_id);
         AdvanceGameDeadlineV1::new(session_id)
             .execute(relayer, st)
             .unwrap();
@@ -2998,6 +3114,984 @@ mod tests {
         }
     }
 
+    /// Open, join and start one Stock race through the native instructions.
+    fn started_stock(st: &mut StateTransaction<'_, '_>, relayer: &AccountId) -> Hash {
+        let template = stock_session();
+        let session_id = template.session_id;
+        OpenGameSessionV1::new(
+            session_id,
+            template.manifest.clone(),
+            template.asset_definition.clone(),
+            Quantity::zero(),
+            10,
+        )
+        .execute(&template.participants[0].account, st)
+        .unwrap();
+        let lobby = get(st, &session_id).unwrap();
+        for player in &template.participants {
+            JoinGameSessionV1 {
+                session_id,
+                input_key: player.input_key.clone(),
+                application_data: player.application_data.clone(),
+                resources: Vec::new(),
+                invitation: None,
+                expected_manifest_hash: lobby.manifest_hash,
+                expected_asset_definition: lobby.asset_definition.clone(),
+                expected_stake: Quantity::zero(),
+            }
+            .execute(&player.account, st)
+            .unwrap();
+        }
+        StartGameSessionV1::new(session_id)
+            .execute(relayer, st)
+            .unwrap();
+        session_id
+    }
+
+    fn with_stock_state(run: impl FnOnce(&mut StateTransaction<'_, '_>, &AccountId)) {
+        use iroha_data_model::domain::Domain;
+        let template = stock_session();
+        let first = &template.participants[0].account;
+        let relayer = AccountId::new(stock_key(76).public_key().clone());
+        let accounts = template
+            .participants
+            .iter()
+            .map(|player| &player.account)
+            .chain([&relayer])
+            .map(|id| Account::new(id.clone()).build(first))
+            .collect::<Vec<_>>();
+        let mut world = World::with_assets(
+            [Domain::new(DomainId::try_new("session", "universal").unwrap()).build(first)],
+            accounts,
+            [],
+            [],
+            [],
+        );
+        crate::runtime::stock_replay::install_for_test(&mut world);
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(header());
+        run(&mut block.transaction(), &relayer);
+    }
+
+    /// The certificate that every original driver signs after `replay`.
+    fn joint_stock(session: &ReplayGameSessionV1, replay: Vec<u8>) -> SignedStockCheckpointV1 {
+        let mut signed = SignedStockCheckpointV1 {
+            checkpoint: crate::execution_proofs::derive_stock_checkpoint_v1(session, &replay)
+                .unwrap(),
+            signatures: Vec::new(),
+            replay,
+        };
+        let message = stock::stock_checkpoint_message_v1(session, &signed);
+        signed.signatures = (0_u8..)
+            .take(session.participants.len())
+            .map(|slot| GameSlotSignatureV1 {
+                slot,
+                signature: Signature::new(stock_key(slot).private_key(), &message),
+            })
+            .collect();
+        signed
+    }
+
+    fn sign_stock_challenge(
+        st: &StateTransaction<'_, '_>,
+        session_id: Hash,
+        slot: u8,
+    ) -> ChallengeGameSessionV1 {
+        let session = get(st, &session_id).unwrap();
+        let digest = game_message_hash_v1(
+            &session.network_id,
+            "challenge",
+            &(session_id, session.epoch, slot),
+        );
+        ChallengeGameSessionV1 {
+            session_id,
+            epoch: session.epoch,
+            slot,
+            signature: Signature::new(stock_key(slot).private_key(), digest.as_ref()),
+        }
+    }
+
+    fn challenge_stock(
+        st: &mut StateTransaction<'_, '_>,
+        session_id: Hash,
+        slot: u8,
+        relayer: &AccountId,
+    ) {
+        sign_stock_challenge(st, session_id, slot)
+            .execute(relayer, st)
+            .unwrap();
+    }
+
+    /// Six controls that `slot` signs for the current batch, and the matching reveal.
+    fn sign_stock_commit(
+        st: &StateTransaction<'_, '_>,
+        session_id: Hash,
+        slot: u8,
+    ) -> (CommitGameInputsV1, RevealGameInputsV1) {
+        let session = get(st, &session_id).unwrap();
+        let reveal = GameInputRevealV1 {
+            session_id,
+            epoch: session.epoch,
+            start_tick: session.next_tick,
+            slot,
+            payload: [1_u8, 0].repeat(6),
+            salt: Hash::new(b"dispute controls"),
+        };
+        let mut input = GameInputCommitmentV1 {
+            session_id,
+            epoch: session.epoch,
+            start_tick: session.next_tick,
+            slot,
+            commitment: game_input_commitment_v1(&session.network_id, &reveal),
+            signature: Signature::from_bytes(&[]),
+        };
+        input.signature = Signature::new(
+            stock_key(slot).private_key(),
+            game_input_message_hash_v1(&session.network_id, &input).as_ref(),
+        );
+        (
+            CommitGameInputsV1::new(input),
+            RevealGameInputsV1 { reveal },
+        )
+    }
+
+    /// Commit six controls for `slot`, and return the matching reveal.
+    fn commit_stock(
+        st: &mut StateTransaction<'_, '_>,
+        session_id: Hash,
+        slot: u8,
+        relayer: &AccountId,
+    ) -> (CommitGameInputsV1, RevealGameInputsV1) {
+        let (commit, reveal) = sign_stock_commit(st, session_id, slot);
+        commit.clone().execute(relayer, st).unwrap();
+        (commit, reveal)
+    }
+
+    /// Resolve the forced batch at the current tick. Drivers in `withheld` commit
+    /// without a reveal, and everyone who is not named stays silent.
+    fn resolve_forced_batch(
+        st: &mut StateTransaction<'_, '_>,
+        session_id: Hash,
+        relayer: &AccountId,
+        revealed: &[u8],
+        withheld: &[u8],
+    ) {
+        while matches!(
+            get(st, &session_id).unwrap().phase,
+            GamePhaseV1::Playing | GamePhaseV1::SelectingCheckpoint
+        ) {
+            advance_stock_deadline(st, session_id, relayer);
+        }
+        let epoch = get(st, &session_id).unwrap().epoch;
+        let reveals = revealed
+            .iter()
+            .chain(withheld)
+            .map(|slot| (*slot, commit_stock(st, session_id, *slot, relayer).1))
+            .collect::<Vec<_>>();
+        if get(st, &session_id).unwrap().phase == GamePhaseV1::ForcedCommit {
+            advance_stock_deadline(st, session_id, relayer);
+        }
+        for (slot, reveal) in reveals {
+            if revealed.contains(&slot) {
+                reveal.execute(relayer, st).unwrap();
+            }
+        }
+        if get(st, &session_id).unwrap().epoch == epoch {
+            advance_stock_deadline(st, session_id, relayer);
+        }
+        let resolved = get(st, &session_id).unwrap();
+        assert_eq!(resolved.epoch, epoch + 1);
+        validate_restored_game_history(&resolved).unwrap();
+    }
+
+    /// Admit `drivers` whose stakes of three units already rest in custody, then
+    /// start the race through its native instruction.
+    fn started_funded_stock(
+        st: &mut StateTransaction<'_, '_>,
+        relayer: &AccountId,
+        label: &[u8],
+        drivers: u8,
+    ) -> ReplayGameSessionV1 {
+        let mut lobby = stock_session();
+        lobby.session_id = Hash::new(label);
+        lobby.network_id = *st.network_id();
+        lobby.custody = game_custody_account_v1(
+            &lobby.network_id,
+            &lobby.session_id,
+            &lobby.asset_definition,
+        );
+        lobby.participants = (0..drivers)
+            .map(|slot| GameParticipantV1 {
+                account: AccountId::new(stock_key(32 + slot).public_key().clone()),
+                input_key: stock_key(slot).public_key().clone(),
+                application_data: vec![0],
+                dnf_at_tick: None,
+            })
+            .collect();
+        lobby.manifest.max_participants = drivers;
+        refresh_fixture_admission(&mut lobby);
+        lobby.stake = Quantity::from(3_u32);
+        lobby.liability = Quantity::from(3 * u32::from(drivers));
+        lobby.phase = GamePhaseV1::Lobby;
+        lobby.input_commitments.clear();
+        lobby.input_reveals.clear();
+        lobby.revision = u64::from(drivers) + 1;
+        let (id, value) = Account::new(lobby.custody.clone())
+            .build(relayer)
+            .into_key_value();
+        st.world.accounts.insert(id, value);
+        super::super::asset::isi::seed_numeric_asset_balance_for_test(
+            &mut st.world,
+            &AssetId::of(lobby.asset_definition.clone(), lobby.custody.clone()),
+            &lobby.liability,
+        )
+        .unwrap();
+        seed_session(st, lobby.clone());
+        StartGameSessionV1::new(lobby.session_id)
+            .execute(relayer, st)
+            .unwrap();
+        get(st, &lobby.session_id).unwrap()
+    }
+
+    /// State with `count` drivers who hold five units each, and an unfunded relayer.
+    fn stock_pool_state(count: u8) -> (State, AssetDefinitionId, Vec<AccountId>, AccountId) {
+        use iroha_data_model::{
+            asset::{Asset, AssetBalancePolicy, AssetDefinition},
+            domain::Domain,
+        };
+        let asset = stock_session().asset_definition;
+        let drivers = (0..count)
+            .map(|slot| AccountId::new(stock_key(32 + slot).public_key().clone()))
+            .collect::<Vec<_>>();
+        let relayer = AccountId::new(stock_key(76).public_key().clone());
+        let owner = &drivers[0];
+        let mut world = World::with_assets(
+            [Domain::new(DomainId::try_new("session", "universal").unwrap()).build(owner)],
+            drivers
+                .iter()
+                .chain([&relayer])
+                .map(|id| Account::new(id.clone()).build(owner)),
+            [AssetDefinition::numeric(
+                asset.clone(),
+                "Stock stake".to_owned(),
+                AssetBalancePolicy::Global,
+                None,
+            )
+            .build(owner)],
+            drivers
+                .iter()
+                .map(|id| Asset::new(AssetId::of(asset.clone(), id.clone()), 5_u32)),
+            [],
+        );
+        crate::runtime::stock_replay::install_for_test(&mut world);
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        (state, asset, drivers, relayer)
+    }
+
+    /// Times behind the game weights in `crate::gas`. Each step runs in the same
+    /// State as an ordinary Transfer, which sets the price of one microsecond.
+    /// Signing, the test clock and the preparation of a step are not timed.
+    #[test]
+    #[ignore = "diagnostic: run alone in release mode with --nocapture"]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn stock_instruction_timings() {
+        use iroha_data_model::isi::{InstructionBox, Transfer};
+        use std::time::Instant;
+        // The fixture session races on Neon Tokyo, so this is its recorded race.
+        const RACE: &[u8] =
+            include_bytes!("../../../../iroha_core_privacy/tests/fixtures/stock/tokyo.controls");
+
+        type Step<'a> = &'a dyn Fn(&mut StateTransaction<'_, '_>);
+        // Smallest and median microseconds of a step and of the Transfers between its runs.
+        struct Timing {
+            step: [f64; 2],
+            transfer: [f64; 2],
+        }
+        fn smallest_and_median(mut runs: Vec<f64>) -> [f64; 2] {
+            runs.sort_by(f64::total_cmp);
+            [runs[0], runs[runs.len() / 2]]
+        }
+        fn once(
+            block: &mut crate::state::StateBlock<'_>,
+            prepare: Step<'_>,
+            step: Step<'_>,
+        ) -> f64 {
+            let mut st = payout_transaction(block);
+            prepare(&mut st);
+            let start = Instant::now();
+            step(&mut st);
+            start.elapsed().as_secs_f64() * 1e6
+        }
+        // Every run starts from the same block and is dropped. A Transfer runs before
+        // each run of the step, so that other work on the machine slows both alike.
+        fn measure(
+            block: &mut crate::state::StateBlock<'_>,
+            transfer: Step<'_>,
+            prepare: Step<'_>,
+            step: Step<'_>,
+        ) -> Timing {
+            let (transfers, steps) = (0..61)
+                .map(|_| (once(block, &|_| {}, transfer), once(block, prepare, step)))
+                .unzip();
+            Timing {
+                step: smallest_and_median(steps),
+                transfer: smallest_and_median(transfers),
+            }
+        }
+        fn gas(instruction: impl Into<InstructionBox>) -> u64 {
+            crate::gas::meter_instruction(&instruction.into(), &crate::gas::DEFAULT_ZK_GAS).unwrap()
+        }
+        // Read one value from the session that `prepare` leaves behind.
+        fn after<T>(
+            block: &mut crate::state::StateBlock<'_>,
+            prepare: Step,
+            read: impl FnOnce(&StateTransaction<'_, '_>) -> T,
+        ) -> T {
+            let mut st = payout_transaction(block);
+            prepare(&mut st);
+            read(&st)
+        }
+        let nothing: Step = &|_| {};
+        for (name, count, replay) in [
+            ("real", 2_u8, RACE.to_vec()),
+            ("longest", 2, vec![0; 8100 * 2]),
+            ("longest", 8, vec![0; 8100 * 8]),
+        ] {
+            let (state, asset, drivers, relayer) = stock_pool_state(count);
+            let relayer = &relayer;
+            let slots = usize::from(count);
+            let mut block = state.block(header());
+            let transfer = Transfer::asset_quantity(
+                AssetId::of(asset.clone(), drivers[0].clone()),
+                1_u32,
+                drivers[1].clone(),
+            );
+            let native: Step<'_> = &|st| {
+                transfer.clone().execute(&drivers[0], st).unwrap();
+            };
+            let best =
+                |block: &mut crate::state::StateBlock<'_>, prepare: Step<'_>, step: Step<'_>| {
+                    measure(block, native, prepare, step)
+                };
+            let transfer_gas = gas(transfer.clone()) as f64;
+            // The last two columns are the charge at which the step pays as much for
+            // its time as a Transfer does, from the smallest and the median times.
+            let report = |step: &str, time: Timing, gas: u64| {
+                let [us, median] = time.step;
+                let [transfer, transfer_median] = time.transfer;
+                println!(
+                    "STOCK_STEP race={name} drivers={count} step={step} us={us:.1} \
+                     median_us={median:.1} transfer_us={transfer:.1} \
+                     transfer_median_us={transfer_median:.1} gas={gas} gas_per_us={:.2} \
+                     gas_at_transfer_price={:.0} median_gas_at_transfer_price={:.0}",
+                    gas as f64 / us,
+                    transfer_gas * us / transfer,
+                    transfer_gas * median / transfer_median,
+                );
+            };
+            // The commitment to the new State reads the stored row once more. That
+            // happens after the instruction, so it is not in the time of any step.
+            let row_size = |block: &mut crate::state::StateBlock<'_>, step: &str, id: Hash| {
+                let row = after(block, nothing, |st| get(st, &id).unwrap());
+                let bytes = row.encode().len();
+                let us = (0..60)
+                    .map(|_| {
+                        let start = Instant::now();
+                        std::hint::black_box(Hash::new(row.encode()));
+                        start.elapsed().as_secs_f64() * 1e6
+                    })
+                    .fold(f64::MAX, f64::min);
+                println!(
+                    "STOCK_ROW race={name} drivers={count} row={step} bytes={bytes} us={us:.1}"
+                );
+            };
+            let time = best(&mut block, nothing, native);
+            report("transfer", time, gas(transfer.clone()));
+
+            // Admission, with free seats so that only the session work is timed.
+            // A paid seat adds one native Transfer. The last driver joins the
+            // largest lobby, and the start reads all of them.
+            let mut free = stock_session();
+            free.manifest.max_participants = count;
+            free.participants = (0..count)
+                .map(|slot| GameParticipantV1 {
+                    account: drivers[usize::from(slot)].clone(),
+                    input_key: stock_key(slot).public_key().clone(),
+                    application_data: vec![0],
+                    dnf_at_tick: None,
+                })
+                .collect();
+            let open = OpenGameSessionV1::new(
+                free.session_id,
+                free.manifest.clone(),
+                asset.clone(),
+                Quantity::zero(),
+                10,
+            );
+            let opened: Step = &|st| open.clone().execute(&drivers[0], st).unwrap();
+            let us = best(&mut block, nothing, opened);
+            report("open", us, gas(open.clone()));
+            let join = |st: &StateTransaction<'_, '_>, slot: usize| {
+                let lobby = get(st, &free.session_id).unwrap();
+                JoinGameSessionV1 {
+                    session_id: free.session_id,
+                    input_key: free.participants[slot].input_key.clone(),
+                    application_data: free.participants[slot].application_data.clone(),
+                    resources: Vec::new(),
+                    invitation: None,
+                    expected_manifest_hash: lobby.manifest_hash,
+                    expected_asset_definition: lobby.asset_definition,
+                    expected_stake: Quantity::zero(),
+                }
+            };
+            let waiting: Step = &|st| {
+                opened(st);
+                for slot in 0..slots - 1 {
+                    join(st, slot).execute(&drivers[slot], st).unwrap();
+                }
+            };
+            let last = after(&mut block, waiting, |st| join(st, slots - 1));
+            let joined: Step = &|st| {
+                last.clone().execute(&drivers[slots - 1], st).unwrap();
+            };
+            let us = best(&mut block, waiting, joined);
+            report("join_without_stake", us, gas(last.clone()));
+            let full: Step = &|st| {
+                waiting(st);
+                joined(st);
+            };
+            let start = StartGameSessionV1::new(free.session_id);
+            let us = best(&mut block, full, &|st| {
+                start.clone().execute(relayer, st).unwrap();
+            });
+            report("start", us, gas(start));
+
+            let mut st = payout_transaction(&mut block);
+            let started = started_funded_stock(&mut st, relayer, b"timed race", count);
+            let mut long = started_funded_stock(&mut st, relayer, b"race on chain", count);
+            // Every tick but the last six goes through a dispute. Nobody drives, so
+            // the race stays open and its record grows to the largest size.
+            long.phase = GamePhaseV1::ForcedReveal;
+            while long.next_tick + 6 < long.manifest.max_ticks {
+                long.input_reveals.fill(Some(vec![0; 12]));
+                advance_batch(&st, &mut long, false).unwrap();
+            }
+            assert_eq!(long.phase, GamePhaseV1::ForcedCommit);
+            save(&mut st, long.clone()).unwrap();
+            st.apply();
+            let id = started.session_id;
+            let cut = replay.len() - slots * 6;
+            let open = joint_stock(&started, replay[..cut].to_vec());
+            let frontier = {
+                let mut set = GameCommitmentSetV1 {
+                    session_id: id,
+                    epoch: 0,
+                    start_tick: open.checkpoint.tick,
+                    parent_transcript_root: open.checkpoint.transcript_root,
+                    commitments: vec![Hash::new(b"controls"); slots],
+                    signatures: Vec::new(),
+                };
+                let digest = game_commitment_set_hash_v1(&started.network_id, &set);
+                set.signatures = (0..count)
+                    .map(|slot| GameSlotSignatureV1 {
+                        slot,
+                        signature: Signature::new(stock_key(slot).private_key(), digest.as_ref()),
+                    })
+                    .collect();
+                set
+            };
+            let short = CommitStockCheckpointV1::new(
+                id,
+                joint_stock(&started, replay[..slots * 6].to_vec()),
+                None,
+            );
+            let us = best(&mut block, nothing, &|st| {
+                short.clone().execute(relayer, st).unwrap();
+            });
+            report("checkpoint_of_six_ticks", us, gas(short.clone()));
+            let partial = CommitStockCheckpointV1::new(id, open.clone(), Some(frontier));
+            let us = best(&mut block, nothing, &|st| {
+                partial.clone().execute(relayer, st).unwrap();
+            });
+            report("checkpoint_and_frontier", us, gas(partial.clone()));
+            let finish = CommitStockCheckpointV1::new(id, joint_stock(&started, replay), None);
+            assert!(finish.checkpoint.checkpoint.terminal);
+            let us = best(&mut block, nothing, &|st| {
+                finish.clone().execute(relayer, st).unwrap();
+            });
+            report("finish", us, gas(finish.clone()));
+
+            // Dispute steps against the largest certificate that leaves the race open.
+            let mut st = payout_transaction(&mut block);
+            CommitStockCheckpointV1::new(id, open, None)
+                .execute(relayer, &mut st)
+                .unwrap();
+            st.apply();
+            row_size(&mut block, "certificate", id);
+            row_size(&mut block, "on_chain", long.session_id);
+            let challenge = after(&mut block, nothing, |st| sign_stock_challenge(st, id, 0));
+            let us = best(&mut block, nothing, &|st| {
+                challenge.clone().execute(relayer, st).unwrap();
+            });
+            report("challenge", us, gas(challenge.clone()));
+            let selecting: Step = &|st| {
+                challenge.clone().execute(relayer, st).unwrap();
+                pass_stock_deadline(st, id);
+            };
+            let advance = AdvanceGameDeadlineV1::new(id);
+            let us = best(&mut block, selecting, &|st| {
+                advance.clone().execute(relayer, st).unwrap();
+            });
+            report("advance_selection", us, gas(advance));
+
+            // One forced batch after a long certificate, then the same batch at the
+            // end of a race that was resolved entirely on chain.
+            let forced: Step = &|st| {
+                advance_stock_deadline(st, id, relayer);
+                advance_stock_deadline(st, id, relayer);
+            };
+            for (record, id, forced) in [("", id, forced), ("_on_chain", long.session_id, nothing)]
+            {
+                let signed = after(&mut block, forced, |st| {
+                    (0..count)
+                        .map(|slot| sign_stock_commit(st, id, slot))
+                        .collect::<Vec<_>>()
+                });
+                let commit = |st: &mut StateTransaction<'_, '_>, slot: usize| {
+                    signed[slot].0.clone().execute(relayer, st).unwrap();
+                };
+                let reveal = |st: &mut StateTransaction<'_, '_>, slot: usize| {
+                    signed[slot].1.clone().execute(relayer, st).unwrap();
+                };
+                let us = best(&mut block, forced, &|st| commit(st, 0));
+                report(&format!("commit{record}"), us, gas(signed[0].0.clone()));
+                let committed: Step = &|st| {
+                    forced(st);
+                    (0..slots).for_each(|slot| commit(st, slot));
+                };
+                let us = best(&mut block, committed, &|st| reveal(st, 0));
+                report(&format!("reveal{record}"), us, gas(signed[0].1.clone()));
+                let revealed: Step = &|st| {
+                    committed(st);
+                    (0..slots - 1).for_each(|slot| reveal(st, slot));
+                };
+                let us = best(&mut block, revealed, &|st| reveal(st, slots - 1));
+                report(
+                    &format!("reveal_and_drive{record}"),
+                    us,
+                    gas(signed[slots - 1].1.clone()),
+                );
+                let silent: Step = &|st| {
+                    forced(st);
+                    advance_stock_deadline(st, id, relayer);
+                    pass_stock_deadline(st, id);
+                };
+                let advance = AdvanceGameDeadlineV1::new(id);
+                let us = best(&mut block, silent, &|st| {
+                    advance.clone().execute(relayer, st).unwrap();
+                });
+                report(&format!("advance_and_drive{record}"), us, gas(advance));
+            }
+
+            let settle = |block: &mut crate::state::StateBlock<'_>, step: &str, id: Hash| {
+                let sealed = after(block, nothing, |st| get(st, &id).unwrap());
+                let (proof, outcome) =
+                    crate::execution_proofs::derive_stock_settlement_v1(&sealed).unwrap();
+                let (ticks, legs) = (outcome.terminal_tick, outcome.winner_slots.len());
+                let settlement = SettleStockSessionV1::new(id, proof, outcome);
+                let us = best(block, nothing, &|st| {
+                    settlement.clone().execute(relayer, st).unwrap();
+                });
+                report(
+                    &format!("{step}_{ticks}_ticks_{legs}_winners"),
+                    us,
+                    gas(settlement),
+                );
+            };
+            // Both drivers answer the last batch of the race on chain, which ends it.
+            let mut st = payout_transaction(&mut block);
+            let everyone = (0..count).collect::<Vec<_>>();
+            resolve_forced_batch(&mut st, long.session_id, relayer, &everyone, &[]);
+            // Everybody leaves the other race: the pool goes back to every driver.
+            forced(&mut st);
+            advance_stock_deadline(&mut st, id, relayer);
+            advance_stock_deadline(&mut st, id, relayer);
+            st.apply();
+            settle(&mut block, "settle_refund", id);
+            settle(&mut block, "settle_on_chain", long.session_id);
+
+            // The ordinary ending, from a fresh race.
+            let mut block = {
+                drop(block);
+                state.block(header())
+            };
+            let mut st = payout_transaction(&mut block);
+            started_funded_stock(&mut st, relayer, b"timed race", count);
+            finish.execute(relayer, &mut st).unwrap();
+            st.apply();
+            settle(&mut block, "settle", id);
+        }
+    }
+
+    #[test]
+    fn funded_races_with_successive_and_total_absence_settle_in_one_block() {
+        let (state, asset, drivers, relayer) = stock_pool_state(4);
+        let mut block = state.block(header());
+        let mut transaction = payout_transaction(&mut block);
+        let st = &mut transaction;
+        let balance = |st: &StateTransaction<'_, '_>, id: &AccountId| {
+            st.world
+                .assets
+                .get(&AssetId::of(asset.clone(), id.clone()))
+                .map_or_else(Quantity::zero, |amount| amount.as_ref().clone())
+        };
+
+        // Three of four drivers disappear one after another. The driver that
+        // answered every step takes the whole pool of twelve.
+        let started = started_funded_stock(st, &relayer, b"funded successive absence", 4);
+        let last = started.session_id;
+        resolve_forced_batch(st, last, &relayer, &[0, 1], &[2]);
+        resolve_forced_batch(st, last, &relayer, &[0, 1], &[]);
+        resolve_forced_batch(st, last, &relayer, &[1], &[]);
+        let sealed = get(st, &last).unwrap();
+        assert_eq!(sealed.phase, GamePhaseV1::AwaitingProof);
+        assert_eq!(
+            sealed
+                .forced_batches
+                .iter()
+                .map(|batch| batch.dnf_slots.clone())
+                .collect::<Vec<_>>(),
+            [vec![2, 3], vec![], vec![0]]
+        );
+        // A complete certificate that appears after the result was fixed changes
+        // nothing, even though every original driver signed it.
+        let late = joint_stock(&started, vec![1; 24]);
+        assert!(
+            CommitStockCheckpointV1::new(last, late, None)
+                .execute(&relayer, st)
+                .is_err()
+        );
+        assert_eq!(get(st, &last).unwrap(), sealed);
+
+        // Nobody answers in the second race, so every stake goes back.
+        let nobody = started_funded_stock(st, &relayer, b"funded total absence", 3).session_id;
+        resolve_forced_batch(st, nobody, &relayer, &[], &[]);
+        assert_eq!(get(st, &nobody).unwrap().phase, GamePhaseV1::AwaitingProof);
+
+        let settlement = |st: &StateTransaction<'_, '_>, id: Hash| {
+            let session = get(st, &id).unwrap();
+            let (proof, outcome) =
+                crate::execution_proofs::derive_stock_settlement_v1(&session).unwrap();
+            SettleStockSessionV1::new(id, proof, outcome)
+        };
+        let paid = settlement(st, last);
+        let refund = settlement(st, nobody);
+        assert_eq!(paid.outcome.winner_slots, vec![1]);
+        assert!(refund.outcome.winner_slots.is_empty());
+        // One race's result never settles the other race.
+        let crossed = SettleStockSessionV1::new(nobody, paid.proof.clone(), paid.outcome.clone());
+        assert!(crossed.execute(&relayer, st).is_err());
+
+        let height = st.block_height();
+        paid.clone().execute(&relayer, st).unwrap();
+        refund.clone().execute(&relayer, st).unwrap();
+        assert_eq!(st.block_height(), height);
+        let expected = [8_u32, 5 + 12 + 3, 8, 5];
+        for (id, amount) in drivers.iter().zip(expected) {
+            assert_eq!(balance(st, id), Quantity::from(amount));
+        }
+        for (id, repeated) in [(last, paid), (nobody, refund)] {
+            let closed = get(st, &id).unwrap();
+            assert_eq!(closed.phase, GamePhaseV1::Settled);
+            assert!(closed.liability.is_zero());
+            assert!(
+                closed
+                    .payout_claims
+                    .iter()
+                    .all(|claim| claim.remaining.is_zero())
+            );
+            assert!(balance(st, &closed.custody).is_zero());
+            validate_restored_game_history(&closed).unwrap();
+            assert!(repeated.execute(&relayer, st).is_err());
+            assert_eq!(get(st, &id).unwrap(), closed);
+        }
+        assert!(balance(st, &relayer).is_zero());
+    }
+
+    #[test]
+    fn paid_blocks_cannot_close_a_dispute_step_before_its_minimum_time() {
+        with_stock_state(|st, relayer| {
+            fn tick(st: &mut StateTransaction<'_, '_>, height: u64, time: u64) {
+                st._curr_block = BlockHeader::new(height.try_into().unwrap(), None, None, time, 0);
+            }
+            let session_id = started_stock(st, relayer);
+            let advance = |st: &mut StateTransaction<'_, '_>| {
+                AdvanceGameDeadlineV1::new(session_id).execute(relayer, st)
+            };
+            let opened = st.block_unix_timestamp_ms();
+            challenge_stock(st, session_id, 1, relayer);
+            let row = get(st, &session_id).unwrap();
+            assert_eq!(row.deadline_ms, opened + GAME_CHECKPOINT_WINDOW_MS_V1);
+            // A rival buys a thousand blocks, or waits without any block.
+            tick(st, row.deadline_height + 1000, row.deadline_ms);
+            assert!(advance(st).is_err());
+            tick(st, row.deadline_height, row.deadline_ms + 1);
+            assert!(advance(st).is_err());
+            assert_eq!(get(st, &session_id).unwrap(), row);
+            tick(st, row.deadline_height + 1, row.deadline_ms + 1);
+            advance(st).unwrap();
+
+            // Slot 1 commits at once and rushes the chain past the block deadline.
+            let row = get(st, &session_id).unwrap();
+            assert_eq!(row.phase, GamePhaseV1::ForcedCommit);
+            let first = commit_stock(st, session_id, 1, relayer).1;
+            tick(st, row.deadline_height + 1000, row.deadline_ms);
+            assert!(advance(st).is_err());
+            let second = commit_stock(st, session_id, 0, relayer).1;
+
+            let row = get(st, &session_id).unwrap();
+            assert_eq!(row.phase, GamePhaseV1::ForcedReveal);
+            first.execute(relayer, st).unwrap();
+            tick(st, row.deadline_height + 1, row.deadline_ms + 1);
+            assert!(second.clone().execute(relayer, st).is_err());
+            tick(st, row.deadline_height + 1000, row.deadline_ms);
+            assert!(advance(st).is_err());
+            second.execute(relayer, st).unwrap();
+            let row = get(st, &session_id).unwrap();
+            assert_eq!((row.phase, row.epoch), (GamePhaseV1::ForcedCommit, 1));
+            assert!(row.participants.iter().all(|p| p.dnf_at_tick.is_none()));
+        });
+    }
+
+    #[test]
+    fn an_early_challenge_cannot_beat_a_jointly_signed_race() {
+        const RACE: &[u8] =
+            include_bytes!("../../../../iroha_core_privacy/tests/fixtures/stock/tokyo.controls");
+        with_stock_state(|st, relayer| {
+            let session_id = started_stock(st, relayer);
+            let started = get(st, &session_id).unwrap();
+            let early = joint_stock(&started, RACE[..60].to_vec());
+            let finish = joint_stock(&started, RACE.to_vec());
+            assert!(finish.checkpoint.terminal);
+
+            // Slot 1 challenges at once, while both cars still drive. It answers
+            // each on-chain step and waits for slot 0 to miss one.
+            challenge_stock(st, session_id, 1, relayer);
+            advance_stock_deadline(st, session_id, relayer);
+            let (_, reveal) = commit_stock(st, session_id, 1, relayer);
+            advance_stock_deadline(st, session_id, relayer);
+            reveal.execute(relayer, st).unwrap();
+            let disputed = get(st, &session_id).unwrap();
+            assert_eq!(disputed.phase, GamePhaseV1::ForcedReveal);
+
+            // The selected history already covers these six controls.
+            let publish = |st: &mut StateTransaction<'_, '_>, signed: &SignedStockCheckpointV1| {
+                CommitStockCheckpointV1::new(session_id, signed.clone(), None).execute(relayer, st)
+            };
+            let mut forged = early.clone();
+            forged.signatures[0] = forged.signatures[1].clone();
+            assert!(publish(st, &forged).is_err());
+            assert_eq!(get(st, &session_id).unwrap(), disputed);
+            publish(st, &early).unwrap();
+            let resumed = get(st, &session_id).unwrap();
+            assert_eq!(resumed.phase, GamePhaseV1::Playing);
+            assert_eq!((resumed.next_tick, resumed.epoch), (30, 0));
+            assert!(resumed.input_commitments.iter().all(Option::is_none));
+            assert!(resumed.input_reveals.iter().all(Option::is_none));
+            assert!(resumed.forced_batches.is_empty());
+            validate_restored_game_history(&resumed).unwrap();
+
+            // An older certificate cannot restart another dispute.
+            challenge_stock(st, session_id, 1, relayer);
+            advance_stock_deadline(st, session_id, relayer);
+            assert!(publish(st, &early).is_err());
+
+            // The finished race is published late, and still decides the pool.
+            commit_stock(st, session_id, 1, relayer);
+            publish(st, &finish).unwrap();
+            let sealed = get(st, &session_id).unwrap();
+            assert_eq!(sealed.phase, GamePhaseV1::AwaitingProof);
+            assert!(sealed.participants.iter().all(|p| p.dnf_at_tick.is_none()));
+            let (proof, outcome) =
+                crate::execution_proofs::derive_stock_settlement_v1(&sealed).unwrap();
+            assert_eq!(outcome.winner_slots, vec![1]);
+            SettleStockSessionV1::new(session_id, proof, outcome)
+                .execute(relayer, st)
+                .unwrap();
+            validate_restored_game_history(&get(st, &session_id).unwrap()).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_dispute_ends_with_the_batch_that_finishes_the_race() {
+        const RACE: &[u8] =
+            include_bytes!("../../../../iroha_core_privacy/tests/fixtures/stock/tokyo.controls");
+        with_stock_state(|st, relayer| {
+            let session_id = started_stock(st, relayer);
+            let started = get(st, &session_id).unwrap();
+            assert!(!started.simulation_state.is_empty());
+            let open = joint_stock(&started, RACE[..RACE.len() - 24].to_vec());
+            assert!(!open.checkpoint.terminal);
+            CommitStockCheckpointV1::new(session_id, open, None)
+                .execute(relayer, st)
+                .unwrap();
+            let published = get(st, &session_id).unwrap();
+            assert_ne!(published.simulation_state, started.simulation_state);
+            validate_restored_game_history(&published).unwrap();
+            // The remaining seconds go through the chain. Both drivers answer every
+            // step, so only the finish can end the dispute.
+            for _ in 0..20 {
+                resolve_forced_batch(st, session_id, relayer, &[0, 1], &[]);
+                if get(st, &session_id).unwrap().phase == GamePhaseV1::AwaitingProof {
+                    break;
+                }
+            }
+            let sealed = get(st, &session_id).unwrap();
+            assert_eq!(sealed.phase, GamePhaseV1::AwaitingProof);
+            assert!(sealed.next_tick < sealed.manifest.max_ticks);
+            assert!(sealed.participants.iter().all(|p| p.dnf_at_tick.is_none()));
+
+            // A restart replays the race. It refuses a record with any other state.
+            for state in [
+                &started.simulation_state,
+                &published.simulation_state,
+                &vec![],
+            ] {
+                let mut altered = sealed.clone();
+                altered.simulation_state.clone_from(state);
+                assert!(validate_restored_game_history(&altered).is_err());
+            }
+
+            let (proof, outcome) =
+                crate::execution_proofs::derive_stock_settlement_v1(&sealed).unwrap();
+            assert_eq!(outcome.terminal_tick, sealed.next_tick);
+            // The fee follows the declared race. A shorter one is refused.
+            let mut shorter = outcome.clone();
+            shorter.terminal_tick -= 12;
+            let mut statement = proof.clone();
+            statement.statement.outcome_hash =
+                game_message_hash_v1(&sealed.network_id, "session-outcome", &shorter);
+            let error = SettleStockSessionV1::new(session_id, statement, shorter)
+                .execute(relayer, st)
+                .unwrap_err();
+            assert!(error.to_string().contains("shorter race"), "{error}");
+            assert_eq!(get(st, &session_id).unwrap(), sealed);
+            SettleStockSessionV1::new(session_id, proof, outcome)
+                .execute(relayer, st)
+                .unwrap();
+            validate_restored_game_history(&get(st, &session_id).unwrap()).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_resolved_dispute_step_is_final_and_repeats_do_not_change_the_record() {
+        with_stock_state(|st, relayer| {
+            let session_id = started_stock(st, relayer);
+            let old = joint_stock(&get(st, &session_id).unwrap(), vec![1; 24]);
+            challenge_stock(st, session_id, 0, relayer);
+            advance_stock_deadline(st, session_id, relayer);
+            let (commit, first) = commit_stock(st, session_id, 0, relayer);
+            let pending = get(st, &session_id).unwrap();
+            assert!(commit.execute(relayer, st).is_err());
+            assert_eq!(get(st, &session_id).unwrap(), pending);
+            let (_, second) = commit_stock(st, session_id, 1, relayer);
+            first.clone().execute(relayer, st).unwrap();
+            let revealed = get(st, &session_id).unwrap();
+            assert_eq!(revealed.phase, GamePhaseV1::ForcedReveal);
+            assert!(first.execute(relayer, st).is_err());
+            assert_eq!(get(st, &session_id).unwrap(), revealed);
+            second.execute(relayer, st).unwrap();
+            let resolved = get(st, &session_id).unwrap();
+            assert_eq!((resolved.epoch, resolved.next_tick), (1, 6));
+            assert!(
+                CommitStockCheckpointV1::new(session_id, old, None)
+                    .execute(relayer, st)
+                    .is_err()
+            );
+            // Both drivers can resume live play after the resolved step.
+            let resumed = joint_stock(&resolved, vec![1; 36]);
+            let resume = CommitStockCheckpointV1::new(session_id, resumed, None);
+            resume.clone().execute(relayer, st).unwrap();
+            let session = get(st, &session_id).unwrap();
+            assert_eq!(session.phase, GamePhaseV1::Playing);
+            assert_eq!((session.epoch, session.next_tick), (1, 18));
+            assert!(resume.execute(relayer, st).is_err());
+            assert_eq!(get(st, &session_id).unwrap(), session);
+            validate_restored_game_history(&session).unwrap();
+        });
+    }
+
+    #[test]
+    fn restrictions_cannot_stop_an_admitted_stock_race() {
+        use crate::runtime::obligations::{LiveObligations, Step, step};
+        with_stock_state(|st, relayer| {
+            let session_id = started_stock(st, relayer);
+            let claim: iroha_data_model::isi::InstructionBox =
+                ClaimGamePayoutV1::new(session_id, 0, relayer.clone(), Quantity::one()).into();
+            let advance: iroha_data_model::isi::InstructionBox =
+                AdvanceGameDeadlineV1::new(session_id).into();
+            let mut probe = get(st, &session_id).unwrap();
+            probe.phase = GamePhaseV1::ForcedCommit;
+            seed_session(st, probe.clone());
+            assert_eq!(LiveObligations::of(&st.world), LiveObligations::default());
+            probe.liability = Quantity::one();
+            seed_session(st, probe.clone());
+            assert_eq!(
+                LiveObligations::of(&st.world),
+                LiveObligations::with_stock(1, 0)
+            );
+            let template = stock_session();
+            let steps: [iroha_data_model::isi::InstructionBox; 4] = [
+                advance.clone(),
+                StartGameSessionV1::new(session_id).into(),
+                ExpireGameSessionV1::new(session_id).into(),
+                ChallengeGameSessionV1 {
+                    session_id,
+                    epoch: 0,
+                    slot: 0,
+                    signature: Signature::from_bytes(&[]),
+                }
+                .into(),
+            ];
+            assert!(
+                steps
+                    .iter()
+                    .all(|i| step(i, &st.world) == Some(Step::Complete))
+            );
+            assert_eq!(step(&claim, &st.world), None);
+            let open: iroha_data_model::isi::InstructionBox = OpenGameSessionV1::new(
+                Hash::new(b"another race"),
+                template.manifest,
+                template.asset_definition,
+                Quantity::zero(),
+                10,
+            )
+            .into();
+            let missing: iroha_data_model::isi::InstructionBox =
+                AdvanceGameDeadlineV1::new(Hash::new(b"another race")).into();
+            assert_eq!(step(&open, &st.world), None);
+            assert_eq!(step(&missing, &st.world), None);
+
+            // The result closes the race for good. Only its award remains.
+            probe.phase = GamePhaseV1::Settled;
+            seed_session(st, probe);
+            assert_eq!(
+                LiveObligations::of(&st.world),
+                LiveObligations::with_stock(0, 1)
+            );
+            assert_eq!(step(&claim, &st.world), Some(Step::Complete));
+            assert_eq!(step(&advance, &st.world), None);
+        });
+    }
+
     #[test]
     fn joint_checkpoint_rejects_missing_duplicate_wrong_domain_and_stale_signature() {
         let mut session = fixture();
@@ -3168,6 +4262,8 @@ mod tests {
         challenge.clone().execute(&relayer, &mut st).unwrap();
         let first = get(&st, &session.session_id).unwrap();
         assert_eq!(first.phase, GamePhaseV1::SelectingCheckpoint);
+        // The original row layout keeps only its height deadline.
+        assert_eq!(first.deadline_ms, 0);
         assert!(challenge.execute(&relayer, &mut st).is_err());
         assert_eq!(get(&st, &session.session_id).unwrap(), first);
     }
@@ -3703,9 +4799,26 @@ mod tests {
             payload: [1_u8, 0].repeat(6),
             salt: Hash::new(b"input-salt"),
         };
+        let relayer = AccountId::new(key(20).public_key().clone());
+        // A matching commitment alone cannot authorize a different batch.
+        for (epoch, start_tick) in [(1, 0), (0, 1)] {
+            let future = GameInputRevealV1 {
+                epoch,
+                start_tick,
+                ..reveal.clone()
+            };
+            session.input_commitments[0] =
+                Some(game_input_commitment_v1(&session.network_id, &future));
+            seed_session(&mut st, session.clone());
+            assert!(
+                RevealGameInputsV1 { reveal: future }
+                    .execute(&relayer, &mut st)
+                    .is_err()
+            );
+            assert_eq!(get(&st, &session.session_id).unwrap(), session);
+        }
         session.input_commitments[0] = Some(game_input_commitment_v1(&session.network_id, &reveal));
         seed_session(&mut st, session.clone());
-        let relayer = AccountId::new(key(20).public_key().clone());
         let mut substituted = reveal.clone();
         substituted.payload[0] = 2;
         assert!(

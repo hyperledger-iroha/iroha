@@ -13,7 +13,7 @@ use iroha_data_model::{
 mod carrier_transition;
 pub(crate) mod checked;
 pub(crate) mod genesis;
-pub use genesis::genesis_recipe;
+pub use genesis::{StockFounding, genesis_recipe, genesis_recipe_with};
 
 /// Validate the separately selected carrier shape using original published plus staged definitions.
 /// The installed native-only transition function below retains its existing schema semantics.

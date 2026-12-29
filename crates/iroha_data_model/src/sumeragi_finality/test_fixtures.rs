@@ -82,6 +82,7 @@ pub fn author_payload(
 mod genesis_dataspace;
 pub use genesis_dataspace::*;
 mod npos_capture;
+pub mod taira_cut;
 
 #[cfg(test)]
 mod tests {

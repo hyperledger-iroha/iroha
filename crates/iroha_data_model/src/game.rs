@@ -16,6 +16,14 @@ pub const GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1: usize = 512 * 1024;
 pub const GAME_CHECKPOINT_WINDOW_BLOCKS_V1: u64 = 30;
 /// Consensus blocks per forced commitment or reveal phase.
 pub const GAME_INPUT_WINDOW_BLOCKS_V1: u64 = 15;
+/// Shortest checkpoint selection window in milliseconds of block time.
+pub const GAME_CHECKPOINT_WINDOW_MS_V1: u64 = 180_000;
+/// Shortest forced commitment or reveal phase in milliseconds of block time.
+///
+/// It covers a 60-second wallet approval, publication of the opening phase and
+/// inclusion. Anyone can pay for blocks, so a block count alone lets a rival
+/// close a phase before the other driver can approve a transaction.
+pub const GAME_INPUT_WINDOW_MS_V1: u64 = 90_000;
 macro_rules! game_record {
  ($(#[$meta:meta])* pub struct $name:ident { $($(#[$fm:meta])* pub $field:ident : $ty:ty,)* }) => {
   $(#[$meta])*
@@ -373,6 +381,13 @@ macro_rules! game_session_records {
                 $($(#[$head_doc])* pub $head: $head_ty,)*
                 /// Cumulative certified checkpoint including the explicit replay prefix.
                 pub checkpoint: Option<SignedStockCheckpointV1>,
+                /// Block time in Unix milliseconds through which the current phase also
+                /// accepts evidence. Zero leaves only the height deadline.
+                pub deadline_ms: u64,
+                /// Canonical application state after every accepted tick, computed by the
+                /// ledger itself. It never comes from a transaction. Empty outside a
+                /// started Stock race.
+                pub simulation_state: Vec<u8>,
                 $($(#[$tail_doc])* pub $tail: $tail_ty,)*
             }
         }
@@ -381,11 +396,21 @@ macro_rules! game_session_records {
                 Self {
                     $($head: row.$head,)*
                     checkpoint: row.checkpoint.map(Into::into),
+                    deadline_ms: 0,
+                    simulation_state: Vec::new(),
                     $($tail: row.$tail,)*
                 }
             }
         }
         impl ReplayGameSessionV1 {
+            /// Whether a block at this height and creation time lies after the current
+            /// phase. Both the block count and the minimum time must have passed.
+            #[must_use]
+            pub const fn deadline_passed(&self, height: u64, block_time_ms: u64) -> bool {
+                height > self.deadline_height
+                    && (self.deadline_ms == 0 || block_time_ms > self.deadline_ms)
+            }
+
             /// Check an exact staged copy against the installed source without cloning either row.
             #[must_use]
             pub fn matches_predecessor(&self, original: &GameSessionRecordV1) -> bool {
@@ -399,6 +424,8 @@ macro_rules! game_session_records {
                     _ => false,
                 };
                 checkpoint_matches
+                    && self.deadline_ms == 0
+                    && self.simulation_state.is_empty()
                     $(&& self.$head == original.$head)*
                     $(&& self.$tail == original.$tail)*
             }
@@ -407,6 +434,12 @@ macro_rules! game_session_records {
             type Error = &'static str;
 
             fn try_from(row: ReplayGameSessionV1) -> Result<Self, Self::Error> {
+                if row.deadline_ms != 0 {
+                    return Err("a timed Stock deadline has no original session row");
+                }
+                if !row.simulation_state.is_empty() {
+                    return Err("a retained Stock state has no original session row");
+                }
                 Ok(Self {
                     $($head: row.$head,)*
                     checkpoint: row.checkpoint.map(SignedGameCheckpointV1::try_from).transpose()?,

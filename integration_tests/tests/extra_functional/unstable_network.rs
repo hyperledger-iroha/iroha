@@ -1,7 +1,10 @@
 //! Adversarial relay and partition scenarios for unstable networks.
 use eyre::{Result, eyre};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use integration_tests::{sandbox, sync::run_on_dedicated_thread};
+use integration_tests::{
+    sandbox,
+    sync::{get_status_with_retry_at_least_async, run_on_dedicated_thread},
+};
 use iroha_config::parameters::defaults;
 use iroha_config_base::toml::WriteExt;
 use iroha_core::sumeragi::network_topology::Topology;
@@ -598,7 +601,12 @@ async fn start_network_under_relay(
                             tokio::time::sleep(delay).await;
                         }
                     }
-                    peer.start_checked(config, genesis.as_ref()).await
+                    peer.start_checked(config, genesis.as_ref()).await?;
+                    // Kura may already contain genesis while Torii still refuses
+                    // connections. Check each endpoint within the startup timeout,
+                    // including peers whose relay links are deliberately down.
+                    get_status_with_retry_at_least_async(&peer.torii_url(), 1, || peer.status())
+                        .await
                 }
             })
             .collect::<FuturesUnordered<_>>()

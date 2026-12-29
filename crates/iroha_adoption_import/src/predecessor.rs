@@ -23,8 +23,8 @@
 use iroha_crypto::{Hash, PublicKey, UnsupportedImplementation, ed25519_public_key_is_valid};
 use iroha_data_model::{
     account::{
-        AccountAddressError, AccountController, MultisigMember, MultisigPolicy,
-        MultisigPolicyError,
+        AccountAddressError, AccountController, MULTISIG_POLICY_MAX_ENCODED_BYTES_V1,
+        MultisigMember, MultisigPolicy, MultisigPolicyError,
         address::{I105_SYMBOLS, i105_checksum_digits, write_i105_sentinel},
         curve::CurveId,
     },
@@ -40,11 +40,21 @@ mod tests;
 pub const PREDECESSOR_SINGLE_KEY_HEADER: u8 = 0x02;
 /// Header of a predecessor multisig ID: version 0, class 1, normalization 1.
 pub const PREDECESSOR_MULTISIG_HEADER: u8 = 0x0A;
-/// The most I105 symbols a literal's payload may have (about 53 KiB of ID
-/// bytes, enough for a policy of twenty ML-DSA-87 members). A longer literal
+/// The most I105 symbols the payload of a literal in a SORA 2 claim may have
+/// (about 53 KiB of ID bytes, enough for a policy of twenty ML-DSA-87 members;
+/// `specs/account_id_commitment.md` section 9.3.5). The claim path checks it
+/// before it calls this module.
+pub const PREDECESSOR_MAX_I105_PAYLOAD_SYMBOLS: usize = 1 << 16;
+/// The most I105 symbols a literal's payload may have here. A longer literal
 /// is a resource refusal, a local bound on the work one literal can ask for and
 /// never a property of an ID.
-pub const PREDECESSOR_MAX_I105_PAYLOAD_SYMBOLS: usize = 1 << 16;
+///
+/// The predecessor had no such bound, and anybody could register an account
+/// with a large policy there. So every policy that this release can hold must
+/// pass. Its literal always has fewer symbols than the policy has encoded
+/// bytes: the encoding writes a length before each byte of a key, the ID writes
+/// the bytes alone, and a symbol carries more than six bits.
+pub const PREDECESSOR_MAX_DECODED_I105_SYMBOLS: usize = MULTISIG_POLICY_MAX_ENCODED_BYTES_V1;
 
 const HEADER_VERSION: u8 = 0;
 const HEADER_NORM_VERSION: u8 = 1;
@@ -618,7 +628,7 @@ fn numeric_candidate(rest: &str, digits: usize) -> Option<(u16, &str)> {
 
 /// The bytes an I105 payload (digits, then the checksum) spells.
 fn decode_payload(payload: &str) -> Result<Vec<u8>, PredecessorAddressError> {
-    if payload.chars().count() > PREDECESSOR_MAX_I105_PAYLOAD_SYMBOLS {
+    if payload.chars().count() > PREDECESSOR_MAX_DECODED_I105_SYMBOLS {
         return Err(PredecessorAddressError::DecodeResourceLimit);
     }
     let digits = payload

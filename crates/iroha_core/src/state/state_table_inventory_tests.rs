@@ -2132,6 +2132,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Roots(&["execution_witness_roots"]),
     },
     ConstructionUse {
+        path: "crates/iroha_core/src/sumeragi/lanes/original/table.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Rebuilds the Merkle root of one archived block's transaction entrypoint hashes and compares it with the header of that block",
+        ),
+    },
+    ConstructionUse {
         path: "crates/iroha_core/src/sumeragi/node/replay/check.rs",
         uses: &[("MerkleTree", 2)],
         owner: UseOwner::Other(
@@ -3856,7 +3864,7 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
             ),
             (
                 "crates/iroha_core/src/sumeragi/amx/mod.rs",
-                "crate::exec_witness::record_write_amx_record(record)",
+                "crate::exec_witness::record_write_amx_record(record, budget)",
             ),
         ],
     },

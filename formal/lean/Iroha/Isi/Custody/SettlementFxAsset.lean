@@ -24,7 +24,7 @@ def admission (m : Mode) (a : AccountId) (l : Leg) (w : W) :
   check (w.fam.custody.bonds l.source.definition).isNone
   let src ← Routing.resolve w.fam.routing w.ledger l.source
   if m == .deposit then check (Numeric.sourceAuthority w a src) .unauthorized
-  Numeric.preAdmission w a l.source l.amount false
+  Numeric.preAdmission w a l.source l.amount (m == .deposit)
 
 def policies (mode : Mode) (context : Fx.State) (w : W) (l : Leg) : Except Err (AssetKey × AssetKey) := do
   let (s,t) ← if mode == .settlementRelease then AssetPair.scopedKeys w l else

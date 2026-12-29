@@ -26,9 +26,12 @@ def statementGuards (ctx : Ctx A) (s : Session) (p : Proof) (o : Outcome) : Guar
       decide (o.winners.Pairwise (· < ·)), .verification),
     (certificateMatches s p o, .verification) ]
 
-/-- Stock is checked against the complete selected session, including the signed prefix. -/
+/-- The declared length must cover the retained history, including a partially driven last
+batch. Stock settlement reads the state already computed by checkpoint and batch execution. -/
 def verifiedHistory (c : Crypto) (s : Session) (p : Proof) (o : Outcome) : Bool :=
-  if s.profile = c.stockProfile then s.pending.isNone && c.verifyStockReplay p s o
+  if s.profile = c.stockProfile then
+    decide (o.tick + s.manifest.batchTicks ≤ u32Max ∧ s.nextTick ≤ o.tick + s.manifest.batchTicks) &&
+      s.phase == .proof && s.pending.isNone && s.simulationState.isSome && c.settleStock p s o
   else c.verifyHistory p s.manifest o (historyOf s)
 
 def settleGuards (ctx : Ctx A) (route : SessionRoute) (f : State A) (l : Ledger)
@@ -200,17 +203,19 @@ theorem settleStockSession_conserves {ctx : Ctx A} {id : Nat} {p : Proof} {o : O
   conserves (settleStockSession_within ctx id p o) h
 
 /-- Only live, selected Stock sessions qualify for protective completion. The relayer must use
-ML-DSA-65 and the retained replay must verify with no pending frontier. -/
+ML-DSA-65 and the terminal state must verify with no pending frontier. -/
 theorem settleStockSession_authority {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome}
     {w w' : World (State A)} (h : (settleStockSession ctx id p o).run w = .ok ((), w')) :
     ∃ s, w.fam.sessions id = some s ∧ ctx.policy.stock ≠ .dormant ∧
       s.profile = ctx.crypto.stockProfile ∧ ctx.crypto.stockWallet ctx.relayer = true ∧
-      BoundStatement ctx s p o ∧ s.pending = none ∧ ctx.crypto.verifyStockReplay p s o = true := by
+      BoundStatement ctx s p o ∧ o.tick + s.manifest.batchTicks ≤ u32Max ∧
+      s.nextTick ≤ o.tick + s.manifest.batchTicks ∧ s.phase = .proof ∧
+      s.pending = none ∧ s.simulationState.isSome = true ∧ ctx.crypto.settleStock p s o = true := by
   obtain ⟨s, hs, hr, ha, hb, hv⟩ := settle_authority (route := .stock) h
   have hp : ctx.policy.stock ≠ .dormant ∧ s.profile = ctx.crypto.stockProfile := by
     simpa [SessionRoute.accepts, Bool.and_eq_true, bne_iff_ne] using hr
   simp [Ctx.mayRelay, Crypto.authority, hp.2] at ha
-  exact ⟨s, hs, hp.1, hp.2, ha.2, hb, by simpa [verifiedHistory, hp.2] using hv⟩
+  exact ⟨s, hs, hp.1, hp.2, ha.2, hb, by simpa [verifiedHistory, hp.2, and_assoc] using hv⟩
 
 /-- Changing the entry asset cannot change the settlement of an admitted Stock session. -/
 theorem settleStockSession_entry_asset (ctx : Ctx A) (asset : Option AssetDefId) (id : Nat)
@@ -229,11 +234,15 @@ theorem settle_through_restriction (ctx : Ctx A) (id : Nat) (p : Proof) (o : Out
 isi "iroha.instruction.v1::game::SettleStockSessionV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for SettleStockSessionV1",
     "crates/iroha_core/src/runtime/obligations.rs::pub fn step(",
+    "crates/iroha_core/src/runtime/obligations.rs::fn stock_race_step(",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn settle_session",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::pub(super) fn get(st",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn replay_selected",
     "crates/iroha_core/src/runtime/stock_replay.rs::pub fn selected(",
     "crates/iroha_data_model/src/game/stock.rs::pub fn stock_source_commitment_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn settle_stock_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_state(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_transcript(",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn derive_stock_settlement_v1",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn verify_stock_settlement_v1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",
@@ -260,7 +269,7 @@ isi "iroha.instruction.v1::game::SettleStockSessionV1" where
 /-! ## Lobby expiry -/
 
 def expireGuards (ctx : Ctx A) (f : State A) (l : Ledger) (s : Session) : Guards :=
-  [(s.phase == .lobby && decide (s.deadline < ctx.height) &&
+  [(s.phase == .lobby && decide (s.deadline.height < ctx.height) &&
     decide (s.players.length < s.manifest.minPlayers), .policy), (ctx.mayRelay s, .policy)] ++
   itemAwardGuards ctx l f.nft s []
 
@@ -353,7 +362,7 @@ theorem expire_conserves {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
 /-- Only a lobby that can no longer start is refunded. -/
 theorem expire_unstartable {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
     (h : (expire ctx id).run w = .ok ((), w')) :
-    ∃ s, w.fam.sessions id = some s ∧ s.phase = .lobby ∧ s.deadline < ctx.height ∧
+    ∃ s, w.fam.sessions id = some s ∧ s.phase = .lobby ∧ s.deadline.height < ctx.height ∧
       s.players.length < s.manifest.minPlayers := by
   obtain ⟨s, t, m, hs, hg, _⟩ := expire_ok.1 h
   simp only [expireGuards, List.cons_append, List.nil_append, passed_cons, Bool.and_eq_true,

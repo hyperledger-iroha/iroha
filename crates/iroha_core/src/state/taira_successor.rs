@@ -3,6 +3,9 @@
 //! These routines own fresh storage. No returned value is a State, accepted
 //! execution tip, published snapshot, certificate, or replacement for Kura.
 //! The caller must authenticate the source inventory before invoking them.
+//!
+//! The one exception is `source`, which only the offline run at the end of the archive
+//! compiles: it opens the converted State itself.
 
 use super::{
     AllocationBudget, StorageReadOnly, World, WorldData,
@@ -17,7 +20,10 @@ use std::{
     num::NonZeroUsize,
 };
 
-const MAX_COMPONENT: usize = 64 << 20;
+/// One field may fill the whole snapshot.
+const MAX_COMPONENT: usize = crate::snapshot::TAIRA_SNAPSHOT_BOUND;
+/// The importer takes the same number of transactions (`retained_history::MAX_ENTRIES`).
+const MAX_TRANSACTIONS: usize = 1 << 24;
 type TransactionKey = HashOf<TransactionEntrypoint>;
 
 #[derive(crate::json_macros::JsonSerialize)]
@@ -58,7 +64,17 @@ pub fn native_membership(
     prefix: &BTreeMap<[u8; 32], u64>,
     tip: &[[u8; 32]],
 ) -> Result<Vec<u8>, &'static str> {
-    if prefix.len().saturating_add(tip.len()) > 500_000 || through < 2 {
+    membership_within(budget, through, prefix, tip, MAX_TRANSACTIONS)
+}
+
+fn membership_within(
+    budget: &AllocationBudget,
+    through: u64,
+    prefix: &BTreeMap<[u8; 32], u64>,
+    tip: &[[u8; 32]],
+    maximum: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if prefix.len().saturating_add(tip.len()) > maximum || through < 2 {
         return Err("replay cut exceeds offline limits");
     }
     let mut rows = Replay {
@@ -160,6 +176,15 @@ mod tests {
     }
 
     #[test]
+    fn taira_native_membership_counts_both_owners_at_its_limit() {
+        let budget = AllocationBudget::new(16 << 20);
+        let prefix = BTreeMap::from([([1; 32], 1), ([5; 32], 2)]);
+        let within = |maximum| membership_within(&budget, 3, &prefix, &[[7; 32]], maximum);
+        assert!(within(3).is_ok());
+        assert_eq!(within(2), Err("replay cut exceeds offline limits"));
+    }
+
+    #[test]
     fn taira_native_membership_refuses_duplicates_omission_and_unfunded_storage() {
         let budget = AllocationBudget::new(16 << 20);
         let prefix = BTreeMap::from([([1; 32], 1)]);
@@ -179,6 +204,13 @@ pub mod npos;
 pub mod cold;
 
 pub mod encoding;
+
+pub mod node_folders;
+
+#[cfg(feature = "taira-cut")]
+pub mod source;
+#[cfg(test)]
+mod source_build_text_tests;
 
 use super::{
     Account, AccountAlias, AccountController, AccountId, AccountRekeyRecord, Asset,

@@ -1460,6 +1460,9 @@ mod codec_tests;
 mod lifecycle_tests;
 
 #[cfg(test)]
+mod adopted_history_tests;
+
+#[cfg(test)]
 mod storage_classification_tests {
     use super::*;
 

@@ -71,6 +71,15 @@ This crate hosts cross-component tests for Iroha.
   process exits separately for the commit, restart, leader replacement and
   delayed observer tests. The final list of passed tests cannot supply a
   missing observation.
+  Run the paid escrow case with
+  `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api threshold_escrow::settlement::paid_progress_and_escrow_settle_on_four_validators -- --exact --show-output --test-threads=1`.
+  It uses two fresh four-validator networks because the sample closes permanently.
+  Each restarts all validators with funds in escrow and again after a charged
+  duplicate close. One releases ten units to the recipient. The other returns
+  three units to the payer through `refund`. Each checks all nine escrow fields,
+  principal balances and exact charges, then replays all four stores from
+  signed genesis. A missing network fails the case. Use the full qualification
+  runner for the deploy binaries, proof binding and transcript checks.
   The Kotodama/IVM V1 release gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test core_api contracts::contract_v1_executes_and_survives_four_peer_native_finality_restart -- --exact --nocapture --test-threads=1`.
   It authenticates the signed NPoS/mandatory-DA genesis contract, requires
@@ -262,7 +271,9 @@ In the healthy case, Bank B preinstalls both signing controllers. The primary
 account starts with exactly one Prepare fee (130 units under the fixture's
 signed schedule), and its recovery account starts with 10,000 units. The audit
 requires the certified absence of Bank B's primary fee balance and an exact
-Settle burn from the separate recovery account. No top-up is submitted.
+Settle burn from the separate recovery account. Each signer pays once for
+its successful instruction. The audit meters both carriers and rejects any
+additional debit, including a paid rejection. No top-up is submitted.
 The case restarts all twelve validators and the relay journals at the
 final quiescent tips, rechecks the exact settlement carriers and requires no
 successor blocks. The final polling round starts after the entire quiet interval
@@ -270,6 +281,11 @@ so each validator is checked again. Misaligned heights reset the interval.
 Every validator reopens its own signed genesis under the
 original expected hash. Service restart requires current-run HTTP readiness
 and applied State on all four validators within the same 120-second deadline.
+The harness polls State immediately. The first Sumeragi diagnostic is due
+after ten seconds. If validator startup expires, the harness reports each
+process's running flag, observed HTTP readiness, last lifecycle event and
+any lost events from this restart. These observations never authorize
+settlement or replace the applied State check.
 Observers compare the complete signed wire digest as well as
 the transaction identifier and reject a second successful Prepare or Settle.
 The fee audit authenticates principal supply and checks the full inventory of
@@ -343,6 +359,14 @@ or the last quiescent height observation.
 
 The subsequent 240-second settlement deadline covers both banks. Failure
 diagnostics report their certified heights, carriers and balance checks separately.
+Before pausing for Prepare or Settle, setup requires exactly one unresolved
+identity with at least one possible admission. A dispatch intent alone cannot
+satisfy this check. The paused journal must remain unchanged.
+The delayed Settle report includes the journal sequence, state, dispatch
+ordinal, possible admissions and any retained signed deadline. On failure it
+follows the original identity through any replacement, even before signing,
+and reports the original outcome category and whether the current wire matches.
+It omits transaction bytes and free-form evidence details.
 This P0 isolation deliberately pauses the Global relay and is separate from the
 autonomous healthy/idle-finality cases above.
 

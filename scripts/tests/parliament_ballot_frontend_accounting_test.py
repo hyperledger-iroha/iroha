@@ -291,7 +291,9 @@ def test_source_drift_and_missing_inputs_fail_closed(monkeypatch, tmp_path):
     source = MODULE.source_inventory(ROOT)
     inventory = source["files"]
     assert len(inventory) == 92 and "Cargo.lock" not in inventory
-    assert source["locked_packages"] == MODULE.model.reviewed_source_inventory(ROOT)["locked_packages"]
+    reviewed = MODULE.model.reviewed_source_inventory(ROOT)
+    assert reviewed["files"].pop("Cargo.lock") == hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest()
+    assert source == reviewed
     assert "crates/iroha_zkp_vole/src/field/accel.rs" in inventory
     assert "crates/iroha_zkp_vole/src/prg/accel.rs" in inventory
     assert source["locked_packages"]["packages"] == 211

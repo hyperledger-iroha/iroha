@@ -39,6 +39,9 @@ use std::{
     rc::Rc,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
+mod amx;
+pub(crate) use amx::AmxWrites;
+
 /// Witness-to-root projections (`parent_state_root`, `post_state_root`).
 pub(crate) mod roots;
 /// Deterministic sparse Merkle tree over witnessed key/value pairs.
@@ -95,6 +98,7 @@ struct BlockWitness {
     generation: Option<Arc<RecorderGeneration>>,
     reads: BTreeMap<Vec<u8>, Vec<u8>>,  // key -> value (pre)
     writes: BTreeMap<Vec<u8>, Vec<u8>>, // key -> value (post; empty for delete)
+    amx: AmxWrites,
     fastpq_transcripts: RecorderTranscripts,
     pending_transcripts: TranscriptSuffix,
 }
@@ -202,6 +206,7 @@ impl ExecWitnessOverlay {
         let commit = commit && owns_exec_witness() && !witness_recording_suppressed();
         // Commit follows the same SLOT -> TLS order as recording and overlay creation.
         // Rollback only pops TLS and cannot publish into any capture generation.
+        let mut retired = AmxWrites::default();
         let mut witness = commit.then(lock_slot);
         let frame_for_block = EXEC_WITNESS_OVERLAYS.with(|overlays| {
             let mut overlays = overlays.borrow_mut();
@@ -213,12 +218,14 @@ impl ExecWitnessOverlay {
             let frame = overlays
                 .pop()
                 .expect("execution-witness overlay stack must contain the active guard");
-            let witness = witness.as_deref()?;
-            if !witness.active || !same_recorder_generation(witness, &frame.witness) {
+            if !witness.as_deref().is_some_and(|target| {
+                target.active && same_recorder_generation(target, &frame.witness)
+            }) {
+                retired = frame.witness.amx;
                 return None;
             }
             if let Some(parent) = overlays.last_mut() {
-                merge_overlay_frame(parent, frame);
+                merge_overlay_frame(parent, frame, &mut retired);
                 None
             } else {
                 Some(frame)
@@ -230,6 +237,7 @@ impl ExecWitnessOverlay {
                     .as_deref_mut()
                     .expect("committing overlay must hold SLOT"),
                 frame,
+                &mut retired,
             );
         }
     }
@@ -293,8 +301,10 @@ fn merge_witness_records(
     target: &mut BlockWitness,
     source: BlockWitness,
     replaces_fastpq_transcripts: bool,
+    retired: &mut AmxWrites,
 ) -> bool {
     if !same_recorder_generation(target, &source) {
+        *retired = source.amx;
         return false;
     }
     // An overlay merge is not the original producer's synchronization.
@@ -303,6 +313,7 @@ fn merge_witness_records(
         target.reads.entry(key).or_insert(value);
     }
     target.writes.extend(source.writes);
+    target.amx.merge(source.amx, retired);
     if replaces_fastpq_transcripts {
         target.fastpq_transcripts = source.fastpq_transcripts.into_map().into();
         target.pending_transcripts = source.pending_transcripts;
@@ -321,19 +332,33 @@ fn merge_witness_records(
     }
     true
 }
-fn merge_overlay_frame(target: &mut WitnessOverlayFrame, source: WitnessOverlayFrame) {
+fn merge_overlay_frame(
+    target: &mut WitnessOverlayFrame,
+    source: WitnessOverlayFrame,
+    retired: &mut AmxWrites,
+) {
     let replaces_fastpq_transcripts = source.replaces_fastpq_transcripts;
     if merge_witness_records(
         &mut target.witness,
         source.witness,
         replaces_fastpq_transcripts,
+        retired,
     ) {
         target.replaces_fastpq_transcripts |= replaces_fastpq_transcripts;
     }
 }
-fn merge_overlay_into_witness(target: &mut BlockWitness, source: WitnessOverlayFrame) {
+fn merge_overlay_into_witness(
+    target: &mut BlockWitness,
+    source: WitnessOverlayFrame,
+    retired: &mut AmxWrites,
+) {
     if target.active {
-        merge_witness_records(target, source.witness, source.replaces_fastpq_transcripts);
+        merge_witness_records(
+            target,
+            source.witness,
+            source.replaces_fastpq_transcripts,
+            retired,
+        );
     }
 }
 /// Begin a transaction-local execution-witness overlay on the current thread.
@@ -450,10 +475,12 @@ fn clear_block() {
     if !owns_exec_witness() {
         return;
     }
+    let _retired;
     let mut g = lock_slot();
     g.active = false;
     g.generation = None;
     g.reads.clear();
+    _retired = std::mem::take(&mut g.amx);
     g.writes.clear();
     g.fastpq_transcripts.clear();
     g.pending_transcripts = TranscriptSuffix::default();
@@ -512,20 +539,24 @@ pub fn start_block() {
     if !owns_exec_witness() {
         return;
     }
+    let _retired;
     let mut g = lock_slot();
     g.active = true;
     g.generation = Some(Arc::new(RecorderGeneration));
     g.reads.clear();
+    _retired = std::mem::take(&mut g.amx);
     g.writes.clear();
     g.fastpq_transcripts.clear();
     g.pending_transcripts = TranscriptSuffix::default();
 }
-/// Drain the accumulated witness into an `ExecWitness` and clear the store.
+/// Drain a standalone diagnostic copy and clear the store. This copies AMX bytes.
+/// Canonical State capture instead moves the original buffers into its retained owner.
 /// Calls without the exclusive guard return an empty witness without touching the recorder.
 pub fn drain_exec_witness() -> ExecWitness {
     if !owns_exec_witness() {
         return ExecWitness::default();
     }
+    let _retired;
     let mut g = lock_slot();
     let mut reads: Vec<ExecKv> = Vec::with_capacity(g.reads.len());
     let mut writes: Vec<ExecKv> = Vec::with_capacity(g.writes.len());
@@ -541,7 +572,9 @@ pub fn drain_exec_witness() -> ExecWitness {
             value: v.clone(),
         });
     }
+    g.amx.append_to(&mut writes);
     g.reads.clear();
+    _retired = std::mem::take(&mut g.amx);
     g.writes.clear();
     g.active = false;
     g.generation = None;
@@ -559,9 +592,11 @@ pub fn drain_exec_witness() -> ExecWitness {
 /// Reset a checked capture while SLOT is still held, including validator unwinding.
 struct CheckedCaptureReset<'a> {
     witness: &'a mut BlockWitness,
+    retired: &'a mut AmxWrites,
 }
 impl Drop for CheckedCaptureReset<'_> {
     fn drop(&mut self) {
+        *self.retired = std::mem::take(&mut self.witness.amx);
         *self.witness = BlockWitness::default();
     }
 }
@@ -588,18 +623,22 @@ impl Drop for CheckedCaptureReset<'_> {
 /// Otherwise returns the validator's error unchanged, or rejects an inactive recorder or
 /// pending current-thread overlay before invoking the validator. Rejected records
 /// cannot be drained or extended until a new block capture is started.
-pub(crate) fn drain_exec_witness_checked(
+pub(crate) fn drain_exec_witness_for_capture(
     validate: impl FnOnce(&RecorderTranscripts) -> Result<(), String>,
-) -> Result<ExecWitness, String> {
+) -> Result<(ExecWitness, AmxWrites), String> {
     if !owns_exec_witness() {
         return Err("ordinary witness capture requires the execution-witness guard".to_owned());
     }
+    let mut retired = AmxWrites::default();
     let mut g = lock_slot();
     let record = {
         // This borrow drops before the mutex guard. It also clears a capture when the
         // validator unwinds and an outer caller catches that panic without dropping its
         // exclusive execution guard. A stale overlay keeps only its invalidated token.
-        let reset = CheckedCaptureReset { witness: &mut g };
+        let reset = CheckedCaptureReset {
+            witness: &mut g,
+            retired: &mut retired,
+        };
         if EXEC_WITNESS_OVERLAYS.with(|overlays| !overlays.borrow().is_empty()) {
             return Err("ordinary witness capture has a pending current-thread overlay".to_owned());
         }
@@ -612,6 +651,7 @@ pub(crate) fn drain_exec_witness_checked(
         validate(&reset.witness.fastpq_transcripts)?;
         std::mem::take(&mut *reset.witness)
     };
+    drop(g);
     let reads = record
         .reads
         .into_iter()
@@ -623,12 +663,26 @@ pub(crate) fn drain_exec_witness_checked(
         .map(|(key, value)| ExecKv { key, value })
         .collect();
     let fastpq_transcripts = map_to_bundles(record.fastpq_transcripts.into_map());
-    Ok(ExecWitness {
-        reads,
-        writes,
-        fastpq_transcripts,
-        fastpq_batches: Vec::new(),
-    })
+    Ok((
+        ExecWitness {
+            reads,
+            writes,
+            fastpq_transcripts,
+            fastpq_batches: Vec::new(),
+        },
+        record.amx,
+    ))
+}
+
+/// Diagnostic projection for recorder controls. State retains the two owners
+/// from the same checked drain until the final write allocation is admitted.
+#[cfg(test)]
+pub(crate) fn drain_exec_witness_checked(
+    validate: impl FnOnce(&RecorderTranscripts) -> Result<(), String>,
+) -> Result<ExecWitness, String> {
+    let (mut witness, amx) = drain_exec_witness_for_capture(validate)?;
+    amx.append_to(&mut witness.writes);
+    Ok(witness)
 }
 
 /// Confirm that an already-captured witness has no later recorder activity.
@@ -654,6 +708,7 @@ pub(crate) fn finish_cached_exec_witness_capture() -> Result<(), String> {
         Some("cached witness capture has an unexpected active global recorder")
     } else if !g.reads.is_empty()
         || !g.writes.is_empty()
+        || !g.amx.is_empty()
         || !g.fastpq_transcripts.is_empty()
         || g.pending_transcripts.first.is_some()
     {
@@ -662,7 +717,8 @@ pub(crate) fn finish_cached_exec_witness_capture() -> Result<(), String> {
         None
     };
     if let Some(error) = error {
-        *g = BlockWitness::default();
+        let _retired = std::mem::take(&mut *g);
+        drop(g);
         return Err(error.to_owned());
     }
     Ok(())
@@ -849,12 +905,11 @@ pub fn record_write_asset_def_total(id: &AssetDefinitionId, val: &Quantity) {
 /// block's ordinary-write root commits it for record proofs.
 pub(crate) fn record_write_amx_record(
     record: &iroha_data_model::sumeragi_amx::AmxRecordV1,
-) -> Result<(), iroha_data_model::sumeragi_amx::AmxError> {
-    let key = record.witness_key().to_vec();
-    let value = record.witness_value()?;
-    with_active_slot(|witness| {
-        witness.writes.insert(key, value);
-    });
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<(), crate::sumeragi::amx::AmxWriteError> {
+    let mut batch = AmxWrites::default();
+    batch.record(record, budget)?;
+    batch.publish();
     Ok(())
 }
 /// Write a successful Network source once, after its actual overlay committed.
@@ -1166,6 +1221,7 @@ pub fn snapshot_exec_witness() -> ExecWitness {
             value: v.clone(),
         });
     }
+    g.amx.append_to(&mut writes);
     let mut fastpq_transcripts = if g.pending_transcripts.first.is_some() {
         let mut map = g.fastpq_transcripts.clone();
         g.pending_transcripts.clone().group_into(&mut map);

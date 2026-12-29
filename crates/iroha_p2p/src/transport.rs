@@ -769,6 +769,15 @@ pub mod tls {
     use tokio_rustls::{TlsConnector, client::TlsStream};
     const HTTPS_PROXY_ALPN: &[u8] = b"http/1.1";
 
+    // Leave room in a 16 KiB allocation for the TLS 1.3 inner content
+    // type, AEAD tag and record header. rustls counts the five header
+    // bytes, but not the type or tag, in max_fragment_size.
+    const P2P_PLAINTEXT: usize = 16 * 1024 - 64;
+    pub(crate) const P2P_FRAGMENT_SIZE: usize = P2P_PLAINTEXT + 5;
+    // An empty writer accepts four full fragments without emitting a
+    // small fifth one. Partial writes still resume at the accepted offset.
+    pub(crate) const P2P_WRITE_BATCH: usize = 4 * P2P_PLAINTEXT;
+
     fn server_name(host: &str) -> tokio::io::Result<ServerName<'static>> {
         ServerName::try_from(host).map_or_else(
             |_| {
@@ -817,9 +826,15 @@ pub mod tls {
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
         config.alpn_protocols = vec![alpn.to_vec()];
+        if alpn == super::P2P_ALPN {
+            config.max_fragment_size = Some(P2P_FRAGMENT_SIZE);
+        }
         let connector = TlsConnector::from(Arc::new(config));
-        let tls = connector.connect(server_name(host)?, tcp).await?;
+        let mut tls = connector.connect(server_name(host)?, tcp).await?;
         require_alpn(&tls, alpn, profile)?;
+        if alpn == super::P2P_ALPN {
+            tls.get_mut().1.set_buffer_limit(Some(P2P_WRITE_BATCH));
+        }
         Ok(tls)
     }
 
@@ -2524,13 +2539,7 @@ mod tests {
         client_res.expect("client should succeed");
         server_res.expect("server should complete");
     }
-    async fn spawn_test_tls_server(
-        alpn_protocols: Vec<Vec<u8>>,
-        connections: usize,
-    ) -> Option<(std::net::SocketAddr, Arc<[u8]>, tokio::task::JoinHandle<()>)> {
-        use tokio::net::TcpListener;
-        use tokio_rustls::TlsAcceptor;
-
+    fn test_tls_config(alpn_protocols: Vec<Vec<u8>>) -> (rustls::ServerConfig, Arc<[u8]>) {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(["test.local".to_owned()])
                 .expect("generate test certificate");
@@ -2549,6 +2558,17 @@ mod tests {
         .with_single_cert(cert_chain, private_key)
         .expect("test TLS server config");
         server_config.alpn_protocols = alpn_protocols;
+        (server_config, Arc::from(cert.der().as_ref()))
+    }
+
+    async fn spawn_test_tls_server(
+        alpn_protocols: Vec<Vec<u8>>,
+        connections: usize,
+    ) -> Option<(std::net::SocketAddr, Arc<[u8]>, tokio::task::JoinHandle<()>)> {
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let (server_config, cert) = test_tls_config(alpn_protocols);
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
@@ -2562,7 +2582,57 @@ mod tests {
                 let _ = acceptor.accept(tcp).await;
             }
         });
-        Some((addr, Arc::from(cert.der().as_ref().to_vec()), server))
+        Some((addr, cert, server))
+    }
+
+    #[tokio::test]
+    async fn peer_tls_writes_four_records_and_resumes_across_backpressure() {
+        use std::io::Write as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (config, _) = test_tls_config(vec![P2P_ALPN.to_vec()]);
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let (client, server) = tokio::io::duplex(4096);
+        let (client, server) = tokio::join!(
+            tls::connect_tls("test.local", client),
+            acceptor.accept(server)
+        );
+        let mut client = client.unwrap();
+        let mut server = server.unwrap();
+        let payload: Vec<_> = (0..=u8::MAX)
+            .cycle()
+            .take(2 * tls::P2P_WRITE_BATCH + 17)
+            .collect();
+
+        // Inspect the first ciphertext batch before handing it to the
+        // underlying stream. The same session must decrypt all later bytes.
+        let (_, session) = client.get_mut();
+        assert!(!session.wants_write());
+        let accepted = session.writer().write(&payload).unwrap();
+        assert_eq!(accepted, tls::P2P_WRITE_BATCH);
+        let mut wire = Vec::new();
+        while session.wants_write() {
+            assert_ne!(session.write_tls(&mut wire).unwrap(), 0);
+        }
+        let mut remaining = wire.as_slice();
+        for _ in 0..4 {
+            let (header, body) = remaining.split_at(5);
+            assert_eq!(&header[..3], &[23, 3, 3]);
+            let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+            assert_eq!(len, accepted / 4 + 1 + 16);
+            assert!(len + header.len() < 16 * 1024);
+            remaining = &body[len..];
+        }
+        assert!(remaining.is_empty());
+        let mut received = vec![0; payload.len()];
+        let send = async {
+            client.get_mut().0.write_all(&wire).await.unwrap();
+            client.write_all(&payload[accepted..]).await.unwrap();
+            client.flush().await.unwrap();
+        };
+        let (_, read) = tokio::join!(send, server.read_exact(&mut received));
+        assert_eq!(read.unwrap(), payload.len());
+        assert_eq!(received, payload);
     }
     #[tokio::test(flavor = "current_thread")]
     async fn raw_p2p_tls_requires_tls13_and_exact_alpn() {

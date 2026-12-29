@@ -23,6 +23,7 @@ use super::{
     crypto::BlsCrypto,
     lanes::{
         incarnation_instance,
+        original::LaneCutTip,
         registry::{LaneStoreAuthorities, LaneStoreAuthority},
     },
 };
@@ -254,6 +255,9 @@ impl AvailabilitySchedule for NativeGlobalAvailability {
     fn instance(&self) -> Hash32 {
         self.instance
     }
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+        None
+    }
     fn checkpoint_headers(
         &self,
         first: u64,
@@ -414,11 +418,21 @@ impl NativeLaneStoreAuthorities {
         }
     }
 
+    #[cfg(test)]
     fn historical_record(
         &self,
         lane: LaneId,
         incarnation: [u8; 32],
     ) -> Result<Option<LaneAuthority>, Attempt<io::Error>> {
+        self.historical_lane(lane, incarnation)
+            .map(|found| found.map(|(authority, _)| authority))
+    }
+
+    fn historical_lane(
+        &self,
+        lane: LaneId,
+        incarnation: [u8; 32],
+    ) -> Result<Option<(LaneAuthority, Option<LaneCutTip>)>, Attempt<io::Error>> {
         let budget = self.state.ivm_execution_budget();
         let read = || {
             // Physical reader notifications are independent of allocation refunds. Keep
@@ -443,7 +457,7 @@ impl NativeLaneStoreAuthorities {
         lane: LaneId,
         incarnation: [u8; 32],
         releases: &mut StateViewReleases<'_>,
-    ) -> Result<Option<LaneAuthority>, Attempt<io::Error>> {
+    ) -> Result<Option<(LaneAuthority, Option<LaneCutTip>)>, Attempt<io::Error>> {
         let mut pending_scan = self
             .scan
             .try_lock()
@@ -491,16 +505,16 @@ impl NativeLaneStoreAuthorities {
             *pending_scan = None;
             return Err(pending("native State publication changed during authority lookup").into());
         }
-        Ok(pending_scan
-            .take()
-            .expect("completed original scan")
-            .finish())
+        let scan = pending_scan.take().expect("completed original scan");
+        let lane_cut_tip = scan.lane_cut_tip();
+        Ok(scan.finish().map(|authority| (authority, lane_cut_tip)))
     }
 }
 
 struct PinnedLaneAvailability {
     instance: Hash32,
     authority: LaneAuthority,
+    lane_cut_tip: Option<LaneCutTip>,
 }
 impl AvailabilitySchedule for PinnedLaneAvailability {
     fn instance(&self) -> Hash32 {
@@ -515,6 +529,9 @@ impl AvailabilitySchedule for PinnedLaneAvailability {
         #[cfg(all(test, sumeragi_core_mutation = "HC1049"))]
         let config = (*self.authority.shared_config()).clone();
         Ok(Some(config.into()))
+    }
+    fn lane_cut_tip(&self) -> Option<LaneCutTip> {
+        self.lane_cut_tip
     }
 }
 impl LaneStoreAuthorities for NativeLaneStoreAuthorities {
@@ -538,7 +555,7 @@ impl LaneStoreAuthorities for NativeLaneStoreAuthorities {
             )
             .into());
         }
-        let Some(authority) = self.historical_record(lane, *incarnation)? else {
+        let Some((authority, lane_cut_tip)) = self.historical_lane(lane, *incarnation)? else {
             return Ok(None);
         };
         if authority.lane() != lane {
@@ -549,6 +566,7 @@ impl LaneStoreAuthorities for NativeLaneStoreAuthorities {
             schedule: Arc::new(PinnedLaneAvailability {
                 instance,
                 authority,
+                lane_cut_tip,
             }),
         }))
     }

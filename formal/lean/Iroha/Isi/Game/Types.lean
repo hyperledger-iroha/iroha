@@ -149,6 +149,13 @@ def Phase.closed : Phase → Bool
   | .settled | .cancelled => true
   | _ => false
 
+/-- The end of a phase: its last block height and, for a timed dispute phase, the block time in
+milliseconds that must also pass. Time zero means that only the height counts. -/
+structure Deadline where
+  height : Nat
+  time : Nat
+  deriving DecidableEq, Repr
+
 structure Session where
   id : Nat
   network : Nat
@@ -168,8 +175,10 @@ structure Session where
   phase : Phase
   revision : Nat
   epoch : Nat
-  deadline : Nat
+  deadline : Deadline
   checkpoint : Option SignedCheckpoint
+  /-- Ledger-computed Stock state. The empty field on every other row projects to none. -/
+  simulationState : Option Bytes
   pending : Option Frontier
   nextTick : Nat
   commitments : List (Option Nat)

@@ -1131,3 +1131,6 @@ mod contract_events;
 
 #[path = "output_lifecycle_tests.rs"]
 mod lifecycle;
+
+#[path = "output_retired_code_tests.rs"]
+mod retired_code;

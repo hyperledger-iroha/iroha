@@ -1,13 +1,31 @@
 //! Offline custody of the signed pre-commitment multisig occurrences.
 //!
-//! The historical executor replay at both 22,436 and 22,457 independently
-//! reconstructed all six complete stores. Its inputs were the authenticated
-//! external transaction outcomes, not any replacement controller or an index
-//! supplied with the candidate. No old vote is valid over a new identifier.
+//! The rule accepts any number of closed proposals. Each one must prove its own identity,
+//! instructions and terminal record, and one that ran also its approval outcome. The time of
+//! the record must fit its status. By the decision of the owner of 25 December 2026 this
+//! includes a proposal that expired (question 22), one whose account changed its signers or its
+//! quorum later or was recovered (question 23), and one that was canceled without an approved
+//! proposal (question 28).
+//! An open proposal ends with the cut, whatever its deadline ([`ended`], working choice under
+//! owner question 18). Its account must be registered. Everything else refuses the cut by name.
+//! Every accepted proposal is reserved under its old and its new name, and nothing else of it is
+//! carried over: no approval from before the cut counts for anything after it. The validators
+//! sign the count and the digest of these reservations, and an independent verifier derives them
+//! again. [`archived`] names each proposal that ends with the cut.
+//!
+//! The rows come from the authenticated State, never from any replacement controller
+//! or an index supplied with the candidate. No old vote is valid over a new identifier.
 //! The archive is only an in-memory counterpart of the retained signed donor.
 //! This module never provides a transaction, terminal effect or checkpoint.
+use super::{
+    TAIRA_DISCRIMINANT,
+    open_rows::Archived,
+    reconstruct::archived::Old,
+    triggers::{fields as members, member},
+};
+use iroha_adoption_import::{predecessor::predecessor_id_bytes, retired_literal};
 use iroha_core::smartcontracts::isi::multisig::{
-    taira_reservation_rows, verify_taira_reservations,
+    TairaReservationCommitment, measure_taira_reservations, taira_reservation_rows,
 };
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
@@ -18,63 +36,33 @@ use norito::core::WireLayout;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "multisig_archive/refusal.rs"]
+mod refusal;
+use refusal::{Open, Refusal};
+
 type Rows = BTreeMap<StatePath, Vec<u8>>;
 type Checked<T> = Result<T, u32>;
 
-// In byte order. A change to even a single row or an additional proposal
-// needs another independent reconstruction. The historical codec revision
-// was a7a1655746f70c3972577d503cc6972c7602f4b1.
-const GROUPS: [(&str, u32, &str); 6] = [
-    (
-        "account",
-        41,
-        "ca289b7a70d22f36c6218d1d36fe64311a55c5eb68bbb0c69f25f06c6637dd08",
-    ),
-    (
-        "approval-outcome",
-        85,
-        "95e819543ba629f50fe350820c74070dd46c14c7c7e2786c651d4208aea9afa7",
-    ),
-    (
-        "proposal",
-        1,
-        "836d847c919fa68f847ce1c049428af0f8a54615d37328b745c02b010d74625a",
-    ),
-    (
-        "proposal-terminal",
-        86,
-        "67a60f2e1262561b6184fbebf6ace17e824a09ec0bd671316a015e54cdd3d64c",
-    ),
-    (
-        "proposal-terminal-execution",
-        86,
-        "dab900f9ab2c2f83ef60e982ecaf04a8a24e9ac6ef92b56b597eb9c254d07e69",
-    ),
-    (
-        "signatory",
-        68,
-        "c22813b5f79263ee54e8413b68a867b37e12a28baefed2281565f17cb7e16e14",
-    ),
+// The complete set of old stores, in byte order. Another store refuses the cut.
+const GROUPS: [&str; 6] = [
+    "account",
+    "approval-outcome",
+    "proposal",
+    "proposal-terminal",
+    "proposal-terminal-execution",
+    "signatory",
 ];
 const DOMAIN: &[u8] = b"iroha:taira:historical-multisig:v1\0";
-const DONOR: &str = "8e8b2b52ed9133cee76a90f5bb80015226a9c17cf53c0dc7fc5bc99ec1e38289";
-// H698 never reached a terminal state. Its nested cancellation expired
-// before the authenticated cut. H6693 canceled H6620 and finalized H6639.
-// There are 85 finalizations, one cancellation, and no terminal expiry.
-const PROPOSAL_EXPIRY: u64 = 1_793_411_445_265;
+// First signed donor of the reviewed captures, and its block time.
+const EARLIEST: u64 = 22_436;
 const DONOR_TIME: u64 = 1_797_808_764_231;
 
-fn verify_cut(height: u64, time: u64, digest: [u8; 32]) -> Checked<()> {
-    // The later signed donor has identical commitments for all six
-    // multisig groups. Do not generalise its clock or digest to other cuts.
-    let expected = match (height, time) {
-        (22_436, DONOR_TIME) => DONOR,
-        (22_483, 1_797_925_265_155) => {
-            "a89a9c8e4c06f67320e0383ff6514eb04c13f3f398c524d8fa57590fcf16e1b2"
-        }
-        _ => return Err(1290),
-    };
-    if time <= PROPOSAL_EXPIRY || hex::encode(digest) != expected {
+/// Refuse a source from before the reviewed captures.
+///
+/// This does not accept a cut by its height. [`reservations`] checks every proposal of the
+/// source by itself, and [`super::multisig_registry`] every registered account.
+fn verify_cut(height: u64, time: u64, snapshot: [u8; 32]) -> Checked<()> {
+    if height < EARLIEST || time < DONOR_TIME || snapshot == [0; 32] {
         return Err(1290);
     }
     Ok(())
@@ -93,7 +81,7 @@ fn group(path: &StatePath) -> Checked<&str> {
         .ok_or(1291u32)?;
     // Keys in the independent codec output are unescaped ASCII paths.
     if suffix.is_empty()
-        || !GROUPS.iter().any(|(candidate, _, _)| name == *candidate)
+        || !GROUPS.contains(&name)
         || !key
             .bytes()
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
@@ -113,7 +101,9 @@ fn measure<'a>(
     let mut n = 0u32;
     for (path, value) in rows {
         group(path)?;
-        if value.is_empty() || value.len() > 8 << 20 {
+        // No upper limit: an old transaction could hold 16 MB, and a proposal keeps its
+        // instructions for ever. `asset_state` limits the whole table.
+        if value.is_empty() {
             return Err(1292);
         }
         if n > 0 {
@@ -130,20 +120,16 @@ fn measure<'a>(
     Ok((n, h.finalize().into()))
 }
 
+// The digest of all original rows for the report: for each store its name, its count and the
+// digest of its rows. The counts come from the rows.
 fn commitment(rows: &Rows) -> Checked<[u8; 32]> {
-    if rows.len() != 367 {
-        return Err(1293);
-    }
     for key in rows.keys() {
         group(key)?;
     }
     let mut result = Sha256::new();
     result.update(DOMAIN);
-    for (name, count, digest) in GROUPS {
+    for name in GROUPS {
         let (n, hash) = measure(rows.iter().filter(|(path, _)| group(path) == Ok(name)))?;
-        if n != count || hex::encode(hash) != digest {
-            return Err(1294);
-        }
         result.update(name.as_bytes());
         result.update([0]);
         result.update(n.to_be_bytes());
@@ -157,10 +143,6 @@ fn commitment(rows: &Rows) -> Checked<[u8; 32]> {
 // Never construct a native pending or terminal state from a past approval.
 type Reservations = BTreeMap<Hash, (Hash, Hash)>;
 const RESERVATION_DOMAIN: &[u8] = b"iroha:taira:multisig-reservations:v1\0";
-// Independently replayed over all 87 proposals. Sort by original ID,
-// then append the mapped ID and unchanged instruction hash to each ID.
-// This pin checks the conversion. It grants no authority to publish it.
-const RESERVATION_SHA256: &str = "1c902f6479790bdfaf556de7013676f82d94aa1b2dd78ba1d92a89315ba74bde";
 
 // The independent replay decoded all historical instructions under their
 // original schemas. Here only inspect the field boundaries of those exact
@@ -184,16 +166,19 @@ fn frame<T: norito::NoritoSerialize>(raw: &[u8]) -> Checked<&[u8]> {
     norito::canonical_frame_payload::<T>(raw, WireLayout::Compact.code()).map_err(|_| 1298)
 }
 
+// The first part of a record, which stands after its own length, and the rest.
+fn part(raw: &[u8]) -> Checked<(&[u8], &[u8])> {
+    let (len, skip) = norito::core::read_len_from_slice_with_flags(raw, WireLayout::Compact.code())
+        .map_err(|_| 1298u32)?;
+    raw.get(skip..)
+        .and_then(|rest| rest.split_at_checked(len))
+        .ok_or(1298)
+}
+
 fn fields<const N: usize>(mut raw: &[u8]) -> Checked<[&[u8]; N]> {
     let mut fields = [&[][..]; N];
     for field in &mut fields {
-        let (len, skip) =
-            norito::core::read_len_from_slice_with_flags(raw, WireLayout::Compact.code())
-                .map_err(|_| 1298u32)?;
-        (*field, raw) = raw
-            .get(skip..)
-            .and_then(|rest| rest.split_at_checked(len))
-            .ok_or(1298u32)?;
+        (*field, raw) = part(raw)?;
     }
     if !raw.is_empty() {
         return Err(1298);
@@ -238,9 +223,11 @@ fn occurrence<T: norito::codec::Encode>(
     .map_err(|_| 1299)
 }
 
-fn lookup<'a>(rows: &'a Rows, key: &str) -> Checked<&'a [u8]> {
+fn lookup<'a>(rows: &'a Rows, key: &str) -> Result<&'a [u8], Refusal> {
     let path = key.parse::<StatePath>().map_err(|_| 1300u32)?;
-    rows.get(&path).map(Vec::as_slice).ok_or(1300)
+    rows.get(&path)
+        .map(Vec::as_slice)
+        .ok_or_else(|| Refusal::missing(key))
 }
 
 fn reserve(
@@ -262,12 +249,12 @@ fn reserve(
     Ok(())
 }
 
-type Anchor = (Hash, Hash, u64);
-
 #[derive(Default)]
 struct History {
-    approved: BTreeSet<Anchor>,
-    canceled: Option<Anchor>,
+    // The transaction and the proposal of each execution. One transaction can run several.
+    executed: BTreeSet<(Hash, Hash)>,
+    // Terminal and outcome rows that an execution record has already explained.
+    explained: BTreeSet<StatePath>,
 }
 
 struct Original<'a> {
@@ -279,18 +266,28 @@ struct Original<'a> {
     body: &'a [u8],
 }
 
+// The identity that the owner and the nonce prove. The account is its old fingerprint, and
+// `native` is the fingerprint of its ID on this line.
+struct Proven {
+    account: Hash,
+    native: Hash,
+    original: Hash,
+    mapped: Hash,
+    instructions: Hash,
+}
+
 impl History {
     fn execution<'a>(
         &mut self,
         rows: &Rows,
         path: &StatePath,
         raw: &'a [u8],
-    ) -> Checked<Original<'a>> {
+    ) -> Result<Original<'a>, Refusal> {
         let [terminal, entry_owner, height, receipt] = fields(frame::<Execution>(raw)?)?;
-        let [owner, id, hash, value, status, _] = fields(terminal)?;
-        let [network, nonce, inner, _, body, _, _, _] = fields(value)?;
+        let [owner, id, hash, value, status, closed] = fields(terminal)?;
+        let [network, nonce, inner, _, body, _, expires, _] = fields(value)?;
         if inner != id || owner != entry_owner {
-            return Err(1302);
+            return Err(1302u32.into());
         }
         let fingerprint = Hash::new(owner);
         let [proposal] = fields(id)?;
@@ -301,22 +298,34 @@ impl History {
         if path.as_ref() != format!("multisig/proposal-terminal-execution/{key}")
             || frame::<Terminal>(lookup(rows, &state)?)? != terminal
         {
-            return Err(1303);
+            return Err(1303u32.into());
         }
-        let anchor = (entry, fingerprint, exact::<u64>(height)?);
-        match exact::<u32>(status)? {
+        self.explained.insert(state.parse().map_err(|_| 1303u32)?);
+        let _: u64 = exact(height)?;
+        let status = exact::<u32>(status)?;
+        match status {
+            // Finalized. The approval that ran the proposal left its outcome.
             0 => {
-                let result =
-                    frame::<Outcome>(lookup(rows, &format!("multisig/approval-outcome/{key}"))?)?;
+                let effect = format!("multisig/approval-outcome/{key}");
+                let result = frame::<Outcome>(lookup(rows, &effect)?)?;
                 let expected = [owner, owner, id, hash, &[0; 4], height, receipt];
-                if fields::<7>(result)? != expected || !self.approved.insert(anchor) {
-                    return Err(1304);
+                if fields::<7>(result)? != expected || !self.executed.insert((entry, proposal)) {
+                    return Err(1304u32.into());
                 }
+                self.explained.insert(effect.parse().map_err(|_| 1304u32)?);
             }
-            // The only cancellation shares its entrypoint, account and height
-            // with the approved wrapper. It has no separate approval outcome.
-            1 if anchor.2 == 6693 && self.canceled.is_none() => self.canceled = Some(anchor),
-            _ => return Err(1304),
+            // Canceled or expired: it did not run. Decisions of the owner, 25 December 2026:
+            // a cancellation needs no approved proposal in the same transaction (question 28),
+            // and a proposal that was closed after its deadline is carried over (question 22).
+            1 | 2 => {}
+            status => return Err(Refusal::unknown_status(proposal, status)),
+        }
+        // The old release writes "expired" only from the deadline on, and the two others only
+        // before it. `closed` is the time of the block that closed the proposal. The deadline is
+        // the time of the block that proposed it plus the time limit.
+        let (closed, expires) = (exact::<u64>(closed)?, exact::<u64>(expires)?);
+        if (status == 2) != (closed >= expires) {
+            return Err(Refusal::untimely(proposal, status, closed, expires));
         }
         Ok(Original {
             network,
@@ -327,66 +336,269 @@ impl History {
             body,
         })
     }
+
+    // Every terminal record and every approval outcome belongs to a proven proposal. These are
+    // the terminal records and the outcomes that do not.
+    fn unexplained<'a>(
+        &self,
+        rows: &'a Rows,
+        proven: &BTreeMap<Hash, Proven>,
+    ) -> Result<[Vec<&'a StatePath>; 2], Refusal> {
+        let [mut closed, mut outcomes] = [Vec::new(), Vec::new()];
+        for (path, raw) in rows {
+            if self.explained.contains(path) {
+                continue;
+            }
+            match group(path)? {
+                "proposal-terminal" => closed.push(path),
+                "approval-outcome" => {
+                    if !unfinished(path, raw, proven).map_err(|refusal| refusal.at(path))? {
+                        outcomes.push(path);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok([closed, outcomes])
+    }
 }
 
-fn reservations(rows: &Rows, registry: &Rows) -> Checked<Reservations> {
+// An approval that did not reach the quorum also leaves an outcome. It must name a proposal of
+// this State. The outcome of an execution was compared with its terminal record instead.
+fn unfinished(
+    path: &StatePath,
+    raw: &[u8],
+    proven: &BTreeMap<Hash, Proven>,
+) -> Result<bool, Refusal> {
+    let [entry_owner, owner, id, hash, status, _, receipt] = fields(frame::<Outcome>(raw)?)?;
+    let [proposal] = fields(id)?;
+    let proposal = exact::<Hash>(proposal)?;
+    let status = exact::<u32>(status)?;
+    if status > 1 {
+        return Err(Refusal::unknown_status(proposal, status));
+    }
+    let entry = exact::<Hash>(receipt)?;
+    let account = Hash::new(owner);
+    let instructions = exact::<Hash>(hash)?;
+    Ok(status == 1
+        && entry_owner == owner
+        && path.as_ref() == format!("multisig/approval-outcome/{entry}/{account}/{proposal}")
+        && proven
+            .get(&proposal)
+            .is_some_and(|p| p.account == account && p.instructions == instructions))
+}
+
+// Rebuild both names of a proposal from its owner and nonce, and the hash of its instructions.
+// The owner in the record is the controller itself, so the names need no registered account.
+fn prove(p: &Original<'_>) -> Checked<Proven> {
+    let controller = exact::<AccountController>(p.owner)?;
+    let projected = controller.account_id().map_err(|_| 1305u32)?;
+    let native = HashOf::try_new(&projected).map_err(|_| 1305u32)?;
+    let account = Hash::new(p.owner);
+    let network = exact::<NetworkId>(p.network)?;
+    let nonce = exact::<Nonce>(p.nonce)?;
+    let original = occurrence(network, controller, nonce)?;
+    let mapped = occurrence(network, projected, nonce)?;
+    let instructions = Hash::new(p.body);
+    let [outer] = fields(p.id)?;
+    if exact::<Hash>(outer)? != original || exact::<Hash>(p.hash)? != instructions {
+        return Err(1305);
+    }
+    Ok(Proven {
+        account,
+        native: Hash::from(native),
+        original,
+        mapped,
+        instructions,
+    })
+}
+
+// Whether the account of a proposal is registered in the old rows and in the converted ones.
+// `registry` is absent when the registry could not be converted.
+fn registered(p: &Proven, rows: &Rows, registry: Option<&Rows>) -> bool {
+    let holds =
+        |rows: &Rows, account: Hash| lookup(rows, &format!("multisig/account/{account}")).is_ok();
+    holds(rows, p.account) && registry.is_none_or(|registry| holds(registry, p.native))
+}
+
+/// A proposal that nobody closed before the cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Ended {
+    path: StatePath,
+    /// The old address of the multisig account.
+    account: String,
+    /// The deadline in milliseconds. It decides nothing.
+    expires: u64,
+    /// How many accounts approved it.
+    approvals: usize,
+}
+
+// The number of accounts that approved an open proposal: a count in eight bytes, then each old
+// account after its own length.
+fn approvals(raw: &[u8]) -> Checked<usize> {
+    let (count, mut rest) = raw.split_first_chunk::<8>().ok_or(1298u32)?;
+    let mut voters = BTreeSet::new();
+    while !rest.is_empty() {
+        let (voter, next) = part(rest)?;
+        if !voters.insert(voter) {
+            return Err(1298);
+        }
+        rest = next;
+    }
+    if voters.len() as u64 != u64::from_le_bytes(*count) {
+        return Err(1298);
+    }
+    Ok(voters.len())
+}
+
+/// Say what happens to an open proposal: it ends with the cut, whatever its deadline.
+///
+/// WORKING CHOICE, owner question 18. Every signer of any multisig account can open a proposal
+/// with a deadline as far away as the account allows, so a refusal here would give one ordinary
+/// account the power to stop the cut. The members propose it again on the new line. This is the
+/// only place that decides this. A no of the owner brings a refusal back here, for a deadline that
+/// is not before the time of block A.
+///
+/// The old network ran a proposal only when its approvals reached the quorum in one of its own
+/// blocks. After the cut its record is gone and both of its names are reserved, so no approval
+/// can find it, neither an old one nor a new one.
+fn ended(path: &StatePath, owner: &[u8], expires: u64, voters: &[u8]) -> Checked<Ended> {
+    let account = predecessor_id_bytes(&exact::<AccountController>(owner)?).map_err(|_| 1305u32)?;
+    Ok(Ended {
+        path: path.clone(),
+        account: retired_literal(&account, TAIRA_DISCRIMINANT).map_err(|_| 1305u32)?,
+        expires,
+        approvals: approvals(voters)?,
+    })
+}
+
+// Derive the reservations from the source rows alone, and name the proposals that end with the
+// cut. The deadline of a proposal changes no reservation.
+//
+// Decision of the owner, 25 December 2026, question 23: a closed proposal is carried over
+// although its account is not registered any more. A change of the signers or of the quorum and
+// an account recovery remove the registration. Each of them first closes the open proposals,
+// so an open proposal still needs its account.
+//
+// A damaged row stops the search. The reasons in sound rows are collected, and those that no
+// later block cures come first.
+fn reservations(
+    rows: &Rows,
+    registry: Option<&Rows>,
+) -> Result<(Reservations, Vec<Ended>), Refusal> {
     let mut slots = Reservations::new();
     let mut history = History::default();
+    let mut proven = BTreeMap::new();
+    let mut unregistered = Vec::new();
+    let mut open = Vec::new();
     for (path, raw) in rows {
-        // The pending proposal expired before the cut without a terminal effect.
         let kind = group(path)?;
-        let p = match kind {
-            "proposal" => {
-                let [network, owner, nonce, id, hash, _, body, _, expires, _] =
-                    fields(frame::<Pending>(raw)?)?;
-                if exact::<u64>(expires)? != PROPOSAL_EXPIRY {
-                    return Err(1302);
+        let mut check = || -> Result<(), Refusal> {
+            let (p, end) = match kind {
+                "proposal" => {
+                    let [network, owner, nonce, id, hash, _, body, _, expires, voters] =
+                        fields(frame::<Pending>(raw)?)?;
+                    let pending = Original {
+                        network,
+                        owner,
+                        nonce,
+                        id,
+                        hash,
+                        body,
+                    };
+                    let end = ended(path, owner, exact::<u64>(expires)?, voters)?;
+                    (pending, Some(end))
                 }
-                Original {
-                    network,
-                    owner,
-                    nonce,
-                    id,
-                    hash,
-                    body,
+                "proposal-terminal-execution" => (history.execution(rows, path, raw)?, None),
+                _ => return Ok(()),
+            };
+            let p = prove(&p)?;
+            if let Some(end) = end {
+                if path.as_ref() != format!("multisig/proposal/{}/{}", p.account, p.original) {
+                    return Err(1305u32.into());
                 }
+                if !registered(&p, rows, registry) {
+                    unregistered.push(Open {
+                        proposal: p.original,
+                        account: p.account,
+                    });
+                }
+                open.push(end);
             }
-            "proposal-terminal-execution" => history.execution(rows, path, raw)?,
-            _ => continue,
+            reserve(&mut slots, p.original, p.mapped, p.instructions)?;
+            proven.insert(p.original, p);
+            Ok(())
         };
-        let controller = exact::<AccountController>(p.owner)?;
-        let projected = controller.account_id().map_err(|_| 1305u32)?;
-        let native = HashOf::try_new(&projected).map_err(|_| 1305u32)?;
-        let old = Hash::new(p.owner);
-        lookup(rows, &format!("multisig/account/{old}"))?;
-        lookup(registry, &format!("multisig/account/{native}"))?;
-        let network = exact::<NetworkId>(p.network)?;
-        let nonce = exact::<Nonce>(p.nonce)?;
-        let original = occurrence(network, controller, nonce)?;
-        let mapped = occurrence(network, projected, nonce)?;
-        let instructions = Hash::new(p.body);
-        let [outer] = fields(p.id)?;
-        if exact::<Hash>(outer)? != original
-            || exact::<Hash>(p.hash)? != instructions
-            || (kind == "proposal"
-                && path.as_ref() != format!("multisig/proposal/{old}/{original}"))
-        {
-            return Err(1305);
+        check().map_err(|refusal| refusal.at(path))?;
+    }
+    let [closed, outcomes] = history.unexplained(rows, &proven)?;
+    let mut refusals = [
+        Refusal::unregistered(&unregistered),
+        Refusal::outcomes(&outcomes),
+        Refusal::closed(&closed),
+    ]
+    .into_iter()
+    .flatten();
+    match refusals.next() {
+        Some(first) => Err(first.with(refusals)),
+        None => Ok((slots, open)),
+    }
+}
+
+const STORAGE: &str = "smart_contract_state";
+const OPEN: &str = "an open multisig proposal: every one ends with the cut";
+
+/// The proposals that end with the cut, for the collection of all rows that stay in the archive.
+///
+/// The key is the path of the row, then the deadline and the number of approvals, so the second
+/// reader checks these two as well. A path of this store holds no space. The owner is the multisig account. One of its signers or a holder of its
+/// role could open a proposal alone, so the old network did not check a signature of the account
+/// itself. There is no undo row: a block A that changed a multisig row refuses the cut (1296).
+///
+/// # Errors
+///
+/// The first damaged row, as in the conversion of the same table.
+pub(super) fn archived(old: &Old<'_>) -> Result<Vec<Archived>, Vec<String>> {
+    old.world
+        .get(STORAGE)
+        .ok_or_else(|| Refusal::from(1104))
+        .and_then(|storage| ended_rows(storage))
+        .map_err(|refusal| vec![refusal.to_string()])
+}
+
+/// The rows of [`archived`] from the text of the table in the old snapshot.
+fn ended_rows(storage: &str) -> Result<Vec<Archived>, Refusal> {
+    let root = members(storage, 0..storage.len())?;
+    let mut rows = Rows::new();
+    let mut texts = BTreeMap::new();
+    for (key, span) in members(storage, member(&root, "blocks")?)? {
+        if key != "multisig" && !key.starts_with("multisig/") {
+            continue;
         }
-        reserve(&mut slots, original, mapped, instructions)?;
+        let path: StatePath = key.parse().map_err(|_| 1291u32)?;
+        let text = &storage[span];
+        let bytes = norito::json::from_str(text).map_err(|_| 1291u32)?;
+        rows.insert(path.clone(), bytes);
+        texts.insert(path, text);
     }
-    if slots.len() != 87
-        || history.approved.len() != 85
-        || !history
-            .canceled
-            .is_some_and(|key| history.approved.contains(&key))
-    {
-        return Err(1306);
-    }
-    if hex::encode(reservation_digest(&slots)) != RESERVATION_SHA256 {
-        return Err(1307);
-    }
-    Ok(slots)
+    let (_, open) = reservations(&rows, None)?;
+    Ok(open
+        .into_iter()
+        .map(|end| Archived {
+            table: STORAGE,
+            key: format!(
+                "{} deadline_ms={} approvals={}",
+                end.path, end.expires, end.approvals
+            ),
+            owner: end.account,
+            why: OPEN,
+            signed: false,
+            undo: false,
+            sha256: Archived::digest(texts[&end.path]),
+            kept: false,
+            detail: String::new(),
+        })
+        .collect())
 }
 
 fn reservation_digest(slots: &Reservations) -> [u8; 32] {
@@ -400,19 +612,33 @@ fn reservation_digest(slots: &Reservations) -> [u8; 32] {
     h.finalize().into()
 }
 
+fn measure_reserved(slots: &Reservations) -> Checked<TairaReservationCommitment> {
+    Ok(TairaReservationCommitment {
+        count: u32::try_from(slots.len()).map_err(|_| 1307u32)?,
+        sha256: reservation_digest(slots),
+    })
+}
+
 pub(super) struct Evidence {
     originals: Rows,
     digest: [u8; 32],
+    // Count and digest of the converted registry, printed for a comparison with another program.
+    pub(super) registry: (u32, [u8; 32]),
     reserved: Reservations,
+    table: TairaReservationCommitment,
 }
 
 impl Evidence {
+    /// The value that the four validators sign with their choices for the cut.
+    pub(super) fn commitment(&self) -> TairaReservationCommitment {
+        self.table
+    }
     pub(super) fn reservation_count(&self) -> usize {
         self.reserved.len() * 2
     }
     pub(super) fn recheck(&self) -> Checked<[u8; 32]> {
         if commitment(&self.originals)? != self.digest
-            || hex::encode(reservation_digest(&self.reserved)) != RESERVATION_SHA256
+            || measure_reserved(&self.reserved)? != self.commitment()
         {
             return Err(1295);
         }
@@ -420,14 +646,11 @@ impl Evidence {
     }
 }
 
-// Commitment to the 41 native registrations and 68 reverse indices projected
-// from the six pinned stores and decoded with current executor types. It is
-// specific to this cut. A later ordinary block can change these registrations.
-const REGISTRY_SHA256: &str = "5fc77e8fffc9bab5fb00e3f193e6da85c41cce8de80054d56538179fa43e0472";
-
 // A correct reservation inventory alone cannot justify installing invented
 // pending proposals, approvals, outcomes or a different multisig controller.
-// Inspect both images of the commissioned target, including null tombstones.
+// Inspect both images of the commissioned target, including null tombstones. Only the
+// reservations and the registry may stay. [`split`] and the comparison of all rows with
+// the converted source decide which ones, and the signed value binds the reservations.
 pub(super) fn verify_transition<'a>(
     rows: &Rows,
     mut undo: impl Iterator<Item = &'a StatePath>,
@@ -435,22 +658,33 @@ pub(super) fn verify_transition<'a>(
     if undo.any(reserved) {
         return Err(1296);
     }
-    verify_taira_reservations(rows).map_err(|_| 1320u32)?;
-    let (count, digest) = measure(rows.iter().filter(|(path, _)| {
-        reserved(path) && !path.as_ref().starts_with("multisig/reservation/")
-    }))?;
-    if count != 109 || hex::encode(digest) != REGISTRY_SHA256 {
+    // The original network has finished proposals, so an empty table is a lost table.
+    if measure_taira_reservations(rows).map_err(|_| 1320u32)?.count == 0 {
+        return Err(1320);
+    }
+    if rows.keys().any(|path| {
+        reserved(path)
+            && !path.as_ref().starts_with("multisig/reservation/")
+            && !matches!(group(path), Ok("account" | "signatory"))
+    }) {
         return Err(1321);
     }
     Ok(())
 }
 
+fn registrations(rows: &Rows) -> [usize; 2] {
+    ["account", "signatory"].map(|name| rows.keys().filter(|k| group(k) == Ok(name)).count())
+}
+
 // Untouched historical rows have the same before and after images. The
 // original signed donor remains authoritative for every one of them. Only
-// the 109 registry rows have an ordinary current representation. Keep the
-// 258 occurrence and outcome records in Evidence, with no conversion into
-// executable instructions or fresh approvals. The 174 reservations carry
-// only occurrence and instruction hashes. Publication still needs governance.
+// the registry rows have an ordinary current representation. Keep the
+// occurrence and outcome records in Evidence, with no conversion into
+// executable instructions or fresh approvals. The reservations carry only
+// occurrence and instruction hashes. Publication still needs governance.
+// `time` is the time of block A. It only excludes a State from before the reviewed captures.
+// A refusal is printed for the operator, with every reason that was found. On success the count
+// and the digest of the converted registry are printed, for the comparison with another program.
 pub(super) fn split<'a>(
     height: u64,
     time: u64,
@@ -459,48 +693,99 @@ pub(super) fn split<'a>(
     undo: impl Iterator<Item = &'a StatePath>,
     addresses: &BTreeMap<String, String>,
 ) -> Checked<Evidence> {
+    let evidence = project(height, time, digest, rows, undo, addresses).map_err(|refusal| {
+        eprintln!("{}", refusal.report());
+        refusal.code
+    })?;
+    let (count, sha256) = evidence.registry;
+    eprintln!("multisig_registry={count} sha256={}", hex::encode(sha256));
+    Ok(evidence)
+}
+
+fn project<'a>(
+    height: u64,
+    time: u64,
+    digest: [u8; 32],
+    rows: &mut Rows,
+    mut undo: impl Iterator<Item = &'a StatePath>,
+    addresses: &BTreeMap<String, String>,
+) -> Result<Evidence, Refusal> {
     verify_cut(height, time, digest)?;
-    if undo.into_iter().any(reserved) {
-        return Err(1296);
+    let touched = undo.find(|path| reserved(path)).map(Refusal::touched);
+    let derived = derive(rows, addresses);
+    if let Some(touched) = touched {
+        // One more block cures this. The other reasons may stay, so name them too.
+        return Err(touched.with(derived.err()));
     }
+    let (evidence, mut target) = derived?;
+    // No one can receive a reduced map on error. Both this projection and
+    // its paired archive are dropped at the end of the diagnostic reader.
+    rows.retain(|path, _| !reserved(path));
+    rows.append(&mut target);
+    Ok(evidence)
+}
+
+// The evidence and the multisig rows of the target. The source rows stay as they are.
+fn derive(rows: &Rows, addresses: &BTreeMap<String, String>) -> Result<(Evidence, Rows), Refusal> {
     let originals: Rows = rows
         .iter()
         .filter(|(k, _)| reserved(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    for path in originals.keys() {
+        group(path).map_err(|code| Refusal::from(code).at(path))?;
+    }
     let expected = commitment(&originals)?;
     let mut registry: Rows = originals
         .iter()
         .filter(|(k, _)| matches!(group(k), Ok("account" | "signatory")))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    super::multisig_registry::convert(&mut registry, addresses)?;
-    if registry.len() != 109
-        || registry
-            .keys()
-            .any(|k| !matches!(group(k), Ok("account" | "signatory")))
+    let refused = super::multisig_registry::convert(&mut registry, addresses)
+        .err()
+        .map(|code| {
+            let unlisted = super::multisig_registry::unlisted(&originals, addresses);
+            Refusal::registry(code, &unlisted)
+        });
+    // The proposals are checked even if the registry cannot be converted, so one run names the
+    // reasons in both.
+    let converted = refused.is_none().then_some(&registry);
+    let inventory = match (reservations(&originals, converted), refused) {
+        (Ok((inventory, _)), None) => inventory,
+        (Ok(_), Some(refused)) => return Err(refused),
+        (Err(found), refused) => return Err(found.with(refused)),
+    };
+    let registered = registrations(&originals);
+    if registrations(&registry) != registered || registry.len() != registered.iter().sum::<usize>()
     {
-        return Err(1297);
+        return Err(1297u32.into());
     }
-    let inventory = reservations(&originals, &registry)?;
+    let measured = measure(registry.iter())?;
+    let table = measure_reserved(&inventory)?;
     let locks = taira_reservation_rows(&inventory).map_err(|_| 1320u32)?;
+    // The node measures the table with its own code. Both must agree before anybody signs.
+    if measure_taira_reservations(&locks).map_err(|_| 1320u32)? != table {
+        return Err(1307u32.into());
+    }
     for (key, bytes) in locks {
         if registry.insert(key, bytes).is_some() {
-            return Err(1320);
+            return Err(1320u32.into());
         }
     }
     verify_transition(&registry, std::iter::empty())?;
     let evidence = Evidence {
         originals,
         digest: expected,
+        registry: measured,
         reserved: inventory,
+        table,
     };
-    // No one can receive a reduced map on error. Both this projection and
-    // its paired archive are dropped at the end of the diagnostic reader.
-    rows.retain(|path, _| !reserved(path));
-    rows.append(&mut registry);
-    Ok(evidence)
+    Ok((evidence, registry))
 }
+
+#[cfg(test)]
+#[path = "multisig_archive/rule_tests.rs"]
+mod rule_tests;
 
 #[cfg(test)]
 mod tests {
@@ -591,8 +876,10 @@ mod tests {
         let fp = Hash::new(owner);
         let [proposal, entry, body] = [1, 2, 3].map(|x| Hash::new([x]));
         let id = pack(&[proposal.as_ref()]);
-        let value = pack(&[&[], &[], &id, &[], &[], &[], &[], &[]]);
-        let terminal = pack(&[owner, &id, body.as_ref(), &value, &[0; 4], &[]]);
+        // It ran at the time 1, before its deadline 2.
+        let [closed, expires] = [1_u64, 2].map(u64::to_le_bytes);
+        let value = pack(&[&[], &[], &id, &[], &[], &[], &expires, &[]]);
+        let terminal = pack(&[owner, &id, body.as_ref(), &value, &[0; 4], &closed]);
         let height = 11_u64.to_le_bytes();
         let execution = wrap::<Execution>(&pack(&[&terminal, owner, &height, entry.as_ref()]));
         let outcome = |receipt: Hash| {
@@ -618,22 +905,19 @@ mod tests {
             (state, wrap::<Terminal>(&terminal)),
             (effect.clone(), outcome(entry)),
         ]);
+        let code = |history: &mut History, rows: &Rows| {
+            history
+                .execution(rows, &path, &execution)
+                .err()
+                .map(|refusal| refusal.code)
+        };
         let mut history = History::default();
-        history.execution(&rows, &path, &execution).unwrap();
-        assert_eq!(
-            history.execution(&rows, &path, &execution).err(),
-            Some(1304)
-        );
+        assert_eq!(code(&mut history, &rows), None);
+        assert_eq!(code(&mut history, &rows), Some(1304));
         rows.insert(effect.clone(), outcome(Hash::new([4])));
-        assert_eq!(
-            History::default().execution(&rows, &path, &execution).err(),
-            Some(1304)
-        );
+        assert_eq!(code(&mut History::default(), &rows), Some(1304));
         rows.remove(&effect);
-        assert_eq!(
-            History::default().execution(&rows, &path, &execution).err(),
-            Some(1300)
-        );
+        assert_eq!(code(&mut History::default(), &rows), Some(1300));
     }
 
     #[test]
@@ -645,46 +929,53 @@ mod tests {
             Sha256::digest(br#"[["multisig/proposal/a","0007"],["multisig/proposal/b","ff"]]"#)
                 .into();
         assert_eq!(measure(rows.iter()), Ok((2, expected)));
-        assert_eq!(commitment(&rows), Err(1293));
+        // Each store adds its name, a zero byte, its count and the digest of its rows.
+        let mut all = DOMAIN.to_vec();
+        for name in GROUPS {
+            let (count, digest) = match name {
+                "proposal" => (2_u32, expected),
+                _ => (0, Sha256::digest(b"[]").into()),
+            };
+            all.extend_from_slice(name.as_bytes());
+            all.push(0);
+            all.extend_from_slice(&count.to_be_bytes());
+            all.extend_from_slice(&digest);
+        }
+        assert_eq!(commitment(&rows), Ok(Sha256::digest(&all).into()));
         rows.insert("multisig/proposal-extra/a".parse().unwrap(), vec![0, 7]);
         assert_eq!(measure(rows.iter()), Err(1291));
+        assert_eq!(commitment(&rows), Err(1291));
     }
 
     #[test]
-    fn no_split_on_an_unknown_cut_or_unverified_undo_or_missing_original() {
-        let pin = hex::decode(DONOR).unwrap().try_into().unwrap();
-        assert_eq!(verify_cut(22_436, DONOR_TIME, pin), Ok(()));
-        let later = hex::decode("a89a9c8e4c06f67320e0383ff6514eb04c13f3f398c524d8fa57590fcf16e1b2")
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let clock = 1_797_925_265_155;
-        assert_eq!(verify_cut(22_483, clock, later), Ok(()));
-        for (h, t, d) in [
-            (22_483, clock, pin),
-            (22_436, DONOR_TIME, later),
-            (22_483, DONOR_TIME, later),
-            (22_482, clock, later),
+    fn a_later_cut_is_accepted_only_with_consistent_rows() {
+        // Deadline of the one proposal that nobody finished before the reviewed captures.
+        const PROPOSAL_EXPIRY: u64 = 1_793_411_445_265;
+        let snapshot = [7; 32];
+        for (height, time) in [
+            (EARLIEST, DONOR_TIME),
+            (EARLIEST + 47, DONOR_TIME + 1),
+            (u64::MAX, u64::MAX),
         ] {
-            assert_eq!(verify_cut(h, t, d), Err(1290));
+            assert_eq!(verify_cut(height, time, snapshot), Ok(()));
         }
-        for (height, time, hash) in [
-            (22_436, PROPOSAL_EXPIRY, pin),
-            (22_436, DONOR_TIME - 1, pin),
-            (22_457, DONOR_TIME, pin),
-            (22_436, DONOR_TIME, [0; 32]),
+        for (height, time, snapshot) in [
+            (EARLIEST - 1, DONOR_TIME, snapshot),
+            (EARLIEST, DONOR_TIME - 1, snapshot),
+            (EARLIEST, PROPOSAL_EXPIRY, snapshot),
+            (EARLIEST, DONOR_TIME, [0; 32]),
         ] {
-            assert_eq!(verify_cut(height, time, hash), Err(1290));
+            assert_eq!(verify_cut(height, time, snapshot), Err(1290));
         }
         let key: StatePath = "multisig/proposal/a".parse().unwrap();
         let mut rows = Rows::from([(key.clone(), vec![1])]);
         let original = rows.clone();
-        for (undo, code) in [(Some(&key), 1296), (None, 1293)] {
+        for (undo, code) in [(Some(&key), 1296), (None, 1298)] {
             assert_eq!(
                 split(
-                    22_436,
-                    DONOR_TIME,
-                    pin,
+                    EARLIEST + 72,
+                    DONOR_TIME + 1,
+                    snapshot,
                     &mut rows,
                     undo.into_iter(),
                     &BTreeMap::new()

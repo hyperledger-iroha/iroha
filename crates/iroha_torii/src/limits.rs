@@ -394,9 +394,9 @@ impl<Shard> ShardedLimiter<Shard> {
     }
 }
 impl PreAuthRateLimiter {
-    async fn allow_ip(&self, ip: IpAddr) -> bool {
-        let key = ip.to_string();
-        let shard = self.shard_for(&key);
+    async fn allow_ip(&self, client: &super::PreAuthAddress) -> bool {
+        let key = client.literal.to_str().expect("canonical IP literal");
+        let shard = self.shard_for(key);
         // A typical debit takes only a lookup and a refill. Allow a few CPU
         // relax instructions for an overlapping debit before scheduling a wait.
         let mut ready = shard.try_lock();
@@ -409,14 +409,13 @@ impl PreAuthRateLimiter {
         }
         let mut bucket = match ready {
             Some(guard) => guard,
-            None => {
-                tokio::task::yield_now().await;
-                shard.lock().await
-            }
+            // Register with the lock immediately. A cooperative yield here
+            // enqueues the connection even when the bucket is still held.
+            None => shard.lock().await,
         };
         // Sample after admission so neither contention nor cancellation can
         // move the refill clock backwards or charge an abandoned request.
-        bucket.allow_cost(&key, 1, Instant::now())
+        bucket.allow_cost(key, 1, Instant::now())
     }
 }
 impl FixedKeyShardedLimiter {
@@ -1498,11 +1497,12 @@ impl PreAuthGate {
             scheme_limits: Vec::new(),
         })
     }
-    pub async fn acquire(
+    pub(super) async fn acquire(
         &self,
-        ip: Option<IpAddr>,
+        client: Option<super::PreAuthAddress>,
         scheme: Option<&str>,
     ) -> Result<PreAuthPermit, RejectReason> {
+        let ip = client.as_ref().map(|client| client.ip);
         let inner = &self.inner;
         if inner.disabled {
             return Ok(PreAuthPermit::bypass(inner.clone(), ip));
@@ -1578,10 +1578,10 @@ impl PreAuthGate {
         // Transient capacity rejection is not evidence of abusive request
         // volume. Charge only after capacity is available; the owned permit
         // releases all counters if rate admission fails or is cancelled.
-        if let (Some(addr), Some(rate)) = (ip, inner.rate_limiter.as_ref())
-            && !rate.allow_ip(addr).await
+        if let (Some(client), Some(rate)) = (client, inner.rate_limiter.as_ref())
+            && !rate.allow_ip(&client).await
         {
-            inner.note_ban(addr);
+            inner.note_ban(client.ip);
             // Pre-auth rates are positive integer tokens per second,
             // so a single token refills within one second. An explicit
             // operator cooldown can extend that minimum retry delay.
@@ -2766,6 +2766,33 @@ mod tests {
         assert!(limiter.bucket_count().await <= DEFAULT_MAX_BUCKETS);
     }
     #[tokio::test]
+    async fn contended_preauth_waits_for_unlock_without_self_waking() {
+        use std::task::{Context, Wake, Waker};
+        struct Counter(AtomicUsize);
+        impl Wake for Counter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let rate = PreAuthRateLimiter::with_shards(
+            Some(1.0),
+            1.0,
+            DEFAULT_MAX_BUCKETS,
+            futures::lock::Mutex::new,
+        );
+        let client = super::super::PreAuthAddress::from(churn_ip(7));
+        let held = rate.shard_for(&client.ip.to_string()).lock().await;
+        let count = Arc::new(Counter(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut debit = std::pin::pin!(rate.allow_ip(&client));
+        assert!(debit.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(count.0.load(Ordering::Relaxed), 0);
+        drop(held);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        assert_eq!(debit.as_mut().poll(&mut cx), std::task::Poll::Ready(true));
+    }
+    #[tokio::test]
     async fn preauth_waiters_release_capacity_on_cancel_and_charge_only_once() {
         let gate = PreAuthGate::new(PreAuthConfig {
             max_total: Some(2),
@@ -2781,9 +2808,9 @@ mod tests {
         let rate = gate.inner.rate_limiter.as_ref().unwrap();
         let mut held = rate.shard_for(&ip.to_string()).lock().await;
         held.rate_per_sec = 0.0;
-        let mut first = Box::pin(gate.acquire(Some(ip), None));
-        let mut next = Box::pin(gate.acquire(Some(ip), None));
-        // Poll through the cooperative yield to exercise registered waiters.
+        let mut first = Box::pin(gate.acquire(Some(ip.into()), None));
+        let mut next = Box::pin(gate.acquire(Some(ip.into()), None));
+        // Repeated polls while the bucket is held must not debit either request.
         assert!(futures::poll!(&mut first).is_pending());
         assert!(futures::poll!(&mut next).is_pending());
         assert!(futures::poll!(&mut first).is_pending());
@@ -2795,7 +2822,7 @@ mod tests {
         drop(held);
         drop(next.await.expect("cancelled waiter left the only token"));
         assert!(matches!(
-            gate.acquire(Some(ip), None).await,
+            gate.acquire(Some(ip.into()), None).await,
             Err(RejectReason::RateLimited { .. })
         ));
         assert!(gate.inner.active_per_ip.is_empty());
@@ -2815,16 +2842,16 @@ mod tests {
         });
         let ip: IpAddr = "192.0.2.10".parse().unwrap();
         let permit = gate
-            .acquire(Some(ip), Some("http"))
+            .acquire(Some(ip.into()), Some("http"))
             .await
             .expect("first allowed");
         let err = gate
-            .acquire(Some(ip), Some("http"))
+            .acquire(Some(ip.into()), Some("http"))
             .await
             .expect_err("second should fail");
         assert_eq!(err, RejectReason::IpCap);
         drop(permit);
-        gate.acquire(Some(ip), Some("http"))
+        gate.acquire(Some(ip.into()), Some("http"))
             .await
             .expect("permit released allows again");
     }
@@ -2842,10 +2869,10 @@ mod tests {
             scheme_limits: Vec::new(),
         });
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        gate.acquire(Some(ip), Some("http"))
+        gate.acquire(Some(ip.into()), Some("http"))
             .await
             .expect("allowlisted bypass");
-        gate.acquire(Some(ip), Some("http"))
+        gate.acquire(Some(ip.into()), Some("http"))
             .await
             .expect("allowlisted bypass repeated");
     }
@@ -2862,11 +2889,11 @@ mod tests {
             scheme_limits: Vec::new(),
         });
         let ip: IpAddr = "198.51.100.1".parse().unwrap();
-        gate.acquire(Some(ip), Some("http"))
+        gate.acquire(Some(ip.into()), Some("http"))
             .await
             .expect("first allowed");
         let err = gate
-            .acquire(Some(ip), Some("http"))
+            .acquire(Some(ip.into()), Some("http"))
             .await
             .expect_err("rate limit triggers");
         assert_eq!(
@@ -2876,7 +2903,7 @@ mod tests {
             }
         );
         let banned = gate
-            .acquire(Some(ip), Some("http"))
+            .acquire(Some(ip.into()), Some("http"))
             .await
             .expect_err("ban active");
         assert!(matches!(banned, RejectReason::Banned { .. }));
@@ -2907,14 +2934,16 @@ mod tests {
                 allow_nets: Vec::new(),
                 scheme_limits,
             });
-            let ip = "198.51.100.1".parse().unwrap();
+            let ip: IpAddr = "198.51.100.1".parse().unwrap();
             let held = gate
-                .acquire(Some(ip), Some("http"))
+                .acquire(Some(ip.into()), Some("http"))
                 .await
                 .expect("first request");
             for _ in 0..8 {
                 assert_eq!(
-                    gate.acquire(Some(ip), Some("http")).await.unwrap_err(),
+                    gate.acquire(Some(ip.into()), Some("http"))
+                        .await
+                        .unwrap_err(),
                     expected
                 );
             }
@@ -2923,7 +2952,7 @@ mod tests {
                 "capacity must not punish a caller"
             );
             drop(held);
-            gate.acquire(Some(ip), Some("http"))
+            gate.acquire(Some(ip.into()), Some("http"))
                 .await
                 .expect("capacity recovery preserves the remaining rate token");
         }
@@ -2941,19 +2970,21 @@ mod tests {
             scheme_limits: Vec::new(),
         });
         assert_eq!(gate.inner.ban_duration, None);
-        let ip = "198.51.100.1".parse().unwrap();
+        let ip: IpAddr = "198.51.100.1".parse().unwrap();
         drop(
-            gate.acquire(Some(ip), Some("http"))
+            gate.acquire(Some(ip.into()), Some("http"))
                 .await
                 .expect("first request"),
         );
         assert!(matches!(
-            gate.acquire(Some(ip), Some("http")).await.unwrap_err(),
+            gate.acquire(Some(ip.into()), Some("http"))
+                .await
+                .unwrap_err(),
             RejectReason::RateLimited { .. }
         ));
         assert!(!gate.inner.is_banned(ip));
         tokio::time::sleep(Duration::from_millis(1_100)).await;
-        gate.acquire(Some(ip), Some("http"))
+        gate.acquire(Some(ip.into()), Some("http"))
             .await
             .expect("token refill restores admission and failed rate admission released capacity");
     }
@@ -2974,21 +3005,21 @@ mod tests {
         });
         let ip: IpAddr = "203.0.113.5".parse().unwrap();
         let permit = gate
-            .acquire(Some(ip), Some("norito_rpc"))
+            .acquire(Some(ip.into()), Some("norito_rpc"))
             .await
             .expect("first scheme connection allowed");
         assert!(gate.inner.active_per_ip.is_empty());
         let err = gate
-            .acquire(Some(ip), Some("norito_rpc"))
+            .acquire(Some(ip.into()), Some("norito_rpc"))
             .await
             .expect_err("second scheme connection rejected");
         assert_eq!(err, RejectReason::SchemeCap);
         drop(permit);
-        gate.acquire(Some(ip), Some("norito_rpc"))
+        gate.acquire(Some(ip.into()), Some("norito_rpc"))
             .await
             .expect("scheme permit released");
         // HTTP (no scheme limit) should be unaffected.
-        gate.acquire(Some(ip), Some("http"))
+        gate.acquire(Some(ip.into()), Some("http"))
             .await
             .expect("http scheme uses global pool");
     }
@@ -3009,7 +3040,7 @@ mod tests {
         });
         let ip: IpAddr = "203.0.113.5".parse().unwrap();
         let permit = gate
-            .acquire(Some(ip), Some("http"))
+            .acquire(Some(ip.into()), Some("http"))
             .await
             .expect("first connection acquires every counter");
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -3017,7 +3048,7 @@ mod tests {
             panic!("exercise pre-auth permit unwind");
         }));
         assert!(unwound.is_err());
-        gate.acquire(Some(ip), Some("http"))
+        gate.acquire(Some(ip.into()), Some("http"))
             .await
             .expect("unwind releases global, IP, and scheme counters exactly once");
     }

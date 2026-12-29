@@ -14,7 +14,10 @@ use std::{
     io::{BufRead, Read as _},
 };
 
-use crate::transition_consensus::{Progress, TransitionConsensus, TransitionError};
+use crate::{
+    OLD_SNAPSHOT_LIMIT,
+    transition_consensus::{Progress, TransitionConsensus, TransitionError},
+};
 use iroha_crypto::{Hash, HashOf, MerkleTree};
 use iroha_data_model::{
     block::execution_output::ExecutionOutputV1,
@@ -36,8 +39,14 @@ const HEADER: &[u8] =
     b"entrypoint_hex\theight\tposition\tanonymous\trejected\tinput_sha256\toutput_sha256\n";
 const MAX_LINE: u64 = 256;
 /// Maximum receipts or replay entries in either independent scan.
-pub const MAX_ENTRIES: usize = 262_144;
-const MAX_IMAGE: usize = 64 * 1024 * 1024;
+///
+/// Every transaction of the old network is a row, also a rejected one, and anybody can send some
+/// for small fees. So the limit is far above the real number (24,676 rows at block 22,508). It
+/// only keeps a damaged file from filling the memory: this many rows take about 4 GB.
+pub const MAX_ENTRIES: usize = 1 << 24;
+const MAX_IMAGE: usize = OLD_SNAPSHOT_LIMIT;
+// The longest line has 231 bytes, so the number of rows always ends before the size of the table.
+const _: () = assert!(HEADER.len() + MAX_ENTRIES * 231 <= MAX_IMAGE);
 
 /// Input refusals never echo transaction or account data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -163,6 +172,63 @@ fn bit(field: &str) -> Result<bool, HistoryError> {
     }
 }
 
+/// Read a record that must be the exact encoding of its value, also one above 64 MiB.
+///
+/// The codec takes at most 64 MiB as one frame. That limit is one value for the whole process, so
+/// nothing here changes it. The value is read from the bytes behind the header, with the limits
+/// that follow from their length. Then its encoding must be the same bytes again. This also covers
+/// the type, the layout, the length and the checksum in the header.
+///
+/// # Errors
+/// Refuses a short, damaged or noncanonical record.
+pub fn exact_record<T>(bytes: &[u8]) -> Result<T, HistoryError>
+where
+    T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
+{
+    let start =
+        codec::Header::SIZE + codec::payload_padding_for_layout::<T>(codec::WireLayout::Compact);
+    let value = bytes.get(start..).ok_or(HistoryError::Encoding)?;
+    let value: T = norito::codec::decode_adaptive(value).map_err(|_| HistoryError::Encoding)?;
+    if norito::encode_canonical(&value).map_err(|_| HistoryError::Encoding)? != bytes {
+        return Err(HistoryError::Encoding);
+    }
+    Ok(value)
+}
+
+/// Read the rows of the predecessor TSV, at most `maximum`.
+fn read_rows(
+    mut receipts: impl BufRead,
+    maximum: usize,
+) -> Result<Vec<RetainedReceiptV1>, HistoryError> {
+    let mut buf = Vec::new();
+    if !line(&mut receipts, &mut buf)? || buf != HEADER {
+        return Err(HistoryError::Format);
+    }
+    let mut rows = Vec::new();
+    while line(&mut receipts, &mut buf)? {
+        if rows.len() == maximum {
+            return Err(HistoryError::Limit);
+        }
+        buf.pop();
+        let text = std::str::from_utf8(&buf).map_err(|_| HistoryError::Format)?;
+        let mut fields = text.split('\t');
+        let mut next = || fields.next().ok_or(HistoryError::Format);
+        rows.push(RetainedReceiptV1 {
+            entrypoint: digest(next()?)?,
+            height: decimal(next()?)?,
+            position: decimal(next()?)?,
+            anonymous: bit(next()?)?,
+            rejected: bit(next()?)?,
+            input_sha256: digest(next()?)?,
+            output_sha256: digest(next()?)?,
+        });
+        if fields.next().is_some() {
+            return Err(HistoryError::Format);
+        }
+    }
+    Ok(rows)
+}
+
 impl RetainedHistory {
     /// Read exactly the ordered, lowercase seven-column predecessor TSV.
     /// Heights with no inputs have no rows. Audit against every native edge
@@ -170,34 +236,8 @@ impl RetainedHistory {
     ///
     /// # Errors
     /// Refuses malformed fields, duplicate keys, invalid positions or missing genesis.
-    pub fn read(mut receipts: impl BufRead, through: u64) -> Result<Self, HistoryError> {
-        let mut buf = Vec::new();
-        if !line(&mut receipts, &mut buf)? || buf != HEADER {
-            return Err(HistoryError::Format);
-        }
-        let mut rows = Vec::new();
-        while line(&mut receipts, &mut buf)? {
-            if rows.len() == MAX_ENTRIES {
-                return Err(HistoryError::Limit);
-            }
-            buf.pop();
-            let text = std::str::from_utf8(&buf).map_err(|_| HistoryError::Format)?;
-            let mut fields = text.split('\t');
-            let mut next = || fields.next().ok_or(HistoryError::Format);
-            rows.push(RetainedReceiptV1 {
-                entrypoint: digest(next()?)?,
-                height: decimal(next()?)?,
-                position: decimal(next()?)?,
-                anonymous: bit(next()?)?,
-                rejected: bit(next()?)?,
-                input_sha256: digest(next()?)?,
-                output_sha256: digest(next()?)?,
-            });
-            if fields.next().is_some() {
-                return Err(HistoryError::Format);
-            }
-        }
-        Self::from_rows(through, rows)
+    pub fn read(receipts: impl BufRead, through: u64) -> Result<Self, HistoryError> {
+        Self::from_rows(through, read_rows(receipts, MAX_ENTRIES)?)
     }
 
     fn from_rows(through: u64, rows: Vec<RetainedReceiptV1>) -> Result<Self, HistoryError> {
@@ -413,16 +453,8 @@ impl RetainedHistory {
         if bytes.len() > MAX_IMAGE {
             return Err(HistoryError::Limit);
         }
-        let image: Inventory = norito::decode_canonical_with_limits(
-            bytes,
-            norito::canonical_decode_limits(bytes.len()),
-        )
-        .map_err(|_| HistoryError::Encoding)?;
-        let inventory = Self::from_target(image.through, image.external_index, image.receipts)?;
-        if inventory.to_bytes()? != bytes {
-            return Err(HistoryError::Encoding);
-        }
-        Ok(inventory)
+        let image: Inventory = exact_record(bytes)?;
+        Self::from_target(image.through, image.external_index, image.receipts)
     }
 
     /// Compare the full independently read target image against this source.
@@ -660,7 +692,8 @@ fn tagged(bytes: &[u8]) -> Result<(u32, &[u8]), HistoryError> {
 fn vector(bytes: &[u8]) -> Result<(usize, &[u8]), HistoryError> {
     let (prefix, rows) = bytes.split_first_chunk::<8>().ok_or(HistoryError::Layout)?;
     let count = usize::try_from(u64::from_le_bytes(*prefix)).map_err(|_| HistoryError::Limit)?;
-    if count > MAX_ENTRIES || count > rows.len() {
+    // Each row has at least its length, and nothing reserves memory for this number.
+    if count > rows.len() {
         return Err(HistoryError::Limit);
     }
     Ok((count, rows))

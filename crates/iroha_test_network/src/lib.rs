@@ -2874,6 +2874,22 @@ fn status_reaches_block_height(
 ) -> bool {
     status.blocks >= target_height
 }
+fn genesis_poll_intervals(
+    started: tokio::time::Instant,
+) -> (tokio::time::Interval, tokio::time::Interval) {
+    use tokio::time::{MissedTickBehavior, interval_at};
+
+    // Poll applied State immediately. An immediate diagnostic tick could win
+    // the select and block the first readiness read on a Sumeragi query.
+    let mut poll = interval_at(started, Duration::from_millis(250));
+    let mut watchdog = interval_at(
+        started + GENESIS_BLOCK_LOG_INTERVAL,
+        GENESIS_BLOCK_LOG_INTERVAL,
+    );
+    poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    watchdog.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    (poll, watchdog)
+}
 async fn run_peer_bootstrap_stages<G, C, O, GV, CV, OV, E>(
     global_validators: G,
     committee_validators: C,
@@ -3411,11 +3427,8 @@ impl Network {
                 configured.min(GENESIS_BLOCK_LOG_INTERVAL)
             }
         };
-        let mut poll = tokio::time::interval(Duration::from_millis(250));
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut watchdog = tokio::time::interval(GENESIS_BLOCK_LOG_INTERVAL);
-        watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut elapsed = Duration::ZERO;
+        let started = tokio::time::Instant::now();
+        let (mut poll, mut watchdog) = genesis_poll_intervals(started);
         loop {
             if !peer.is_running() {
                 let stdout_log = peer.latest_stdout_log_path();
@@ -3441,7 +3454,7 @@ impl Network {
                                     index,
                                     %mnemonic,
                                     role,
-                                    waited = ?elapsed,
+                                    waited = ?started.elapsed(),
                                     status_blocks = status.blocks,
                                     status_blocks_non_empty = status.blocks_non_empty,
                                     "observed block 1 via status polling"
@@ -3481,7 +3494,6 @@ impl Network {
                     }
                 }
                 _ = watchdog.tick() => {
-                    elapsed += GENESIS_BLOCK_LOG_INTERVAL;
                     let sumeragi = match tokio::time::timeout(
                         status_timeout,
                         peer.sumeragi_startup_snapshot(),
@@ -3502,6 +3514,7 @@ impl Network {
                             format!("error(\"{error}\")")
                         }
                     };
+                    let elapsed = started.elapsed();
                     if let Some(status) = &latest_status {
                         warn!(
                             index,
@@ -11423,6 +11436,21 @@ mod tests {
         };
         assert!(status_reaches_block_height(&height_one, 1));
         assert!(!status_reaches_block_height(&height_one, 2));
+    }
+    #[tokio::test]
+    async fn genesis_watchdog_starts_after_one_interval_and_delays_missed_ticks() {
+        use tokio::time::{Instant, MissedTickBehavior};
+
+        // A stalled task can first poll both timers several periods late.
+        // tick() returns the scheduled instant, independent of host load.
+        let started = Instant::now() - GENESIS_BLOCK_LOG_INTERVAL * 3;
+        let (mut poll, mut watchdog) = genesis_poll_intervals(started);
+        assert_eq!(poll.tick().await, started);
+        assert_eq!(watchdog.tick().await, started + GENESIS_BLOCK_LOG_INTERVAL);
+        assert_eq!(poll.period(), Duration::from_millis(250));
+        assert_eq!(watchdog.period(), GENESIS_BLOCK_LOG_INTERVAL);
+        assert_eq!(poll.missed_tick_behavior(), MissedTickBehavior::Delay);
+        assert_eq!(watchdog.missed_tick_behavior(), MissedTickBehavior::Delay);
     }
     #[tokio::test]
     async fn wait_for_block_1_with_watchdog_rejects_kura_without_applied_status() {

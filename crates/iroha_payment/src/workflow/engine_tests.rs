@@ -7,7 +7,9 @@ use std::{
 };
 
 use super::{
-    contract::{WorkflowErrorCode, WorkflowKindV1, WorkflowStage, WorkflowStatusV1},
+    contract::{
+        AttemptEvidenceKindV1, WorkflowErrorCode, WorkflowKindV1, WorkflowStage, WorkflowStatusV1,
+    },
     engine::{
         BuiltStepPayload, CommittedOutcome, DispatchOutcome, RoundContext, RoundRecovery,
         RoundReport, RoundStatusReport, StepContext, StepFailure, SystemWorkflowClock,
@@ -1298,6 +1300,140 @@ fn preflight_refusal_preserves_earlier_ambiguous_dispatch() {
         (2, 1)
     );
     assert_eq!(world.unconsumed(), 0);
+}
+
+#[test]
+fn reopened_amx_signed_expiry_spends_no_dispatch_and_requires_new_authority() {
+    struct ProofLedger {
+        world: Arc<FakeWorkflowWorld>,
+        result: Result<bool, StepFailure>,
+    }
+    impl WorkflowLedger for ProofLedger {
+        fn certified_undispatched_expiry<'a>(
+            &'a self,
+            identity: &'a TransactionIdentityV1,
+        ) -> WorkflowFuture<'a, Result<bool, StepFailure>> {
+            Box::pin(async move {
+                assert_eq!(*identity, self.world.identify(b"signed:0#1+0").unwrap());
+                self.world.push_effect("expiry");
+                self.result.clone()
+            })
+        }
+        fn dispatch<'a>(
+            &'a self,
+            bytes: &'a [u8],
+            identity: &'a TransactionIdentityV1,
+        ) -> WorkflowFuture<'a, DispatchOutcome> {
+            self.world.dispatch(bytes, identity)
+        }
+        fn committed_outcome<'a>(
+            &'a self,
+            identity: &'a TransactionIdentityV1,
+        ) -> WorkflowFuture<'a, CommittedOutcome> {
+            self.world.committed_outcome(identity)
+        }
+    }
+    for read_only in [false, true] {
+        let world = world();
+        let storage = Arc::new(MemoryWorkflowStorage::new());
+        let mut plan = single_transaction();
+        plan.kind = WorkflowKindV1::AmxRelay;
+        plan.steps[0].max_transaction_identities = 2;
+        let reopen = |result| {
+            let ledger = Arc::new(ProofLedger {
+                world: world.clone(),
+                result,
+            });
+            WorkflowEngine::new(storage.clone(), world.clone(), ledger, world.clone())
+                .workflow(plan.clone())
+                .unwrap()
+        };
+        let driver = CustodyDriver {
+            secret_share: Vec::new(),
+            custody: Mutex::new(Vec::new()),
+        };
+        // A new signature skips the hook. Backpressure releases the first ordinal.
+        world.script(
+            vec![FakeSign::Ok],
+            vec![FakeDispatch::Outcome(DispatchOutcome::NotAdmitted {
+                code: WorkflowErrorCode::LocalResourceUnavailable,
+                detail: "busy".into(),
+            })],
+            vec![],
+        );
+        let handle = reopen(Ok(true));
+        let first = run_until_interrupted(&world, handle.run(&driver, &options()))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(first.code, WorkflowErrorCode::LocalResourceUnavailable);
+        assert_eq!(world.take_trace(), ["sign:0#1+0", "dispatch:0#1+0"]);
+        let before = storage.load(&handle.id()).unwrap();
+
+        let refused = reopen(Err(StepFailure::new(
+            WorkflowErrorCode::EvidenceUnavailable,
+            "no proof",
+        )));
+        let error = run_until_interrupted(&world, refused.run(&driver, &options()))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.stage, WorkflowStage::Reconcile);
+        assert_eq!(error.code, WorkflowErrorCode::EvidenceUnavailable);
+        assert_eq!(world.take_trace(), ["expiry"]);
+        assert_eq!(storage.load(&handle.id()).unwrap(), before);
+        let idle = reopen(Ok(false));
+        run_until_interrupted(&world, idle.recover(None, &options()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(world.take_trace(), ["expiry"]);
+        assert_eq!(storage.load(&handle.id()).unwrap(), before);
+
+        if read_only {
+            let progress = run_until_interrupted(&world, handle.recover(None, &options()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(progress.status, WorkflowStatusV1::InProgress);
+        } else {
+            let closed = run_until_interrupted(&world, handle.run(&driver, &options()))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(closed.code, WorkflowErrorCode::Expired);
+        }
+        assert_eq!(world.take_trace(), ["expiry"]);
+        let journal = handle.journal_snapshot().unwrap().unwrap();
+        let op = journal.steps[0].transaction.as_ref().unwrap();
+        let attempt = op.current().unwrap();
+        assert_eq!(
+            (attempt.dispatch_ordinal, attempt.possible_admissions),
+            (0, 0)
+        );
+        assert_eq!(
+            attempt.evidence.as_ref().unwrap().kind,
+            AttemptEvidenceKindV1::LedgerExpired
+        );
+        assert!(op.signed_transaction.is_none());
+        assert_eq!(op.attempts.len(), 1);
+
+        let retry = WorkflowRunOptions {
+            retry_rejected_step: true,
+            ..options()
+        };
+        world.script(
+            vec![FakeSign::Ok],
+            vec![FakeDispatch::Outcome(DispatchOutcome::Accepted)],
+            vec![FakeStatus::Outcome(CommittedOutcome::Applied {
+                block_height: Some(4),
+            })],
+        );
+        let done = run_until_interrupted(&world, handle.run(&driver, &retry))
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.status, WorkflowStatusV1::Completed);
+        assert_eq!(
+            world.take_trace(),
+            ["sign:0#2+0", "dispatch:0#2+0", "status:0#2+0"]
+        );
+        assert_eq!(world.unconsumed(), 0);
+    }
 }
 
 #[test]

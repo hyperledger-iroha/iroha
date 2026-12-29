@@ -154,6 +154,18 @@ read resolves it, and a transaction the network never saw stays
 `FinalityPending` with the transaction identity, and the workflow stays
 resumable. Terminal evidence is stored before the next step starts.
 
+On reopening a `signed` AMX relay carrier, including in read-only recovery,
+the engine checks for [certified carrier expiry](native_amx_relay.md) before
+dispatch preflight. The `undispatched_amx` guard requires retained signed
+bytes and identity, zero counted dispatches and zero possible admissions.
+Only a durable native proof of absence through a certified destination block
+strictly past the signed lifetime permits `reconciled_expired`. It closes
+that identity as `rejected` without counting a dispatch or completing the
+business operation. A refused proof read preserves the bytes and stops the
+call. Reopening a journal checks the counters of every closed identity,
+including after replacement. Other workflows and standalone operations
+cannot close a never-admitted identity this way.
+
 ### 4.3 Sending again
 
 - **The same bytes.** Off by default. A call may authorize it

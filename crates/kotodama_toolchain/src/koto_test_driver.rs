@@ -1310,16 +1310,15 @@ fn discover_suite_from_target(
     target_program: Program,
     source_root: Option<&Path>,
 ) -> Result<DiscoveredSuite, SuiteError> {
-    let standalone_tests = discover_standalone_tests_for_target(path)?;
-    for test in &standalone_tests {
-        validate_standalone_test_program(&test.path, path, &test.program)?;
-    }
+    let mut deferred = source_set::TestCandidates::default();
+    let standalone_tests = discover_standalone_tests_for_target(path, &mut deferred)?;
     finalize_suite_files(
         path.to_path_buf(),
         target_source,
         target_program,
         standalone_tests,
         source_root,
+        deferred,
     )
 }
 fn discover_suite_from_standalone_test(
@@ -1347,6 +1346,7 @@ fn discover_suite_from_standalone_test(
             program: test_program,
         }],
         source_root,
+        source_set::TestCandidates::default(),
     )
 }
 fn finalize_suite(
@@ -1361,6 +1361,7 @@ fn finalize_suite(
         target_program,
         test_modules,
         None,
+        source_set::TestCandidates::default(),
     )
 }
 fn finalize_suite_files(
@@ -1369,6 +1370,7 @@ fn finalize_suite_files(
     target_program: Program,
     test_modules: Vec<DiscoveredTestModule>,
     explicit_root: Option<&Path>,
+    deferred: source_set::TestCandidates,
 ) -> Result<DiscoveredSuite, SuiteError> {
     let source_root = explicit_root
         .map(Path::canonicalize)
@@ -1405,6 +1407,7 @@ fn finalize_suite_files(
     } else {
         kotodama_lang::driver::SourceInventory::default()
     };
+    deferred.validate(source_root.as_deref(), &inventory.sources)?;
     finalize_suite_with_sources(
         target_path,
         target_source,
@@ -1638,70 +1641,67 @@ fn resolve_target_path(test_file: &Path, raw_target: &str) -> Result<PathBuf, Su
 }
 fn discover_standalone_tests_for_target(
     target_path: &Path,
+    deferred: &mut source_set::TestCandidates,
 ) -> Result<Vec<DiscoveredTestModule>, SuiteError> {
     let base_dir = target_path.parent().ok_or_else(|| {
         SuiteError::Io(format!("{} has no parent directory", target_path.display()))
     })?;
     let mut paths = BTreeSet::new();
-    for entry in fs::read_dir(base_dir)
-        .map_err(|err| SuiteError::Io(format!("failed to read {}: {err}", base_dir.display())))?
-    {
-        let entry = entry
-            .map_err(|err| SuiteError::Io(format!("failed to read directory entry: {err}")))?;
-        let path = entry.path();
-        if path == target_path {
-            continue;
-        }
-        if path.extension().and_then(|ext| ext.to_str()) != Some("ko") {
-            continue;
-        }
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(".test.ko"))
-        {
-            paths.insert(fs::canonicalize(&path).map_err(|err| {
-                SuiteError::Io(format!("failed to resolve {}: {err}", path.display()))
-            })?);
-        }
-    }
-    let tests_dir = base_dir.join("tests");
-    if tests_dir.exists() {
-        collect_ko_files(&tests_dir, &mut paths)?;
+    collect_ko_files(base_dir, &mut paths, false)?;
+    paths.remove(target_path);
+    let tests = base_dir.join("tests");
+    if tests.exists() {
+        collect_ko_files(&tests, &mut paths, true)?;
     }
     let mut discovered = Vec::new();
     for test_path in paths {
-        let (source, program) = parse_program_file(&test_path)?;
-        if let Some(test_target) = &program.test_target {
-            let resolved = resolve_target_path(&test_path, &test_target.target)?;
-            if resolved == target_path {
-                discovered.push(DiscoveredTestModule {
-                    path: test_path,
-                    source,
-                    program,
-                });
+        let (source, program) = match parse_program_file(&test_path) {
+            Ok(unit) => unit,
+            // A file in tests/ can be a bare declaration fragment. Preserve
+            // its diagnostic until a declared owner consumes it.
+            Err(SuiteError::Diagnostics(error)) => {
+                deferred.defer(test_path, error)?;
+                continue;
             }
+            Err(error) => return Err(error),
+        };
+        if let Some(test_target) = &program.test_target
+            && resolve_target_path(&test_path, &test_target.target)? == target_path
+        {
+            validate_standalone_test_items(&test_path, &program)?;
+            discovered.push(DiscoveredTestModule {
+                path: test_path,
+                source,
+                program,
+            });
+        } else if !program.directives.is_empty() {
+            deferred.sibling(test_path, source);
         }
     }
     Ok(discovered)
 }
-fn collect_ko_files(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), SuiteError> {
+fn collect_ko_files(dir: &Path, out: &mut BTreeSet<PathBuf>, deep: bool) -> Result<(), SuiteError> {
     for entry in fs::read_dir(dir)
         .map_err(|err| SuiteError::Io(format!("failed to read {}: {err}", dir.display())))?
     {
         let entry = entry
             .map_err(|err| SuiteError::Io(format!("failed to read directory entry: {err}")))?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_ko_files(&path, out)?;
+        if deep && path.is_dir() {
+            collect_ko_files(&path, out, true)?;
             continue;
         }
-        if path.extension().and_then(|ext| ext.to_str()) != Some("ko") {
-            continue;
+        let name = entry.file_name();
+        let candidate = if deep {
+            path.extension().is_some_and(|ext| ext == "ko")
+        } else {
+            name.to_str().is_some_and(|name| name.ends_with(".test.ko"))
+        };
+        if candidate {
+            out.insert(fs::canonicalize(&path).map_err(|err| {
+                SuiteError::Io(format!("failed to resolve {}: {err}", path.display()))
+            })?);
         }
-        out.insert(fs::canonicalize(&path).map_err(|err| {
-            SuiteError::Io(format!("failed to resolve {}: {err}", path.display()))
-        })?);
     }
     Ok(())
 }

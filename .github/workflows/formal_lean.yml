@@ -26,13 +26,24 @@ on:
       - "scripts/formal/kotodama_state_mutations.py"
       - "scripts/formal/kotodama_dispatch_mutations.py"
       - "scripts/formal/kotodama_trace_mutations.py"
+      - "scripts/formal/kotodama_oracle_trace_mutations.py"
       - "scripts/tests/kotodama_flow_mutations_test.py"
       - "scripts/tests/kotodama_loop_mutations_test.py"
       - "scripts/tests/kotodama_counted_mutations_test.py"
       - "scripts/tests/kotodama_observer_mutations_test.py"
+      - "scripts/qualify_kotodama.py"
+      - "scripts/tests/qualify_kotodama_test.py"
       - "scripts/tests/kotodama_query_mutations_test.py"
       - "scripts/tests/kotodama_state_mutations_test.py"
       - "scripts/tests/kotodama_dispatch_mutations_test.py"
+      - "crates/kotodama_lang/src/driver.rs"
+      - "crates/kotodama_lang/src/linker.rs"
+      - "crates/kotodama_lang/src/linker/multifile_tests.rs"
+      - "crates/kotodama_lang/src/session.rs"
+      - "crates/kotodama_toolchain/src/bin/koto/verify.rs"
+      - "crates/kotodama_toolchain/src/koto_test_driver.rs"
+      - "crates/kotodama_toolchain/src/koto_test_driver_tests.rs"
+      - "crates/kotodama_toolchain/src/koto_test_driver_source_set.rs"
       - "crates/kotodama_toolchain/src/bin/koto/gas.rs"
       - "crates/kotodama_toolchain/src/bin/koto/gas/**"
       - "crates/kotodama_lang/src/samples/subscription_*.to"
@@ -172,6 +183,14 @@ on:
       - "crates/ivm/src/host/**"
       - "crates/ivm/src/gas.rs"
       - "crates/ivm/src/gas/**"
+      - "crates/ivm/src/core_host.rs"
+      - "crates/ivm/src/json.rs"
+      - "crates/ivm/src/oracle.rs"
+      - "crates/ivm/src/value_utilities.rs"
+      - "crates/ivm/src/value_utilities/**"
+      - "crates/ivm/tests/gas_schedule_hash.rs"
+      - "crates/ivm/tests/grouped/group_03.rs"
+      - "crates/ivm_abi/src/json.rs"
       - "crates/ivm_abi/src/call.rs"
       - "crates/ivm_abi/src/syscalls.rs"
       - "crates/ivm_abi/src/metadata/program_header.rs"
@@ -333,6 +352,7 @@ jobs:
           lake env leanchecker Kotodama.ReturnBudget
           lake env leanchecker Kotodama.Dispatch
           lake env leanchecker Kotodama.TraceBudget
+          lake env leanchecker Kotodama.OracleTrace
           lake env leanchecker Kotodama.StateRead.Budget
           lake env leanchecker Kotodama.StateRead.AccessLog
           lake env leanchecker Kotodama.StateRead
@@ -349,6 +369,25 @@ jobs:
           lake env python3 -B ../../scripts/formal/kotodama_state_mutations.py
           lake env python3 -B ../../scripts/formal/kotodama_dispatch_mutations.py
           lake env python3 -B ../../scripts/formal/kotodama_trace_mutations.py
+          lake env python3 -B ../../scripts/formal/kotodama_oracle_trace_mutations.py
+      - name: Replay isolated Kotodama certificates
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd formal/lean && lake --version)
+          cases=(
+            certificate_checks_have_private_lake_projects
+            lean_accepts_the_exported_certificates
+          )
+          log="$RUNNER_TEMP/kotodama-certificates.log"
+          cargo test --locked -p kotodama_verify --test obligations -- --show-output --test-threads=1 --format=pretty --color=never | tee "$log"
+          if grep -Fq "the exported certificates were not checked" "$log"; then
+            exit 1
+          fi
+          grep -Ex '[1-9][0-9]* exported certificates' "$log"
+          for case_name in "${cases[@]}"; do
+            test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1
+          done
       - name: Exercise the checkers' rejection controls
         run: |
           python3 -m pip install --disable-pip-version-check pytest
@@ -358,6 +397,7 @@ jobs:
           python3 -B -m pytest -q scripts/tests/kotodama_counted_mutations_test.py
           python3 -B -m pytest -q scripts/tests/kotodama_observer_mutations_test.py
           python3 -B -m pytest -q scripts/tests/kotodama_query_mutations_test.py scripts/tests/kotodama_state_mutations_test.py
+          python3 -B -m pytest -q scripts/tests/qualify_kotodama_test.py
           python3 -B -m pytest -q scripts/tests/kotodama_dispatch_mutations_test.py
           python3 -B -m pytest -q pytests/scripts/parliament_*_test.py
           python3 -B -m pytest -q pytests/scripts/isi_catalog_test.py pytests/scripts/isi_conformance_test.py
@@ -411,12 +451,82 @@ jobs:
       - name: Replay jury decisions, validator support and upgrade notice against Rust
         run: |
           cargo test --locked -p iroha_data_model --test iroha_data_model_group_01 parliament_upgrade_formal::
+      - name: Replay Oracle prices
+        shell: bash
+        run: |
+          set -euo pipefail
+          cases=(
+            gas::prepared::tests::schedule_hash_binds_every_prepared_input_and_its_name
+            gas::tests::oracle_schedule_binds_prepared_and_measured_inputs
+            gas::tests::oracle_schedule_binds_each_extra_price_and_limit
+            gas::tests::oracle_schedule_binds_all_native_rates_and_quote_fields
+            gas::tests::oracle_schedule_rejects_registry_without_native_prices
+            core_host::tests::oracle_schedule_json_reservation_and_debit_include_the_prepared_option_size
+            value_utilities::tests::oracle_schedule_utility_bounds_match_the_prepared_inputs
+          )
+          log="$RUNNER_TEMP/ivm-oracle-prices.log"
+          cargo test --locked -p ivm --lib -- oracle_schedule_ schedule_hash_binds_ --test-threads=1 --format=pretty --color=never | tee "$log"
+          for case_name in "${cases[@]}"; do
+            test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1
+          done
+      - name: Replay Oracle schedule golden
+        shell: bash
+        run: |
+          set -euo pipefail
+          cases=(
+            gas_schedule_hash::candidate_metering_cannot_replace_a_live_schedule
+            gas_schedule_hash::candidate_classifies_the_read_and_every_changed_quote
+            gas_schedule_hash::schedule_hash_matches_expected_digest
+            gas_schedule_hash::schedule_opcode_set_has_no_duplicates
+          )
+          log="$RUNNER_TEMP/ivm-oracle-schedule.log"
+          cargo test --locked -p ivm --test ivm_group_03 -- gas_schedule_hash:: --test-threads=1 --format=pretty --color=never | tee "$log"
+          for case_name in "${cases[@]}"; do
+            test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1
+          done
+      - name: Replay Kotodama test discovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          cases=(
+            koto_test_driver::tests::target_and_standalone_discovery_agree_on_nested_test_fragments
+            koto_test_driver::tests::target_discovery_keeps_plain_modules_and_diagnoses_invalid_sources
+            koto_test_driver::tests::target_discovery_separates_sibling_suites_and_rejects_unowned_fragments
+          )
+          log="$RUNNER_TEMP/kotodama-discovery.log"
+          cargo test --locked -p kotodama_toolchain --lib -- --exact "${cases[@]}" --test-threads=1 --format=pretty --color=never | tee "$log"
+          for case_name in "${cases[@]}"; do
+            test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1
+          done
+      - name: Replay Kotodama runtime projections
+        shell: bash
+        run: |
+          set -euo pipefail
+          cases=(
+            driver::tests::output_name_check_uses_the_retained_parent
+            linker::multifile_tests::linked_projection_keeps_standalone_test_helpers_in_the_harness
+            linker::multifile_tests::linked_projection_excludes_test_includes_imports_and_error_metadata
+            session::named_host_session_tests::test_frontends_check_the_production_projection_in_each_host_profile
+            session::named_host_session_tests::test_runtime_uses_requested_coverage_and_compares_the_deployable_image
+          )
+          log="$RUNNER_TEMP/kotodama-projections.log"
+          cargo test --locked -p kotodama_lang --lib -- --exact "${cases[@]}" --test-threads=1 --format=pretty --color=never | tee "$log"
+          for case_name in "${cases[@]}"; do
+            test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1
+          done
       - name: Replay prepared Kotodama prices
         shell: bash
         run: |
           set -euo pipefail
           cases=(
             gas::counted::tests::transfer_and_break_preserve_the_saved_index_and_common_exit
+            gas::execution_tests::gas_bound_covers_numeric_calls_sums_and_counted_loops
+            verify::tests::lean_report_checks_directory_and_filename_aliases_on_the_output_volume
+            verify::tests::lean_report_cannot_replace_an_export
+            verify::tests::lean_requires_a_term_for_every_proved_goal
+            verify::tests::lean_exports_only_certified_goals_of_partial_reports
+            verify::tests::lean_source_and_bytecode_with_the_same_stem_both_survive
+            verify::tests::lean_names_are_unique_after_sanitization_and_case_folding
             gas::page::tests::integer_reduction_uses_fresh_bytes_instead_of_the_guest_count
             gas::execution_tests::fixed_context_replies_bound_the_preflight_and_the_return
             gas::execution_tests::prepared_inputs_name_each_subscription_charge
@@ -424,9 +534,9 @@ jobs:
             gas::execution_tests::subscription_documents_and_optional_effects_are_bounded_only_on_return
           )
           log="$RUNNER_TEMP/kotodama-gas.log"
-          cargo test --locked -p kotodama_toolchain --bin koto -- gas:: --test-threads=1 | tee "$log"
+          cargo test --locked -p kotodama_toolchain --bin koto -- gas:: verify::tests::lean_ --test-threads=1 --format=pretty --color=never | tee "$log"
           for case_name in "${cases[@]}"; do
-            grep -Fx "test $case_name ... ok" "$log"
+            test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1
           done
       - name: Replay Oracle gas and queue fixtures
         shell: bash
@@ -436,6 +546,7 @@ jobs:
             fixed_context_preflight_matches_canonical_publication
             oracle_balance_query_matches_the_measured_budget_and_refund
             oracle_native_reservations_cover_metered_queues_and_refund_the_difference
+            oracle_ordered_queue_matches_the_lean_threshold_and_net_charge
             subscription_bill_fixed_plan_transfers_and_reschedules
             subscription_usage_recording_and_billing_use_nominal_quantities
             subscription_bill_failed_reschedules_and_records_invoice

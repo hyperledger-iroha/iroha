@@ -207,6 +207,10 @@ fn check_direct_refusal(replacement: bool) {
     >::allocation_layouts()
     .into_iter()
     .chain(mv::cell::Cell::<
+        crate::sumeragi::amx::RetainedGlobalAmx,
+        iroha_allocation::AllocationCharge,
+    >::allocation_layouts())
+    .chain(mv::cell::Cell::<
         crate::pipeline_gas_policy::RetainedStateParameters,
         iroha_allocation::AllocationCharge,
     >::allocation_layouts())
@@ -438,6 +442,7 @@ fn original_funded_generations(state: &State) -> Vec<(usize, usize)> {
         ]
     }
     [
+        pair(&state.world.sumeragi_amx),
         pair(&state.world.sumeragi_amx_participant),
         pair(&state.world.parameters),
         pair(&state.world.musubi_replication_shortfall_releases),

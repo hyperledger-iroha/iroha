@@ -117,6 +117,12 @@ impl Command {
 pub enum CodeCommand {
     /// Fetch on-chain contract code bytes by code hash and write to a file
     Get(CodeBytesGetArgs),
+    /// Emit the instructions that replace the program of an existing contract address in place
+    ///
+    /// The configured account signs the manifest and must be the address's lifecycle owner. This
+    /// command never contacts the network: it requires `--emit-instructions`, and its output is
+    /// the input of `tx prepare`.
+    Rebind(CodeRebindArgs),
 }
 #[derive(clap::Subcommand, Debug)]
 pub enum AliasCommand {
@@ -140,8 +146,85 @@ impl Run for CodeCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
             CodeCommand::Get(args) => args.run(context),
+            CodeCommand::Rebind(args) => args.run(context),
         }
     }
+}
+#[derive(clap::Args, Debug)]
+pub struct CodeRebindArgs {
+    /// Existing contract address whose program is replaced
+    #[arg(long, value_name = "ADDRESS")]
+    pub contract_address: iroha_data_model::smart_contract::ContractAddress,
+    /// Exact lifecycle revision the address must still have
+    #[arg(long, value_name = "REVISION")]
+    pub expected_revision: u64,
+    /// Path to the compiled `.to` replacement
+    #[arg(long, value_name = "PATH")]
+    pub code_file: PathBuf,
+}
+impl Run for CodeRebindArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        eyre::ensure!(
+            context.output_instructions() && !context.input_instructions(),
+            "contract code rebind only emits instructions: pass --emit-instructions and give the output to `tx prepare`"
+        );
+        let code = load_code_bytes(Some(&self.code_file), None)?;
+        let key_pair = context.config().key_pair.clone();
+        with_contract_rebind_instructions(
+            &self.contract_address,
+            self.expected_revision,
+            code,
+            &key_pair,
+            |instructions| context.finish(instructions),
+        )
+    }
+}
+/// Register one verified artifact with its signed manifest, then bind it to an existing address.
+///
+/// The signing owner outlives `consume`, which receives the three instructions in execution order.
+/// Together in one transaction they either all apply or leave the address unchanged.
+fn with_contract_rebind_instructions(
+    contract_address: &iroha_data_model::smart_contract::ContractAddress,
+    expected_revision: u64,
+    code: Vec<u8>,
+    key_pair: &KeyPair,
+    consume: impl FnOnce(Vec<InstructionBox>) -> Result<()>,
+) -> Result<()> {
+    use iroha_data_model::{
+        isi::smart_contract_code::{
+            ActivateContractInstance, RegisterSmartContractBytes, RegisterSmartContractCode,
+        },
+        smart_contract::ContractArtifactId,
+    };
+    let verified = verify_contract_from_bytes(&code)?;
+    let code_hash = verified.code_hash;
+    let artifact_id = ContractArtifactId::for_address(contract_address, code_hash)
+        .map_err(|error| eyre!("derive the artifact dataspace: {error}"))?;
+    let mut owner = manifest_signing::ManifestSigningBudget::new()?;
+    let signer_backing = owner.reserve_signer(key_pair.public_key())?;
+    let frame = owner.reserve_frame(&verified.manifest)?;
+    let manifest = verified
+        .manifest
+        .try_signed(owner.context(), frame.remaining_bytes(), key_pair)
+        .wrap_err("sign contract manifest failed")?;
+    drop(frame);
+    let result = consume(vec![
+        RegisterSmartContractBytes { artifact_id, code }.into(),
+        RegisterSmartContractCode {
+            artifact_id,
+            manifest,
+        }
+        .into(),
+        ActivateContractInstance {
+            contract_address: contract_address.clone(),
+            expected_revision,
+            code_hash,
+        }
+        .into(),
+    ]);
+    drop(signer_backing);
+    drop(owner);
+    result
 }
 #[derive(clap::Subcommand, Debug)]
 pub enum ManifestCommand {
@@ -2171,6 +2254,82 @@ mod tests {
     }
 
     #[test]
+    fn code_rebind_emits_one_signed_replacement_and_never_submits() {
+        use iroha_data_model::isi::smart_contract_code::{
+            ActivateContractInstance, RegisterSmartContractBytes, RegisterSmartContractCode,
+        };
+        let key = fixture_key_pair(0xCC);
+        let program = minimal_view_contract_program();
+        let verified = ivm::verify_contract_artifact(&program).expect("verify replacement");
+        let mut ctx = TestContext::new(AccountId::new(key.public_key().clone()));
+        let address = iroha_data_model::smart_contract::ContractAddress::derive(
+            &ctx.config().network_id,
+            &ctx.config().account,
+            7,
+            iroha_model_base::topology::DataSpaceId::new(0),
+        )
+        .expect("derive fixture address");
+        let mut seen = false;
+        with_contract_rebind_instructions(&address, 3, program.clone(), &key, |instructions| {
+            // `tx prepare` reads these exact values back from JSON.
+            let instructions: Vec<InstructionBox> =
+                norito::json::from_str(&norito::json::to_json(&instructions)?)?;
+            let [bytes, code, activate] = instructions.as_slice() else {
+                panic!("a rebind is exactly three instructions");
+            };
+            let bytes = bytes
+                .as_any()
+                .downcast_ref::<RegisterSmartContractBytes>()
+                .expect("artifact first");
+            assert_eq!(bytes.code, program);
+            assert_eq!(bytes.artifact_id.code_hash, verified.code_hash);
+            let code = code
+                .as_any()
+                .downcast_ref::<RegisterSmartContractCode>()
+                .expect("manifest second");
+            assert_eq!(code.artifact_id, bytes.artifact_id);
+            assert!(code.manifest.same_signed_content(&verified.manifest));
+            let provenance = code.manifest.provenance.as_ref().expect("signed manifest");
+            assert_eq!(&provenance.signer, key.public_key());
+            let activate = activate
+                .as_any()
+                .downcast_ref::<ActivateContractInstance>()
+                .expect("activation last");
+            assert_eq!(activate.contract_address, address);
+            assert_eq!(activate.expected_revision, 3);
+            assert_eq!(activate.code_hash, verified.code_hash);
+            seen = true;
+            Ok(())
+        })
+        .expect("emit the replacement");
+        assert!(seen);
+
+        let mut damaged = program.clone();
+        damaged.truncate(program.len() - 1);
+        assert!(
+            with_contract_rebind_instructions(&address, 3, damaged, &key, |_| {
+                panic!("an unverified artifact must not be emitted")
+            })
+            .is_err()
+        );
+        // Without `--emit-instructions` the command refuses before it reads the artifact.
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = dir.path().join("replacement.to");
+        let rebind = || CodeRebindArgs {
+            contract_address: address.clone(),
+            expected_revision: 3,
+            code_file: replacement.clone(),
+        };
+        let error = rebind()
+            .run(&mut ctx)
+            .expect_err("a rebind is never submitted directly");
+        assert!(error.to_string().contains("--emit-instructions"));
+        ctx.emit_instructions = true;
+        let error = rebind().run(&mut ctx).expect_err("missing replacement");
+        assert_eq!(error.to_string(), format!("read {}", replacement.display()));
+    }
+
+    #[test]
     fn named_profile_inspection_and_debug_preparation_keep_exact_artifact_policy() {
         let artifact = kotodama_lang::compiler::Compiler::new_with_options(
             kotodama_lang::compiler::CompilerOptions {
@@ -3777,6 +3936,7 @@ seiyaku DebugResult { permission Admin;
     struct TestContext {
         cfg: iroha::config::Config,
         output: Option<norito::json::Value>,
+        emit_instructions: bool,
         i18n: Localizer,
     }
     impl TestContext {
@@ -3807,6 +3967,7 @@ seiyaku DebugResult { permission Admin;
             Self {
                 cfg,
                 output: None,
+                emit_instructions: false,
                 i18n: Localizer::new(Bundle::Cli, Language::English),
             }
         }
@@ -3825,7 +3986,7 @@ seiyaku DebugResult { permission Admin;
             false
         }
         fn output_instructions(&self) -> bool {
-            false
+            self.emit_instructions
         }
         fn i18n(&self) -> &Localizer {
             &self.i18n

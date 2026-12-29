@@ -1709,7 +1709,9 @@ fn a_contradictory_usage_counter_fails_only_its_own_service() -> Result<()> {
 fn a_shutdown_ends_the_preparation_of_a_pass_without_a_failure() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
     let sink = Arc::new(RecordingRuntimeMutationSink::default());
-    let (manager, _bundle) = inrou_handoff_fixture(&temp, Arc::clone(&sink))?;
+    let (mut manager, _bundle) = inrou_handoff_fixture(&temp, Arc::clone(&sink))?;
+    // A started host withdraws its plans if the VM is unavailable during shutdown.
+    manager.inrou_startup_checked_config = Some(manager.config.clone());
     fs::create_dir_all(manager.artifacts_root())?;
     manager.shutdown_signal.send();
     let view = manager.state.view();
@@ -1736,7 +1738,9 @@ fn a_shutdown_ends_the_preparation_of_a_pass_without_a_failure() -> Result<()> {
 fn a_shutdown_ends_a_pass_that_is_checking_its_artifact_cache() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
     let sink = Arc::new(RecordingRuntimeMutationSink::default());
-    let (manager, _bundle) = serving_host_fixture(&temp, Arc::clone(&sink))?;
+    let (mut manager, _bundle) = serving_host_fixture(&temp, Arc::clone(&sink))?;
+    // A started host withdraws its plans if the VM is unavailable during shutdown.
+    manager.inrou_startup_checked_config = Some(manager.config.clone());
     let cached = |manager: &SoracloudRuntimeManager| -> Result<bool> {
         let plan = manager.runtime_reconcile_plan(&manager.state.view(), true)?;
         Ok(plan

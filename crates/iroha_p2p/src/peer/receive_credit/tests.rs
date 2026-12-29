@@ -1053,12 +1053,15 @@ fn data_encoding_and_sealing_share_the_reserved_wire_buffer() {
         let body_start = 4 + encoded.len();
         let total = body_start + record::encrypted_len::<Cipher>(canonical.len()).unwrap();
         let prepared = record::PreparedRecord::new::<Cipher>(
-            &header,
+            header,
             &Header::layout().unwrap(),
             canonical.len(),
             Vec::new(),
+            None,
             |out, prefix| {
                 assert!(out.capacity() >= total);
+                // Body selection precedes final header encoding.
+                assert!(prefix.iter().all(|byte| *byte == 0));
                 let allocation = out.as_ptr();
                 run::receive_credit_encode_with_prefix(&payload, out, prefix)?;
                 assert_eq!(out.as_ptr(), allocation);
@@ -1086,10 +1089,11 @@ fn prepared_record_rejects_short_and_long_payloads_after_encoding() {
         .with_kind(Kind::Data);
     for actual in [2, 4] {
         let result = record::PreparedRecord::new::<Cipher>(
-            &header,
+            header,
             &Header::layout().unwrap(),
             3,
             Vec::new(),
+            None,
             |out, prefix| {
                 out.extend_from_slice(prefix);
                 out.resize(prefix.len() + actual, 0);
@@ -1479,6 +1483,65 @@ fn a_run_returns_only_an_exact_suffix_and_cannot_retract_committed_data() {
         assert!(budgets.iter().all(|b| used(b) == 0));
         assert_eq!(ledger.next[i], boundary);
     }
+}
+
+#[test]
+fn grouped_low_permits_are_all_or_none_and_return_one_at_a_time() {
+    let small = AuthenticatedSourceCredits::new(2);
+    assert!(small.try_low_successors().is_none());
+    let _first = small.try_receive_count(Class::Low).unwrap();
+    let _second = small.try_receive_count(Class::Low).unwrap();
+    assert!(small.try_receive_count(Class::Low).is_none());
+
+    let credits = AuthenticatedSourceCredits::new(3);
+    let [first, second, last] = credits.try_low_successors().unwrap();
+    assert!(credits.try_receive_count(Class::Low).is_none());
+    assert!(credits.try_receive_count(Class::Safety).is_some());
+    drop(second);
+    let replacement = credits.try_receive_count(Class::Low).unwrap();
+    assert!(credits.try_receive_count(Class::Low).is_none());
+    drop((first, replacement));
+    assert!(credits.try_low_successors().is_none());
+    drop(last);
+    assert!(credits.try_low_successors().is_some());
+}
+
+#[test]
+fn grouped_successors_release_each_permit_and_charge_independently() {
+    let p = pool_with_maximum(8, 8192);
+    let source = p.bind(peer(1).id()).unwrap();
+    let i = Class::Low.index();
+    let size = 4096;
+    let charge = size + ENVELOPE_BYTES;
+    let check = |n| {
+        assert_eq!(used(&source.partition.counts[i]), n);
+        for budget in [
+            &p.class_bytes[i],
+            &p.frames.low,
+            &p.frames.low_decode_scratch,
+            &p.dispatch.low,
+        ] {
+            assert_eq!(used(budget), n * charge);
+        }
+    };
+    assert!(source.run_successors(0).is_none());
+    assert!(source.run_successors(p.max_plaintext[i] + 1).is_none());
+    check(0);
+    let [first, second, third] = source.run_successors(size).unwrap();
+    check(3);
+    drop(second);
+    check(2);
+    // Only two slots are free. Failed admission cannot strand any ownership.
+    assert!(source.run_successors(size).is_none());
+    check(2);
+    drop(third);
+    check(1);
+    let next = source.run_successors(size).unwrap();
+    check(4);
+    drop(first);
+    check(3);
+    drop(next);
+    check(0);
 }
 
 #[test]

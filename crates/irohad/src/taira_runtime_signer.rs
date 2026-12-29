@@ -209,12 +209,22 @@ fn validate_taira_storage_profile_v1(
     sorafs_provider_enabled: bool,
     sorafs_capacity_bytes: u64,
 ) -> Result<(), String> {
-    // A validator either runs no SoraFS provider under the base budget, or runs one under the
-    // exact provider budget whose SoraFS share also holds the guest and bundle ceilings.
+    use iroha_config::parameters::defaults::taira;
+
+    // A retained non-provider seat can arrive with the original split or the
+    // exact expansion installed by validator config retirement. Never combine
+    // one profile's budget with another profile's weights or provider policy.
+    let expanded = !sorafs_provider_enabled
+        && local_budget_bytes == Some(taira::EXPANDED_NEXUS_STORAGE_BUDGET_BYTES);
     let (budget, cap) = if sorafs_provider_enabled {
         (
             TAIRA_PROVIDER_NEXUS_STORAGE_BUDGET_BYTES_V1,
             TAIRA_PROVIDER_SORAFS_STORAGE_CAP_BYTES_V1,
+        )
+    } else if expanded {
+        (
+            taira::EXPANDED_NEXUS_STORAGE_BUDGET_BYTES,
+            TAIRA_SORAFS_STORAGE_CAP_BYTES_V1,
         )
     } else {
         (
@@ -227,9 +237,24 @@ fn validate_taira_storage_profile_v1(
             "Taira launcher requires the exact {budget}-byte Nexus storage budget"
         ));
     }
-    if weights.kura_blocks_bps != TAIRA_NEXUS_KURA_BLOCKS_BPS_V1
-        || weights.wsv_snapshots_bps != TAIRA_NEXUS_WSV_SNAPSHOTS_BPS_V1
-        || weights.sorafs_bps != TAIRA_NEXUS_SORAFS_BPS_V1
+    let expected = if expanded {
+        (
+            taira::EXPANDED_NEXUS_KURA_BLOCKS_BPS,
+            taira::EXPANDED_NEXUS_WSV_SNAPSHOTS_BPS,
+            taira::EXPANDED_NEXUS_SORAFS_BPS,
+        )
+    } else {
+        (
+            TAIRA_NEXUS_KURA_BLOCKS_BPS_V1,
+            TAIRA_NEXUS_WSV_SNAPSHOTS_BPS_V1,
+            TAIRA_NEXUS_SORAFS_BPS_V1,
+        )
+    };
+    if (
+        weights.kura_blocks_bps,
+        weights.wsv_snapshots_bps,
+        weights.sorafs_bps,
+    ) != expected
     {
         return Err("Taira launcher requires the exact V1 Nexus storage weights".to_owned());
     }
@@ -246,7 +271,7 @@ fn validate_taira_storage_profile_v1(
     Ok(())
 }
 
-fn validate_taira_launcher_config_v1(config: &Config) -> Result<(), String> {
+pub(crate) fn validate_taira_launcher_config_v1(config: &Config) -> Result<(), String> {
     if config.nexus.storage.max_wsv_memory_bytes.get()
         != iroha_config::parameters::defaults::taira::NEXUS_MAX_WSV_MEMORY_BYTES
     {
@@ -729,10 +754,16 @@ pub fn main_entry(build: iroha_core::release_identity::CompiledBuildMetadata) {
     if crate::beacon_bootstrap::dispatch_if_requested() {
         return;
     }
+    if let Some(code) = crate::pq_launcher::seat::dispatch_command_if_requested(build) {
+        std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
+    }
     crate::soracloud_runtime::dispatch_inrou_internal_launcher_if_requested();
     if std::env::args_os().any(|argument| invocation_does_not_start_a_node(&argument)) {
-        if let Err(report) = crate::run_with_config_guard(build, validate_taira_launcher_config_v1)
-        {
+        if let Err(report) = crate::run_with_config_guard(
+            build,
+            validate_taira_launcher_config_v1,
+            crate::enrolled_seat::PqFinalityRole::Selected(crate::pq_launcher::seat::select),
+        ) {
             eprintln!("{report:?}");
             std::process::exit(1);
         }
@@ -749,6 +780,7 @@ pub fn main_entry(build: iroha_core::release_identity::CompiledBuildMetadata) {
         build,
         &registry,
         validate_taira_launcher_config_v1,
+        crate::enrolled_seat::PqFinalityRole::Selected(crate::pq_launcher::seat::select),
     ) {
         eprintln!("{report:?}");
         std::process::exit(1);
@@ -1155,6 +1187,52 @@ mod tests {
                 .is_err(),
                 "normalized noncanonical source cap {configured_cap:?} must be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn launcher_storage_profile_accepts_only_the_exact_non_provider_expansion() {
+        let budget = 5_u64 * 1024 * 1024 * 1024;
+        let cap = TAIRA_SORAFS_STORAGE_CAP_BYTES_V1;
+        let expanded = NexusStorageWeights {
+            kura_blocks_bps: 4_000,
+            wsv_snapshots_bps: 1_000,
+            sorafs_bps: 5_000,
+        };
+        let check = |local, effective, weights, source, provider, actual| {
+            validate_taira_storage_profile_v1(
+                Some(local),
+                Some(effective),
+                weights,
+                source,
+                provider,
+                actual,
+            )
+        };
+        check(budget, budget, expanded, Some(cap), false, cap).unwrap();
+        let mut shifted = expanded;
+        shifted.kura_blocks_bps -= 1;
+        shifted.wsv_snapshots_bps += 1;
+        let old = TAIRA_NEXUS_STORAGE_BUDGET_BYTES_V1;
+        for (local, effective, weights, source, provider, actual) in [
+            (old, old, expanded, Some(cap), false, cap),
+            (budget, old, expanded, Some(cap), false, cap),
+            (budget + 1, budget + 1, expanded, Some(cap), false, cap),
+            (
+                budget,
+                budget,
+                canonical_storage_weights(),
+                Some(cap),
+                false,
+                cap,
+            ),
+            (budget, budget, shifted, Some(cap), false, cap),
+            (budget, budget, expanded, Some(cap), true, cap),
+            (budget, budget, expanded, None, false, cap),
+            (budget, budget, expanded, Some(cap + 1), false, cap),
+            (budget, budget, expanded, Some(cap), false, cap - 1),
+        ] {
+            assert!(check(local, effective, weights, source, provider, actual).is_err());
         }
     }
 

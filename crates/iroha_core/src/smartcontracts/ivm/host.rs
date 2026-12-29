@@ -3343,6 +3343,34 @@ enum NestedContractCallOutcome {
     Rollback,
     RollbackPreservingReads,
 }
+/// Append-only output shared by nested calls and multi-instruction syscalls.
+/// A rollback retains the allocation and restores the exact asset lookup prefix.
+struct QueuedOutputCheckpoint {
+    len: usize,
+    definition_end: usize,
+    items: u64,
+    bytes: u64,
+}
+impl QueuedOutputCheckpoint {
+    fn capture<QS>(host: &CoreHostImpl<'_, '_, QS>) -> Self {
+        Self {
+            len: host.queued.len(),
+            definition_end: host.asset_definition_queue_end,
+            items: host.instruction_queue_count,
+            bytes: host.instruction_queue_encoded_bytes,
+        }
+    }
+
+    fn restore<QS>(self, host: &mut CoreHostImpl<'_, '_, QS>) {
+        host.queued.truncate(self.len);
+        host.asset_definition_queue_end = self.definition_end;
+        host.instruction_queue_count = self.items;
+        host.instruction_queue_encoded_bytes = self.bytes;
+        if let Some(check) = &mut host.point_state {
+            check.invalidate();
+        }
+    }
+}
 struct NestedContractCallHostSnapshot {
     authority: AccountId,
     execution_class: HostExecutionClass,
@@ -3354,7 +3382,7 @@ struct NestedContractCallHostSnapshot {
     fastpq_batch_entries: Option<Vec<TransferAssetBatchEntry>>,
     default: ivm::host::DefaultHostForwardedCallCheckpoint,
     nft_seq: u64,
-    queued_len: usize,
+    output: QueuedOutputCheckpoint,
     journal_depth: usize,
     durable_read_paths_complete: bool,
     axt_state: Option<Arc<axt::HostAxtState>>,
@@ -3369,8 +3397,6 @@ struct NestedContractCallHostSnapshot {
     axt_proof_cache: Arc<BTreeMap<DataSpaceId, CachedProofEntry>>,
     last_axt_reject: Option<AxtRejectContext>,
     amx_budget_violation: Option<AmxBudgetViolation>,
-    output_count_before: u64,
-    output_bytes_before: u64,
     output_violation_before: Option<HostOutputBudgetViolation>,
 }
 impl HostExecutionArtifacts {
@@ -6030,6 +6056,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     /// extraction would discard an original proof owner. Deterministic output
     /// faults still permit diagnostic inspection, never certified application.
     pub fn drain_instructions(&mut self) -> Result<Vec<InstructionBox>, ivm::VMError> {
+        self.ensure_no_open_child()?;
         self.ensure_output_measurement()?;
         if self.carrier_queue_backing.is_some() {
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
@@ -6238,6 +6265,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         &mut self,
         contract_runtime_context: Option<ContractRuntimeExecutionContext>,
     ) -> Result<Vec<QueuedEffect>, ivm::VMError> {
+        self.ensure_no_open_child()?;
         self.ensure_output_measurement()?;
         if self.carrier_queue_backing.is_some() {
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
@@ -6378,6 +6406,16 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         self.instruction_queue_violation
             .map_or(Ok(()), |violation| Err(violation.into_vm_error()))
     }
+    /// An interrupted child can leave a journal open even before entering its VM.
+    /// Its output cannot be finalized or extracted as the parent's effects.
+    fn ensure_no_open_child(&self) -> Result<(), ivm::VMError> {
+        if self.nested_contract_call_depth != 0 || !self.nested_contract_call_journals.is_empty() {
+            return Err(ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
+                ivm::error::ExecutionDeferral::LocalInvariantViolation,
+            )));
+        }
+        Ok(())
+    }
     /// Discard a completed root invocation's effects when its outer Result is Err.
     ///
     /// The VM's protected return has already validated the complete signed callable
@@ -6387,15 +6425,11 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     /// # Errors
     /// Rejects an invalid result, unfinished nested frame, or exceeded output budget.
     pub fn finish_contract_result(&mut self, vm: &IVM) -> Result<bool, ivm::VMError> {
+        self.ensure_no_open_child()?;
         self.ensure_output_budget()?;
         let Some(context) = self.current_contract_runtime_context.as_ref() else {
             return Ok(false);
         };
-        if self.nested_contract_call_depth != 0 || !self.nested_contract_call_journals.is_empty() {
-            return Err(ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
-                ivm::error::ExecutionDeferral::LocalInvariantViolation,
-            )));
-        }
         let descriptor = vm
             .contract_interface()
             .and_then(|interface| {
@@ -6419,6 +6453,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         vm: &IVM,
         selector: &str,
     ) -> Result<bool, ivm::VMError> {
+        self.ensure_no_open_child()?;
         self.ensure_output_budget()?;
         if !matches!(
             self.execution_class,
@@ -6476,11 +6511,13 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         HostExecutionArtifacts,
         crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
     > {
-        self.ensure_output_budget().map_err(|error| {
-            crate::execution_attempt::vm_attempt_error(error, |error| {
-                ValidationFail::NotPermitted(error.to_string())
-            })
-        })?;
+        self.ensure_no_open_child()
+            .and_then(|()| self.ensure_output_budget())
+            .map_err(|error| {
+                crate::execution_attempt::vm_attempt_error(error, |error| {
+                    ValidationFail::NotPermitted(error.to_string())
+                })
+            })?;
         self.ensure_execution_artifacts_are_committable()?;
         self.ensure_view_execution_has_no_effect_artifacts()?;
         let confidential_gas_delta = crate::gas::sum_confidential_gas_costs(
@@ -7944,8 +7981,6 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         u32::try_from(len).map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))
     }
     fn snapshot_nested_contract_call(&mut self) -> NestedContractCallHostSnapshot {
-        let output_count_before = self.instruction_queue_count;
-        let output_bytes_before = self.instruction_queue_encoded_bytes;
         let output_violation_before = self.instruction_queue_violation;
         let journal_depth = self.nested_contract_call_journals.len();
         self.nested_contract_call_journals
@@ -7964,7 +7999,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             fastpq_batch_entries: self.fastpq_batch_entries.take(),
             default: self.default.begin_forwarded_call(),
             nft_seq: self.nft_seq,
-            queued_len: self.queued.len(),
+            output: QueuedOutputCheckpoint::capture(self),
             journal_depth,
             durable_read_paths_complete: self.state_access_log.durable_read_paths_complete,
             axt_state: self.axt_state.clone(),
@@ -7978,8 +8013,6 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             axt_proof_cache: self.axt_proof_cache.clone(),
             last_axt_reject: self.last_axt_reject.clone(),
             amx_budget_violation: self.amx_budget_violation,
-            output_count_before,
-            output_bytes_before,
             output_violation_before,
         }
     }
@@ -7999,7 +8032,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             fastpq_batch_entries,
             default,
             nft_seq,
-            queued_len,
+            output,
             journal_depth,
             durable_read_paths_complete,
             axt_state,
@@ -8013,8 +8046,6 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             axt_proof_cache,
             last_axt_reject,
             amx_budget_violation,
-            output_count_before,
-            output_bytes_before,
             output_violation_before,
         } = snapshot;
         if self.nested_contract_call_journals.len() != journal_depth.saturating_add(1) {
@@ -8044,9 +8075,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             }
             return Ok(());
         }
-        if let Some(check) = &mut self.point_state {
-            check.invalidate();
-        }
+        output.restore(self);
         if !self.default.rollback_forwarded_call(default) {
             return Err(ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
                 ivm::error::ExecutionDeferral::LocalInvariantViolation,
@@ -8084,8 +8113,6 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             state_writes_len,
         } = journal;
         self.nft_seq = nft_seq;
-        self.queued.truncate(queued_len);
-        self.asset_definition_queue_end = self.asset_definition_queue_end.min(queued_len);
         for (key, original) in durable_state_originals {
             match original.overlay {
                 OriginalMapEntry::Present(value) => {
@@ -8130,8 +8157,6 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         native_assign!(self.axt_proof_cache, axt_proof_cache);
         self.last_axt_reject = last_axt_reject;
         self.amx_budget_violation = amx_budget_violation;
-        self.instruction_queue_count = output_count_before;
-        self.instruction_queue_encoded_bytes = output_bytes_before;
         self.instruction_queue_violation = output_violation_before;
         if preserve_reads
             && output_violation_before.is_none()
@@ -9844,17 +9869,37 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         vm: &dyn ivm::host::SyscallContext,
         action: impl FnOnce(&mut Self) -> Result<u64, ivm::VMError>,
     ) -> Result<u64, ivm::VMError> {
-        let prior = std::mem::take(&mut self.queued);
-        let prior_end = std::mem::take(&mut self.asset_definition_queue_end);
-        let outcome = action(self);
-        let staged = std::mem::replace(&mut self.queued, prior);
-        let staged_end = std::mem::replace(&mut self.asset_definition_queue_end, prior_end);
+        // Both subscription handlers append to this queue. Keep the original
+        // effects in place until the entire suffix is priced and admitted.
+        struct Stage<'host, 'run, 'tx, QS> {
+            host: &'host mut CoreHostImpl<'run, 'tx, QS>,
+            rollback: Option<QueuedOutputCheckpoint>,
+        }
+        impl<QS> Drop for Stage<'_, '_, '_, QS> {
+            fn drop(&mut self) {
+                if let Some(checkpoint) = self.rollback.take() {
+                    checkpoint.restore(self.host);
+                    // Neither a failed measurement nor an interrupted action
+                    // can become a completed invocation after unwinding.
+                    if std::thread::panicking() {
+                        self.host
+                            .output_measurement_failure
+                            .get_or_insert(HostOutputMeasurementFailure::Incomplete);
+                    }
+                }
+            }
+        }
+        let mut stage = Stage {
+            rollback: Some(QueuedOutputCheckpoint::capture(self)),
+            host: self,
+        };
+        let outcome = action(stage.host);
+        // As in syscall dispatch, an output refusal takes precedence over
+        // an action error and remains recorded even after queue rollback.
+        stage.host.ensure_output_budget()?;
         let gas = outcome?;
         ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
-        if staged_end != 0 {
-            self.asset_definition_queue_end = self.queued.len() + staged_end;
-        }
-        self.queued.extend(staged);
+        stage.rollback = None;
         Ok(gas)
     }
     #[cfg(test)]
@@ -12764,6 +12809,7 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
         self.codec_host.begin_tx(declared)
     }
     fn finish_tx(&mut self) -> Result<ivm::host::AccessLog, ivm::VMError> {
+        self.ensure_no_open_child()?;
         self.ensure_output_budget()?;
         if !self.access_log_enabled {
             return Ok(ivm::host::AccessLog::default());

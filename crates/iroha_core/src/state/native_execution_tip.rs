@@ -13,6 +13,14 @@ use iroha_data_model::sumeragi_finality::KeyedStateRoot;
 use iroha_sumeragi::types::Hash32;
 
 mod taira;
+#[cfg(all(test, feature = "taira-cut"))]
+#[path = "../sumeragi/certified_chain/taira_cut/fixture.rs"]
+pub(crate) mod taira_cut_fixture;
+#[cfg(test)]
+#[path = "../sumeragi/certified_chain/taira_cut/restore_refusal_tests.rs"]
+pub(crate) mod taira_cut_refusal_tests;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub(crate) mod taira_fixture;
 pub(in crate::state) use taira::TairaCertifiedBlock;
 pub(crate) use taira::{advance_taira_current, taira_proof_error};
 

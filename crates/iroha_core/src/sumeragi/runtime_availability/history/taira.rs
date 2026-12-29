@@ -16,7 +16,7 @@ use iroha_data_model::{
         pq::TAIRA_CHAIN_ID_V1,
         taira_history::{TairaEncodingBoundaryV1, TairaHistoryV1, TairaOriginV1},
     },
-    sumeragi_lanes::{SumeragiLaneMergeSection, SumeragiLaneState},
+    sumeragi_lanes::{SumeragiLaneFrontier, SumeragiLaneMergeSection, SumeragiLaneState},
 };
 use norito::core as ncore;
 
@@ -353,6 +353,23 @@ impl LaneHistory {
     }
 }
 
+/// The merged frontier of one incarnation in a certified lane State: its live record, or its
+/// custody row after retirement.
+fn frontier_of(lanes: &SumeragiLaneState, incarnation: &[u8; 32]) -> Option<SumeragiLaneFrontier> {
+    lanes
+        .lanes
+        .iter()
+        .find(|record| &record.incarnation == incarnation)
+        .map(|record| record.merged)
+        .or_else(|| {
+            lanes
+                .custody
+                .iter()
+                .find(|row| &row.incarnation == incarnation)
+                .map(|row| row.merged)
+        })
+}
+
 impl HistoryScan {
     #[inline(never)]
     pub(super) fn observe_taira(
@@ -369,8 +386,9 @@ impl HistoryScan {
         if context.carrier_height != self.next || context.carrier_hash != hash {
             return Err(invalid("Taira lane context changed its original journal identity").into());
         }
+        let archived = self.next <= history.boundary.last_archived;
         let archived_merge;
-        let (candidate, source, section) = if self.next <= history.boundary.last_archived {
+        let (candidate, source, section) = if archived {
             if self.archived_proof.is_none() {
                 self.archived_proof = Some(
                     self.kura
@@ -391,13 +409,23 @@ impl HistoryScan {
             (candidate, source, block.lane_merge())
         };
         candidate.require_cut(&source.source, self.original_tip, self.evidence_cut)?;
-        let (source, creation) = source.validate(|lanes| {
-            if let Some(lookup) = lookup {
-                lookup.observe_parts(self.next, lanes, section, &mut self.selected)
+        let (source, (creation, frontier)) = source.validate(|lanes| {
+            let mut incarnation = Some(self.incarnation);
+            let creation = if let Some(lookup) = lookup {
+                let creation =
+                    lookup.observe_parts(self.next, lanes, section, &mut self.selected)?;
+                incarnation = lookup.incarnation();
+                creation
             } else {
-                self.selected.observe(self.next, lanes)
-            }
+                self.selected.observe(self.next, lanes)?
+            };
+            Ok((creation, incarnation.and_then(|id| frontier_of(lanes, &id))))
         })?;
+        // The archived State names each incarnation's last original block. A State that has
+        // already forgotten the incarnation keeps the value it certified before.
+        if archived && let Some(frontier) = frontier {
+            self.lane_cut_tip = LaneCutTip::from_frontier(&frontier);
+        }
         let bytes = self
             .current_bytes
             .take()
@@ -424,7 +452,20 @@ impl HistoryScan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sumeragi::runtime_availability::tests::fixed_lane_chain;
+    use crate::{
+        state::NativeExecutionProjectionV1,
+        sumeragi::{
+            certified_chain::{taira_suffix_fixture::SuffixAuthor, taira_test_committee},
+            lanes::{lane_genesis_hash, lane_genesis_result},
+            runtime_availability::tests::{fixed_lane_chain, fixed_lane_chain_at},
+            test_chain::fixture_keys,
+        },
+    };
+    use iroha_data_model::{
+        sumeragi_finality::FinalityValidator,
+        sumeragi_lanes::{SumeragiLaneCustody, SumeragiLaneCustodySigners, SumeragiLaneRecord},
+    };
+    use iroha_sumeragi::types::Hash32;
 
     fn proof(height: u64) -> SumeragiFinalityProof {
         let bytes: &[u8] = match height {
@@ -586,6 +627,200 @@ mod tests {
                 .is_err()
         );
         assert!(scan.finish().is_none());
+    }
+
+    /// The frontier of a lane whose block `height` was the last to be merged.
+    fn frontier(height: u8) -> SumeragiLaneFrontier {
+        SumeragiLaneFrontier {
+            height: height.into(),
+            block_hash: [height; 32],
+            result: [height | 0x80; 32],
+        }
+    }
+
+    /// Let `scan` walk the public originals 1 to 3 and then one block for each of `states`, the
+    /// complete lane States from height 4 on. The last block is the first current one, A+1. The
+    /// blocks before it are archived and pass the archive reader.
+    ///
+    /// The keys of the real committee are not available, so test keys sign from height 4 on.
+    fn walk(scan: &mut HistoryScan, states: &[SumeragiLaneState]) {
+        let [first, second, third] = [1, 2, 3].map(proof);
+        let mut history = TairaOriginV1::authenticate(&first).unwrap().into_history();
+        let foundation = history.advance_with_source_anchor(&second).unwrap();
+        let anchor = history.advance_with_source_anchor(&third).unwrap();
+        let mut author = SuffixAuthor::after(&anchor, fixture_keys(), 1_000);
+        let committee = author
+            .epoch()
+            .committee
+            .iter()
+            .map(|member| FinalityValidator {
+                public_key: member.validator.public_key().clone(),
+                proof_of_possession: member.proof_of_possession.clone(),
+            })
+            .collect::<Vec<_>>();
+        let blocks = states
+            .iter()
+            .map(|lanes| {
+                author.certify_lanes(lanes.clone());
+                let block = author.propose();
+                author.commit(block, None, None)
+            })
+            .collect::<Vec<_>>();
+        author.authorize(3, &blocks[0]);
+        let [.., last, next] = blocks.as_slice() else {
+            unreachable!("an archived and a current block")
+        };
+        let boundary = TairaEncodingBoundaryV1 {
+            network: author.network(),
+            foundation_height: 2,
+            foundation_block: foundation.block_hash(),
+            last_archived: 2 + blocks.len() as u64,
+            archived_block: last.block.hash(),
+            archived_result: last.result.0,
+            current_block: next.block.hash(),
+            current_result: next.result.0,
+        };
+        let handover = TairaEncodingBoundaryV1 {
+            last_archived: 3,
+            current_block: blocks[0].block.hash(),
+            ..boundary
+        };
+        assert!(taira_test_committee(&mut history, &handover).is_some());
+        scan.taira = Some(LaneHistory {
+            boundary,
+            walk: Some(history),
+        });
+        for (height, (block, lanes)) in (4..).zip(blocks.iter().zip(states)) {
+            let hash = block.block.hash();
+            let context = norito::encode_canonical(&NativeExecutionProjectionV1 {
+                carrier_height: height,
+                carrier_hash: hash,
+                lanes: lanes.clone(),
+                ordinary_writes: Vec::new(),
+                casting_bindings: Vec::new(),
+                sccp_delta: Vec::new(),
+            })
+            .unwrap();
+            let mut bytes = ChargedBuffer::new(context.len(), &scan.budget).unwrap();
+            bytes.append(&context).unwrap();
+            scan.next = height;
+            scan.current_bytes = Some(bytes);
+            if height <= boundary.last_archived {
+                scan.archived_proof = Some(SumeragiFinalityProof {
+                    block_header: block.block.header(),
+                    block_wire: block.block.encode_wire().unwrap(),
+                    committee: committee.clone(),
+                });
+            } else {
+                scan.current =
+                    Some(SharedSignedBlock::try_new(block.block.clone(), &scan.budget).unwrap());
+            }
+            scan.observe_taira(hash, None).unwrap();
+            assert_eq!(scan.taira.as_ref().unwrap().tip().unwrap().0, height);
+        }
+    }
+
+    /// The archive walk is the only source of a cut tip in production. It names the lane's last
+    /// merged block of the State of A, neither an earlier one nor one that A+1 merged.
+    #[test]
+    fn the_cut_tip_is_the_last_merged_block_of_the_last_archived_state() {
+        // The tip of this State, 3, is outside the walk from height 4 on.
+        let (chain, record, _epoch) = fixed_lane_chain_at(3);
+        let network = NetworkId::from_genesis_hash(proof(1).block_header.hash());
+        let created = SumeragiLaneRecord {
+            created_at: 4,
+            active_from: 6,
+            merged_at: 6,
+            ..record.clone()
+        };
+        let created = SumeragiLaneRecord {
+            merged: SumeragiLaneFrontier {
+                height: 0,
+                block_hash: lane_genesis_hash(&network, &created).0,
+                result: lane_genesis_result(&created).0,
+            },
+            ..created
+        };
+        let live = |record: SumeragiLaneRecord| SumeragiLaneState {
+            lanes: vec![record],
+            incarnations: 1,
+            ..SumeragiLaneState::default()
+        };
+        let merged = |merged_at: u64, block: u8| {
+            live(SumeragiLaneRecord {
+                merged: frontier(block),
+                merged_at,
+                ..created.clone()
+            })
+        };
+        let retired = SumeragiLaneState {
+            custody: vec![SumeragiLaneCustody {
+                lane: record.lane,
+                incarnation: record.incarnation,
+                instance: [1; 32],
+                created_at: 4,
+                merged: frontier(10),
+                signer_count: 4,
+                signers: SumeragiLaneCustodySigners::default(),
+                evidence_horizon: 1,
+                slashing_delay: 1,
+                retired_at: Some(8),
+            }],
+            incarnations: 1,
+            ..SumeragiLaneState::default()
+        };
+        let forgotten = SumeragiLaneState {
+            incarnations: 1,
+            ..SumeragiLaneState::default()
+        };
+        let empty = live(created.clone());
+        for (states, expected) in [
+            // Nothing was merged up to A = 6. The first merge is in the current block 7.
+            (
+                vec![empty.clone(), empty.clone(), empty.clone(), merged(7, 9)],
+                None,
+            ),
+            // A = 8 merged up to lane block 10, and the current block 9 up to 12.
+            (
+                vec![
+                    empty.clone(),
+                    empty.clone(),
+                    empty.clone(),
+                    merged(7, 9),
+                    merged(8, 10),
+                    merged(9, 12),
+                ],
+                Some(10),
+            ),
+            // The lane retired at 8, after its block 10, and the State of A = 9 forgot it.
+            (
+                vec![
+                    empty.clone(),
+                    empty.clone(),
+                    empty,
+                    merged(7, 9),
+                    retired,
+                    forgotten.clone(),
+                    forgotten,
+                ],
+                Some(10),
+            ),
+        ] {
+            let mut scan = HistoryScan::open(chain.state(), record.lane, record.incarnation)
+                .unwrap()
+                .unwrap();
+            walk(&mut scan, &states);
+            assert_eq!(scan.lane_cut_tip(), None, "the scan is not complete");
+            scan.completed = true;
+            assert_eq!(
+                scan.lane_cut_tip(),
+                expected.map(|height: u8| LaneCutTip {
+                    height: height.into(),
+                    block_hash: Hash32([height; 32]),
+                    result: Hash32([height | 0x80; 32]),
+                })
+            );
+        }
     }
 
     #[test]

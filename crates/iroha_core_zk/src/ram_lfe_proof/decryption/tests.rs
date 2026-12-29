@@ -4,6 +4,16 @@ use iroha_zkp_vole::quicksilver::Relation;
 
 use super::*;
 
+// Only the combined claim verifier can return an identifier to callers.
+// Exercise partial opening streams directly without exposing a second API.
+fn check_prefix(
+    context: &OpeningContext<'_>,
+    material: OpeningMaterial<'_>,
+    parts: impl IntoIterator<Item = OpeningPart>,
+) -> Result<(), Error> {
+    context.begin_opening(material, parts)?.finish().map(drop)
+}
+
 pub(in crate::ram_lfe_proof) fn check_real_opening(
     context: &OpeningContext<'_>,
     key: &IdentifierKey,
@@ -15,8 +25,8 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
         .with_prover(key, prover, material, result, |eq, inputs, header| {
             let binding = Binding::new(eq, &header, inputs.commitments())?;
             let first = inputs.trace(&binding, 0, &[0; CARRY_BYTES])?;
-            assert_eq!(first.images.previous, endpoint());
-            assert_eq!(first.images.packed, header.packed_plaintext);
+            assert_eq!(first.images.previous, transition::endpoint::<Weights>());
+            assert_eq!(first.images.message, header.packed_plaintext);
             assert_eq!(first.images.block, binding.commitments[0]);
             let second = inputs.trace(&binding, 1, &first.carry)?;
             assert_eq!(second.images.previous, first.images.next);
@@ -35,53 +45,75 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
         binding.weights.iter().all(|w| w.len() == EQUATIONS
             && w.iter().filter(|r| r.phase.is_some()).count() == 2 * ROUNDS)
     );
-    binding.verify(0, endpoint(), &part).unwrap();
-    assert!(binding.verify(1, endpoint(), &part).is_err());
-    assert!(binding.verify(BLOCKS - 1, endpoint(), &part).is_err());
+    binding
+        .verify(0, transition::endpoint::<Weights>(), &part)
+        .unwrap();
+    assert!(
+        binding
+            .verify(1, transition::endpoint::<Weights>(), &part)
+            .is_err()
+    );
+    assert!(
+        binding
+            .verify(BLOCKS - 1, transition::endpoint::<Weights>(), &part)
+            .is_err()
+    );
     assert!(binding.verify(0, [1; 48], &part).is_err());
     binding.packed[0] ^= 1;
-    assert!(binding.verify(0, endpoint(), &part).is_err());
+    assert!(
+        binding
+            .verify(0, transition::endpoint::<Weights>(), &part)
+            .is_err()
+    );
     binding.packed[0] ^= 1;
     part.next[0] ^= 1;
-    assert!(binding.verify(0, endpoint(), &part).is_err());
+    assert!(
+        binding
+            .verify(0, transition::endpoint::<Weights>(), &part)
+            .is_err()
+    );
     part.next[0] ^= 1;
     let mut changed = commitments.clone();
     changed.swap(BLOCKS - 1, BLOCKS - 2);
     let rebound = Binding::new(&eq, &header, changed).unwrap();
     assert_ne!(binding.digest, rebound.digest);
-    assert!(rebound.verify(0, endpoint(), &part).is_err());
+    assert!(
+        rebound
+            .verify(0, transition::endpoint::<Weights>(), &part)
+            .is_err()
+    );
 
     assert!(matches!(
-        context.verify_opening(material, []),
+        check_prefix(context, material, []),
         Err(Error::Incomplete)
     ));
     assert!(matches!(
-        context.verify_opening(material, [start()]),
+        check_prefix(context, material, [start()]),
         Err(Error::Incomplete)
     ));
     assert!(matches!(
-        context.verify_opening(material, [start(), start()]),
+        check_prefix(context, material, [start(), start()]),
         Err(Error::Rejected)
     ));
     for count in [0, BLOCKS - 1, BLOCKS + 1] {
         let wrong = OpeningPart::Derivation(Box::new(header.clone()), vec![[0; 48]; count]);
         assert!(matches!(
-            context.verify_opening(material, [wrong]),
+            check_prefix(context, material, [wrong]),
             Err(Error::Rejected)
         ));
     }
     let malformed = || {
         OpeningPart::Block(DecryptionBlock {
-            next: endpoint(),
+            next: transition::endpoint::<Weights>(),
             proof: Vec::new(),
         })
     };
     assert!(matches!(
-        context.verify_opening(material, [malformed()]),
+        check_prefix(context, material, [malformed()]),
         Err(Error::Rejected)
     ));
     assert!(matches!(
-        context.verify_opening(material, [start(), malformed()]),
+        check_prefix(context, material, [start(), malformed()]),
         Err(Error::Rejected)
     ));
     let duplicate = DecryptionBlock {
@@ -89,7 +121,8 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
         proof: part.proof.clone(),
     };
     assert!(matches!(
-        context.verify_opening(
+        check_prefix(
+            context,
             material,
             [
                 start(),
@@ -103,7 +136,7 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
         Err(Error::Rejected)
     ));
     assert!(matches!(
-        context.verify_opening(material, [start(), OpeningPart::Block(part)]),
+        check_prefix(context, material, [start(), OpeningPart::Block(part)]),
         Err(Error::Incomplete)
     ));
     header
@@ -124,11 +157,10 @@ fn block_binds_signed_limits_strides_padding_and_carry() {
     let row = Block {
         index: 0,
         weights: &weights,
-        error_bound: 1,
-        phase_bound: 256,
+        bounds: (1, 256),
     };
-    assert_eq!(row.witness_bits(), 3_189_328);
-    assert_eq!(row.constraints(), 3_179_209);
+    assert_eq!(row.witness_bits(), 2_224_136);
+    assert_eq!(row.constraints(), 2_214_017);
     let mut block = Zeroizing::new([0; BLOCK_BYTES]);
     block[0] = 1;
     // -1 secret, -1 error and -256 phase reduce to plaintext one.
@@ -137,16 +169,19 @@ fn block_binds_signed_limits_strides_padding_and_carry() {
     let mut packed = [0; 256];
     packed[0] = 1;
     let private = Private {
-        block: &block,
+        block: &block[..],
         blinding: &[0x91; 32],
-        packed: &packed,
+        message: &packed,
         previous: &[0; CARRY_BYTES],
         next_salt: &[0; 32],
     };
     let trace = row.trace(&private).unwrap();
-    assert_eq!(trace.images.block, commitment(0, &block));
-    assert_eq!(trace.images.previous, endpoint());
-    assert_eq!(trace.images.next, endpoint());
+    assert_eq!(
+        trace.images.block,
+        transition::commitment::<Weights>(0, &block[..])
+    );
+    assert_eq!(trace.images.previous, transition::endpoint::<Weights>());
+    assert_eq!(trace.images.next, transition::endpoint::<Weights>());
     assert_eq!(*trace.carry, [0; CARRY_BYTES]);
     let mut check = circuit::Trace::empty(0);
     check.bytes = trace.bytes;
@@ -174,7 +209,7 @@ fn block_binds_signed_limits_strides_padding_and_carry() {
     }
     assert!(
         Block {
-            phase_bound: 255,
+            bounds: (1, 255),
             ..row
         }
         .trace(&private)
@@ -182,7 +217,7 @@ fn block_binds_signed_limits_strides_padding_and_carry() {
     );
     assert!(
         Block {
-            error_bound: 0,
+            bounds: (0, 256),
             ..row
         }
         .trace(&private)
@@ -194,7 +229,7 @@ fn block_binds_signed_limits_strides_padding_and_carry() {
         bad[position] ^= mask;
         assert!(
             row.trace(&Private {
-                block: &bad,
+                block: &bad[..],
                 ..private
             })
             .is_err()
@@ -217,7 +252,7 @@ fn block_binds_signed_limits_strides_padding_and_carry() {
             ..private
         })
         .unwrap();
-    assert_ne!(linked.images.next, endpoint());
+    assert_ne!(linked.images.next, transition::endpoint::<Weights>());
     assert_eq!(linked.carry[32], 1);
 }
 

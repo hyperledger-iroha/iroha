@@ -21,33 +21,70 @@ IMAGE = "9ebe5c87bdb33dd836376b563417f8069722c587d59359a3dfbf0db33605d823"
 
 
 def proof():
+    aspects = [
+        "the bytecode returns wherever the source returns",
+        "the bytecode returns only where the source returns",
+        "the bytecode rejects with the error of the source",
+        "the result is the source result",
+        "`pending` is left as the source leaves it",
+        "the queued ledger effects are those of the source",
+    ]
+
+    source = {
+        "finishes": ["unfolded tick decreases pending without going negative",
+                     "tick returns successfully and satisfies modeled commit conditions whenever pending > 0"],
+        "hajimari": ["pending == 2", "finishes: pending >= 0"],
+        "tick": ["subtraction stays in the `int` domain", "pending == old(pending) - 1",
+                 "finishes: pending >= 0", "finishes: pending decreases when positive and stays zero"],
+    }
+
     def unit(kind, name, *goals):
         return {"kind": kind, "name": name, "obligations": [
-            {"id": f"Drain::{name}/{goal}/{index}", "kind": goal,
-             "status": "proved", "certificate": {"nodes": 3}}
+            {"id": f"Drain::{name}/{goal}/{index}", "kind": goal, "status": "proved",
+             "title": aspects[index] if goal == "bytecode" else source[name][index],
+             "counterexample": None, "detail": None,
+             "certificate": {"nodes": 3, "digest": "ab" * 32}}
             for index, goal in enumerate(goals)
         ]}
 
     return {
         "schema": "iroha.proof_report.v1", "specified": True, "proved": True,
-        "subject": {"name": "Drain", "image_hash": IMAGE, "require_coverage": True,
+        "subject": {"kind": "seiyaku", "name": "Drain", "image_hash": IMAGE, "require_coverage": True,
                     "host_profile": "iroha.ivm.c10.v1", "compiler_policy": POLICY,
                     "queued_ledger": False, "invariant_scope": "fresh_only",
                     "imports": [], "callees": [], "artifact_hex": ARTIFACT.hex()},
-        "totals": {"proved": 6, "refuted": 0, "unknown": 0, "unsupported": 0},
-        "entries": [{"kind": kind, "name": name, "source_obligations": 1,
-                     "bytecode_obligations": 1, "success": "model", "nontrivial_ensures": 1,
+        "assumptions": [
+            "progress `finishes` for rank `pending` assumes a fixed active code selection. While work remains, "
+            "authorized `tick` submissions must eventually be scheduled with enough resources "
+            "and their effects must eventually settle. Rejections and rollbacks do not count. "
+            "Under these assumptions the rank reaches zero within its starting value in settled "
+            "driver calls and stays zero",
+            "invariants cover fresh deployment only. For replacement, supply --upgrade-from "
+            "to check retained state or define a kaizen that establishes the invariants",
+            "executable ledger reads use the invocation snapshot. Ledger postconditions project "
+            "queued principal effects conditional on successful settlement. Host authorization, "
+            "admission fees, network fees, triggers and final settlement need separate checks",
+            "the bytecode comparison covers executions that do not run out of gas, memory, stack "
+            "or state size, and assumes that every durable scalar exists at the entries other than "
+            "`hajimari`",
+        ],
+        "totals": {"proved": 20, "refuted": 0, "unknown": 0, "unsupported": 0},
+        "entries": [{"kind": kind, "name": name, "source_obligations": count,
+                     "bytecode_obligations": 6, "success": "model", "nontrivial_ensures": 1,
+                     "requires": requires, "ensures": 1, "invariants": 1, "transitions": 0,
                      "implicit_faults": True}
-                    for kind, name in [("hajimari", "hajimari"), ("kotoage", "tick")]],
+                    for kind, name, count, requires in [("hajimari", "hajimari", 2, 0), ("kotoage", "tick", 4, 1)]],
         "units": [
-            unit("progress", "finishes", "driver-return", "progress"),
-            unit("hajimari", "hajimari", "ensures"), unit("kotoage", "tick", "ensures"),
-            unit("bytecode", "hajimari", "bytecode"), unit("bytecode", "tick", "bytecode"),
+            unit("progress", "finishes", "progress", "driver-return"),
+            unit("hajimari", "hajimari", "ensures", "invariant"),
+            unit("kotoage", "tick", "arithmetic", "ensures", "invariant", "progress"),
+            unit("bytecode", "hajimari", *(["bytecode"] * 6)),
+            unit("bytecode", "tick", *(["bytecode"] * 6)),
         ],
         "checkers": [
-            {"name": "lean", "status": "checked"},
-            {"name": "kotodama-kernel", "status": "checked"},
-            {"name": "ivm-bytecode", "status": "checked", "functions": {"total": 2, "validated": 2}},
+            {"name": "lean", "version": "4.30.0", "status": "checked"},
+            {"name": "kotodama-kernel", "version": "1", "status": "checked"},
+            {"name": "ivm-bytecode", "version": "1", "status": "checked", "functions": {"total": 2, "validated": 2}},
             {
                 "name": "ivm-return-gas", "scope": "prepared_root_return", "status": "checked",
                 "schedule_hash": SCHEDULE, "pricing_hash": PRICING,
@@ -112,6 +149,20 @@ def proof():
     }
 
 
+def listing(*names):
+    rows = "".join(f"{name}: test\n" for name in names)
+    if rows:
+        rows += "\n"
+    unit = "test" if len(names) == 1 else "tests"
+    return f"{rows}{len(names)} {unit}, 0 benchmarks\n"
+
+
+def execution(*names):
+    unit = "test" if len(names) == 1 else "tests"
+    rows = "".join(f"test {name} ... ok\n" for name in names)
+    return f"\nrunning {len(names)} {unit}\n{rows}\nsuccesses:\n" + summary(*names)
+
+
 def summary(*names):
     listed = "\n".join(f"    {name}" for name in names)
     return (f"\nsuccesses:\n{listed}\n\ntest result: ok. {len(names)} passed; 0 failed; "
@@ -127,13 +178,30 @@ def transcript():
     rows.append(f"KOTODAMA_PROFILE abi={ABI} schedule={SCHEDULE} policy={POLICY} transfer=180 codec=32 "
                 f"arguments=3465034 utility=32 return_bytes=1048537 pricing={PRICING}")
     rows.append(f"KOTODAMA_DRIVER image_hash={IMAGE} gas_limit={gate.GAS_LIMIT}")
-    for height, (method, status) in enumerate(gate.CHARGES, 2):
-        rows.append(f"KOTODAMA_SETTLED method={method} tx={2 * height + 1:064x} height={height} "
-                    f"status={status} validators=4 fee=1.005 gas=100")
-    for height, method, principal in [(7, "deposit", 10), (8, "release_if_ready", 10),
-                                       (9, "release_if_ready", 0)]:
-        rows.append(f"KOTODAMA_REPLAYED method={method} tx={2 * height + 1:064x} height={height} tip=9 "
-                    f"principal={principal} fee=1.005 limit=501 unused=499.995")
+    for refund in (False, True):
+        action = "refund" if refund else "release_if_ready"
+        prefix = "ESCROW_REFUND" if refund else "KOTODAMA"
+        calls = [("open_escrow", "Applied"), ("deposit", "Applied"), ("refund", "Applied"),
+                 ("refund", "Rejected")] if refund else gate.CHARGES
+        offset = 100 if refund else 0
+        genesis = ("37" if refund else "15") * 32
+        for height, (method, status) in enumerate(calls, 10 if refund else 2):
+            tx = 2 * height + 1 + offset
+            rows.append(f"{prefix}_SETTLED method={method} tx={tx:064x} height={height} "
+                        f"status={status} validators=4 fee=1.005 gas=100")
+            if method == "deposit" or (method == action and status == "Rejected"):
+                rows.append(f"ESCROW_RESTART method={action} genesis={genesis} tx={tx:064x} "
+                            f"height={height} validators=4 exits=4")
+        tip = 13 if refund else 9
+        final = 2 * tip + 1 + offset
+        for peer in range(4):
+            rows.append(f"ESCROW_STORE method={action} genesis={genesis} peer={201 + offset + 2 * peer:064x} "
+                        f"tip={tip} block={401 + offset:064x} deposit={final-4:064x} close={final-2:064x} "
+                        f"retry={final:064x} rows=3 exits=1")
+        for h, method in [(tip-2, "deposit"), (tip-1, action), (tip, action)]:
+            amount = 3 if refund else 10
+            rows.append(f"{prefix}_REPLAYED method={method} tx={2*h+1+offset:064x} height={h} tip={tip} "
+                        f"principal={0 if h == tip else amount} fee=1.005 limit=501 unused=499.995")
     return "\n".join(rows) + summary(COUNTER, gate.PAID)
 
 
@@ -295,6 +363,48 @@ class Qualification(unittest.TestCase):
         self.assertIn("fixed_context_preflight_matches_canonical_publication",
                       gate.SCENARIOS["iroha_core"])
 
+    def test_oracle_gas_requires_each_exact_core_case(self):
+        module = "smartcontracts::ivm::host::tests::oracle_gas_tests::"
+        required = {module + case for case in (
+            "oracle_batch_preflights_the_aggregate_price_before_queueing",
+            "oracle_bounded_quotes_match_core_preparation",
+            "oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv",
+            "oracle_native_reservations_cover_metered_queues_and_refund_the_difference",
+            "oracle_ordered_queue_matches_the_lean_threshold_and_net_charge",
+            "oracle_reserve_minimum_agrees_with_production_preparation",
+            "oracle_sysvar_payload_uses_the_schedule_and_saturates",
+        )}
+        planned = required | gate.ORACLE_PROFILE_TESTS | {module + "another_valid_test"}
+        gate.validate("iroha_core", planned, summary(*sorted(planned)))
+        for case in sorted(required):
+            for replacement in (set(), {case + "_other"}, {"other::" + case}):
+                with self.subTest(case=case, replacement=replacement):
+                    changed = (planned - {case}) | replacement
+                    with self.assertRaisesRegex(ValueError, case):
+                        gate.validate("iroha_core", changed, summary(*sorted(changed)))
+
+    def test_oracle_profile_admission_prices_and_gas_setup_are_required(self):
+        reading = "smartcontracts::ivm::host::oracle_reading::tests::"
+        host = "smartcontracts::ivm::host::tests::authenticated_test_probe_"
+        expected = {
+            "executor::oracle_profile_admission_tests::aggregation_tracks_the_current_root_and_never_runs_at_genesis",
+            "runtime::catalog::oracle_profile::tests::oracle_host_is_reviewable_but_neither_advertised_nor_selectable",
+            "smartcontracts::ivm::profile::tests::oracle_candidate_is_distinct_and_unavailable_for_execution",
+            reading + "oracle_clocks_follow_the_execution_class_on_a_shared_host",
+            reading + "oracle_registry_and_native_instruction_prices_agree",
+            reading + "oracle_view_requires_a_header_and_generic_host_stays_closed",
+            reading + "reading_follows_registration_history_and_active_version",
+            reading + "reading_is_refused_without_state_or_with_a_future_event",
+            host + "completes_unit_and_preserves_syscall_observation",
+            host + "setup_gas_matches_real_root_and_staging_work",
+        }
+        for name in sorted(expected):
+            with self.subTest(missing=name):
+                self.assertTrue(any(s in name for s in gate.SCENARIOS["iroha_core"]))
+                changed = gate.ORACLE_GAS_TESTS | (expected - {name}) | {name + "_other"}
+                with self.assertRaisesRegex(ValueError, name):
+                    gate.validate("iroha_core", changed, summary(*sorted(changed)))
+
     def test_subscription_refusal_and_success_paths_are_required(self):
         required = (
             "subscription_json_distinguishes_document_limit_from_local_refusal",
@@ -316,13 +426,13 @@ class Qualification(unittest.TestCase):
             def run(command, **kwargs):
                 self.assertIn("--test-threads=1", command)
                 self.assertEqual(kwargs["cwd"], gate.ROOT / "crates/ivm")
-                kwargs["stdout"].write(summary("kotodama_call_facts::one"))
+                kwargs["stdout"].write(execution("kotodama_call_facts::one"))
 
             root = Path(temp)
-            selected = "kotodama_call_facts::one: test\n"
-            inventory = selected + "ignored: test\n" + "".join(f"other{i}: test\n" for i in range(4))
+            selected = listing("kotodama_call_facts::one")
+            inventory = listing("kotodama_call_facts::one", "ignored", *(f"other{i}" for i in range(4)))
             with (patch.object(gate.subprocess, "check_output",
-                               side_effect=[selected, inventory, "ignored: test\n"]),
+                               side_effect=[selected, inventory, listing("ignored")]),
                   patch.object(gate.subprocess, "run", side_effect=run)):
                 self.assertEqual(gate.suite("ivm_group_04", Path("binary"), {}, root), 1)
             self.assertEqual(json.loads((root / "ivm_group_04.inventory.json").read_text()), {
@@ -330,6 +440,61 @@ class Qualification(unittest.TestCase):
                 "filtered": ["ignored", "other0", "other1", "other2", "other3"],
                 "normally_ignored": ["ignored"],
             })
+
+    def test_inventory_rejects_inconsistent_discovery_and_result_counts(self):
+        chosen = "kotodama_call_facts::one"
+        unselected = ("other", "two", "three", "four", "five")
+        full = listing(chosen, *unselected)
+        transcript = execution(chosen)
+        cases = {
+            "ignored test reported as run": (listing(chosen), full, listing(chosen), transcript),
+            "missing execution": (listing(chosen), full, listing(), summary(chosen)),
+            "wrong running count": (listing(chosen), full, listing(), transcript.replace("running 1", "running 99")),
+            "wrong test started": (listing(chosen), full, listing(), transcript.replace("::one ...", "::two ...")),
+            "failed row": (listing(chosen), full, listing(), transcript.replace("... ok", "... FAILED")),
+            "duplicate pass": (listing(chosen), full, listing(), transcript.replace("... ok", "... ok\nok")),
+            "matching case omitted": (listing(chosen), listing(chosen, "kotodama_call_facts::two",
+                                                                *unselected[1:]), listing(), execution(chosen)),
+            "extra selected case": (listing(chosen, "other"), full, listing(), execution(chosen, "other")),
+            "duplicate selected": (listing(chosen, chosen), full, listing(), execution(chosen)),
+            "duplicate full": (listing(chosen), listing(chosen, *unselected, "other"), listing(), execution(chosen)),
+            "duplicate ignored": (listing(chosen), full, listing("other", "other"), execution(chosen)),
+            "truncated listing": (listing(chosen), full.split("\n\n")[0], listing(), execution(chosen)),
+            "unparsed row": (listing(chosen), full.replace("other: test", "other: ???"), listing(), execution(chosen)),
+            "wrong total": (listing(chosen), full.replace("6 tests", "5 tests"), listing(), execution(chosen)),
+            "wrong filtered": (listing(chosen), full, listing(), execution(chosen).replace("5 filtered", "4 filtered")),
+        }
+        for label, (selected, inventory, ignored, log) in cases.items():
+            with self.subTest(label=label), TemporaryDirectory() as temp:
+                def run(command, **kwargs):
+                    kwargs["stdout"].write(log)
+
+                with (patch.object(gate.subprocess, "check_output", side_effect=[selected, inventory, ignored]),
+                      patch.object(gate.subprocess, "run", side_effect=run), self.assertRaises(ValueError)):
+                    gate.suite("ivm_group_04", Path("binary"), {}, Path(temp))
+
+    def test_qualification_requires_named_price_and_network_cases(self):
+        for name, case in (
+            ("ivm", "gas::tests::oracle_schedule_binds_all_native_rates_and_quote_fields"),
+            ("ivm_group_03", "gas_schedule_hash::schedule_hash_matches_expected_digest"),
+            ("core_api", "contracts::ivm_proved::four_validator_ivm_proved_rejects_unavailable_execution_and_preserves_state"),
+        ):
+            with self.subTest(case=case), TemporaryDirectory() as temp:
+                other = case + "_unrelated"
+                cases = {other} | {s + "case" for s in gate.SCENARIOS[name]}
+                selected = listing(*sorted(cases))
+                with (patch.object(gate.subprocess, "check_output", side_effect=[selected, selected, listing()]),
+                      patch.object(gate.subprocess, "run") as runner, self.assertRaisesRegex(ValueError, case)):
+                    gate.suite(name, Path("binary"), {}, Path(temp))
+                runner.assert_not_called()
+
+    def test_required_ignored_network_case_is_accounted_for(self):
+        selected = listing(*sorted(gate.REQUIRED_TESTS["core_api"]))
+        with (TemporaryDirectory() as temp,
+              patch.object(gate.subprocess, "check_output", side_effect=[selected, selected, listing()]),
+              patch.object(gate.subprocess, "run") as runner, self.assertRaisesRegex(ValueError, "IvmProved")):
+            gate.suite("core_api", Path("binary"), {}, Path(temp))
+        runner.assert_not_called()
 
     def test_a_failed_build_keeps_candidate_identity_and_failure(self):
         with TemporaryDirectory() as temp:
@@ -353,18 +518,21 @@ class Qualification(unittest.TestCase):
             ("iroha_core", "oracle_balance_query_matches_the_measured_budget_and_refund"),
             ("iroha_core", "get_account_balance_syscall_"),
             ("kotodama_lang", "compiler::call_facts::tests::"),
+            ("koto", "verify::tests::lean_requires_a_term_for_every_proved_goal"),
+            ("koto", "verify::tests::lean_exports_only_certified_goals_of_partial_reports"),
+            ("koto", "verify::tests::lean_source_and_bytecode_with_the_same_stem_both_survive"),
+            ("koto", "verify::tests::lean_names_are_unique_after_sanitization_and_case_folding"),
             ("kotodama_toolchain", "koto_test_driver::tests::a_literal_argument_in_one_file"),
         ):
             with self.subTest(name=name):
                 self.assertTrue(any(s.startswith(missing) for s in gate.SCENARIOS[name]))
-                listing = "".join(f"{s}case: test\n" for s in gate.SCENARIOS[name]
-                                  if not s.startswith(missing))
-                with patch.object(gate.subprocess, "check_output", return_value=listing):
+                partial = listing(*(f"{s}case" for s in gate.SCENARIOS[name] if not s.startswith(missing)))
+                with patch.object(gate.subprocess, "check_output", return_value=partial):
                     with self.assertRaisesRegex(ValueError, "no test found"):
                         gate.suite(name, Path("binary"), {}, Path("."))
 
     def test_proof_must_identify_the_actual_compiler_and_driver_source(self):
-        with TemporaryDirectory() as temp, patch.object(gate.subprocess, "run"):
+        with TemporaryDirectory() as temp, patch.object(gate.subprocess, "run") as run:
             root = Path(temp)
             compiler = root / "koto"
             compiler.write_bytes(b"koto")
@@ -380,20 +548,60 @@ class Qualification(unittest.TestCase):
                 compiler="503235fbe578ffe811de38931c23472ff4bf86cf11731db61439ab8797a9b8f3",
             )
             with patch.object(gate, "ROOT", root):
-                for field in [None, "compiler", "source", "source_hash", "graph_hash"]:
+                for field in [None, "compiler", "source", "source_hash", "graph_hash", "replaced", "stale"]:
                     with self.subTest(field=field):
                         output = root / str(field)
                         output.mkdir()
                         candidate = {**report, "subject": report["subject"].copy()}
-                        if field:
+                        if field and field not in ("replaced", "stale"):
                             candidate["subject"][field] = "other.ko" if field == "source" else "ab" * 32
-                        (output / "driver.proof.json").write_text(json.dumps(candidate))
-                        if field:
+                        raw = json.dumps(candidate).encode()
+                        evidence = output / "driver.proof.json"
+                        if field == "stale":
+                            evidence.write_bytes(raw)
+
+                        def emit(command, **options):
+                            if command[0] == compiler:
+                                self.assertEqual(command[1:4], ["verify", "--format", "json"])
+                                self.assertEqual(options["stdout"], subprocess.PIPE)
+                                evidence.write_bytes(raw + (b" " if field == "replaced" else b""))
+                            return subprocess.CompletedProcess(command, 0, raw)
+
+                        run.side_effect = emit
+                        if field in ("replaced", "stale"):
+                            with self.assertRaisesRegex(ValueError, "proof report"):
+                                gate.prove(compiler, output, {})
+                        elif field:
                             with self.assertRaisesRegex(ValueError, "proof inputs"):
                                 gate.prove(compiler, output, {})
                         else:
                             self.assertEqual(gate.prove(compiler, output, {}),
                                              (IMAGE, gate.digest(output / "driver.proof.json")))
+
+    def test_verifier_must_succeed_and_create_a_regular_proof_report(self):
+        with TemporaryDirectory() as temp, patch.object(gate.subprocess, "run") as run:
+            root = Path(temp)
+            for case in ("missing", "symlink", "nonzero"):
+                with self.subTest(case=case):
+                    output = root / case
+                    output.mkdir()
+                    compiler = root / "koto"
+                    raw = json.dumps(proof()).encode()
+
+                    def emit(command, **options):
+                        if command[0] == compiler:
+                            options["stderr"].write(b"verifier diagnostic\n")
+                            if case == "symlink":
+                                target = root / "elsewhere"
+                                target.write_bytes(raw)
+                                (output / "driver.proof.json").symlink_to(target)
+                        return subprocess.CompletedProcess(command, 1 if case == "nonzero" else 0, raw)
+
+                    run.side_effect = emit
+                    error = subprocess.CalledProcessError if case == "nonzero" else ValueError
+                    with self.assertRaises(error):
+                        gate.prove(compiler, output, {})
+                    self.assertEqual((output / "proof.log").read_bytes(), b"verifier diagnostic\n" + raw)
 
     def test_acceptance_binaries_require_the_bundle_deploy_profile(self):
         with TemporaryDirectory() as temp:
@@ -459,6 +667,72 @@ class Qualification(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 gate.driver_proof(candidate)
 
+    def test_drain_cannot_hide_a_missing_obligation_by_adjusting_totals(self):
+        self.assertEqual(gate.driver_proof(proof()), IMAGE)
+        for index, entry, field in [(1, 0, "source_obligations"), (2, 1, "source_obligations"),
+                                    (3, 0, "bytecode_obligations"), (4, 1, "bytecode_obligations")]:
+            doc = proof()
+            doc["units"][index]["obligations"].pop()
+            doc["entries"][entry][field] -= 1
+            doc["totals"]["proved"] -= 1
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                gate.driver_proof(doc)
+
+    def test_drain_requires_the_reviewed_obligations_and_certificate_summaries(self):
+        for index in range(5):
+            for key, value in [
+                ("id", "another-contract/goal/0"), ("kind", "unsupported"), ("title", "trivial"),
+                ("counterexample", {"pending": "-1"}), ("detail", "incomplete"),
+                ("certificate", {"nodes": -1, "digest": "ab" * 32}),
+                ("certificate", True), ("certificate", {"nodes": 3}),
+                ("certificate", {"nodes": 0, "digest": "ab" * 32}),
+                ("certificate", {"nodes": True, "digest": "ab" * 32}),
+                ("certificate", {"nodes": 3, "digest": "AB" * 32}),
+                ("certificate", {"nodes": 3, "digest": "aa" * 32}),
+                ("certificate", {"nodes": 3, "digest": "ab"}),
+            ]:
+                doc = proof()
+                doc["units"][index]["obligations"][0][key] = value
+                with self.subTest(unit=index, key=key, value=value), self.assertRaises(ValueError):
+                    gate.driver_proof(doc)
+        for field in ("detail", "counterexample", "kind", "id", "certificate", "status", "title"):
+            doc = proof()
+            del doc["units"][1]["obligations"][0][field]
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                gate.driver_proof(doc)
+        for i in (3, 4):
+            doc = proof()
+            goals = doc["units"][i]["obligations"]
+            goals[-1]["title"] = goals[-2]["title"]
+            with self.subTest(unit=i, missing="ledger effects"), self.assertRaises(ValueError):
+                gate.driver_proof(doc)
+
+    def test_drain_checker_identities_and_entry_counts_are_exact(self):
+        expected = (gate.ROOT / "formal/lean/lean-toolchain").read_text().strip()
+        self.assertEqual(expected, "leanprover/lean4:v" + proof()["checkers"][0]["version"])
+        for change in [
+            lambda doc: doc["subject"].update(kind="function"),
+            lambda doc: doc["assumptions"].clear(),
+            lambda doc: doc["assumptions"].append("unverified precondition"),
+            lambda doc: doc["assumptions"].__setitem__(0, "unconditional termination"),
+            lambda doc: doc["checkers"][-1]["entries"][0].update(detail="unsupported"),
+            lambda doc: doc["checkers"][0].update(version="unreviewed"),
+            lambda doc: doc["checkers"][1].update(version="2"),
+            lambda doc: doc["checkers"][2].update(version="2"),
+            lambda doc: doc["units"][2]["obligations"].reverse(),
+            lambda doc: doc["units"][4]["obligations"].reverse(),
+            lambda doc: doc["checkers"][2]["functions"].update(total=2.0),
+            lambda doc: doc["entries"][0].update(invariants=0),
+            lambda doc: doc["entries"][1].update(requires=0),
+            lambda doc: doc["entries"][1].update(ensures=True),
+            lambda doc: doc["totals"].update(refuted=False),
+            lambda doc: doc["totals"].update(proved=20.0),
+        ]:
+            doc = proof()
+            change(doc)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                gate.driver_proof(doc)
+
     def test_proof_is_bound_to_the_executable_image_and_default_policy(self):
         for field, value in [
             ("compiler_policy", "ab" * 32), ("artifact_hex", (ARTIFACT + b"x").hex()),
@@ -494,6 +768,7 @@ class Qualification(unittest.TestCase):
             lambda doc: doc["units"][1]["obligations"][0].update(status="refuted"),
             lambda doc: doc["units"][-1]["obligations"][0].update(certificate=None),
             lambda doc: doc["units"][-1]["obligations"][0].update(id="Drain::tick/ensures/0"),
+            lambda doc: doc["units"][-1]["obligations"][0].update(id="Drain::tick/ensures/1"),
             lambda doc: doc["checkers"][-1]["entries"][0].update(upper_bound=True),
         ]:
             candidate = proof()
@@ -584,6 +859,53 @@ class Qualification(unittest.TestCase):
                     .replace("height=9", "height=32").replace("tip=9", "tip=32"))
             gate.validate("core_api", {COUNTER, gate.PAID}, edge, IMAGE)
 
+    def test_paid_refund_requires_both_restarts_and_four_distinct_matching_stores_per_flow(self):
+        text = transcript()
+        planned = {COUNTER, gate.PAID}
+        gate.validate("core_api", planned, text, IMAGE)
+        escrow = [line for line in text.splitlines() if line.startswith("ESCROW_")]
+        self.assertEqual(len(escrow), 19)
+        for line in escrow:
+            for replacement in ["", line + "\n" + line, line + " extra", "noise " + line]:
+                with self.subTest(line=line, replacement=replacement), self.assertRaises(ValueError):
+                    gate.validate("core_api", planned, text.replace(line, replacement, 1), IMAGE)
+        for old, new in [
+            ("exits=4", "exits=3"), ("exits=1", "exits=0"), ("rows=3", "rows=2"),
+            ("ESCROW_RESTART method=refund", "ESCROW_RESTART method=release_if_ready"),
+            (f"peer={301:064x}", f"peer={303:064x}"), (f"peer={201:064x}", f"peer={200:064x}"),
+            (f"block={501:064x}", f"block={503:064x}"), (f"deposit={123:064x}", f"deposit={15:064x}"),
+            (f"close={125:064x}", f"close={127:064x}"), (f"retry={127:064x}", f"retry={125:064x}"),
+            ("genesis=" + "37" * 32, "genesis=" + "15" * 32),
+            ("principal=3", "principal=10"), ("principal=3", "principal=03"),
+            ("tip=13", "tip=12"), ("height=13", "height=14"),
+            ("ESCROW_REFUND_SETTLED method=refund", "ESCROW_REFUND_SETTLED method=release_if_ready"),
+            ("ESCROW_REFUND_REPLAYED method=refund", "ESCROW_REFUND_REPLAYED method=deposit"),
+            (f"tx={121:064x}", f"tx={5:064x}"), (f"tx={121:064x}", "tx=" + "a1" * 32),
+            (f"tx={121:064x}", f"tx={120:064x}"), ("height=10", "height=11"),
+            ("height=13 status=Rejected", "height=13 status=Applied"),
+            ("height=13 status=Rejected validators=4 fee=1.005", "height=13 status=Rejected validators=4 fee=1"),
+            ("principal=3 fee=1.005", "principal=3 fee=1.00005"),
+            ("principal=3 fee=1.005 limit=501 unused=499.995", "principal=3 fee=1.005 limit=502 unused=500.995"),
+        ]:
+            altered = text.replace(old, new, 1)
+            self.assertNotEqual(altered, text)
+            with self.subTest(old=old, new=new), self.assertRaises(ValueError):
+                gate.validate("core_api", planned, altered, IMAGE)
+        for changed in [
+            text.replace(escrow[0], "TEMP").replace(escrow[8], escrow[0]).replace("TEMP", escrow[8]),
+            text.replace(escrow[2], "TEMP").replace(escrow[12], escrow[2]).replace("TEMP", escrow[12]),
+            text.replace("37" * 32, "15" * 32),
+            text.replace("height=13", "height=33").replace("tip=13", "tip=33"),
+            text.replace(escrow[-1], "").replace(f"---- {COUNTER} stdout ----",
+                                                 f"---- {COUNTER} stdout ----\n{escrow[-1]}"),
+            text.replace(escrow[0], "").replace(escrow[1], escrow[0] + "\n" + escrow[1]),
+            text.replace(escrow[-1], "").replace(escrow[-2], escrow[-1] + "\n" + escrow[-2]),
+            text.replace(f"tx={123:064x}", f"tx={15:064x}").replace(f"deposit={123:064x}", f"deposit={15:064x}"),
+        ]:
+            self.assertNotEqual(changed, text)
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                gate.validate("core_api", planned, changed, IMAGE)
+
     def test_the_deposit_alone_does_not_establish_release_and_rollback(self):
         log = transcript().split("KOTODAMA_REPLAYED", 1)[0]
         log += f"KOTODAMA_REPLAYED method=deposit tx={15:064x} height=7 tip=9 principal=10 fee=1.005"
@@ -624,9 +946,20 @@ class Qualification(unittest.TestCase):
                  "RS16_TRANSPORT_HOLD_CLEAN_EXITS 5\n")
         for bad in ["", delay * 2, delay.replace("1000", "999"), delay.replace("height=3", "height=2"),
                     delay.replace("admitted_rows=3", "admitted_rows=0"), delay.replace("EXITS 5", "EXITS 4"),
-                    delay.replace("audit_lines=10", "audit_lines=0"), delay.replace("pid=10", "pid=0")]:
+                    delay.replace("audit_lines=10", "audit_lines=0"), delay.replace("pid=10", "pid=0"),
+                    delay.replace("audit_lines=10", "audit_lines=4"),
+                    delay.replace("audit_lines=10", "audit_lines=3"),
+                    delay.replace("audit_lines=10", "audit_lines=1"),
+                    delay.replace("held_ms=1000", "held_ms=60000"),
+                    delay.replace("pid=10", f"pid={2**32}"), delay.replace("pid=10", "pid=010"),
+                    delay.replace("height=3", f"height={2**64}"),
+                    delay.replace("audit_lines=10", f"audit_lines={2**64}")]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 gate.validate("sumeragi", planned, lines + exits + bad + closing)
+        boundary = (delay.replace("audit_lines=10", "audit_lines=5")
+                    .replace("held_ms=1000", "held_ms=59999")
+                    .replace("pid=10", f"pid={2**32 - 1}"))
+        gate.validate("sumeragi", planned, lines + exits + boundary + closing)
         exits += delay
         gate.validate("sumeragi", planned, lines + exits + closing)
         swapped = exits.replace(f"---- {restart} stdout ----", "---- swapped stdout ----")
@@ -644,7 +977,7 @@ class Qualification(unittest.TestCase):
                         lines + exits + "skipping network startup" + closing]:
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 gate.validate("sumeragi", planned, invalid)
-        with patch.object(gate.subprocess, "check_output", return_value="only_one: test\n"):
+        with patch.object(gate.subprocess, "check_output", return_value=listing("only_one")):
             with self.assertRaisesRegex(ValueError, "no test found"):
                 gate.suite("core_api", Path("binary"), {}, Path("."))
 

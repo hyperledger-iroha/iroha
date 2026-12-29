@@ -132,6 +132,18 @@ fn taira_cold_full_native_fixture_diagnoses_independent_fields_but_rejects_forei
     let budget = AllocationBudget::new(512 << 20);
     let errors = inspect_fields(source.as_bytes(), &budget).unwrap();
     assert_eq!(errors, []);
+    let mut seat = SnapshotResourcePolicy::default();
+    let counted = needs(source.as_bytes(), seat).unwrap();
+    assert_eq!(counted.payload_bytes, source.len());
+    assert!(counted.decode_items > 0 && counted.transient_bytes > source.len());
+    // A seat whose own counts are too small still learns the value that it needs.
+    seat.max_decode_items = NonZeroUsize::MIN;
+    seat.max_transient_bytes = NonZeroUsize::MIN;
+    assert_eq!(needs(source.as_bytes(), seat), Ok(counted));
+    // Its limits for one string or for the depth are refusals.
+    seat.max_decode_depth = NonZeroUsize::MIN;
+    assert_eq!(needs(source.as_bytes(), seat).unwrap_err().code(), 207);
+    assert_eq!(needs(b"{}", seat).unwrap_err().code(), 207);
     assert!(
         inspect_contract_fields(source.as_bytes(), &budget)
             .unwrap()

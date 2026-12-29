@@ -49,6 +49,16 @@ macro_rules! text_enum {
             $( $(#[$variant_meta])* $variant, )+
         }
 
+        impl JsonField for $name {
+            fn encode_field(&self) -> Value {
+                word(self.as_str())
+            }
+
+            fn read_field(reader: &Reader<'_>, key: &'static str) -> Result<Self, SchemaError> {
+                reader.word(key, Self::parse)
+            }
+        }
+
         impl $name {
             /// Every variant in declaration order.
             pub const ALL: &'static [Self] = &[$( Self::$variant, )+];
@@ -210,6 +220,20 @@ text_enum! {
         PlanTarget => "plan_target",
         /// A model or extrapolation.
         ModelProjection => "model_projection",
+    }
+}
+
+impl ProvenanceKind {
+    /// The only classification supported by this source of a declared quantity.
+    pub(crate) const fn classification(self) -> Classification {
+        match self {
+            Self::ModelProjection => Classification::Projection,
+            Self::PlanTarget => Classification::EngineeringTarget,
+            Self::ProtocolConstant | Self::CommittedState => {
+                Classification::DeterministicConsensusBound
+            }
+            Self::LocalConfiguration | Self::OperatingSystem => Classification::LocalScheduling,
+        }
     }
 }
 
@@ -615,7 +639,9 @@ impl RunIdentity {
             context,
         }
     }
+}
 
+impl JsonObject for RunIdentity {
     fn to_json_value(&self) -> Value {
         object(self.context.fields().chain([
             ("emitter", Value::String(self.emitter.clone())),
@@ -633,6 +659,70 @@ impl RunIdentity {
             context: RunContext::read_fields(&reader)?,
         })
     }
+}
+
+// Nested measurement objects use their Rust field names as JSON keys.
+// Keep scalar conversions tied to the strict reader, including its diagnostics.
+trait JsonField: Sized {
+    fn encode_field(&self) -> Value;
+    fn read_field(reader: &Reader<'_>, key: &'static str) -> Result<Self, SchemaError>;
+}
+
+macro_rules! scalar_field {
+    ($ty:ty, $read:ident, $encode:expr) => {
+        impl JsonField for $ty {
+            fn encode_field(&self) -> Value {
+                $encode(self)
+            }
+
+            fn read_field(reader: &Reader<'_>, key: &'static str) -> Result<Self, SchemaError> {
+                reader.$read(key)
+            }
+        }
+    };
+}
+
+scalar_field!(u64, u64, |&n| Value::from(n));
+scalar_field!(u32, u32, |&n| Value::from(n));
+scalar_field!(bool, boolean, |&b| Value::Bool(b));
+scalar_field!(String, text, |s: &String| Value::String(s.clone()));
+scalar_field!(Option<u32>, optional_u32, |&n: &Option<u32>| {
+    optional_number(n.map(u64::from))
+});
+scalar_field!(Option<u64>, optional_u64, |&n| optional_number(n));
+
+trait JsonObject: Sized {
+    fn to_json_value(&self) -> Value;
+    fn from_json_value(value: &Value, path: &str) -> Result<Self, SchemaError>;
+}
+
+impl<T: JsonObject> JsonField for Vec<T> {
+    fn encode_field(&self) -> Value {
+        array(self, T::to_json_value)
+    }
+
+    fn read_field(reader: &Reader<'_>, key: &'static str) -> Result<Self, SchemaError> {
+        reader.list(key, T::from_json_value)
+    }
+}
+
+// The field list fixes decode order (and hence the first reported error).
+// The descriptor stays sorted for missing-key checks. The JSON map sorts output.
+macro_rules! json_object {
+    ($ty:ident, $fields:ident, $($field:ident),+ $(,)?) => {
+        impl JsonObject for $ty {
+            fn to_json_value(&self) -> Value {
+                object([$( (stringify!($field), self.$field.encode_field()), )+])
+            }
+
+            fn from_json_value(value: &Value, path: &str) -> Result<Self, SchemaError> {
+                let reader = Reader::open(value, path, $fields)?;
+                Ok(Self {
+                    $( $field: JsonField::read_field(&reader, stringify!($field))?, )+
+                })
+            }
+        }
+    };
 }
 
 /// One aggregated phase: every call of `label` under the same parent phase.
@@ -719,84 +809,31 @@ const PHASE_NODE_FIELDS: Fields = &[
     ("wall_inclusive_ns", "u64"),
 ];
 
-impl PhaseNode {
-    fn to_json_value(&self) -> Value {
-        object([
-            ("active_threads_max", Value::from(self.active_threads_max)),
-            ("allocated_bytes", Value::from(self.allocated_bytes)),
-            ("allocations", Value::from(self.allocations)),
-            ("calls", Value::from(self.calls)),
-            ("completed", Value::from(self.completed)),
-            ("interrupted", Value::from(self.interrupted)),
-            ("label", Value::String(self.label.clone())),
-            (
-                "live_bytes_high_water",
-                Value::from(self.live_bytes_high_water),
-            ),
-            (
-                "load_milli_first_enter",
-                Value::from(self.load_milli_first_enter),
-            ),
-            (
-                "load_milli_last_exit",
-                Value::from(self.load_milli_last_exit),
-            ),
-            ("load_milli_max", Value::from(self.load_milli_max)),
-            ("parent", optional_number(self.parent.map(u64::from))),
-            (
-                "peak_concurrent_children",
-                Value::from(self.peak_concurrent_children),
-            ),
-            (
-                "process_cpu_window_exclusive_ns",
-                Value::from(self.process_cpu_window_exclusive_ns),
-            ),
-            (
-                "process_cpu_window_inclusive_ns",
-                Value::from(self.process_cpu_window_inclusive_ns),
-            ),
-            (
-                "thread_cpu_exclusive_ns",
-                Value::from(self.thread_cpu_exclusive_ns),
-            ),
-            (
-                "thread_cpu_inclusive_ns",
-                Value::from(self.thread_cpu_inclusive_ns),
-            ),
-            ("truncated", Value::from(self.truncated)),
-            ("unwound", Value::from(self.unwound)),
-            ("wall_exclusive_ns", Value::from(self.wall_exclusive_ns)),
-            ("wall_inclusive_ns", Value::from(self.wall_inclusive_ns)),
-        ])
-    }
-
-    fn from_json_value(value: &Value, path: &str) -> Result<Self, SchemaError> {
-        let reader = Reader::open(value, path, PHASE_NODE_FIELDS)?;
-        Ok(Self {
-            parent: reader.optional_u32("parent")?,
-            label: reader.text("label")?,
-            calls: reader.u64("calls")?,
-            completed: reader.u64("completed")?,
-            interrupted: reader.u64("interrupted")?,
-            unwound: reader.u64("unwound")?,
-            truncated: reader.u64("truncated")?,
-            wall_inclusive_ns: reader.u64("wall_inclusive_ns")?,
-            wall_exclusive_ns: reader.u64("wall_exclusive_ns")?,
-            thread_cpu_inclusive_ns: reader.u64("thread_cpu_inclusive_ns")?,
-            thread_cpu_exclusive_ns: reader.u64("thread_cpu_exclusive_ns")?,
-            process_cpu_window_inclusive_ns: reader.u64("process_cpu_window_inclusive_ns")?,
-            process_cpu_window_exclusive_ns: reader.u64("process_cpu_window_exclusive_ns")?,
-            peak_concurrent_children: reader.u32("peak_concurrent_children")?,
-            active_threads_max: reader.u32("active_threads_max")?,
-            load_milli_first_enter: reader.u64("load_milli_first_enter")?,
-            load_milli_last_exit: reader.u64("load_milli_last_exit")?,
-            load_milli_max: reader.u64("load_milli_max")?,
-            allocations: reader.u64("allocations")?,
-            allocated_bytes: reader.u64("allocated_bytes")?,
-            live_bytes_high_water: reader.u64("live_bytes_high_water")?,
-        })
-    }
-}
+json_object!(
+    PhaseNode,
+    PHASE_NODE_FIELDS,
+    parent,
+    label,
+    calls,
+    completed,
+    interrupted,
+    unwound,
+    truncated,
+    wall_inclusive_ns,
+    wall_exclusive_ns,
+    thread_cpu_inclusive_ns,
+    thread_cpu_exclusive_ns,
+    process_cpu_window_inclusive_ns,
+    process_cpu_window_exclusive_ns,
+    peak_concurrent_children,
+    active_threads_max,
+    load_milli_first_enter,
+    load_milli_last_exit,
+    load_milli_max,
+    allocations,
+    allocated_bytes,
+    live_bytes_high_water,
+);
 
 /// The complete phase tree as a flat table in first-entry order.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -812,6 +849,8 @@ const PHASE_TREE_FIELDS: Fields = &[
     ("nodes", "list:phase_node"),
 ];
 
+json_object!(PhaseTree, PHASE_TREE_FIELDS, classification, nodes);
+
 /// One raw failure, retained exactly as the instrumented code reported it.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub struct RawFailure {
@@ -824,6 +863,8 @@ pub struct RawFailure {
 }
 
 const RAW_FAILURE_FIELDS: Fields = &[("code", "text"), ("phase", "u32"), ("stage", "text")];
+
+json_object!(RawFailure, RAW_FAILURE_FIELDS, phase, stage, code);
 
 /// Every failure reported during the run, in report order.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -841,6 +882,14 @@ const FAILURE_LOG_FIELDS: Fields = &[
     ("dropped", "u64"),
     ("entries", "list:failure"),
 ];
+
+json_object!(
+    FailureLog,
+    FAILURE_LOG_FIELDS,
+    classification,
+    entries,
+    dropped
+);
 
 /// A named public size observed inside one phase.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -871,6 +920,18 @@ const BYTE_COUNTER_FIELDS: Fields = &[
     ("total_bytes", "u64"),
 ];
 
+json_object!(
+    ByteCounter,
+    BYTE_COUNTER_FIELDS,
+    phase,
+    kind,
+    label,
+    count,
+    total_bytes,
+    min_bytes,
+    max_bytes,
+);
+
 /// All named byte counters.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub struct ByteCounters {
@@ -884,6 +945,8 @@ const BYTE_COUNTERS_FIELDS: Fields = &[
     ("classification", "enum:classification"),
     ("entries", "list:byte_counter"),
 ];
+
+json_object!(ByteCounters, BYTE_COUNTERS_FIELDS, classification, entries);
 
 /// A named public count of completed work observed inside one phase.
 ///
@@ -915,6 +978,17 @@ const WORK_COUNTER_FIELDS: Fields = &[
     ("total_units", "u64"),
 ];
 
+json_object!(
+    WorkCounter,
+    WORK_COUNTER_FIELDS,
+    phase,
+    label,
+    count,
+    total_units,
+    min_units,
+    max_units,
+);
+
 /// All named work counters.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub struct WorkCounters {
@@ -928,6 +1002,8 @@ const WORK_COUNTERS_FIELDS: Fields = &[
     ("classification", "enum:classification"),
     ("entries", "list:work_counter"),
 ];
+
+json_object!(WorkCounters, WORK_COUNTERS_FIELDS, classification, entries);
 
 /// Allocation accounting from one scoped counter or one allocation budget.
 ///
@@ -971,6 +1047,21 @@ const ALLOCATION_SOURCE_FIELDS: Fields = &[
     ("live_bytes_high_water", "u64"),
 ];
 
+json_object!(
+    AllocationSource,
+    ALLOCATION_SOURCE_FIELDS,
+    label,
+    kind,
+    allocations,
+    allocated_bytes,
+    frees,
+    freed_bytes,
+    live_bytes,
+    live_bytes_high_water,
+    live_buffers,
+    live_buffers_high_water,
+);
+
 /// Allocation and live-buffer observations.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub struct AllocationObservation {
@@ -984,6 +1075,13 @@ const ALLOCATION_OBSERVATION_FIELDS: Fields = &[
     ("classification", "enum:classification"),
     ("sources", "list:allocation_source"),
 ];
+
+json_object!(
+    AllocationObservation,
+    ALLOCATION_OBSERVATION_FIELDS,
+    classification,
+    sources
+);
 
 /// Process-level observations taken by the emitting process itself.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -1032,6 +1130,24 @@ const PROCESS_OBSERVATION_FIELDS: Fields = &[
     ("thermal_source", "text"),
 ];
 
+json_object!(
+    ProcessObservation,
+    PROCESS_OBSERVATION_FIELDS,
+    classification,
+    pid,
+    logical_cpus,
+    cpu_user_ns,
+    cpu_system_ns,
+    peak_rss_bytes_at_begin,
+    peak_rss_bytes,
+    peak_rss_source,
+    load_milli_begin,
+    load_milli_finish,
+    thermal_begin,
+    thermal_finish,
+    thermal_source,
+);
+
 /// A worker count declared for one phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub struct PhaseWorkers {
@@ -1042,6 +1158,8 @@ pub struct PhaseWorkers {
 }
 
 const PHASE_WORKERS_FIELDS: Fields = &[("phase", "u32"), ("workers", "u32")];
+
+json_object!(PhaseWorkers, PHASE_WORKERS_FIELDS, phase, workers);
 
 /// Caller-declared worker counts: node-local scheduling, never validity.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -1062,6 +1180,15 @@ const SCHEDULING_FIELDS: Fields = &[
     ("workers", "u32"),
     ("workers_provenance", "text"),
 ];
+
+json_object!(
+    Scheduling,
+    SCHEDULING_FIELDS,
+    classification,
+    workers,
+    workers_provenance,
+    phase_workers,
+);
 
 /// The address-space limit actually in force for the emitting process.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -1085,6 +1212,16 @@ const ADDRESS_SPACE_FIELDS: Fields = &[
     ("soft_limit_bytes", "u64?"),
     ("source", "text"),
 ];
+
+json_object!(
+    AddressSpaceObservation,
+    ADDRESS_SPACE_FIELDS,
+    classification,
+    source,
+    soft_limit_bytes,
+    hard_limit_bytes,
+    enforced,
+);
 
 /// A value the caller declared instead of measuring.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -1111,6 +1248,17 @@ const DECLARED_QUANTITY_FIELDS: Fields = &[
     ("unit", "enum:unit"),
     ("value", "u64"),
 ];
+
+json_object!(
+    DeclaredQuantity,
+    DECLARED_QUANTITY_FIELDS,
+    classification,
+    label,
+    unit,
+    value,
+    provenance_kind,
+    provenance,
+);
 
 /// Events the recorder could not attribute; nonzero overflow rejects the report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -1144,6 +1292,60 @@ const RECORDER_HEALTH_FIELDS: Fields = &[
     ("stale_guard_events", "u64"),
     ("stale_parent_events", "u64"),
 ];
+
+// The recorder has a fixed classification in the JSON view and no
+// corresponding field in the binary record.
+impl JsonObject for RecorderHealth {
+    fn to_json_value(&self) -> Value {
+        object([
+            classification_field(Classification::Measured),
+            (
+                "clock_anomaly_events",
+                Value::from(self.clock_anomaly_events),
+            ),
+            (
+                "counter_overflow_events",
+                Value::from(self.counter_overflow_events),
+            ),
+            ("forced_closes", Value::from(self.forced_closes)),
+            (
+                "invalid_label_events",
+                Value::from(self.invalid_label_events),
+            ),
+            (
+                "node_overflow_events",
+                Value::from(self.node_overflow_events),
+            ),
+            (
+                "span_overflow_events",
+                Value::from(self.span_overflow_events),
+            ),
+            ("stale_guard_events", Value::from(self.stale_guard_events)),
+            ("stale_parent_events", Value::from(self.stale_parent_events)),
+        ])
+    }
+
+    fn from_json_value(value: &Value, path: &str) -> Result<Self, SchemaError> {
+        let reader = Reader::open(value, path, RECORDER_HEALTH_FIELDS)?;
+        let classification = reader.classification()?;
+        if classification != Classification::Measured {
+            return Err(SchemaError::UnknownText {
+                path: reader.at("classification"),
+                text: classification.as_str().to_owned(),
+            });
+        }
+        Ok(Self {
+            node_overflow_events: reader.u64("node_overflow_events")?,
+            span_overflow_events: reader.u64("span_overflow_events")?,
+            counter_overflow_events: reader.u64("counter_overflow_events")?,
+            stale_guard_events: reader.u64("stale_guard_events")?,
+            stale_parent_events: reader.u64("stale_parent_events")?,
+            invalid_label_events: reader.u64("invalid_label_events")?,
+            clock_anomaly_events: reader.u64("clock_anomaly_events")?,
+            forced_closes: reader.u64("forced_closes")?,
+        })
+    }
+}
 
 /// One complete public-only record of a measured run.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, NoritoSchema)]
@@ -1242,202 +1444,20 @@ fn render(value: &Value) -> String {
 impl MeasurementRecord {
     /// The JSON view as a value with alphabetically ordered keys.
     pub fn to_json_value(&self) -> Value {
-        let failures = object([
-            classification_field(self.failures.classification),
-            ("dropped", Value::from(self.failures.dropped)),
-            (
-                "entries",
-                array(&self.failures.entries, |failure| {
-                    object([
-                        ("code", Value::String(failure.code.clone())),
-                        ("phase", Value::from(failure.phase)),
-                        ("stage", Value::String(failure.stage.clone())),
-                    ])
-                }),
-            ),
-        ]);
-        let phase_tree = object([
-            classification_field(self.phase_tree.classification),
-            (
-                "nodes",
-                array(&self.phase_tree.nodes, PhaseNode::to_json_value),
-            ),
-        ]);
-        let byte_counters = object([
-            classification_field(self.byte_counters.classification),
-            (
-                "entries",
-                array(&self.byte_counters.entries, |counter| {
-                    object([
-                        ("count", Value::from(counter.count)),
-                        ("kind", word(counter.kind.as_str())),
-                        ("label", Value::String(counter.label.clone())),
-                        ("max_bytes", Value::from(counter.max_bytes)),
-                        ("min_bytes", Value::from(counter.min_bytes)),
-                        ("phase", Value::from(counter.phase)),
-                        ("total_bytes", Value::from(counter.total_bytes)),
-                    ])
-                }),
-            ),
-        ]);
-        let work_counters = object([
-            classification_field(self.work_counters.classification),
-            (
-                "entries",
-                array(&self.work_counters.entries, |counter| {
-                    object([
-                        ("count", Value::from(counter.count)),
-                        ("label", Value::String(counter.label.clone())),
-                        ("max_units", Value::from(counter.max_units)),
-                        ("min_units", Value::from(counter.min_units)),
-                        ("phase", Value::from(counter.phase)),
-                        ("total_units", Value::from(counter.total_units)),
-                    ])
-                }),
-            ),
-        ]);
-        let allocations = object([
-            classification_field(self.allocations.classification),
-            (
-                "sources",
-                array(&self.allocations.sources, |source| {
-                    object([
-                        ("allocated_bytes", Value::from(source.allocated_bytes)),
-                        ("allocations", Value::from(source.allocations)),
-                        ("freed_bytes", Value::from(source.freed_bytes)),
-                        ("frees", Value::from(source.frees)),
-                        ("kind", word(source.kind.as_str())),
-                        ("label", Value::String(source.label.clone())),
-                        ("live_buffers", Value::from(source.live_buffers)),
-                        (
-                            "live_buffers_high_water",
-                            Value::from(source.live_buffers_high_water),
-                        ),
-                        ("live_bytes", Value::from(source.live_bytes)),
-                        (
-                            "live_bytes_high_water",
-                            Value::from(source.live_bytes_high_water),
-                        ),
-                    ])
-                }),
-            ),
-        ]);
-        let process = object([
-            classification_field(self.process.classification),
-            ("cpu_system_ns", Value::from(self.process.cpu_system_ns)),
-            ("cpu_user_ns", Value::from(self.process.cpu_user_ns)),
-            (
-                "load_milli_begin",
-                Value::from(self.process.load_milli_begin),
-            ),
-            (
-                "load_milli_finish",
-                Value::from(self.process.load_milli_finish),
-            ),
-            ("logical_cpus", Value::from(self.process.logical_cpus)),
-            ("peak_rss_bytes", Value::from(self.process.peak_rss_bytes)),
-            (
-                "peak_rss_bytes_at_begin",
-                Value::from(self.process.peak_rss_bytes_at_begin),
-            ),
-            (
-                "peak_rss_source",
-                word(self.process.peak_rss_source.as_str()),
-            ),
-            ("pid", Value::from(self.process.pid)),
-            ("thermal_begin", word(self.process.thermal_begin.as_str())),
-            ("thermal_finish", word(self.process.thermal_finish.as_str())),
-            (
-                "thermal_source",
-                Value::String(self.process.thermal_source.clone()),
-            ),
-        ]);
-        let scheduling = object([
-            classification_field(self.scheduling.classification),
-            (
-                "phase_workers",
-                array(&self.scheduling.phase_workers, |entry| {
-                    object([
-                        ("phase", Value::from(entry.phase)),
-                        ("workers", Value::from(entry.workers)),
-                    ])
-                }),
-            ),
-            ("workers", Value::from(self.scheduling.workers)),
-            (
-                "workers_provenance",
-                Value::String(self.scheduling.workers_provenance.clone()),
-            ),
-        ]);
-        let address_space = object([
-            classification_field(self.address_space.classification),
-            ("enforced", Value::Bool(self.address_space.enforced)),
-            (
-                "hard_limit_bytes",
-                optional_number(self.address_space.hard_limit_bytes),
-            ),
-            (
-                "soft_limit_bytes",
-                optional_number(self.address_space.soft_limit_bytes),
-            ),
-            ("source", Value::String(self.address_space.source.clone())),
-        ]);
-        let declared = array(&self.declared, |quantity| {
-            object([
-                classification_field(quantity.classification),
-                ("label", Value::String(quantity.label.clone())),
-                ("provenance", Value::String(quantity.provenance.clone())),
-                ("provenance_kind", word(quantity.provenance_kind.as_str())),
-                ("unit", word(quantity.unit.as_str())),
-                ("value", Value::from(quantity.value)),
-            ])
-        });
-        let recorder = object([
-            classification_field(Classification::Measured),
-            (
-                "clock_anomaly_events",
-                Value::from(self.recorder.clock_anomaly_events),
-            ),
-            (
-                "counter_overflow_events",
-                Value::from(self.recorder.counter_overflow_events),
-            ),
-            ("forced_closes", Value::from(self.recorder.forced_closes)),
-            (
-                "invalid_label_events",
-                Value::from(self.recorder.invalid_label_events),
-            ),
-            (
-                "node_overflow_events",
-                Value::from(self.recorder.node_overflow_events),
-            ),
-            (
-                "span_overflow_events",
-                Value::from(self.recorder.span_overflow_events),
-            ),
-            (
-                "stale_guard_events",
-                Value::from(self.recorder.stale_guard_events),
-            ),
-            (
-                "stale_parent_events",
-                Value::from(self.recorder.stale_parent_events),
-            ),
-        ]);
         object([
-            ("address_space", address_space),
-            ("allocations", allocations),
-            ("byte_counters", byte_counters),
-            ("declared", declared),
-            ("failures", failures),
+            ("address_space", self.address_space.to_json_value()),
+            ("allocations", self.allocations.to_json_value()),
+            ("byte_counters", self.byte_counters.to_json_value()),
+            ("declared", self.declared.encode_field()),
+            ("failures", self.failures.to_json_value()),
             ("identity", self.identity.to_json_value()),
             ("outcome", word(self.outcome.as_str())),
-            ("phase_tree", phase_tree),
-            ("process", process),
-            ("recorder", recorder),
-            ("scheduling", scheduling),
+            ("phase_tree", self.phase_tree.to_json_value()),
+            ("process", self.process.to_json_value()),
+            ("recorder", self.recorder.to_json_value()),
+            ("scheduling", self.scheduling.to_json_value()),
             ("schema", Value::String(self.schema.clone())),
-            ("work_counters", work_counters),
+            ("work_counters", self.work_counters.to_json_value()),
         ])
     }
 
@@ -1451,185 +1471,30 @@ impl MeasurementRecord {
     pub fn from_json_value(value: &Value) -> Result<Self, SchemaError> {
         let reader = Reader::open(value, "record", RECORD_FIELDS)?;
 
-        let failures = Reader::open(
-            reader.value("failures")?,
-            "record.failures",
-            FAILURE_LOG_FIELDS,
-        )?;
-        let failures = FailureLog {
-            classification: failures.classification()?,
-            entries: failures.list("entries", |value, path| {
-                let entry = Reader::open(value, path, RAW_FAILURE_FIELDS)?;
-                Ok(RawFailure {
-                    phase: entry.u32("phase")?,
-                    stage: entry.text("stage")?,
-                    code: entry.text("code")?,
-                })
-            })?,
-            dropped: failures.u64("dropped")?,
-        };
-
-        let tree = Reader::open(
-            reader.value("phase_tree")?,
-            "record.phase_tree",
-            PHASE_TREE_FIELDS,
-        )?;
-        let phase_tree = PhaseTree {
-            classification: tree.classification()?,
-            nodes: tree.list("nodes", PhaseNode::from_json_value)?,
-        };
-
-        let counters = Reader::open(
-            reader.value("byte_counters")?,
-            "record.byte_counters",
-            BYTE_COUNTERS_FIELDS,
-        )?;
-        let byte_counters = ByteCounters {
-            classification: counters.classification()?,
-            entries: counters.list("entries", |value, path| {
-                let entry = Reader::open(value, path, BYTE_COUNTER_FIELDS)?;
-                Ok(ByteCounter {
-                    phase: entry.u32("phase")?,
-                    kind: entry.word("kind", ByteKind::parse)?,
-                    label: entry.text("label")?,
-                    count: entry.u64("count")?,
-                    total_bytes: entry.u64("total_bytes")?,
-                    min_bytes: entry.u64("min_bytes")?,
-                    max_bytes: entry.u64("max_bytes")?,
-                })
-            })?,
-        };
-
-        let work = Reader::open(
-            reader.value("work_counters")?,
-            "record.work_counters",
-            WORK_COUNTERS_FIELDS,
-        )?;
-        let work_counters = WorkCounters {
-            classification: work.classification()?,
-            entries: work.list("entries", |value, path| {
-                let entry = Reader::open(value, path, WORK_COUNTER_FIELDS)?;
-                Ok(WorkCounter {
-                    phase: entry.u32("phase")?,
-                    label: entry.text("label")?,
-                    count: entry.u64("count")?,
-                    total_units: entry.u64("total_units")?,
-                    min_units: entry.u64("min_units")?,
-                    max_units: entry.u64("max_units")?,
-                })
-            })?,
-        };
-
-        let allocation = Reader::open(
+        // These sections are validated before the top-level scalar fields.
+        let failures = FailureLog::from_json_value(reader.value("failures")?, "record.failures")?;
+        let phase_tree =
+            PhaseTree::from_json_value(reader.value("phase_tree")?, "record.phase_tree")?;
+        let byte_counters =
+            ByteCounters::from_json_value(reader.value("byte_counters")?, "record.byte_counters")?;
+        let work_counters =
+            WorkCounters::from_json_value(reader.value("work_counters")?, "record.work_counters")?;
+        let allocations = AllocationObservation::from_json_value(
             reader.value("allocations")?,
             "record.allocations",
-            ALLOCATION_OBSERVATION_FIELDS,
         )?;
-        let allocations = AllocationObservation {
-            classification: allocation.classification()?,
-            sources: allocation.list("sources", |value, path| {
-                let entry = Reader::open(value, path, ALLOCATION_SOURCE_FIELDS)?;
-                Ok(AllocationSource {
-                    label: entry.text("label")?,
-                    kind: entry.word("kind", AllocationSourceKind::parse)?,
-                    allocations: entry.u64("allocations")?,
-                    allocated_bytes: entry.u64("allocated_bytes")?,
-                    frees: entry.u64("frees")?,
-                    freed_bytes: entry.u64("freed_bytes")?,
-                    live_bytes: entry.u64("live_bytes")?,
-                    live_bytes_high_water: entry.u64("live_bytes_high_water")?,
-                    live_buffers: entry.u64("live_buffers")?,
-                    live_buffers_high_water: entry.u64("live_buffers_high_water")?,
-                })
-            })?,
-        };
-
-        let process = Reader::open(
-            reader.value("process")?,
-            "record.process",
-            PROCESS_OBSERVATION_FIELDS,
-        )?;
-        let process = ProcessObservation {
-            classification: process.classification()?,
-            pid: process.u32("pid")?,
-            logical_cpus: process.u32("logical_cpus")?,
-            cpu_user_ns: process.u64("cpu_user_ns")?,
-            cpu_system_ns: process.u64("cpu_system_ns")?,
-            peak_rss_bytes_at_begin: process.u64("peak_rss_bytes_at_begin")?,
-            peak_rss_bytes: process.u64("peak_rss_bytes")?,
-            peak_rss_source: process.word("peak_rss_source", PeakRssSource::parse)?,
-            load_milli_begin: process.u64("load_milli_begin")?,
-            load_milli_finish: process.u64("load_milli_finish")?,
-            thermal_begin: process.word("thermal_begin", ThermalState::parse)?,
-            thermal_finish: process.word("thermal_finish", ThermalState::parse)?,
-            thermal_source: process.text("thermal_source")?,
-        };
-
-        let scheduling = Reader::open(
-            reader.value("scheduling")?,
-            "record.scheduling",
-            SCHEDULING_FIELDS,
-        )?;
-        let scheduling = Scheduling {
-            classification: scheduling.classification()?,
-            workers: scheduling.u32("workers")?,
-            workers_provenance: scheduling.text("workers_provenance")?,
-            phase_workers: scheduling.list("phase_workers", |value, path| {
-                let entry = Reader::open(value, path, PHASE_WORKERS_FIELDS)?;
-                Ok(PhaseWorkers {
-                    phase: entry.u32("phase")?,
-                    workers: entry.u32("workers")?,
-                })
-            })?,
-        };
-
-        let address = Reader::open(
+        let process =
+            ProcessObservation::from_json_value(reader.value("process")?, "record.process")?;
+        let scheduling =
+            Scheduling::from_json_value(reader.value("scheduling")?, "record.scheduling")?;
+        let address_space = AddressSpaceObservation::from_json_value(
             reader.value("address_space")?,
             "record.address_space",
-            ADDRESS_SPACE_FIELDS,
         )?;
-        let address_space = AddressSpaceObservation {
-            classification: address.classification()?,
-            source: address.text("source")?,
-            soft_limit_bytes: address.optional_u64("soft_limit_bytes")?,
-            hard_limit_bytes: address.optional_u64("hard_limit_bytes")?,
-            enforced: address.boolean("enforced")?,
-        };
+        let declared = reader.list("declared", DeclaredQuantity::from_json_value)?;
 
-        let declared = reader.list("declared", |value, path| {
-            let entry = Reader::open(value, path, DECLARED_QUANTITY_FIELDS)?;
-            Ok(DeclaredQuantity {
-                classification: entry.classification()?,
-                label: entry.text("label")?,
-                unit: entry.word("unit", Unit::parse)?,
-                value: entry.u64("value")?,
-                provenance_kind: entry.word("provenance_kind", ProvenanceKind::parse)?,
-                provenance: entry.text("provenance")?,
-            })
-        })?;
-
-        let health = Reader::open(
-            reader.value("recorder")?,
-            "record.recorder",
-            RECORDER_HEALTH_FIELDS,
-        )?;
-        let health_classification = health.classification()?;
-        if health_classification != Classification::Measured {
-            return Err(SchemaError::UnknownText {
-                path: health.at("classification"),
-                text: health_classification.as_str().to_owned(),
-            });
-        }
-        let recorder = RecorderHealth {
-            node_overflow_events: health.u64("node_overflow_events")?,
-            span_overflow_events: health.u64("span_overflow_events")?,
-            counter_overflow_events: health.u64("counter_overflow_events")?,
-            stale_guard_events: health.u64("stale_guard_events")?,
-            stale_parent_events: health.u64("stale_parent_events")?,
-            invalid_label_events: health.u64("invalid_label_events")?,
-            clock_anomaly_events: health.u64("clock_anomaly_events")?,
-            forced_closes: health.u64("forced_closes")?,
-        };
+        let recorder =
+            RecorderHealth::from_json_value(reader.value("recorder")?, "record.recorder")?;
 
         Ok(Self {
             schema: reader.text("schema")?,
@@ -1729,30 +1594,14 @@ pub fn schema_descriptor() -> Value {
         ("context_schema", word(CONTEXT_SCHEMA_V1)),
         (
             "declared_provenance",
-            object([
-                (
-                    "deterministic_consensus_bound",
-                    Value::Array(vec![
-                        word(ProvenanceKind::ProtocolConstant.as_str()),
-                        word(ProvenanceKind::CommittedState.as_str()),
-                    ]),
-                ),
-                (
-                    "engineering_target",
-                    Value::Array(vec![word(ProvenanceKind::PlanTarget.as_str())]),
-                ),
-                (
-                    "local_scheduling",
-                    Value::Array(vec![
-                        word(ProvenanceKind::LocalConfiguration.as_str()),
-                        word(ProvenanceKind::OperatingSystem.as_str()),
-                    ]),
-                ),
-                (
-                    "projection",
-                    Value::Array(vec![word(ProvenanceKind::ModelProjection.as_str())]),
-                ),
-            ]),
+            object(Classification::ALL.iter().filter_map(|&class| {
+                let sources: Vec<_> = ProvenanceKind::ALL
+                    .iter()
+                    .filter(|kind| kind.classification() == class)
+                    .map(|kind| word(kind.as_str()))
+                    .collect();
+                (!sources.is_empty()).then_some((class.as_str(), Value::Array(sources)))
+            })),
         ),
         (
             "enums",
@@ -2091,6 +1940,34 @@ mod tests {
     }
 
     #[test]
+    fn nested_json_errors_follow_decode_order_instead_of_sorted_key_order() {
+        let mut view = sample_record().to_json_value();
+        *at(&mut view, &["address_space", "enforced"]) = Value::Null;
+        *at(&mut view, &["phase_tree", "nodes", "1", "calls"]) = Value::Null;
+        *at(&mut view, &["phase_tree", "nodes", "1", "label"]) = Value::Null;
+        assert_eq!(
+            MeasurementRecord::from_json_value(&view),
+            Err(SchemaError::Shape {
+                path: "record.phase_tree.nodes[1].label".into(),
+                expected: "string",
+            })
+        );
+        // The exact key set is checked before the fields of an object.
+        let node = at(&mut view, &["phase_tree", "nodes", "1"])
+            .as_object_mut()
+            .unwrap();
+        node.remove("label");
+        node.remove("calls");
+        assert_eq!(
+            MeasurementRecord::from_json_value(&view),
+            Err(SchemaError::MissingKey {
+                path: "record.phase_tree.nodes[1]".into(),
+                key: "calls",
+            })
+        );
+    }
+
+    #[test]
     fn json_decoding_rejects_wrong_types_ranges_and_words() {
         let shape = |path: &[&str], value: Value| {
             let result = decode_after(|view| *at(view, path) = value);
@@ -2366,6 +2243,35 @@ mod tests {
         assert_eq!(
             words(CachePolicy::ALL, CachePolicy::as_str),
             Value::Array(vec![word("cold"), word("warm")])
+        );
+    }
+
+    #[test]
+    fn declared_sources_in_the_descriptor_match_every_recorder_class() {
+        use crate::DeclaredClass::*;
+
+        let descriptor = schema_descriptor();
+        let sources = descriptor.as_object().unwrap()["declared_provenance"]
+            .as_object()
+            .unwrap();
+        for class in [
+            Projection,
+            EngineeringTarget,
+            ConsensusBoundFromProtocolConstant,
+            ConsensusBoundFromCommittedState,
+            LocalConfiguration,
+            OperatingSystemLimit,
+        ] {
+            let (classification, source) = class.schema_pair();
+            let listed = sources[classification.as_str()].as_array().unwrap();
+            assert!(listed.contains(&word(source.as_str())), "{class:?}");
+        }
+        assert_eq!(
+            sources
+                .values()
+                .map(|values| values.as_array().unwrap().len())
+                .sum::<usize>(),
+            ProvenanceKind::ALL.len()
         );
     }
 

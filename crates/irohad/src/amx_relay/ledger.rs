@@ -35,6 +35,7 @@ use super::pending_custody::{
     LoadedProgress, PendingCustody, PendingKey, PendingKind, PendingObservationLease, Progress,
     Slot,
 };
+#[cfg(test)]
 use iroha_version::codec::DecodeVersioned as _;
 
 /// A prior pending classification can only reopen that exact group. Ordinary
@@ -56,6 +57,54 @@ enum Location {
 enum CarrierSelection {
     Pending { inspected: u64, target: u64 },
     Terminal(CommittedOutcome),
+}
+
+/// Created only from the account's authenticated wire for this source. The
+/// unsigned SDK/status expiration and queue residence limit are irrelevant.
+#[derive(Clone, Copy)]
+pub(super) struct SignedLifetime {
+    identity: TransactionIdentityV1,
+    expires_at_ms: u64,
+}
+
+impl SignedLifetime {
+    pub(super) fn deadline(self, identity: TransactionIdentityV1) -> Option<u64> {
+        (identity == self.identity).then_some(self.expires_at_ms)
+    }
+}
+
+// Admission accepts equality. The next block must be strictly later than its
+// certified parent. No status, wall clock or uncertified payload supplies time.
+fn certified_expiry(
+    inspected: u64,
+    certified_time_ms: u64,
+    expires_at_ms: u64,
+    included: bool,
+) -> bool {
+    inspected >= 2
+        && !included
+        && if cfg!(all(test, sumeragi_daemon_mutation = "DAMX111")) {
+            certified_time_ms >= expires_at_ms
+        } else {
+            certified_time_ms > expires_at_ms
+        }
+}
+
+/// Recheck the terminal block of a locally attested contiguous negative walk.
+/// A standalone proof without that walk cannot establish historical absence.
+pub(super) fn verified_expiry(
+    tip: &VerifiedSumeragiBlock,
+    identity: TransactionIdentityV1,
+    expires_at_ms: u64,
+) -> Result<bool, norito::Error> {
+    let Ok(ms) = u64::try_from(tip.block().header().creation_time().as_millis()) else {
+        return Ok(false);
+    };
+    if identity.signed_transaction_hash != identity.entrypoint_hash || ms < expires_at_ms {
+        return Ok(false);
+    }
+    let included = RelayLedger::carrier_index(tip.block(), &identity)?.is_some();
+    Ok(certified_expiry(tip.height(), ms, expires_at_ms, included))
 }
 
 // A negative scan selects work only. Neither a miss nor a status hint
@@ -470,6 +519,20 @@ fn approval_evidence_failure(error: eyre::Report) -> StepFailure {
     StepFailure::new(code, error.to_string())
 }
 
+// Preserve local writer refusal before the workflow classifies a bad binding.
+fn carrier_payload_error(error: eyre::Report) -> StepFailure {
+    use iroha_data_model::transaction::signed::EncodeRefusal;
+    let code = if error
+        .downcast_ref::<norito::Error>()
+        .is_some_and(|source| EncodeRefusal::classify(source).is_local())
+    {
+        WorkflowErrorCode::LocalResourceUnavailable
+    } else {
+        WorkflowErrorCode::BindingMismatch
+    };
+    StepFailure::new(code, error.to_string())
+}
+
 impl RelayLedger {
     #[expect(
         clippy::too_many_arguments,
@@ -600,25 +663,43 @@ impl RelayLedger {
         self.native(move |ledger| {
             let (proof, block, found) =
                 response.verify_step(&mut candidate, height, &ledger.network, handoff)?;
-            // A locator may point beyond the execution. Publish the actual height
-            // with the proof in one checkpoint, even on the last permitted read.
-            // Matching the input only stops the walk. Execution is checked separately.
+            // Inspect every original input before advancing the exact cursor,
+            // including at a locator's target. An inflated hint must not walk
+            // past either the first inclusion or a conclusive negative prefix.
             let (progress, found) = match progress {
                 Progress::Carrier {
                     identity,
                     target_height,
-                } if !cfg!(all(test, sumeragi_daemon_mutation = "HC868"))
-                    && height >= 2
-                    && height < target_height
-                    && Self::carrier_index(block.block(), &identity)?.is_some() =>
-                {
-                    (
-                        Progress::Carrier {
-                            identity,
-                            target_height: height,
-                        },
-                        true,
-                    )
+                } if height >= 2 => {
+                    if Self::carrier_index(block.block(), &identity)?.is_some() {
+                        if height < target_height
+                            && !cfg!(all(test, sumeragi_daemon_mutation = "HC868"))
+                        {
+                            (
+                                Progress::Carrier {
+                                    identity,
+                                    target_height: height,
+                                },
+                                true,
+                            )
+                        } else {
+                            (progress, found)
+                        }
+                    } else if let Some(expires_at_ms) = ledger.custody.carrier_deadline(identity)?
+                        && let Ok(ms) =
+                            u64::try_from(block.block().header().creation_time().as_millis())
+                        && certified_expiry(block.height(), ms, expires_at_ms, false)
+                    {
+                        (
+                            Progress::ExpiredCarrier {
+                                identity,
+                                expires_at_ms,
+                            },
+                            true,
+                        )
+                    } else {
+                        (progress, found)
+                    }
                 }
                 _ => (progress, found),
             };
@@ -797,7 +878,9 @@ impl RelayLedger {
                     .load(&Slot::Pending(ledger.carrier_key()?))?
                     .ok_or_else(|| eyre!("AMX admitted carrier is missing"))?;
                 let identity = match carrier.progress {
-                    Progress::Reserved => return Ok((saved, None)),
+                    Progress::Reserved | Progress::ExpiredCarrier { .. } => {
+                        return Ok((saved, None));
+                    }
                     Progress::SignedCarrier { identity } | Progress::Carrier { identity, .. } => {
                         identity
                     }
@@ -951,7 +1034,7 @@ impl RelayLedger {
             .load(&Slot::Pending(key.clone()))?
             .ok_or_else(|| eyre!("AMX admitted carrier custody is missing"))?;
         let carrier_block = match &saved.progress {
-            Progress::Reserved => None,
+            Progress::Reserved | Progress::ExpiredCarrier { .. } => None,
             Progress::Carrier {
                 identity,
                 target_height,
@@ -1129,54 +1212,12 @@ impl RelayLedger {
         bytes: &[u8],
         identity: &TransactionIdentityV1,
     ) -> Result<SignedTransaction, StepFailure> {
-        let transaction = SignedTransaction::decode_all_versioned(bytes).map_err(|error| {
-            let code = if error.is_local_resource_refusal() {
-                WorkflowErrorCode::LocalResourceUnavailable
-            } else {
-                WorkflowErrorCode::NonCanonicalEncoding
-            };
-            StepFailure::new(code, error.to_string())
-        })?;
+        let (transaction, actual) =
+            iroha::client::verified_account_transaction(bytes, &self.network, &self.authority)?;
         self.check_authorized_payload(transaction.payload())
-            .map_err(|error| {
-                StepFailure::new(WorkflowErrorCode::BindingMismatch, error.to_string())
-            })?;
-        use iroha_data_model::transaction::signed::{EncodeRefusal, TransactionSignatureError};
-        transaction.verify_signature().map_err(|error| {
-            let code = match &error {
-                TransactionSignatureError::UnsupportedImplementation(_) => {
-                    WorkflowErrorCode::LocalResourceUnavailable
-                }
-                TransactionSignatureError::MessageUnencoded(refusal) if refusal.is_local() => {
-                    WorkflowErrorCode::LocalResourceUnavailable
-                }
-                _ => WorkflowErrorCode::BindingMismatch,
-            };
-            StepFailure::new(code, error.to_string())
-        })?;
-        let hash = norito::core::classify_decode_attempt(|| transaction.try_hash_as_entrypoint())
-            .map(Hash::from)
-            .map_err(|error| {
-                let code = match error.kind() {
-                    norito::core::DecodeAttemptErrorKind::Allocator
-                    | norito::core::DecodeAttemptErrorKind::EnclosingLimit => {
-                        WorkflowErrorCode::LocalResourceUnavailable
-                    }
-                    // A caller's encode-work allowance ends inside the same writer; the
-                    // classifier reads it while that scope is still live.
-                    norito::core::DecodeAttemptErrorKind::Invalid
-                        if EncodeRefusal::classify(error.error()).is_local() =>
-                    {
-                        WorkflowErrorCode::LocalResourceUnavailable
-                    }
-                    norito::core::DecodeAttemptErrorKind::Invalid => {
-                        WorkflowErrorCode::NonCanonicalEncoding
-                    }
-                };
-                StepFailure::new(code, error.to_string())
-            })?;
-        if hash.as_ref() != &identity.signed_transaction_hash
-            || hash.as_ref() != &identity.entrypoint_hash
+            .map_err(carrier_payload_error)?;
+        if TransactionIdentityV1::from(actual) != *identity
+            || identity.signed_transaction_hash != identity.entrypoint_hash
         {
             return Err(StepFailure::new(
                 WorkflowErrorCode::BindingMismatch,
@@ -1265,6 +1306,15 @@ impl RelayLedger {
                     .bind_signed_identity(&key, &saved.digest, *identity)?;
             }
             Progress::SignedCarrier { identity: original } if original == identity => (),
+            Progress::ExpiredCarrier {
+                identity: original, ..
+            } if original == identity => {
+                return Ok(CarrierSelection::Terminal(CommittedOutcome::Expired));
+            }
+            Progress::ExpiredCarrier { .. } => {
+                self.custody
+                    .rebind_after_durable_expiry(&key, &saved.digest, *identity)?;
+            }
             Progress::Carrier {
                 identity: original,
                 target_height,
@@ -1284,6 +1334,30 @@ impl RelayLedger {
                     return self
                         .verified_outcome(tip, identity)
                         .map(CarrierSelection::Terminal);
+                }
+                // A handoff may have lent this walk a read before the workflow
+                // reopened the original wire. Seal the already inspected cut
+                // without another proof read, locator or successor transaction.
+                if let Some(expires_at_ms) = self.custody.carrier_deadline(*identity)?
+                    && verified_expiry(tip, *identity, expires_at_ms)?
+                {
+                    self.custody.compare_and_publish(
+                        &Slot::Pending(key),
+                        Some(&saved.digest),
+                        Progress::ExpiredCarrier {
+                            identity: *identity,
+                            expires_at_ms,
+                        },
+                        saved
+                            .verifier
+                            .as_ref()
+                            .ok_or_else(|| eyre!("missing carrier prefix"))?,
+                        saved
+                            .proof
+                            .as_ref()
+                            .ok_or_else(|| eyre!("missing carrier proof"))?,
+                    )?;
+                    return Ok(CarrierSelection::Terminal(CommittedOutcome::Expired));
                 }
                 return Ok(CarrierSelection::Pending {
                     inspected: tip.height(),
@@ -1337,7 +1411,10 @@ impl RelayLedger {
                     "AMX original admission is missing",
                 )
             })?;
-        if matches!(saved.progress, Progress::Reserved) {
+        if matches!(
+            saved.progress,
+            Progress::Reserved | Progress::ExpiredCarrier { .. }
+        ) {
             return Ok(());
         }
         if let Progress::Carrier {
@@ -1358,7 +1435,7 @@ impl RelayLedger {
         }
         Err(StepFailure::new(
             WorkflowErrorCode::EvidenceUnavailable,
-            "AMX original identity lacks an authenticated rejection; recover or retransmit its exact bytes",
+            "AMX original identity lacks certified rejection or expiry; recover or retransmit its exact bytes",
         ))
     }
 
@@ -1445,15 +1522,20 @@ impl RelayLedger {
     fn carrier_index(
         block: &SignedBlock,
         identity: &TransactionIdentityV1,
-    ) -> Result<Option<usize>> {
+    ) -> Result<Option<usize>, norito::Error> {
         for (index, entry) in block.network_entrypoints().enumerate() {
-            if let TransactionEntrypoint::External(transaction) = entry {
-                let hash = Hash::from(transaction.try_hash_as_entrypoint()?);
-                if hash.as_ref() == &identity.signed_transaction_hash
-                    && hash.as_ref() == &identity.entrypoint_hash
-                {
-                    return Ok(Some(index));
-                }
+            let transaction = match entry {
+                TransactionEntrypoint::External(tx) => tx,
+                // A nested signed replay alias prevents a negative proof. Only
+                // a verified external input can prove this relay's execution.
+                TransactionEntrypoint::SealedReveal(reveal) => reveal.signed_transaction(),
+                _ => continue,
+            };
+            let hash = Hash::from(transaction.try_hash_as_entrypoint()?);
+            if hash.as_ref() == &identity.signed_transaction_hash
+                && hash.as_ref() == &identity.entrypoint_hash
+            {
+                return Ok(Some(index));
             }
         }
         Ok(None)
@@ -1546,6 +1628,18 @@ impl RelayLedger {
         let verified = Box::new(self.carrier_block(identity, height).await?);
         let identity = *identity;
         self.native(move |ledger| {
+            if let Some(expires_at_ms) = ledger.custody.carrier_deadline(identity)?
+                && verified_expiry(&verified, identity, expires_at_ms)?
+            {
+                // The workflow may drop its signed bytes after this return.
+                // Require the matching durable record before it can do so.
+                return match ledger.select_carrier_identity_native(&identity)? {
+                    CarrierSelection::Terminal(CommittedOutcome::Expired) => {
+                        Ok(CommittedOutcome::Expired)
+                    }
+                    _ => Err(eyre!("AMX expired carrier checkpoint missing")),
+                };
+            }
             if (retry_on_miss || pending)
                 && Self::carrier_index(verified.block(), &identity)?.is_none()
             {
@@ -1617,7 +1711,48 @@ impl WorkflowAccount for RelayAccount {
         })
     }
     fn identify(&self, signed_transaction: &[u8]) -> Result<TransactionIdentityV1, StepFailure> {
-        self.account.identify(signed_transaction)
+        // The workflow authenticates the exact wire after signing and on reload.
+        // Capture its original deadline before the journal can discard the wire.
+        let (tx, actual) = iroha::client::verified_account_transaction(
+            signed_transaction,
+            &self.ledger.network,
+            &self.ledger.authority,
+        )?;
+        let identity = TransactionIdentityV1::from(actual);
+        // Past signed fees may legitimately differ from current dispatch policy.
+        self.ledger
+            .check_payload(tx.payload())
+            .map_err(carrier_payload_error)?;
+        if let Some(ttl) = tx.time_to_live()
+            && let Some(end) = tx.creation_time().checked_add(ttl)
+            && let Ok(expires_at_ms) = u64::try_from(end.as_millis())
+        {
+            // A failed lease acquisition can leave the original signed journal
+            // readable but its observation unavailable. Fail closed, preserving
+            // the journal for a fresh visit instead of reporting damaged wire.
+            let key = self.ledger.carrier_key().map_err(|error| {
+                StepFailure::new(
+                    WorkflowErrorCode::LocalResourceUnavailable,
+                    error.to_string(),
+                )
+            })?;
+            self.ledger
+                .custody
+                .remember_lifetime(
+                    &key,
+                    SignedLifetime {
+                        identity,
+                        expires_at_ms,
+                    },
+                )
+                .map_err(|error| {
+                    StepFailure::new(
+                        WorkflowErrorCode::LocalResourceUnavailable,
+                        error.to_string(),
+                    )
+                })?;
+        }
+        Ok(identity)
     }
 }
 
@@ -1638,6 +1773,34 @@ fn conservative_dispatch(outcome: DispatchOutcome) -> DispatchOutcome {
     }
 }
 impl WorkflowLedger for RelayLedger {
+    fn certified_undispatched_expiry<'a>(
+        &'a self,
+        identity: &'a TransactionIdentityV1,
+    ) -> WorkflowFuture<'a, Result<bool, StepFailure>> {
+        Box::pin(async move {
+            // A signed request can return from queue refusal with no possible
+            // admission. Never fabricate an admission just to reconcile it.
+            // The same native cursor and proof budget serve this visit. A
+            // failed search grants nothing. Any actual send still goes through
+            // prepare_dispatch, including its independent custody check.
+            if cfg!(all(test, sumeragi_daemon_mutation = "DAMX112"))
+                || self
+                    .custody
+                    .carrier_deadline(*identity)
+                    .map_err(|error| approval_evidence_failure(error.into()))?
+                    .is_none()
+            {
+                return Ok(false);
+            }
+            Ok(matches!(
+                self.outcome(identity)
+                    .await
+                    .map_err(approval_evidence_failure)?,
+                CommittedOutcome::Expired
+            ))
+        })
+    }
+
     fn dispatch<'a>(
         &'a self,
         bytes: &'a [u8],
@@ -1658,12 +1821,17 @@ impl WorkflowLedger for RelayLedger {
     ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
         Box::pin(async move {
             let transaction = self.check_signed(bytes, identity)?;
-            if matches!(
-                self.select_carrier_identity(identity)
-                    .await
-                    .map_err(approval_evidence_failure)?,
-                CarrierSelection::Terminal(_)
-            ) {
+            if let CarrierSelection::Terminal(outcome) = self
+                .select_carrier_identity(identity)
+                .await
+                .map_err(approval_evidence_failure)?
+            {
+                if matches!(outcome, CommittedOutcome::Expired) {
+                    return Err(StepFailure::new(
+                        WorkflowErrorCode::EvidenceUnavailable,
+                        "AMX certified expiry must be reconciled before dispatch",
+                    ));
+                }
                 let known: WorkflowFuture<'a, DispatchOutcome> =
                     Box::pin(async { DispatchOutcome::AlreadyKnown });
                 return Ok(known);

@@ -82,6 +82,12 @@ def compatible (old new : Interface) : Bool :=
 def upgrade (s : Context) (addr old new : Nat) : Check Unit := do
   let prior ← artifactId s addr old
   let next ← artifactId s addr new
+  -- A recognized retired predecessor has no comparable interface. Its replacement
+  -- still goes through full admission. Missing bytes take the ordinary failure path.
+  let a := s.core.artifacts
+  if (a.code prior).any a.verify.retiredStamp then
+    let _ ← admittedInterface s next
+    return ()
   let before ← admittedInterface s prior
   let later ← admittedInterface s next
   check (compatible before later)

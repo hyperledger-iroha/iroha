@@ -33,7 +33,11 @@ def preparePeer (s : State) (x : Candidate) (atHeight : Nat) : Except Err Consen
   check ((s.indexByPk peer).all (· == id))
   check ((s.consensusKeys id).all (·.publicKey == peer))
   check (atHeight >= sat64 (s.height+s.keyLead) || (s.genesis && atHeight == s.height))
-  check (s.allowedSuites.contains suite && s.schedule.possession peer x.pop) .verification
+  -- Only a bonded global candidate can use the authenticated incumbent suite
+  -- or the target of an open upgrade order outside the committed list.
+  let allowed := s.allowedSuites.contains suite ||
+    (role == 0 && (authenticatedEpoch s (some peer)).isOk)
+  check (allowed && s.schedule.possession peer x.pop) .verification
   return ⟨id,peer,none,atHeight,false,some x.pop,atHeight > s.height,none⟩
 
 def candidateAdmission (s : State) (x : Candidate) : Except Err CandidateAdmission := do
@@ -113,7 +117,10 @@ isi "iroha.staking.register_public_lane_candidate" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn register_public_lane_validator(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn prepare_peer_identity_with_pop(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn prepare_staking_peer_identity_with_pop(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn staking_admitted_algorithm(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(super) fn staking_admits_peer(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn prepare_peer_identity(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_consensus_key_record(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn commit_peer_identity_with_pop(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn upsert_consensus_key(",
