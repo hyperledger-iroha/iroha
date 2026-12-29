@@ -645,15 +645,76 @@ impl<'a> CanonicalHistorySource<'a> {
             ExecutionAttemptError<QueryExecutionFail>,
         >,
     ) -> Result<bool, ExecutionAttemptError<QueryExecutionFail>> {
+        let (start, _) = self.checkpoint_walk_start(first, last)?;
+        self.walk_backwards(start, first, last, None, before_read, |receipt| {
+            visit(receipt.into_owned())
+        })
+    }
+
+    fn checkpoint_walk_start(
+        &self,
+        first: NonZeroUsize,
+        last: NonZeroUsize,
+    ) -> Result<(WalkStart, u64), ExecutionAttemptError<QueryExecutionFail>> {
         let tip = self.walk_tip(first, last)?;
         let selected_last =
             u64::try_from(last.get()).map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
         let start = self
             .checkpoint_start(selected_last, tip.height())
             .unwrap_or_else(|| WalkStart::tip(tip));
-        self.walk_backwards(start, first, last, None, before_read, |receipt| {
+        Ok((start, selected_last))
+    }
+
+    /// An off-chain transaction page can afford either of two adjacent frames
+    /// without being able to afford both. Retain the identity the last verified
+    /// child commits to, so the next page can start by reading its parent.
+    pub(crate) fn visit_transaction_page_from_checkpoints(
+        &self,
+        first: NonZeroUsize,
+        last: NonZeroUsize,
+        before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
+        mut visit: impl FnMut(
+            crate::sumeragi::certified_chain::CommittedBlock,
+        ) -> Result<
+            core::ops::ControlFlow<()>,
+            ExecutionAttemptError<QueryExecutionFail>,
+        >,
+    ) -> Result<bool, ExecutionAttemptError<QueryExecutionFail>> {
+        let (start, selected_last) = self.checkpoint_walk_start(first, last)?;
+        let highest = usize::try_from(start.height)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or(QueryExecutionFail::GasBudgetExceeded)?;
+        // Observe authenticated ancestry too. A cold request can run out of
+        // credit before reaching the first selected height. Never deliver a
+        // skipped ancestor to the caller or count it as completed page work.
+        let mut parent = None;
+        let result = self.walk_backwards(start, first, highest, None, before_read, |receipt| {
+            parent = AuthenticatedExecutionIdentity::parent_of(&receipt);
+            if receipt.height() > selected_last {
+                return Ok(core::ops::ControlFlow::Continue(()));
+            }
             visit(receipt.into_owned())
-        })
+        });
+        // Even on refusal, the preceding child authenticated these three hashes.
+        // No parent bytes are read here. Lookup rechecks the journal and the
+        // next walk must admit and validate the complete parent receipt.
+        if let Some(parent) = parent
+            && let Ok(index) = usize::try_from(parent.height)
+            && let Some(index) = NonZeroUsize::new(index)
+            && index >= self.kura.first_readable_height()
+            && self.expected_hash(index).ok() == Some(parent.iroha)
+        {
+            self.kura.history_checkpoints().record_parent(
+                parent.height,
+                HistoryCheckpoint {
+                    iroha_hash: parent.iroha,
+                    core_hash: parent.core,
+                    result: parent.result,
+                },
+            );
+        }
+        result
     }
 
     /// The authenticated tip of this captured history, after checking the interval.
@@ -1010,6 +1071,117 @@ impl std::iter::FusedIterator for CanonicalHistoryCursor<'_> {}
 mod admission_tests;
 #[cfg(test)]
 mod adopted_history_tests;
+
+#[cfg(test)]
+mod transaction_page_tests {
+    use super::*;
+    use crate::{
+        state::{StateReadOnly, World},
+        sumeragi::{
+            certified_chain::AdoptedTairaStore,
+            test_chain::{CertifiedTestChain, TestChainConfig},
+        },
+    };
+    use std::ops::ControlFlow;
+
+    #[test]
+    fn transaction_page_resumes_with_one_physical_read_per_height() {
+        let store = AdoptedTairaStore::new(3, 3);
+        let view = store.state().view();
+        let source = view.canonical_history();
+        let checkpoints = store.kura().history_checkpoints();
+        let first = store.kura().first_readable_height();
+        let tip = first.get() + 2;
+        // Refuse the second body both within a page and on its cold ancestry.
+        for last in [tip, tip - 1] {
+            checkpoints.clear();
+            let mut admissions = 0;
+            let mut visited = Vec::new();
+            let result = source.visit_transaction_page_from_checkpoints(
+                first,
+                NonZeroUsize::new(last).unwrap(),
+                |_, _| {
+                    admissions += 1;
+                    if admissions > 1 {
+                        return Err(QueryExecutionFail::GasBudgetExceeded.into());
+                    }
+                    Ok(())
+                },
+                |receipt| {
+                    visited.push(receipt.height());
+                    Ok(ControlFlow::Continue(()))
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(ExecutionAttemptError::Rejected(
+                    QueryExecutionFail::GasBudgetExceeded
+                ))
+            ));
+            assert_eq!(visited.len(), usize::from(last == tip));
+            // Exact, adjacent single-height requests must not reread the child.
+            for height in (first.get()..tip).rev() {
+                let at = NonZeroUsize::new(height).unwrap();
+                store.kura().reset_canonical_query_reads_for_test();
+                let exhausted = source
+                    .visit_transaction_page_from_checkpoints(
+                        at,
+                        at,
+                        |_, _| Ok(()),
+                        |receipt| {
+                            visited.push(receipt.height());
+                            Ok(ControlFlow::Continue(()))
+                        },
+                    )
+                    .unwrap();
+                assert!(exhausted);
+                assert_eq!(store.kura().canonical_query_reads_for_test().0, 1);
+            }
+            assert!(
+                visited
+                    .into_iter()
+                    .eq((first.get()..=last).rev().map(|n| n as u64))
+            );
+            assert!(checkpoints.candidates(1, store.last_archived()).is_empty());
+        }
+        // Deterministically metered readers still begin at the original tip.
+        store.kura().reset_canonical_query_reads_for_test();
+        source.executed_receipt(first, |_, _| Ok(())).unwrap();
+        assert_eq!(store.kura().canonical_query_reads_for_test().0, 3);
+    }
+
+    #[test]
+    fn transaction_page_parent_identity_does_not_replace_the_body() {
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+        chain.commit(Vec::new());
+        chain.commit(Vec::new());
+        let store = crate::kura::tests::CanonicalQueryStore::from_chain(chain);
+        let view = store.state.view();
+        let source = view.canonical_history();
+        let child = NonZeroUsize::new(3).unwrap();
+        let parent = NonZeroUsize::new(2).unwrap();
+        store.kura.history_checkpoints().clear();
+        source
+            .visit_transaction_page_from_checkpoints(
+                child,
+                child,
+                |_, _| Ok(()),
+                |_| Ok(ControlFlow::Continue(())),
+            )
+            .unwrap();
+        store.corrupt_body(parent);
+        store.kura.reset_canonical_query_reads_for_test();
+        let result = source.visit_transaction_page_from_checkpoints(
+            parent,
+            parent,
+            |_, _| Ok(()),
+            |_| panic!("corrupt parent reached the page"),
+        );
+        assert!(matches!(result, Err(ExecutionAttemptError::Rejected(_))));
+        assert_eq!(store.kura.canonical_query_reads_for_test().0, 1);
+    }
+}
 
 /// Keep the height of a committed transaction only if its block is archived.
 fn archived_height(kura: &Kura, committed: Option<NonZeroUsize>) -> Option<NonZeroUsize> {

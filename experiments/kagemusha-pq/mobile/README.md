@@ -24,6 +24,19 @@ this evaluation in a separate process. Its sizing test uses the exact
 verified parent proofs to select the two response transcripts. The
 opening exceeds the byte limit. FRI remains mandatory.
 
+The [coefficient study](gap/README.md) uses two univariate tests
+without an aggregate response. It checks the polynomial product
+privately and derives both outstanding targets in a separate process.
+The paired circuit includes all 18 projection minors per slot. It still
+needs authenticated openings and retains the pinned FRI proofs.
+
+The [shifted quotient study](quotient/README.md) reduces all six
+evaluation claims and their degree limits to two joint linear equations
+on equal-width polynomials. It also tests a four-block table with no
+individual evaluation messages. Both sizing circuits include the actual
+Receive transition. Authenticating the table reads remains open. Only
+the original FRI proofs authorize payments.
+
 The optional [tensor build](tensor/README.md) changes the verifier,
 gate set, transcript and circuit pin in an isolated copy. It is mutually
 exclusive with the other studies. Its two parents can be verified again

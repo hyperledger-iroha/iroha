@@ -1,4 +1,4 @@
-//! Referenda that citizens create, under the governed `iroha.governance.referenda.v1` addition
+//! Referenda that citizens create under the governed citizen referendum modules
 //! (`specs/governance_pipeline.md`, "Citizen referenda").
 //!
 //! [`iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1`]
@@ -366,9 +366,18 @@ pub(super) fn dispatch(
     ))
 }
 
-/// Copy the network's public voting policy into the new referendum.
-fn frozen_policy(stx: &mut StateTransaction<'_, '_>) -> Result<PlainConvictionPolicyV1, Error> {
-    let asset = stx.gov.voting_asset_id.clone();
+/// Freeze the selected asset and its own decimal scale. The keyless implementation
+/// always denominates new citizen ballots in the citizenship bond asset. The original
+/// module and standalone ballots retain the configured voting asset.
+fn frozen_policy(
+    stx: &mut StateTransaction<'_, '_>,
+    keyless: bool,
+) -> Result<PlainConvictionPolicyV1, Error> {
+    let asset = if keyless {
+        stx.gov.citizenship_asset_id.clone()
+    } else {
+        stx.gov.voting_asset_id.clone()
+    };
     let asset_scale = stx
         .numeric_spec_for(&asset)
         .map_err(Error::from)?
@@ -418,15 +427,41 @@ impl Execute for CreateCitizenReferendumV1 {
                 "referendum_id is already used".into(),
             ));
         }
+        let custody =
+            crate::runtime::citizen_referenda_keyless_custody(stx.world.runtime_selection())
+                .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
+        let mut policy = frozen_policy(stx, custody.is_some())?;
+        if let Some((escrow, receiver)) = &custody {
+            // Both IDs are derived by the selected implementation. Neither the proposer nor
+            // a local configuration supplies them. An existing controller is inconsistent.
+            if escrow == receiver
+                || [escrow, receiver].into_iter().any(|id| {
+                    id.class() != iroha_data_model::account::AccountClass::Protocol
+                        || stx.world.account_controller(id).is_some()
+                })
+            {
+                return Err(Error::InvariantViolation(
+                    "citizen ballot custody requires distinct protocol accounts".into(),
+                ));
+            }
+            policy.bond_escrow_account.clone_from(escrow);
+            policy.slash_receiver_account.clone_from(receiver);
+        }
         let referendum = GovernanceReferendumRecord {
             h_start: self.start_height,
             h_end: self.end_height,
             status: GovernanceReferendumStatus::Proposed,
             mode: GovernanceReferendumMode::Plain,
-            plain_context: PlainVotingContextV1::Conviction(frozen_policy(stx)?),
+            plain_context: PlainVotingContextV1::Conviction(policy),
             plain_result: PlainVotingResultV1::Pending,
         };
         referendum.validate_context().map_err(invalid)?;
+        // Install the two controller-free rows only after every creation check. Existing
+        // rows, balances, genesis policy and custody of earlier referenda remain untouched.
+        if let Some((escrow, receiver)) = custody {
+            super::helpers::ensure_custody_account(&escrow, stx)?;
+            super::helpers::ensure_custody_account(&receiver, stx)?;
+        }
         stx.world
             .governance_referenda
             .insert(self.referendum_id.clone(), referendum);

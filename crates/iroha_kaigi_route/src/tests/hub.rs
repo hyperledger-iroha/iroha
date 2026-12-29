@@ -13,8 +13,8 @@ use iroha_crypto::PrivateKey;
 use iroha_data_model::soranet::{
     Digest32,
     kaigi_route::{
-        KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1, KAIGI_ROUTE_REVOKED_SESSIONS_MAX_V1,
-        KaigiHubCloseV1, KaigiHubFrameV1 as Frame, KaigiHubOpenV1, KaigiRouteClassV1 as Class,
+        KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1, KAIGI_ROUTE_REVOKED_SESSIONS_MAX_V1, KaigiHubCloseV1,
+        KaigiHubFrameV1 as Frame, KaigiHubOpenV1, KaigiRouteClassV1 as Class,
         KaigiRouteCloseV1 as Close, KaigiRouteGrantV1, KaigiRouteRecordKindV1 as Kind,
         KaigiRouteRevocationV1, KaigiRouteTicketBodyV1, KaigiRouteTicketV1,
     },
@@ -243,7 +243,11 @@ impl TestHub {
         let Frame::Hello { nonce, .. } = hello else {
             panic!("expected the hub challenge");
         };
-        link.joined = Some((*self.identity.public_key(), ticket.digest().expect("ticket"), nonce));
+        link.joined = Some((
+            *self.identity.public_key(),
+            ticket.digest().expect("ticket"),
+            nonce,
+        ));
         Member {
             link,
             relay,

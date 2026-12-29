@@ -3,7 +3,7 @@
 use super::*;
 use iroha_deploy::managed::{InstalledRuntime, ManagedStore};
 
-fn workspace() -> (tempfile::TempDir, DeveloperWorkspace, InstalledRuntime) {
+pub(super) fn workspace() -> (tempfile::TempDir, DeveloperWorkspace, InstalledRuntime) {
     let temporary = tempfile::tempdir().unwrap();
     let project = temporary.path().join("project");
     let bin = temporary.path().join("bin");
@@ -26,7 +26,10 @@ fn workspace() -> (tempfile::TempDir, DeveloperWorkspace, InstalledRuntime) {
     (temporary, workspace, runtime)
 }
 
-fn prepare_selected(workspace: &DeveloperWorkspace, runtime: &InstalledRuntime) -> ManagedNetwork {
+pub(super) fn prepare_selected(
+    workspace: &DeveloperWorkspace,
+    runtime: &InstalledRuntime,
+) -> ManagedNetwork {
     let store = ManagedStore::open(workspace.state_root()).unwrap();
     let request = runtime.localnet_request("original", Duration::from_secs(30));
     let prepared = store.prepare_stopped_fixture(&request).unwrap();
@@ -296,4 +299,63 @@ fn stale_attachment_completion_cannot_replace_current_work_or_evidence() {
     assert_eq!(desktop.logs, "current live observation");
     assert_eq!(desktop.error.as_deref(), Some("current diagnostic"));
     assert_completed_evidence(&desktop);
+}
+
+#[test]
+fn workspace_edits_and_failed_opens_keep_commands_on_the_active_project() {
+    let (_temp, first, runtime) = workspace();
+    let (_other, second, _) = workspace();
+    let _a = prepare_selected(&first, &runtime);
+    let mut desktop = Desktop::model("relative-project".into());
+    desktop.replace_workspace(inspect_workspace(first.clone()).unwrap());
+    let original = first.project_path();
+    assert!(original.is_absolute());
+    assert_eq!(desktop.workspace_path.native, original);
+    // Dismiss an edit, then try to open it and simulate a failure.
+    desktop.workspace_path = WorkspacePath::new(second.project_path().to_owned());
+    for fail in [false, true] {
+        if fail {
+            desktop.open_with(|_, _| Err("project not available".into()));
+            let result = desktop
+                .receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            desktop.sender.send(result).unwrap();
+            desktop.poll();
+            assert_eq!(
+                desktop.workspace_path.open_error.as_deref(),
+                Some("project not available")
+            );
+            let banner = tests::render_frame(&egui::Context::default(), Vec::new(), &mut |ui| {
+                desktop.banners(ui)
+            });
+            assert!(tests::text_position(&banner, "Retry opening workspace").is_some());
+            assert!(tests::text_position(&banner, "Read validator logs").is_none());
+        }
+        let context = egui::Context::default();
+        let frame = tests::run_headless_frame(&context, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| desktop.endpoints(ui));
+        });
+        let command = format!(
+            "kagami localnet down original --workspace {}",
+            endpoints::shell_arg(original.to_str().unwrap())
+        );
+        assert!(
+            tests::text_position(&frame, &command).is_some(),
+            "{command}"
+        );
+        assert_eq!(desktop.workspace.as_ref().unwrap().project_path(), original);
+    }
+    desktop.auto_approve = true;
+    desktop.call.reviewing = true;
+    desktop.install_selection(super::load_selection(&first, None).unwrap());
+    assert!(!desktop.auto_approve && !desktop.call.reviewing);
+    desktop.auto_approve = true;
+    desktop.replace_workspace(inspect_workspace(second.clone()).unwrap());
+    assert_eq!(
+        desktop.workspace.as_ref().unwrap().project_path(),
+        second.project_path()
+    );
+    assert!(!desktop.auto_approve && desktop.selected.is_none());
+    assert!(desktop.workspace_path.open_error.is_none());
 }

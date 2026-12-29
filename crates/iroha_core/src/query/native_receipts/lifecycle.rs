@@ -887,6 +887,71 @@ mod tests {
     }
 
     #[test]
+    fn signing_key_witness_requires_exact_delegation_and_keyless_ballot_owners() {
+        use crate::runtime::catalog::additions;
+        use iroha_data_model::runtime::lifecycle_binding_owners;
+
+        let catalog = crate::runtime::release_catalog().unwrap();
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(crate::state::World::new(), 1000))
+                .unwrap();
+        let network = chain.network_id();
+        let mut selection = catalog
+            .clone()
+            .lifecycle_successor(&catalog.ironwood.as_ref().unwrap().selection)
+            .unwrap();
+        let activate = |selected: &RootSelectionV1, module: &str| {
+            catalog
+                .activation(module, selected, &catalog.definitions, network, 2, [1; 32])
+                .unwrap()
+                .apply(selected, &catalog.definitions)
+                .unwrap()
+                .selection
+        };
+        for module in [
+            additions::PARLIAMENT_ANONYMOUS.module,
+            additions::ACCOUNT_SIGNING_KEYS.module,
+            additions::RESTRICTED_DATASPACE_READ.module,
+        ] {
+            selection = activate(&selection, module);
+        }
+        let other = activate(&selection, additions::CITIZEN_REFERENDA.module);
+        let both = activate(&selection, additions::CITIZEN_REFERENDA_KEYLESS.module);
+        let owners = lifecycle_binding_owners(&both).unwrap();
+        assert_eq!(lifecycle_implementation(&both), Some(owners.lifecycle));
+        assert!(lifecycle_binding_owners(&other).is_some());
+        assert_eq!(lifecycle_implementation(&other), None);
+        for owner in [
+            owners.restricted_read.unwrap(),
+            owners.citizen_referenda.unwrap(),
+        ] {
+            let mut wrong = both.clone();
+            wrong
+                .bindings
+                .iter_mut()
+                .find(|binding| binding.implementation == owner)
+                .unwrap()
+                .interface = owners.lifecycle;
+            assert_eq!(lifecycle_binding_owners(&wrong), Some(owners));
+            assert_eq!(lifecycle_implementation(&wrong), None);
+        }
+        let mut partial = both.clone();
+        partial
+            .installed_storage
+            .retain(|id| *id != catalog.world_storage["world.citizen_referenda"]);
+        assert_eq!(lifecycle_implementation(&partial), None);
+
+        chain.select_runtime_for_testing(1001, &both);
+        for time_ms in 1001..=1003 {
+            chain.commit_at(time_ms, Vec::new());
+        }
+        let frames = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
+        let paid = paid_read(chain.state(), &frames, 3, 4, 32 * 1024 * 1024, false, false).unwrap();
+        let oracle = lifecycle_activation_witness(&chain.state().view(), 3, 4).unwrap();
+        assert_same_witness(paid.as_ref(), &oracle);
+    }
+
+    #[test]
     fn scoped_spartan_produces_a_lifecycle_witness_with_the_exact_compiled_owner() {
         let (chain, selection) = certified_candidate_bootstrap(&[
             crate::runtime::catalog::additions::KAGEMUSHA_SPARTAN.module,

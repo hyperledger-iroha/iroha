@@ -8,10 +8,10 @@ provides diagnostic evidence only.
 | [Baseline lifecycle](#state-and-authority-assertions) | Baseline record, from genesis | Production authorization and usage circuits, both room policies, concurrent joins, eviction, expiry, signed relay leases, two cold restarts |
 | [Typed calls](#typed-calls-after-parliaments-vote) | [Typed calls](kaigi_sessions.md) | Activation by Parliament, certified membership, encrypted media, payment, cold restarts, strict replay |
 
-The baseline checks ledger behavior. The typed campaign sends encrypted media through
-two loopback relay processes and a separate Kaigi hub. It tests relay failover and hub
-restart. The [Kaigi over SoraNet tests](soranet/kaigi_over_soranet.md#tests) also cover
-the in-process transport.
+The baseline campaign checks ledger behavior and sends no media. The typed campaign sends
+encrypted media through two exit relay processes and a separate `kaigi-hub` for each call,
+and tests relay failover and a hub restart. The
+[component suite](soranet/kaigi_over_soranet.md#tests) runs the relay and hub in one process.
 
 `iroha_core::privacy_release_evidence::kaigi` builds the fixtures of both tests.
 
@@ -123,19 +123,43 @@ each decision up to the validator's tip with the native Sumeragi verifier, takes
 the harness computes from the enacted selection, and accepts rows only with a proof against that
 block.
 
+The [media driver](../integration_tests/tests/taira_keyed_state_campaign/parliament/kaigi/media.rs)
+binds each SDK room and its relay channel to that member's certified reader. The host's
+ticket desk uses the host's own reader. Signed ticket requests go directly to that desk.
+Every seat claim, pairwise offer and answer, wrapped group key and sealed PCM frame goes
+over an authenticated QUIC circuit to an exit relay, then over TLS WebSockets to the hub.
+The exits authenticate against a signed, ephemeral guard directory. The qualification
+worker only accepts loopback listeners and pinned loopback hubs. Public service stays disabled.
+
+The test waits for validator commands and certified reads before sending new media.
+The SDK allows the prior view for at most ten seconds during a refresh. A failed
+refresh withdraws that view, and a late success breaks continuity with the old keys.
+Both process controls force a stale read on the host, require the withdrawal and
+then restore the current certified cut. The rooms must establish working links
+again on the live channels. A rejected media frame always fails the test.
+
 | Step | Required result |
 | --- | --- |
 | Admission | A guest without an invitation, and a guest who admits another, get the exact native refusal. An invitation opens the roster to its reader and adds no member. |
-| Two joins at once through two validators | All four validators prove the same call and the same three seats to the host. Three rooms exchange keys and hear one frame each. |
+| Two joins at once through two validators | Quote and sign both transactions before sending either. Require both exact hashes and all four validators to prove the same three seats to the host. |
+| Three simultaneous speakers | Establish every directed pairwise link. Each member authenticates one distinct group frame from each other speaker. |
 | Incomplete, reordered, hidden and changed rows, an earlier block, an earlier schema | Each fails verification of a batch that verified before. The reader takes no earlier block. |
 | An auditor's grants | The header alone is not enough. Header and page give a view without a seat. After a revocation Torii answers 403 and the reader has no view. A restored grant works again. |
-| Eviction while the guest's validator is down | The other two get new keys and go on. The guest, with its old view and all payloads, opens nothing. After the restart its validator refuses the roster. It needs a new invitation to return. |
+| Eviction while the guest's validator is down | The guest's route reports revocation and its request for another ticket fails. The other two get new keys and go on. The guest, with its old view and all payloads, opens nothing. After the restart its validator refuses the roster. It needs a new invitation and returns with a fresh media identity. |
+| Relay interruption and hub restart | Both relays carry sessions first. The two affected members reconnect through the surviving exit. A new hub process reopens the same private state. All three members get new session labels and exchange media after each interruption. |
 | Cold restart of all four validators | The same roster is proven everywhere, and media goes on with a room that existed before. |
-| Relay failover and hub restart | Both relays carry sessions. Two members reconnect through the surviving relay. All three reconnect with fresh labels after the hub restarts. |
 | Payment | A host's usage report and an idle session move no money. The claim of a third account pays the host the price of the acknowledged time once. A forged voucher and an early refund get the exact native refusal. |
-| End, refund and removal in one transaction | Payer and host together hold what the payer had at first. |
-| A private call | Prove joins, a leave and a return at sequence 2. At 17,250 gas per minute, two 1,200 ms segments total 690 gas. Replaying the first proof must fail with the stale usage context error. The end proven before anyone joined is still valid. |
-| Strict replay | A fresh State replays all blocks and reaches the same certified roots. |
+| End and refund in one transaction | Payer and host together hold what the payer had at first. The ledger refuses early pruning. All three readers prove the end before the host revokes every route. |
+| A private call | Prove joins, a voluntary leave and a return at sequence 2. Repeat the encrypted media, revocation and rejoin checks. At 17,250 gas per minute, two 1,200 ms segments total 690 gas. Replaying the first proof must fail with the stale usage context error. The end proven before anyone joined is still valid. |
+| Strict replay | Each stopped copy replays from its verified snapshot. All four original stores reopen with the same height, block hash, selection, certified result and world-state root. |
+
+The TLS tap on the two relay-to-hub connections observes the inner encrypted payloads.
+Each must come from an SDK room. Each media frame must appear once on its way to the
+hub and once per listener on its way out. The harness checks the messages and private
+service files for account identifiers, the issuer secret and a plaintext marker.
+After all four validators stop, it scans every canonical block and the daemon and Torii
+logs for the same marker. The checks cover raw bytes, hexadecimal and Base64 at each
+alignment. They do not inspect process memory.
 
 The daemon differs from a release build in the genesis identity that the Taira certificates name, so
 this leaf is no evidence for a signed release.
@@ -161,9 +185,10 @@ First run these exact non-network leaves from the captured binaries with `--exac
 - Campaign harness: `parliament::kaigi::signed_genesis_with_kaigi_keys_fits_the_input_limit`
 - Campaign harness: `parliament::kaigi::media::processes::readiness_requires_a_bound_local_port`
 - Campaign harness: `parliament::kaigi::media::disclosure::detects_plaintext_in_logs_across_read_boundaries`
+- Campaign harness: `parliament::kaigi::media::disclosure::disclosure_requires_the_exact_media_path`
 
 Before starting the typed leaf, build the CLI, both Parliament wallet helpers,
-the ceremony and broker programs, the hub and the loopback relay from the same checkout. These local
+the ceremony and broker programs, the hub and the relay worker from the same checkout. These local
 diagnostic commands use the standard Cargo target layout.
 
 ```sh
@@ -173,24 +198,27 @@ cargo build --locked --release -p irohad --features test-network-disposable-brok
 cargo build --locked --release -p iroha_kaigi_route --features hub-cli --bin kaigi-hub
 cargo build --locked --release -p soranet-relay --features loopback-testing,dev-tools --bin soranet-relay-loopback
 bin="$PWD/target/release"
-export TEST_NETWORK_BIN_KAIGI_HUB="$bin/kaigi-hub"
-export TEST_NETWORK_BIN_SORANET_RELAY="$bin/soranet-relay-loopback"
 export TEST_NETWORK_BIN_IROHA="$bin/iroha"
 export TEST_NETWORK_BIN_IROHAD_TAIRA="$bin/iroha3d_taira"
 export TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER="$bin/iroha_test_runtime_provider_broker"
+export TEST_NETWORK_BIN_KAIGI_HUB="$bin/kaigi-hub"
+export TEST_NETWORK_BIN_SORANET_RELAY="$bin/soranet-relay-loopback"
 ```
+
+Before opening the voting window, run `parliament::kaigi::media::encrypted_process_control`
+and `parliament::kaigi::media::strict_encrypted_process_control` from the captured
+campaign harness with the network flags below. Both exercise the same relays, hub,
+SDK channels, revocation, recovery and transport disclosure checks with fixture
+finality. The second requires constant-rate circuits at both the clients and the two
+loopback relay workers. The four-validator campaign uses the ordinary stream profile.
+Only the full campaign proves the integration with the four validators.
+The hub and the relay worker announce their loopback listeners on stdout. The shipping
+relay has no such readiness record.
 
 For a separate target directory or retained binaries, use absolute executable
 paths. Keep `examples/parliament_credential_draft` and `examples/parliament_ballot_wallet`
 beside the CLI. The [decision driver](../integration_tests/tests/taira_keyed_state_campaign/parliament/decision.rs)
 checks for them only after proposal admission.
-
-Before opening the voting window, use the campaign harness to run
-`parliament::kaigi::media::encrypted_process_control` with the network flags below.
-The control uses fixture finality to exercise the actual hub and both loopback
-relays. The four-validator campaign separately verifies the certified decisions.
-Both require absolute executable paths. The loopback worker announces its local
-listener on stdout. The public relay provides no such readiness record.
 
 The typed campaign builds its daemon pair with
 `scripts/tests/taira_parliament_campaign_daemons.py`. Set `TAIRA_PARLIAMENT_SOURCE_COMMIT`
@@ -214,8 +242,9 @@ bundle consumed by `iroha_test_network`'s release runner.
 
 Retain the source seal, exact Cargo artifact/features, raw test log, four process logs,
 signed genesis, effective configuration, Kura/state stores, restart observations and
-pre/post binary hashes. Keep raw disposable signing configuration private. Successful
-execution covers these lifecycles and the local transport path. Keep the failover,
-reconnection and disclosure check results with the validator logs. Public listener
-qualification, independent audits, hardware and complete product qualification remain
-separate gates.
+pre/post binary hashes. Keep raw disposable signing configuration private. Retain the
+`KAIGI_PROCESS`, `KAIGI_MEDIA` and `KAIGI_DISCLOSURE` observations from the harness with
+the validator logs. The temporary relay and hub identities, tickets and captured messages
+stay private and are discarded with the test directory. Successful execution covers these
+lifecycles and the loopback transport path. Public transport qualification, independent
+audits, release hardware and complete product qualification remain separate gates.

@@ -9,7 +9,6 @@ fn status_limit_warning_is_rendered() {
             &format!("http://{}", stub.addr),
             "--interval",
             "250",
-            "--no-theme",
         ],
         8,
     );
@@ -26,7 +25,7 @@ fn spawn_oversized_status_stub() -> Option<crate::StatusStub> {
             axum::routing::get({
                 move || async move {
                     let payload =
-                        format!("{{\"alias\":\"巨大\",\"pad\":\"{}\"}}", "x".repeat(200_000));
+                        format!("{}{}", crate::support::status_body(), " ".repeat(200_000));
                     axum::http::Response::builder()
                         .status(axum::http::StatusCode::OK)
                         .header(axum::http::header::CONTENT_TYPE, "application/json")

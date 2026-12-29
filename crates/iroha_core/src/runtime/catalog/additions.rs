@@ -124,6 +124,7 @@ pub const ADDITIONS: &[Addition] = &[
     STAKING_COMMISSION,
     PRIVATE_SPONSORSHIP,
     PRIVATE_FEE_CUSTODY,
+    CITIZEN_REFERENDA_KEYLESS,
 ];
 
 /// Reserve custody before activation or keep it isolated after final retirement.
@@ -191,14 +192,21 @@ pub const NPOS_ELECTION: Addition = Addition {
 pub const CITIZEN_REFERENDA: Addition = Addition {
     module: "iroha.governance.referenda.v1",
     instructions: &[iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1::WIRE_ID],
-    rebinds: &[
-        "iroha.instruction.v1::governance::CastPlainBallot",
-        "iroha.instruction.v1::governance::UpdatePlainConviction",
-    ],
+    rebinds: &iroha_data_model::runtime::CITIZEN_REFERENDUM_BALLOT_WIRE_IDS,
     storage: &[
         StorageAddition::Table("world.citizen_referenda"),
         StorageAddition::Table("world.citizen_referendum_proposers"),
     ],
+};
+
+/// A root without citizen referenda can adopt the same three interfaces and two tables with
+/// protocol custody for new citizen ballots. The original addition owns those definitions.
+/// Only the implementation changes, so neither the wire nor the tables are claimed twice.
+pub const CITIZEN_REFERENDA_KEYLESS: Addition = Addition {
+    module: "iroha.governance.referenda.keyless.v1",
+    instructions: &[],
+    rebinds: CITIZEN_REFERENDA.rebinds,
+    storage: &[],
 };
 
 /// Typed Kaigi calls: bounded headers, paged rosters, per-member media keys and payment for
@@ -528,12 +536,7 @@ pub const RUNTIME_LIFECYCLE: Addition = Addition {
 pub const RESTRICTED_DATASPACE_READ: Addition = Addition {
     module: "iroha.dataspace.restricted_read_delegation.v1",
     instructions: &[],
-    rebinds: &[
-        "iroha.grant",
-        "iroha.revoke",
-        "iroha.register",
-        "iroha.unregister",
-    ],
+    rebinds: &iroha_data_model::runtime::RESTRICTED_READ_WIRE_IDS,
     storage: &[],
 };
 

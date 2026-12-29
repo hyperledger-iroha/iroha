@@ -32,7 +32,8 @@ use iroha_crypto::{KeyPair, soranet::certificate::RelayCertificateV2};
 use iroha_data_model::soranet::{
     Digest32, RelayId,
     kaigi_route::{
-        KaigiCircuitBindingV1, KaigiRouteCloseV1 as Close, KaigiRouteError, KaigiRouteOpenV1, KaigiRoutePathV1,
+        KaigiCircuitBindingV1, KaigiRouteCloseV1 as Close, KaigiRouteError, KaigiRouteOpenV1,
+        KaigiRoutePathV1,
     },
 };
 use record::{MemberReader, MemberWriter};

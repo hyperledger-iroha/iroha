@@ -72,6 +72,24 @@ pub(super) fn status_word(status: ProofStatus) -> &'static str {
     }
 }
 
+/// What the selected outcome means and how to investigate it.
+pub(super) fn guidance(status: ProofStatus) -> &'static str {
+    match status {
+        ProofStatus::Proved => {
+            "This condition holds under the listed assumptions. Check that it describes the behavior you need."
+        }
+        ProofStatus::Refuted => {
+            "A counterexample breaks this condition. Compare the inputs with the highlighted code and check the implementation and the stated condition."
+        }
+        ProofStatus::Unknown => {
+            "The checker could not decide this condition. Check the reason below and try a more specific condition or an intermediate step."
+        }
+        ProofStatus::Unsupported => {
+            "The checker cannot analyze this construct. Review the reason below and isolate the unsupported expression before trying again."
+        }
+    }
+}
+
 /// What the count says and who says it. A file's claims are never presented as checked here.
 pub(super) fn provenance(volume: &Volume) -> (String, String) {
     let report = volume.report();
@@ -86,7 +104,12 @@ pub(super) fn provenance(volume: &Volume) -> (String, String) {
         return (format!("No {noun} yet"), volume.proof.origin_label());
     }
     let by = if checked.is_empty() {
-        "no checker listed".to_owned()
+        if report.checkers.is_empty() {
+            "no checker listed"
+        } else {
+            "no completed check"
+        }
+        .to_owned()
     } else {
         checked.join(" and ")
     };
@@ -104,7 +127,11 @@ pub(super) fn provenance(volume: &Volume) -> (String, String) {
             )
         }
         ProofOrigin::Verified(path) => (
-            format!("{noun} proved here by {by}"),
+            if checked.is_empty() {
+                format!("{noun} reported proved · {by}")
+            } else {
+                format!("{noun} proved here by {by}")
+            },
             path.display().to_string(),
         ),
         ProofOrigin::File(path) => (
@@ -128,7 +155,7 @@ pub(super) fn origin_line(volume: &Volume) -> String {
             volume.proof.origin_label()
         ),
         ProofOrigin::Verified(_) => {
-            format!("koto verify {}, run by Mochi", volume.proof.origin_label())
+            format!("Mochi checked {} locally", volume.proof.origin_label())
         }
     }
 }
@@ -225,11 +252,10 @@ pub(super) fn meaning(volume: &Volume) -> Vec<String> {
         out.push(NOT_RECHECKED.to_owned());
     }
     out.push(
-        "A proved obligation means the kernel accepted a certificate for it. That relies on the \
+        "Each obligation is one condition the verifier tries to establish. A proof covers the conditions stated in this report, subject to the listed assumptions. It relies on the \
          obligation generator, the kernel, the modelled ledger effects describing the deployed \
          executor, and the compiler producing bytecode that implements the source. It says nothing \
-         about fees, availability, key custody, the soundness of cryptography, or properties nobody \
-         pledged."
+         about fees, availability, key custody, the soundness of cryptography, or unstated properties."
             .to_owned(),
     );
     out

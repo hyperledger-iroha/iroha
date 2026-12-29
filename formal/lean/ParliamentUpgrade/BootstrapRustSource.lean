@@ -30,10 +30,9 @@ inductive Fault | invalid | unavailable deriving DecidableEq
 abbrev Read := Except Fault
 
 /-- `input` is the entry at the fixed bootstrap certificate State path. The deployment
-identifiers and ownerAuthorization parameterize one deployment and its exact retained decision.
-On 2536, successful signed-plan encoding checks the predecessor and proposer, and either the
-published authorization and notice or the committed authorization with the exact plan identity
-from block 2,282. The latter commits to every plan field including the notice. Encoded identities
+identifiers and ownerAuthorization parameterize one of the two approved deployments.
+Successful signed-plan encoding includes validation of that deployment's digest. On
+2536 it also checks the fixed predecessor, proposer commitment and notice. Encoded identities
 on successful reads are represented by the identity fields of the argument itself. -/
 structure Host where
   input : Option Nat

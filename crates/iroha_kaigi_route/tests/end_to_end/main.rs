@@ -46,7 +46,9 @@ async fn a_call_carries_media_and_evicts_one_listener() {
     assert!(
         matches!(
             member.interruption,
-            Some(SessionError::Route(RouteError::Closed(Close::Revoked) | RouteError::HubClosed(Close::Revoked)))
+            Some(SessionError::Route(
+                RouteError::Closed(Close::Revoked) | RouteError::HubClosed(Close::Revoked)
+            ))
         ),
         "{:?}",
         member.interruption

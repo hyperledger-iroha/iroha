@@ -29736,6 +29736,16 @@
         }
       },
       {
+        "path": "crates/iroha_torii/src/routing/collection_sources.rs",
+        "reason": "Response room that a history read holds back from its source decoder, so that a short page still has space for its continuation. The reserve is the smaller of this value and the source frame. It comes out of the original producer's allocation limit and adds none. Larger responses pay their actual encoding charges and obey the collection response cap. The value is no transaction or block limit.",
+        "symbols": [
+          "HISTORY_CONTINUATION_RESERVE"
+        ],
+        "exprs": {
+          "HISTORY_CONTINUATION_RESERVE": "64 * 1024"
+        }
+      },
+      {
         "path": "crates/iroha_torii/src/routing/collection_sources/account_aliases.rs",
         "reason": "Conservative byte accounting for the optional account-alias collection join. ALIAS_TRANSIENT_BYTES reserves room under the original admitted scratch owner for temporary canonical literals, scope and permission selectors; MAX_SCOPE_BYTES bounds one scope string from two already bounded Names and its separator. Scratch exhaustion refuses the read, while alias visibility and SNS decoding keep their original authority. The canonical Name ceiling is separately listed; these derived local projection allowances are not independent transaction or block limits.",
         "symbols": [
@@ -35994,6 +36004,40 @@
                 "self.event_proof.audit_path().len() > 32": 1,
                 "self.transaction.entrypoint_proof().audit_path().len() > 32": 1,
                 "self.transaction.output_proof().audit_path().len() > 32": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The QUIC stream identifier fits the protocol's 62-bit integer. This check validates a single route identity without allocating or iterating by stream number.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/soranet/kaigi_route.rs",
+              "sites": {
+                "id < (1 << 62)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Catalog construction uses serial identification for small batches and at most six local workers for larger batches. Both paths compute the same descriptor identities and report errors in input order.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
+              "sites": {
+                "descriptors.len() < 8": 1,
+                "std::thread::available_parallelism().ok()?.get().min(6)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Each Merkle leaf needs 64 hexadecimal characters. This lower bound rejects a sidecar too short to describe the received snapshot before decoding. The payload-derived sidecar size limit still applies.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/snapshot/transfer/transport.rs",
+              "sites": {
+                "leaves > original.artifact.length / 64": 1
               }
             }
           ]

@@ -15,6 +15,9 @@ mod stages;
 #[cfg(test)]
 mod tests;
 mod words;
+mod workflow;
+
+use workflow::{SourceState, SourceWatch};
 
 use super::{brand::Brand, widgets};
 use eframe::egui::{self, Align, Layout as Flow, Margin, Mesh, RichText, Ui, Vec2};
@@ -45,6 +48,7 @@ const VERIFY_STACK: usize = 64 * 1024 * 1024;
 /// One loaded report with what the view derives from it once.
 struct Volume {
     proof: LoadedProof,
+    source_state: SourceState,
     /// Distinguishes reports in caches; never reused.
     revision: u64,
     /// Obligation kinds in a stable order, with their outcomes.
@@ -98,12 +102,23 @@ impl Volume {
             safety,
             axioms: axioms.into_iter().collect(),
             revision,
+            source_state: if proof.source_matches() == Some(false) {
+                SourceState::Changed
+            } else {
+                SourceState::Snapshot
+            },
             proof,
         }
     }
 
     fn report(&self) -> &ProofReport {
         &self.proof.report
+    }
+
+    fn seal_blocker(&self) -> Option<&'static str> {
+        self.source_state
+            .warning()
+            .or_else(|| self.report().seal_blocker())
     }
 
     fn catalog(&self) -> bool {
@@ -193,12 +208,14 @@ impl Filter {
 struct Run {
     request: u64,
     name: String,
+    path: PathBuf,
     started: Instant,
 }
 
 struct Update {
     request: u64,
     result: Result<LoadedProof, ProofRunError>,
+    source_state: SourceState,
 }
 
 /// The motion after a change: petals open in a wave, then a sealed report is stamped.
@@ -242,6 +259,10 @@ pub(crate) struct ProofsView {
     selected: Option<usize>,
     error: Option<String>,
     run: Option<Run>,
+    failed_source: Option<(PathBuf, String)>,
+    source_watch: Option<SourceWatch>,
+    sample: Option<mochi_core::proofs::SampleContract>,
+    use_source: Option<PathBuf>,
     requests: u64,
     sender: Sender<Update>,
     receiver: Receiver<Update>,
@@ -267,6 +288,10 @@ impl Default for ProofsView {
             selected: None,
             error: None,
             run: None,
+            failed_source: None,
+            source_watch: None,
+            sample: None,
+            use_source: None,
             requests: 0,
             sender,
             receiver,
@@ -365,18 +390,29 @@ impl ProofsView {
         self.requests += 1;
         let request = self.requests;
         self.error = None;
+        self.failed_source = None;
         self.run = Some(Run {
             request,
             name: file_name(path),
+            path: path.to_owned(),
             started: Instant::now(),
         });
         let sender = self.sender.clone();
-        let path = path.to_path_buf();
+        let source = path.to_owned();
         let work = move || {
-            let result = runner
-                .verify(&path)
-                .map(|report| LoadedProof::verified(report, &path));
-            let _ = sender.send(Update { request, result });
+            let result = runner.verify(&source);
+            let source_state = result
+                .as_ref()
+                .ok()
+                .and_then(|proof| proof.graph_fingerprint.as_deref())
+                .map_or(SourceState::Snapshot, |fingerprint| {
+                    SourceState::check(&source, fingerprint)
+                });
+            let _ = sender.send(Update {
+                request,
+                result,
+                source_state,
+            });
             waker.wake();
         };
         let spawned = std::thread::Builder::new()
@@ -385,7 +421,9 @@ impl ProofsView {
             .spawn(work);
         if let Err(error) = spawned {
             self.run = None;
-            self.error = Some(format!("Cannot start proving: {error}"));
+            let message = format!("Cannot start proving: {error}");
+            self.failed_source = Some((path.to_owned(), message.clone()));
+            self.error = Some(message);
         }
     }
 
@@ -405,13 +443,20 @@ impl ProofsView {
             {
                 continue;
             }
-            self.run = None;
+            let Some(run) = self.run.take() else { continue };
             match update.result {
                 Ok(proof) => {
-                    sealed = proof.report.is_sealed();
                     self.install(proof);
+                    let volume = &mut self.shelf[self.current];
+                    if update.source_state != SourceState::Snapshot {
+                        volume.source_state = update.source_state;
+                    }
+                    sealed = volume.seal_blocker().is_none();
                 }
-                Err(error) => self.error = Some(error.to_string()),
+                Err(error) => {
+                    self.failed_source = Some((run.path, error.to_string()));
+                    self.error = Some(error.to_string());
+                }
             }
         }
         sealed
@@ -435,9 +480,10 @@ impl ProofsView {
         };
         let open = (0..volume.tiles.len())
             .filter(|tile| {
-                volume
-                    .tile(*tile)
-                    .is_some_and(|(_, obligation)| obligation.status.is_open())
+                volume.tile(*tile).is_some_and(|(unit, obligation)| {
+                    obligation.status.is_open()
+                        && self.filter.accepts(volume.catalog(), unit, obligation)
+                })
             })
             .collect::<Vec<_>>();
         self.step_among(&open, forward);
@@ -463,36 +509,32 @@ impl ProofsView {
         }
     }
 
-    /// Select the same place in the neighboring unit.
+    /// Move to the first visible obligation of the neighboring visible unit.
     fn step_unit(&mut self, forward: bool) {
-        let Some(volume) = self.current() else {
-            return;
-        };
-        let Some((unit, _)) = self
-            .selected
-            .and_then(|tile| volume.tiles.get(tile).copied())
-        else {
+        let Some(volume) = self.current() else { return };
+        let Some(at) = self.selected else {
             self.step_among(&self.canvas.matches.clone(), forward);
             return;
         };
+        let unit = volume.tiles[at].0;
+        let visible = &self.canvas.matches;
         let target = if forward {
-            volume
-                .tiles
+            visible
                 .iter()
-                .skip(self.selected.unwrap_or(0))
-                .position(|(other, _)| *other != unit)
-                .map(|step| self.selected.unwrap_or(0) + step)
+                .copied()
+                .find(|&tile| tile > at && volume.tiles[tile].0 != unit)
         } else {
-            let previous = volume.tiles[..self.selected.unwrap_or(0)]
+            visible
                 .iter()
-                .rposition(|(other, _)| *other != unit);
-            previous.map(|end| {
-                let other = volume.tiles[end].0;
-                volume.tiles[..=end]
-                    .iter()
-                    .position(|(unit, _)| *unit == other)
-                    .unwrap_or(end)
-            })
+                .copied()
+                .rev()
+                .find(|&tile| tile < at && volume.tiles[tile].0 != unit)
+                .and_then(|other| {
+                    visible
+                        .iter()
+                        .copied()
+                        .find(|&tile| volume.tiles[tile].0 == volume.tiles[other].0)
+                })
         };
         if let Some(target) = target {
             self.selected = Some(target);
@@ -550,7 +592,7 @@ impl ProofsView {
         let elapsed = (now - started) as f32;
         let sealed = self
             .current()
-            .is_some_and(|volume| volume.report().is_sealed());
+            .is_some_and(|volume| volume.seal_blocker().is_none());
         let end = garden::BLOOM_SECONDS + if sealed { brush::STAMP_SECONDS } else { 0.0 };
         // A clock that restarts, as with a new UI context, shows the garden settled.
         if elapsed < 0.0 || elapsed > end {
@@ -564,9 +606,18 @@ impl ProofsView {
     /// Draw the view. `submitted` receives a path the developer asked to prove or open.
     pub(super) fn show(&mut self, ui: &mut Ui, brand: Option<&Brand>) -> Option<PathBuf> {
         self.prepare();
+        if self.canvas.filtered.as_ref().map(|(revision, _)| *revision)
+            != self.current().map(|volume| volume.revision)
+        {
+            self.refresh_filter();
+        }
         let wave = self.wave(ui);
         self.keyboard(ui);
-        let submitted = self.header(ui);
+        let mut submitted = self.header(ui);
+        self.watch_source(self.current, ui);
+        if let Some(path) = self.source_actions(ui) {
+            submitted = Some(path);
+        }
         if let Some(error) = self.error.clone()
             && widgets::banner(ui, widgets::Tone::Error, &error, true)
         {
@@ -647,11 +698,13 @@ impl ProofsView {
             );
             let cancel = ui
                 .add(widgets::tonal_button(
-                    "Cancel",
+                    "Ignore result",
                     palette.muted,
                     palette.inset,
                 ))
-                .on_hover_text("Ignore this run's result")
+                .on_hover_text(
+                    "The worker will finish in the background. Its result will be discarded.",
+                )
                 .clicked();
             ui.label(RichText::new(label).color(palette.muted));
             ui.add(egui::Spinner::new().color(palette.sakura));
@@ -707,6 +760,14 @@ impl ProofsView {
             .enumerate()
             .filter_map(|(tile, lit)| lit.then_some(tile))
             .collect();
+        if let Some(tile) = self.selected
+            && !self.canvas.lit.get(tile).copied().unwrap_or(false)
+        {
+            self.selected = self.canvas.matches.first().copied();
+            self.follow = true;
+        } else if self.selected.is_none() {
+            self.selected = self.canvas.matches.first().copied();
+        }
         self.canvas.filter_revision += 1;
         self.canvas.filtered = Some(key);
     }
@@ -720,4 +781,4 @@ fn file_name(path: &Path) -> String {
 }
 
 /// Text for the window-wide drop overlay while this view is open.
-pub(super) const DROP_HINT: &str = "Drop a .ko to prove it, or a .proof.json to read it";
+pub(super) const DROP_HINT: &str = "Drop a .ko for Contracts or a .proof.json for Proofs";

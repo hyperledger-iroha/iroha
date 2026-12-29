@@ -540,6 +540,24 @@ impl PreparedContractCall {
     pub fn grants_entrypoint_to_self(&self) -> bool {
         self.plan.grant.is_some()
     }
+    /// Exact named arguments retained before signing, absent for a parameterless call.
+    #[must_use]
+    pub fn arguments(&self) -> Option<&Value> {
+        self.plan.payload.as_ref()
+    }
+    /// Aggregate fee bounds and original signing deadline, unchanged by recovery.
+    #[must_use]
+    pub fn authorization(&self) -> &CallAuthorization {
+        &self.plan.authorization
+    }
+    /// Signed hashes in execution order (optional self-grant, call), regardless of dispatch.
+    #[must_use]
+    pub fn transaction_hashes(&self) -> (Option<&str>, &str) {
+        (
+            self.plan.grant.as_ref().map(|grant| grant.hash.as_str()),
+            &self.plan.call.hash,
+        )
+    }
 }
 /// Receipt emitted only after the exact retained call reaches the configured root's Applied.
 #[derive(Clone, Debug, norito::derive::JsonSerialize, norito::derive::JsonDeserialize)]

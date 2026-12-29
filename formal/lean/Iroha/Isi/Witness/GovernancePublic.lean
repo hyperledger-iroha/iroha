@@ -34,7 +34,7 @@ def lock (amount slashed expiry duration : Nat) : Lock :=
 def key (a : AccountId) : AssetKey := ⟨a, asset, .global⟩
 
 def ledger : Ledger :=
-  ⟨fun _ => some ⟨none⟩,
+  ⟨fun _ => some ⟨some 28⟩,
    fun k => if k = key alice then some 500 else if k = key bondEscrow then some 300
      else if k = key receiver then some 50 else if k = key citizenEscrow then some 400 else none,
    fun _ => 0, fun _ => true⟩
@@ -107,6 +107,39 @@ theorem create_succeeds :
     (CreateCitizenReferendum.exec names alice draft).succeeds (w selected) = true := by
   decide +kernel
 witness "iroha.governance.citizen_referendum.create.v1" := create_succeeds
+
+/-- A pair of distinct protocol roles succeeds, while a repeated role or a controller fails. -/
+theorem keyless_creation_checks :
+    let withRoles := fun r ok => { selected with
+      keylessRoles := some (⟨100⟩, ⟨r⟩), protocolRole := fun _ => ok }
+    (CreateCitizenReferendum.exec names alice draft).succeeds (w (withRoles 101 true)) = true ∧
+    (CreateCitizenReferendum.exec names alice draft).succeeds (w (withRoles 100 true)) = false ∧
+    (CreateCitizenReferendum.exec names alice draft).succeeds (w (withRoles 101 false)) = false := by
+  decide +kernel
+
+/-- The old asset and the citizenship asset have different scales. Only the selected
+definition has to exist, and a missing fixed scale on that definition refuses creation. -/
+theorem selected_denomination :
+    let template := { policy with minimumBond := 10 ^ 28 }
+    let original := { selected with
+      cfg := { selected.cfg with citizenAsset := ⟨2⟩, voting := some template } }
+    let keyless := { original with
+      keylessRoles := some (⟨100⟩, ⟨101⟩), protocolRole := fun _ => true }
+    let defs := fun (old citizen : Option NumericSpec) =>
+      { ledger with spec := fun id => if id = asset then old else if id = ⟨2⟩ then citizen else none }
+    let old : Option NumericSpec := some ⟨some 6⟩
+    let citizen : Option NumericSpec := some ⟨some 9⟩
+    let succeeds := fun s l => (CreateCitizenReferendum.exec names alice draft).succeeds
+      { w s with ledger := l }
+    CreateCitizenReferendum.frozen (defs old citizen) original = some { template with scale := 6 } ∧
+    CreateCitizenReferendum.frozen (defs old citizen) keyless =
+      some { template with asset := ⟨2⟩, scale := 9, bondEscrow := ⟨100⟩, slashReceiver := ⟨101⟩ } ∧
+    succeeds keyless (defs none citizen) = true ∧
+    succeeds original (defs none citizen) = false ∧
+    succeeds original (defs old none) = true ∧
+    succeeds keyless (defs old none) = false ∧
+    succeeds keyless (defs old (some ⟨none⟩)) = false := by
+  decide +kernel
 
 /-- Each rule alone refuses the same creation: a start one block early or beyond the span, a window
 one block short or one block long, a title of two lines, a hidden direction change, a padded title,

@@ -1922,11 +1922,12 @@
    "gates": "Governance, citizenship, viral-incentive, SoraFS pin and parliament policy of [gov]. The ballot and tally verifying-key references `governance.vk_ballot` and `governance.vk_tally` no longer select a relation: validation reads the keys each election commits (CreateElection) and the node schema has no key for a default; the two settings fields are always empty on a node and remain only as terms of the execution-policy digest until the cutover that removes them.",
    "decided_by": "Committed State of each product. The election keys are committed per election (world.rs resolve_ballot_vk / resolve_tally_vk, test election_keys_are_read_from_the_committed_election_only).",
    "attribution": "read",
-   "open_reason": "The committed-parameter mechanism exists (zk_validity_policy_v1). This family still reaches validation through the State copy installed from node configuration at startup; moving it needs its own typed committed parameter, the staged-genesis and deployment generators that author it, and regenerated deployment configurations. NativeReplaySeed now retains the original pre-genesis governance value and reinstalls only that value in isolated recovery. This prevents rereading current local policy during replay but does not make the original governance policy committed; the family remains an F.4 defect. Queue admission, SCCP fast pause execution, panel selection, certification and native reads still use the citizenship bond amount from node configuration.",
+   "open_reason": "The committed-parameter mechanism exists (zk_validity_policy_v1). This family still reaches validation through the State copy installed from node configuration at startup; moving it needs its own typed committed parameter, the staged-genesis and deployment generators that author it, and regenerated deployment configurations. NativeReplaySeed now retains the original pre-genesis governance value and reinstalls only that value in isolated recovery. This prevents rereading current local policy during replay but does not make the original governance policy committed; the family remains an F.4 defect. Queue admission, SCCP fast pause execution, panel selection, certification and native reads still use the citizenship bond amount from node configuration. The governed keyless referendum module fixes ballot custody itself but takes its asset from `governance.citizenship_asset_id`. The explorer's locked quantity reads the voting asset, citizenship asset and escrow through the `gov` parameter of `explorer_governance_locked` in crates/iroha_torii/src/routing.rs, which this scan does not see.",
    "sites": [
     ["crates/iroha_core/src/queue.rs", "node_policy_read", "governance.citizenship_bond_amount", 1],
     ["crates/iroha_core/src/smartcontracts/isi/asset.rs", "node_policy_read", "governance.citizenship_asset_id", 4],
     ["crates/iroha_core/src/smartcontracts/isi/asset.rs", "node_policy_read", "governance.citizenship_escrow_account", 2],
+    ["crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs", "node_policy_read", "governance.citizenship_asset_id", 1],
     ["crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs", "node_policy_read", "governance.voting_asset_id", 1],
     ["crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs", "node_policy_read", "governance.bond_escrow_account", 1],
     ["crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs", "node_policy_read", "governance.citizenship_asset_id", 1],
@@ -1982,9 +1983,7 @@
     ["crates/iroha_core/src/state.rs", "node_policy_read", "governance.voting_asset_id", 1],
     ["crates/iroha_core/src/state/authority_registry/lane_manifest_policy.rs", "node_policy_read", "governance.*", 2],
     ["crates/iroha_core/src/sumeragi/node/replay.rs", "node_policy_read", "governance.*", 1],
-    ["crates/iroha_core/src/tx.rs", "node_policy_read", "governance.*", 1],
-    ["crates/iroha_torii/src/torii_app_routed_read_source.rs", "node_policy_read", "governance.bond_escrow_account", 1],
-    ["crates/iroha_torii/src/torii_app_routed_read_source.rs", "node_policy_read", "governance.voting_asset_id", 1]
+    ["crates/iroha_core/src/tx.rs", "node_policy_read", "governance.*", 1]
    ]
   },
   {
@@ -7910,7 +7909,7 @@
  },
  "summary": {
   "entries": 254,
-  "sites": 1702,
+  "sites": 1701,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 132, "open": 40, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 153, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 31, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

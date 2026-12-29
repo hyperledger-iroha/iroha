@@ -123,6 +123,7 @@ fn outcome() -> HandshakeOutcome {
             transcript_hash: [7; 32],
             handshake_suite: HandshakeSuite::Nk3PqForwardSecure,
             strict_constant_rate: false,
+            padding_cell_bytes: Some(1024),
             warnings: Vec::new(),
             telemetry_payload: None,
         },

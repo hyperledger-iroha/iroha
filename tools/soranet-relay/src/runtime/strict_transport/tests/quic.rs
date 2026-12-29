@@ -156,6 +156,14 @@ pub(in crate::runtime) fn authenticated_records(
         preflight_client_hello(&request, &server_caps),
         Err(HandshakeError::StrictConstantRateUnavailable)
     ));
+    let mut isolated = runtime.circuit_context();
+    isolated.server_caps = Arc::new(server_caps);
+    assert!(matches!(
+        isolated.preflight(&request),
+        Err(HandshakeError::StrictConstantRateUnavailable)
+    ));
+    isolated.strict_kaigi_loopback = true;
+    assert!(isolated.preflight(&request).unwrap().strict_requested);
     assert!(validate_shipping_quinn_dependency().is_err());
     (
         RecordLayer::new(client.session_key, RecordEndpoint::Client).unwrap(),

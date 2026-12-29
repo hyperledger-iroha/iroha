@@ -856,6 +856,124 @@ fn parliament_and_signing_keys_survive_the_governed_time_ironwood_cutover() {
 }
 
 #[test]
+fn parliament_cutover_preserves_only_the_governed_read_and_ballot_owners() {
+    use crate::runtime::{
+        catalog::additions::{
+            CITIZEN_REFERENDA, CITIZEN_REFERENDA_KEYLESS, RESTRICTED_DATASPACE_READ,
+        },
+        citizen_referenda_keyless_custody, trigger_lifecycle_enabled,
+    };
+    use iroha_data_model::{
+        governance::anonymous_ballot::{
+            AnonymousRuntimeUpgradeRequestV1, CreateAnonymousRuntimeUpgradeAttemptV1,
+        },
+        runtime::{lifecycle::RuntimeUpgradeActionV1, lifecycle_binding_owners},
+    };
+
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let (network, anchor, initial) = parliament_with_signing_keys();
+    let reads = RESTRICTED_DATASPACE_READ.module;
+    let ballot = CITIZEN_REFERENDA_KEYLESS.module;
+    let mut combined = None;
+    for modules in [&[reads][..], &[ballot], &[reads, ballot], &[ballot, reads]] {
+        let mut previous = anchor.clone();
+        let mut published = initial.clone();
+        for (height, &module) in (19_000_u64..).zip(modules) {
+            let step = catalog
+                .activation(module, &previous, &published, network, height, [5; 32])
+                .unwrap();
+            let applied = step.apply(&previous, &published).unwrap();
+            published.extend(applied.published);
+            previous = applied.selection;
+        }
+        let draft = |current: &RootSelectionV1, known: &BTreeMap<_, _>| {
+            activation_change_set_for_selection(network, 20_100, [6; 32], current, known)
+        };
+        let change = draft(&previous, &published).expect("supported complete predecessor");
+        let applied = change.apply(&previous, &published).unwrap();
+        assert!(supports_identity_cutover(
+            &previous,
+            &applied.selection,
+            &published,
+            &applied.published
+        ));
+        let next = applied.selection;
+        let mut known = published.clone();
+        known.extend(applied.published);
+        next.check_closure(&known).unwrap();
+        assert_eq!(catalog.unsupported(&next), None);
+        assert!(catalog.supports_lifecycle_bindings(&next));
+        assert!(trigger_lifecycle_enabled(&next).unwrap());
+        assert!(enabled_with_definitions(&next, &known));
+        assert_eq!(
+            citizen_referenda_keyless_custody(&previous).unwrap(),
+            citizen_referenda_keyless_custody(&next).unwrap()
+        );
+        let owners = lifecycle_binding_owners(&next).unwrap();
+        for (owner, module) in [
+            (owners.restricted_read, reads),
+            (owners.citizen_referenda, ballot),
+        ] {
+            assert_eq!(
+                owner.and_then(|id| catalog.native_module(&id)),
+                modules.contains(&module).then_some(module)
+            );
+        }
+        assert_eq!(next.bindings.len(), previous.bindings.len() + 3);
+        if modules.len() == 2 {
+            let pair = (previous.id().unwrap(), next.id().unwrap());
+            assert_eq!(combined.get_or_insert(pair), &pair);
+        }
+        let creator = CreateAnonymousRuntimeUpgradeAttemptV1 {
+            request: AnonymousRuntimeUpgradeRequestV1::Initial {
+                action: RuntimeUpgradeActionV1::Schedule(change),
+                provenance: Vec::new(),
+            },
+        };
+        assert!(norito::canonical_frame_len(&creator).unwrap() <= 1 << 20);
+
+        let mut mixed = previous.clone();
+        let wire = if modules.contains(&reads) {
+            RESTRICTED_DATASPACE_READ.rebinds[0]
+        } else {
+            CITIZEN_REFERENDA.rebinds[0]
+        };
+        let old = anchor.bindings.iter().find(|b| b.wire_id == wire).unwrap();
+        let rebound = mixed
+            .bindings
+            .iter_mut()
+            .find(|b| b.wire_id == wire)
+            .unwrap();
+        let mut incomplete = published.clone();
+        incomplete.remove(&rebound.implementation).unwrap();
+        assert!(draft(&previous, &incomplete).is_err());
+        *rebound = old.clone();
+        assert!(draft(&mixed, &published).is_err());
+        let mut opened = previous.clone();
+        opened.restrictions.clear();
+        assert!(draft(&opened, &published).is_err());
+    }
+    // An older ballot handler with the same tables and interfaces has different custody.
+    let legacy = catalog
+        .activation(
+            CITIZEN_REFERENDA.module,
+            &anchor,
+            &initial,
+            network,
+            19_000,
+            [7; 32],
+        )
+        .unwrap()
+        .apply(&anchor, &initial)
+        .unwrap();
+    assert!(
+        parliament::additions(catalog, network, 20_100, [6; 32], &legacy.selection)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn parliament_ironwood_draft_rejects_different_policy_and_incomplete_inventory() {
     let (network, current, mut published) = parliament_with_signing_keys();
     let draft =

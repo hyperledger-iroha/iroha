@@ -6,6 +6,7 @@
 //! whose totals disagree with its own obligations is refused. Nothing here re-checks a proof; a
 //! report is what some checker said, and [`ProofOrigin`] keeps who said it visible.
 
+use kotodama_lang::linker::{ModuleBuildGraph, SourceLinkRequest};
 use norito::json::{self, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,6 +38,31 @@ pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_SOURCE_FILES: usize = 64;
 /// Longest tool message kept from a failed run, in bytes.
 const MAX_TOOL_MESSAGE_BYTES: usize = 8 * 1024;
+
+/// The source of the guided local contract, included even in a standalone desktop bundle.
+pub const SAMPLE_SOURCE: &str = include_str!("../../fixtures/proofs/MochiShop.ko");
+
+/// A private, per-session copy of the example. Dropping it removes only its temporary directory.
+pub struct SampleContract(tempfile::TempDir);
+
+impl SampleContract {
+    /// Stage the example outside the user's project, including any existing file with the same name.
+    ///
+    /// # Errors
+    /// The temporary directory or the new source file could not be created.
+    pub fn create() -> std::io::Result<Self> {
+        use std::io::Write as _;
+        let sample = Self(tempfile::Builder::new().prefix("mochi-shop-").tempdir()?);
+        std::fs::File::create_new(sample.path())?.write_all(SAMPLE_SOURCE.as_bytes())?;
+        Ok(sample)
+    }
+
+    /// Absolute path to the editable sample for this session.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        self.0.path().join("MochiShop.ko")
+    }
+}
 
 /// The instruction catalog this build ships.
 const INSTRUCTION_CATALOG: &str = include_str!("../../../formal/lean/report.json");
@@ -346,6 +372,8 @@ impl ProofUnit {
 pub struct ProofReport {
     /// What the report is about.
     pub subject: ProofSubject,
+    /// Whether the contract supplied a specification to prove.
+    pub contract_specified: bool,
     /// Whether the contract verifier accepted the requested proof and release checks.
     pub contract_proved: bool,
     /// Checkers and what they did.
@@ -402,14 +430,15 @@ impl ProofReport {
             _ => return Err(ProofReportError::Schema("missing".into())),
         }
         let subject = parse_subject(take(&mut root, "subject")?)?;
-        let mut contract_proved = subject.kind == SubjectKind::Seiyaku;
-        for name in ["specified", "proved"] {
-            match root.remove(name) {
-                Some(Value::Bool(value)) => contract_proved &= value,
-                None => contract_proved = false,
-                Some(_) => return Err(field(name, "a boolean")),
-            }
-        }
+        let mut verdict = |name: &str| match root.remove(name) {
+            Some(Value::Bool(value)) => Ok(value),
+            None => Ok(false),
+            Some(_) => Err(field(name, "a boolean")),
+        };
+        let specified = verdict("specified")?;
+        let proved = verdict("proved")?;
+        let contract_specified = subject.kind == SubjectKind::Seiyaku && specified;
+        let contract_proved = contract_specified && proved;
         let mut checkers = Vec::new();
         for (index, value) in array(take(&mut root, "checkers")?, "checkers", MAX_LIST)?
             .into_iter()
@@ -434,6 +463,7 @@ impl ProofReport {
         )?;
         Ok(Self {
             subject,
+            contract_specified,
             contract_proved,
             checkers,
             totals,
@@ -442,30 +472,59 @@ impl ProofReport {
         })
     }
 
-    /// Whether every obligation was proved and checked. A contract also needs
-    /// source evidence and an affirmative verdict including any release checks.
+    /// What prevents this report from being sealed. Source freshness is checked separately.
+    #[must_use]
+    pub fn seal_blocker(&self) -> Option<&'static str> {
+        if self.totals.all() == 0 {
+            return Some("No obligations");
+        }
+        if self.totals.open() > 0 {
+            return Some("Open obligations");
+        }
+        if self.checkers.is_empty() {
+            return Some("No checker listed");
+        }
+        if self
+            .checkers
+            .iter()
+            .any(|checker| checker.status == CheckerStatus::Failed)
+        {
+            return Some("A checker failed");
+        }
+        if self.subject.kind == SubjectKind::Seiyaku {
+            if !self
+                .units
+                .iter()
+                .any(|unit| unit.kind != "bytecode" && !unit.obligations.is_empty())
+            {
+                return Some("No source obligations");
+            }
+            if !self.checkers.iter().any(|checker| {
+                checker.name == "kotodama-kernel" && checker.status == CheckerStatus::Checked
+            }) {
+                return Some("Source kernel did not confirm the proof");
+            }
+            if !self.contract_specified {
+                return Some("Missing contract specification");
+            }
+            if !self.contract_proved {
+                return Some("No positive contract verdict");
+            }
+        }
+        if !self
+            .checkers
+            .iter()
+            .any(|checker| checker.status == CheckerStatus::Checked)
+        {
+            return Some("No completed check");
+        }
+        None
+    }
+
+    /// Whether every obligation was proved and the required checks accepted this report.
     #[must_use]
     pub fn is_sealed(&self) -> bool {
-        self.totals.all() > 0
-            && self.totals.open() == 0
-            && (self.subject.kind != SubjectKind::Seiyaku
-                || (self.contract_proved
-                    && self.checkers.iter().any(|checker| {
-                        checker.name == "kotodama-kernel"
-                            && checker.status == CheckerStatus::Checked
-                    })
-                    && self
-                        .units
-                        .iter()
-                        .any(|u| u.kind != "bytecode" && !u.obligations.is_empty())))
-            && self
-                .checkers
-                .iter()
-                .any(|checker| checker.status == CheckerStatus::Checked)
-            && self
-                .checkers
-                .iter()
-                .all(|checker| checker.status != CheckerStatus::Failed)
+        self.seal_blocker().is_none()
     }
 
     /// Obligation at a unit and position, if it exists.
@@ -849,6 +908,9 @@ pub struct LoadedProof {
     pub origin: ProofOrigin,
     /// Source text by the file name the report uses.
     pub sources: BTreeMap<String, String>,
+    /// Canonical graph identity captured from the exact inputs passed to the local verifier.
+    /// A report opened from disk cannot supply this identity.
+    pub graph_fingerprint: Option<String>,
 }
 
 impl LoadedProof {
@@ -861,6 +923,7 @@ impl LoadedProof {
             report: instruction_catalog().map_err(Clone::clone)?.clone(),
             origin: ProofOrigin::Bundled,
             sources: BTreeMap::new(),
+            graph_fingerprint: None,
         })
     }
 
@@ -882,10 +945,12 @@ impl LoadedProof {
             report,
             origin: ProofOrigin::File(path.to_path_buf()),
             sources,
+            graph_fingerprint: None,
         })
     }
 
-    /// Attach the sources of a report produced here from `source`.
+    /// Present a local run in tests and design previews. Real runs retain the compiler's inputs.
+    #[cfg(any(test, feature = "test"))]
     #[must_use]
     pub fn verified(report: ProofReport, source: &Path) -> Self {
         let base = source.parent().unwrap_or(Path::new(""));
@@ -894,6 +959,7 @@ impl LoadedProof {
             report,
             origin: ProofOrigin::Verified(source.to_path_buf()),
             sources,
+            graph_fingerprint: None,
         }
     }
 
@@ -1012,35 +1078,56 @@ pub trait ProofRunner: Send + Sync {
     ///
     /// # Errors
     /// No toolchain, a source that does not compile, or an unreadable report.
-    fn verify(&self, source: &Path) -> Result<ProofReport, ProofRunError>;
+    fn verify(&self, source: &Path) -> Result<LoadedProof, ProofRunError>;
 }
 
 /// Proves in-process with the proof kernel of the Kotodama compiler Mochi is built with.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeRunner;
 
+fn diagnostics(error: kotodama_lang::driver::BuildError) -> ProofRunError {
+    let message = match error.into_diagnostics() {
+        Ok(diagnostics) => diagnostics.render_human(),
+        Err(error) => error.to_string(),
+    };
+    ProofRunError::Failed(clip(&message, MAX_TOOL_MESSAGE_BYTES))
+}
+
+fn local_graph(source: &Path) -> Result<(SourceLinkRequest, String), ProofRunError> {
+    let root = source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let graph =
+        kotodama_lang::driver::discover_source_link_request(source, root, Vec::new(), Vec::new())
+            .map_err(diagnostics)?;
+    let fingerprint = ModuleBuildGraph::fingerprint(&graph)
+        .map_err(|error| ProofRunError::Failed(clip(&error.to_string(), MAX_TOOL_MESSAGE_BYTES)))?;
+    Ok((graph, fingerprint.to_string()))
+}
+
+/// Compare a fresh compiler discovery of the root, companions and artifacts to a proved graph.
+/// Runs on a worker because discovery reads the source files.
+///
+/// # Errors
+/// A missing input or an invalid source graph prevents the comparison.
+pub fn source_graph_matches(source: &Path, fingerprint: &str) -> Result<bool, ProofRunError> {
+    local_graph(source).map(|(_, current)| current == fingerprint)
+}
+
 impl ProofRunner for NativeRunner {
-    fn verify(&self, source: &Path) -> Result<ProofReport, ProofRunError> {
-        let failed =
-            |message: String| ProofRunError::Failed(clip(&message, MAX_TOOL_MESSAGE_BYTES));
-        let root = source
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let diagnostics = |error: kotodama_lang::driver::BuildError| {
-            failed(match error.into_diagnostics() {
-                Ok(diagnostics) => diagnostics.render_human(),
-                Err(error) => error.to_string(),
-            })
-        };
-        let graph = kotodama_lang::driver::discover_source_link_request(
-            source,
-            root,
-            Vec::new(),
-            Vec::new(),
-        )
-        .map_err(diagnostics)?;
+    fn verify(&self, source: &Path) -> Result<LoadedProof, ProofRunError> {
+        let (graph, fingerprint) = local_graph(source)?;
+        // Preserve the input snapshot. Reopening a file after a long proof could show different
+        // text beneath the verdict, including a changed companion whose root still matches.
         let source_hash = iroha_crypto::Hash::new(graph.root.source.as_bytes()).to_string();
+        let source_name = graph.root.source_name.clone();
+        let sources = std::iter::once(&graph.root)
+            .chain(&graph.sources)
+            .filter(|unit| unit.source.len() <= MAX_SOURCE_BYTES)
+            .take(MAX_SOURCE_FILES)
+            .map(|unit| (unit.source_name.clone(), unit.source.clone()))
+            .collect::<BTreeMap<_, _>>();
         let driver = kotodama_lang::driver::BuildDriver::new(
             kotodama_lang::session::CompilerSession::default(),
             "mochi-proofs",
@@ -1055,13 +1142,15 @@ impl ProofRunner for NativeRunner {
         if let Value::Object(fields) = &mut document
             && let Some(Value::Object(subject)) = fields.get_mut("subject")
         {
-            subject.insert(
-                "source".to_owned(),
-                Value::String(source.display().to_string()),
-            );
+            subject.insert("source".to_owned(), Value::String(source_name));
             subject.insert("source_hash".to_owned(), Value::String(source_hash));
         }
-        Ok(ProofReport::from_document(document)?)
+        Ok(LoadedProof {
+            report: ProofReport::from_document(document)?,
+            origin: ProofOrigin::Verified(source.to_path_buf()),
+            sources,
+            graph_fingerprint: Some(fingerprint),
+        })
     }
 }
 
@@ -1386,10 +1475,98 @@ mod tests {
     #[test]
     fn the_native_runner_proves_and_refutes_in_process() {
         let proved = NativeRunner.verify(&fixtures().join("savings.ko")).unwrap();
-        assert!(proved.totals.proved > 0);
-        assert_eq!(proved.totals.refuted, 0);
+        assert!(proved.report.totals.proved > 0);
+        assert_eq!(proved.report.totals.refuted, 0);
         let open = NativeRunner.verify(&fixtures().join("auction.ko")).unwrap();
-        assert!(open.totals.refuted > 0);
+        assert!(open.report.totals.refuted > 0);
+    }
+
+    #[test]
+    fn unsealed_reports_explain_which_required_evidence_is_missing() {
+        let mut report = parse(SAVINGS).unwrap();
+        assert_eq!(report.seal_blocker(), None);
+        report.contract_proved = false;
+        assert_eq!(report.seal_blocker(), Some("No positive contract verdict"));
+        report.contract_specified = false;
+        assert_eq!(
+            report.seal_blocker(),
+            Some("Missing contract specification")
+        );
+        report.checkers[0].status = CheckerStatus::Failed;
+        assert_eq!(report.seal_blocker(), Some("A checker failed"));
+        report.checkers[0].status = CheckerStatus::NotRun;
+        assert_eq!(
+            report.seal_blocker(),
+            Some("Source kernel did not confirm the proof")
+        );
+        report.checkers.clear();
+        assert_eq!(report.seal_blocker(), Some("No checker listed"));
+        assert_eq!(
+            parse(AUCTION).unwrap().seal_blocker(),
+            Some("Open obligations")
+        );
+    }
+
+    #[test]
+    fn a_companion_edit_changes_the_graph_without_changing_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("shop.ko");
+        let companion = temp.path().join("price.ko");
+        std::fs::write(&root, r#"seiyaku Shop { include "price.ko"; }"#).unwrap();
+        std::fs::write(
+            &companion,
+            "view fn price() authorize(anyone) -> int { return 10; }",
+        )
+        .unwrap();
+        let (_, fingerprint) = local_graph(&root).unwrap();
+        assert!(source_graph_matches(&root, &fingerprint).unwrap());
+        std::fs::write(
+            &companion,
+            "view fn price() authorize(anyone) -> int { return 20; }",
+        )
+        .unwrap();
+        assert!(!source_graph_matches(&root, &fingerprint).unwrap());
+    }
+
+    #[test]
+    fn sample_compiles_and_proves_from_an_isolated_snapshot() {
+        let sample = SampleContract::create().unwrap();
+        let path = sample.path();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SAMPLE_SOURCE);
+        let proof = NativeRunner.verify(&path).unwrap();
+        assert!(proof.report.is_sealed(), "{:?}", proof.report);
+        for name in ["hajimari", "quote"] {
+            let unit = proof
+                .report
+                .units
+                .iter()
+                .find(|unit| unit.name == name)
+                .unwrap();
+            assert!(unit.totals().proved > 0);
+            let source = &unit.obligations[0].location.as_ref().unwrap().file;
+            assert_eq!(proof.sources[source], SAMPLE_SOURCE);
+        }
+        assert!(
+            !kotodama_lang::compiler::Compiler::new()
+                .compile_file(&path)
+                .unwrap()
+                .is_empty()
+        );
+        let fingerprint = proof.graph_fingerprint.as_ref().unwrap();
+        assert!(source_graph_matches(&path, fingerprint).unwrap());
+        std::fs::write(&path, SAMPLE_SOURCE.replace("* 10", "* 12")).unwrap();
+        assert!(!source_graph_matches(&path, fingerprint).unwrap());
+        assert_eq!(
+            proof.source_matches(),
+            Some(true),
+            "excerpt retains the original snapshot"
+        );
+        let other = SampleContract::create().unwrap();
+        assert_ne!(other.path(), path);
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), SAMPLE_SOURCE);
+        drop(sample);
+        assert!(!path.exists());
+        assert!(source_graph_matches(&path, fingerprint).is_err());
     }
 
     #[test]

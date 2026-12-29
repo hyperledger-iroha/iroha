@@ -1009,7 +1009,7 @@ impl KaigiRouteCloseV1 {
 
 /// A terminal hub statement for one joined connection. The initial holder challenge and ticket
 /// identify that connection even if a renewal races with teardown. This never proves membership.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::soranet::kaigi_route::KaigiHubCloseV1")]
 pub struct KaigiHubCloseV1 {
     /// Nonce of the hub's signed holder challenge, unchanged across renewals.
@@ -1037,7 +1037,11 @@ impl KaigiHubCloseV1 {
     ) -> Result<Self> {
         let code = code as u8;
         let signature = sign(hub, &Self::message(opening, &challenge, code))?;
-        Ok(Self { challenge, code, signature })
+        Ok(Self {
+            challenge,
+            code,
+            signature,
+        })
     }
 
     /// Authenticate an ending against the original ticket digest and the verified hub hello.
@@ -1054,7 +1058,11 @@ impl KaigiHubCloseV1 {
             return Err(KaigiRouteError::Binding);
         }
         let code = KaigiRouteCloseV1::from_u8(self.code).ok_or(KaigiRouteError::Field("code"))?;
-        verify(hub, &Self::message(opening, challenge, self.code), &self.signature)?;
+        verify(
+            hub,
+            &Self::message(opening, challenge, self.code),
+            &self.signature,
+        )?;
         Ok(code)
     }
 

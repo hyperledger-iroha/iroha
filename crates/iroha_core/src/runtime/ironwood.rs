@@ -724,7 +724,8 @@ fn require_retained_restrictions(
 }
 
 /// Compose Ironwood with a qualified service-only selection or the exact Parliament and
-/// signing-key predecessor reviewed in `parliament`. The latter proposal also enables Time,
+/// signing-key predecessors reviewed in `parliament`. Preserve separately selected restricted
+/// reads and keyless referenda. The Parliament proposal also enables Time,
 /// closing both replacement timed-OVN interfaces from their first active block.
 /// All other restricted replacements are refused. A draft grants no authority, certifies
 /// no evidence and still requires ordinary governance and unanimous release support.
@@ -740,8 +741,18 @@ pub fn activation_change_set_for_selection(
     published: &BTreeMap<DefinitionId, Descriptor>,
 ) -> Result<ChangeSetV1, CatalogError> {
     let base = super::release_catalog()?;
-    let change = if previous.id()?.to_string() == parliament::PREDECESSOR {
-        parliament::draft(base, network, height, qualification, previous, published)?
+    let change = if let Some(additions) =
+        parliament::additions(base, network, height, qualification, previous)?
+    {
+        parliament::draft(
+            base,
+            network,
+            height,
+            qualification,
+            previous,
+            published,
+            additions,
+        )?
     } else {
         activation_change_set_in_catalog(base, network, height, qualification, previous, published)?
     };
