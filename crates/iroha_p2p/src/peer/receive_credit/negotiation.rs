@@ -193,7 +193,7 @@ pub(in crate::peer) async fn exchange<E: Enc>(
     remote: &PeerId,
     transport: TransportBinding,
 ) -> Result<Negotiated, Error> {
-    if &owner.source.peer != remote || record::encrypted_len::<E>(0)? > 64 {
+    if owner.source.peer.as_ref() != remote || record::encrypted_len::<E>(0)? > 64 {
         return Err(Error::Format);
     }
     let local_offer = Offer::from_pool(&owner.source.pool);

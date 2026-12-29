@@ -275,7 +275,7 @@ pub struct BlockStore {
     /// Exact historical Taira adoption source for strict prefix audits only.
     taira_history: Option<Arc<TairaArchiveV1>>,
     /// Reverified portable omission boundary; never native full-body authority.
-    checkpoint_prefix: Option<iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1>,
+    checkpoint_prefix: Option<checkpoint_prefix::InstalledPrefix>,
     commit_marker_count: u64,
     commit_marker_pending: Option<u64>,
     /// Committed DA rewrite whose body promotion must be retried before the next mutation.

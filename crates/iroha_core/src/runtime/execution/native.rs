@@ -48,11 +48,18 @@ pub(crate) fn with_native_obligation<T>(
 ) -> Result<T, ValidationFail> {
     let native = native_escrow_capture::prepare_execution(transaction, instruction)
         .map_err(ValidationFail::InstructionFailed)?;
-    let native = match native {
-        Some(native) => Some(native),
-        None => native_amx_capture::prepare_execution(transaction, instruction)
-            .map_err(ValidationFail::InstructionFailed)?,
-    };
+    if native.is_none()
+        && let Some(native_amx_capture::PreparedExecution {
+            native,
+            context,
+            operation_charges: _operation_charges,
+        }) = native_amx_capture::prepare_execution(transaction, instruction)
+            .map_err(ValidationFail::InstructionFailed)?
+    {
+        // Moving only the selection leaves both original allocation owners here
+        // until the native scope has restored its parent, including during unwind.
+        return enter_selected(transaction, native, context.selection, execute);
+    }
     let native = match native {
         Some(native) => Some(native),
         None => native_game_capture::prepare_execution(transaction, instruction)
@@ -76,6 +83,15 @@ fn enter_native<T>(
             &PublishedDefinitions(&transaction.world.runtime_definitions),
         )
         .map_err(refused)?;
+    enter_selected(transaction, native, selection, execute)
+}
+
+fn enter_selected<T>(
+    transaction: &mut StateTransaction<'_, '_>,
+    native: NativeExecution,
+    selection: RootSelectionV1,
+    execute: impl FnOnce(&mut StateTransaction<'_, '_>) -> Result<T, ValidationFail>,
+) -> Result<T, ValidationFail> {
     if (transaction.completing_obligation.is_some() || transaction.native_execution.is_some())
         && transaction.world.runtime_selection.get() != &selection
     {

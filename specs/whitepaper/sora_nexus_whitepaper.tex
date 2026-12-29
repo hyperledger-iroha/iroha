@@ -5524,11 +5524,13 @@ eight-byte store can alter a fetched instruction.
 For the permit routines in the Core test binary, Lean checks eight
 relocations, 53 arm64 instructions and 12 words in branch islands.
 
-The iterator reads descriptor $i$ at byte~$24i$. Lean checks two exports,
-the fixups and 72 instructions. With the image reserved and inputs stored
-separately, \texttt{PlanBounds.retained} follows each segment from the
-iterator to the verifier wrapper in one process. Both binding orders
-preserve the segment roots and total work.
+The iterator reads descriptor $i$ at offset $24i$. Lean checks its two
+exports, fixups and 72 instructions, then 138 instructions in eight caller
+blocks. For an accepted payment and a checked provider,
+\texttt{PlanBounds.retained} follows both binding orders to the wrapper
+with the image reserved and inputs stored separately. Each successful
+work update in the effect loop appends the 32 bytes at offset~41 in the
+segment's proof frame.
 
 The transfer wrapper starts at byte 151,508. The call at word 25
 targets byte 843,664. Its displacement in words,
@@ -5660,11 +5662,10 @@ and public commitments must match the source leaf. The authority digest
 covers a 26-byte tag, an eight-byte length and the signer's 50-byte account ID.
 
 \textbf{Which holding may the signer debit?}
-For an ordinary signed transfer, the Initial executor checks the
-submitted source. The handler excludes private fee custody and checks
-ownership or a direct or role grant on the current holding.
-A grant for one holding covers only its scope. A definition grant
-covers all scopes of that asset.
+The Initial executor checks the submitted source. The owner passes
+this check. Other signers need an account and a direct or role grant.
+The handler excludes private fee custody. A holding grant covers one
+scope. A definition grant covers all scopes of the asset.
 
 If routing changes the holding, the handler checks it before admitting
 the recipient. A fresh lookup requires another check before settlement.
@@ -5690,7 +5691,7 @@ at the first balance read for its key. Each pair of updates yields the next root
 For a direct transfer the signed and archived amount bytes agree.
 The authorization digest binds signer, policy, routed assets and amount.
 With successful preparation, charged admission and 64-bit scopes, every
-AIR witness uses the plan's two paths and four leaf digests. Supply is conserved.
+AIR witness uses the plan's two paths and four leaf digests. The principal transfer preserves supply.
 
 \textbf{Soundness with authorization.}
 The adverse event requires both $G$ and the verifier to accept a
@@ -5743,28 +5744,32 @@ only calls 2 and 5 change balances, so leaf 1 belongs to call~5.
 Each effect adds its ordinal and framed digest to the hash chain.
 The transfer and journal share $e$ and the signer digest. Concurrent cache hits agree on $e$.
 
-\textbf{From storage to the proof.}
-A self-transfer writes once. A balance uses eight \mbox{64-bit} words and a scale.
-\texttt{BudgetPayment} checks the signed bytes.
 \texttt{BundlePayment} reads the proof and limits.
-\texttt{ManifestPayment.witness} binds the payment to the manifest.
-\texttt{CheckedPayment.witness} checks the debit and credit.
+\texttt{ManifestPayment.witness} identifies the call.
+\texttt{CheckedPayment.witness} checks both updates.
 
-For an admitted, prepared transfer, \texttt{PlanBounds.captured\_witness}
-ties the signed call, batch and journal to both AIR updates in the submitted statement.
+\textbf{Whose permission counts?}
+Fields 4 and 9 of $P$ give one transfer and no attachments.
+Lean traces the signed slot and its 12-byte origin through the arm64 meter.
+When a journal exists, the wrapper saves its prior origin.
+Initial uses the signer's authority without a contract context or swap debit.
+After admission and preparation,
+\texttt{PlanBounds.captured\_witness} binds both updates to the call, batch and journal.
+The debit's closing root opens the credit path.
 
-For a loaded AIR, the same event bounds hold at $2^{40}$ queries. The classical bound
-is $<2^{-157}$ and the quantum bound $\le 2^{-114}$. Both exclude signature forgery.
+At $2^{40}$ queries the loaded AIR bounds are $<2^{-157}$ classically and
+$\le 2^{-114}$ for quantum queries. Both exclude signature forgery.
 
-The proof assumes finalized state, accurate indexes, capture inputs and valid frames.
-It covers selected routines. Verification of the full node build and runtime remains open.
+The proof assumes finality, accurate indexes and valid inputs and frames.
+Lean checks selected routines and relocations. The full binary and runtime remain unverified.
 
 \clearpage
 \section{Guide to the Sources}
 The source links point to Iroha revision \texttt{c8466f0406e3}.
 Appendix~C uses the archived source changes over \texttt{1d2221496371}
-and verifier output from \texttt{808e759c1895}. The verification report identifies
-the Core and signature test builds separately. For client integration and
+and verifier output from \texttt{808e759c1895}. The transfer proof uses the
+ledger at \texttt{92c1715d8492}. The report identifies the Core and signature builds.
+For client integration and
 operation, see the project documentation~\cite{iroha3docs}.
 
 \begin{center}

@@ -7,18 +7,25 @@
 use std::{alloc::Layout, fmt, ops::Deref};
 
 use iroha_allocation::{
-    AllocationBudget, AllocationCharge, AllocationRefusal, AllocationReservation, ChargedShared,
-    PrepaidSharedError, ReservedChargedShared, SharedFromChargeError,
+    AllocationBudget, AllocationCharge, AllocationRefusal, AllocationReservation, ChargedBuffer,
+    ChargedShared, PrepaidSharedError, ReservedChargedShared, SharedFromChargeError,
 };
 
 use super::SignedBlock;
 
+// Only the immutable owner can retain backing detached from prepared tables.
+// The block must be destroyed before any of its allocation charges are refunded.
+struct Original {
+    block: SignedBlock,
+    tables: Option<ChargedBuffer<AllocationCharge>>,
+}
+
 /// Immutable original block shared by execution, durable storage and its readers.
 #[derive(Clone)]
-pub struct SharedSignedBlock(ChargedShared<SignedBlock>);
+pub struct SharedSignedBlock(ChargedShared<Original>);
 
 /// Prepaid block control shell held before consuming the original execution.
-pub struct ReservedSharedSignedBlock(ReservedChargedShared<SignedBlock>);
+pub struct ReservedSharedSignedBlock(ReservedChargedShared<Original>);
 
 /// Local resource refusal before the original block can become a shared owner.
 #[derive(Debug)]
@@ -50,7 +57,7 @@ impl std::error::Error for SharedBlockAdmissionError {
 impl SharedSignedBlock {
     /// Exact layout of the shared control, inline block and original charge.
     pub fn allocation_layout() -> Layout {
-        ChargedShared::<SignedBlock>::allocation_layout()
+        ChargedShared::<Original>::allocation_layout()
     }
 
     /// Admit and allocate the shell before consuming any block or certificate.
@@ -108,9 +115,15 @@ impl SharedSignedBlock {
         block: SignedBlock,
         reservation: &mut AllocationReservation,
     ) -> Result<Self, (SignedBlock, SharedBlockAdmissionError)> {
-        ChargedShared::from_reservation(block, reservation)
-            .map(Self)
-            .map_err(|(block, error)| (block, SharedBlockAdmissionError::Allocation(error)))
+        ChargedShared::from_reservation(
+            Original {
+                block,
+                tables: None,
+            },
+            reservation,
+        )
+        .map(Self)
+        .map_err(|(source, error)| (source.block, SharedBlockAdmissionError::Allocation(error)))
     }
 
     /// Whether both handles retain the same original block allocation.
@@ -122,13 +135,39 @@ impl SharedSignedBlock {
     /// This does not grant execution authority or assert admission of nested allocations.
     pub fn belongs_to(&self, budget: &AllocationBudget) -> bool {
         self.0.belongs_to(budget)
+            && self.0.tables.as_ref().is_none_or(|tables| {
+                tables.belongs_to(budget)
+                    && tables
+                        .as_slice()
+                        .iter()
+                        .all(|charge| charge.belongs_to(budget))
+            })
     }
 }
 
 impl ReservedSharedSignedBlock {
     /// Consume the prepaid shell and move the original block without any allocation.
     pub fn initialize(self, block: SignedBlock) -> SharedSignedBlock {
-        SharedSignedBlock(self.0.initialize(block))
+        SharedSignedBlock(self.0.initialize(Original {
+            block,
+            tables: None,
+        }))
+    }
+
+    pub(super) fn belongs_to(&self, budget: &AllocationBudget) -> bool {
+        self.0.belongs_to(budget)
+    }
+
+    // No mutable block escapes between transferring a table and sealing the graph.
+    pub(super) fn initialize_with_tables(
+        self,
+        block: SignedBlock,
+        tables: ChargedBuffer<AllocationCharge>,
+    ) -> SharedSignedBlock {
+        SharedSignedBlock(self.0.initialize(Original {
+            block,
+            tables: Some(tables),
+        }))
     }
 }
 
@@ -136,7 +175,7 @@ impl Deref for SharedSignedBlock {
     type Target = SignedBlock;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.0.block
     }
 }
 

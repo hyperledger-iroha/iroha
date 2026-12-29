@@ -4,10 +4,25 @@ import Iroha.Isi.Amx.Balances
 
 /-! Safety at different times and conditional settlement of a finite group of Yes escrows.
 Delivery is an attempt to execute Settle. Its certificate, transcript, fees and
-checked custody transfer are explicit inputs to progress. -/
+checked custody transfer are explicit inputs to progress. A local storage
+refusal supplies no new decision. Retrying requires the same authenticated
+source and eventual capacity for the original graph and temporary tables. -/
 
 -- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::fn authenticated_global_source(
 -- Rust: crates/iroha_core/src/sumeragi/certified_chain/amx_parent.rs::fn start(
+-- Rust: crates/iroha_core/src/sumeragi/certified_chain/amx_parent.rs::fn decode(
+-- Rust: crates/iroha_core/src/sumeragi/certified_chain/portable_resume.rs::pub(super) fn portable_checkpoint_in(
+-- Rust: crates/iroha_core/src/kura/checkpoint_prefix/recheck.rs::pub(crate) fn recheck(
+-- Rust: crates/iroha_data_model/src/block/prepared_signatures/immutable.rs::pub fn decode_shared_wire(
+-- Rust: crates/iroha_data_model/src/block/prepared_signatures/immutable.rs::fn sequence<T>(
+-- Rust: crates/iroha_data_model/src/block/prepared_signatures/immutable.rs::pub(super) fn install_entries(
+-- Rust: crates/iroha_data_model/src/block/prepared_signatures/immutable.rs::pub(super) fn install_results(
+-- Rust: crates/iroha_data_model/src/block/shared.rs::pub(super) fn initialize_with_tables(
+-- Rust: crates/iroha_core/src/runtime/native_amx_capture.rs::fn capture_native(
+-- Rust: crates/iroha_core/src/runtime/native_amx_capture/funding.rs::pub(super) fn context(
+-- Rust: crates/iroha_core/src/runtime/native_amx_capture/funding.rs::pub(super) fn operation(
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn capture_native(
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn capture_roots<
 -- Rust: crates/iroha_core/src/sumeragi/certified_chain/amx_parent.rs::fn authenticate_successor(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn retain_escrow(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn release_removed<T>(
