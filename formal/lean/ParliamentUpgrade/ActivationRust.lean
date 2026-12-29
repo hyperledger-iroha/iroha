@@ -217,6 +217,17 @@ theorem activation_checked_ballot_capacity {b id r s x row}
   cases hs : x.support <;> cases hp : x.native .ballotCapacity <;>
     simp [checks, releaseCheck, hs, nativePass, hp] at checked ⊢
 
+/-- Every activation passed the private sponsorship check on the predecessor
+and the applied successor. The catalog supplies the native check result. -/
+theorem activation_checked_private_sponsorship {b id r s x row}
+    (ok : runRow b id r s x = some row) (activated : row.outcome = .activated) :
+    x.native .privateSponsorship = true := by
+  have settled := completed_row ok
+  rw [activated] at settled
+  have checked := (Upgrade.activated_iff.mp settled).1.checked
+  cases hs : x.support <;> cases hp : x.native .privateSponsorship <;>
+    simp [checks, releaseCheck, hs, nativePass, hp] at checked ⊢
+
 /-- An activated row on a supporting release passed the catalog-dependent SCCP
 accounting check, including the completion paths of outstanding obligations. -/
 theorem supported_activation_checked_sccp {b id r s x row}
