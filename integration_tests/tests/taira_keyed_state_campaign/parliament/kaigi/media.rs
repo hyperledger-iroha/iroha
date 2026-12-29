@@ -232,7 +232,11 @@ impl Media {
     }
 
     /// No assumptions about order of arrival. Keep the SDK's handshake timers running.
-    async fn until(&mut self, what: &str, done: impl Fn(&[Party]) -> Result<bool>) -> Result<()> {
+    async fn until(
+        &mut self,
+        what: &str,
+        done: impl Fn(&[Party]) -> Result<bool> + Send + Sync,
+    ) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let listeners = self.parties.len() - 1;

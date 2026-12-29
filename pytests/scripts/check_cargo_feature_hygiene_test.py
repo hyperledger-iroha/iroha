@@ -98,6 +98,12 @@ def test_taira_cut_is_exclusive_to_the_opt_in_offline_runner() -> None:
     adoption = _guarded_document("iroha_adoption_import")
     assert "taira-cut" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
     assert "cut-run" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_adoption_import"]
+    assert not adoption["package"]["publish"]
+    assert "cut-run" not in adoption["features"].get("default", [])
+    assert all(
+        target != "iroha_core/taira-cut"
+        for _, _, target in FEATURE_HYGIENE.EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS
+    )
     assert core["features"]["taira-cut"] == []
     assert all("taira-cut" not in members for members in core["features"].values())
     assert "iroha_core/taira-cut" in adoption["features"]["cut-run"]
@@ -121,6 +127,8 @@ def test_adopted_history_readers_select_model_fixtures_only_for_core_tests() -> 
     core = _guarded_document("iroha_core")
     model = core["dependencies"]["iroha_data_model"]["features"]
     assert "transparent_api" in model and "test-fixtures" not in model
+    assert "test-fixtures" in core["dev-dependencies"]["iroha_data_model"]["features"]
+    assert "iroha-core-tests" not in core["features"]["default"]
     assert "iroha_core/iroha-core-tests" in _guarded_document("iroha_torii")["features"]["test-fixtures"]
     assert [
         feature for feature, members in core["features"].items()

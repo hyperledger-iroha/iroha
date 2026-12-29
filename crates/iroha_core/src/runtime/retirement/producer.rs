@@ -315,10 +315,10 @@ pub(crate) fn record_block(
     }
     let lookup = PublishedDefinitions(&world.runtime_definitions);
     let mut needed = selected_needed(world.runtime_selection.get(), &lookup).map_err(rejected)?;
+    let (live, amx_pins) = LiveObligations::for_retirement(world, now_ms)?;
+    needed.extend(amx_pins);
     needed.extend(
-        LiveObligations::of(world)
-            .with_registered(world, now_ms)
-            .required_definitions(world.runtime_selection.get(), &lookup)
+        live.required_definitions(world.runtime_selection.get(), &lookup)
             .map_err(rejected)?,
     );
     for id in &needed {
@@ -506,11 +506,16 @@ impl Execute for RetireRuntimeDefinitionV1 {
         let now_ms =
             u64::try_from(state._curr_block.creation_time().as_millis()).unwrap_or(u64::MAX);
         let height = state.block_height();
+        let (live, amx_pins) =
+            LiveObligations::for_retirement(&state.world, now_ms).map_err(|original| {
+                state.arm_local_storage_refusal(original);
+                invalid("temporary allocation failure during retirement census")
+            })?;
         let lookup = PublishedDefinitions(&state.world.runtime_definitions);
-        let live = LiveObligations::of(&state.world).with_registered(&state.world, now_ms);
-        if selected_needed(state.world.runtime_selection.get(), &lookup)
-            .map_err(invalid)?
-            .contains(&self.definition)
+        if amx_pins.contains(&self.definition)
+            || selected_needed(state.world.runtime_selection.get(), &lookup)
+                .map_err(invalid)?
+                .contains(&self.definition)
             || live
                 .required_definitions(state.world.runtime_selection.get(), &lookup)
                 .map_err(invalid)?

@@ -11,7 +11,7 @@ use super::{
     sealed_parent::{AuthorityOwner, SealedParent},
     *,
 };
-use iroha_data_model::sumeragi_finality::{PortableCertifiedBlockV1, VerifiedPortableCheckpointV1};
+use iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1;
 
 /// Reverify the installed portable cut against the same original State publication.
 /// This lends certified metadata only; callers cannot obtain native body custody at H.
@@ -81,28 +81,40 @@ impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
         &self,
         target: u64,
     ) -> Result<Option<VerifiedPortableCheckpointV1>, ExecutionAttemptError<ChainReadError>> {
-        self.portable_checkpoint_observing(target, &mut |_| Ok(()))
+        let budget = match self {
+            Self::State(view) => view.execution_budget(),
+            Self::Pinned { budget, .. } => budget.clone(),
+            Self::Frames { .. } => return Ok(None),
+        };
+        budget.with_deferred_refund_notifications(|_| {
+            let mut window = crate::kura::checkpoint_prefix::ProofWindow::new(&budget);
+            self.portable_checkpoint_in(target, &mut window)
+        })
     }
 
-    fn portable_checkpoint_observing(
+    // The AMX terminal reader retains the same funded window across refusals.
+    pub(super) fn portable_checkpoint_in(
         &self,
         target: u64,
-        observe: &mut dyn FnMut(
-            &PortableCertifiedBlockV1,
-        ) -> crate::sumeragi::checkpoint_prefix::Attempt<()>,
+        window: &mut crate::kura::checkpoint_prefix::ProofWindow,
     ) -> Result<Option<VerifiedPortableCheckpointV1>, ExecutionAttemptError<ChainReadError>> {
-        let (kura, count) = match self {
+        let (kura, count, budget) = match self {
             Self::State(view) => {
                 let hashes = view.block_hashes();
-                (view.kura(), hashes.len())
+                (view.kura(), hashes.len(), view.execution_budget())
             }
-            Self::Pinned { kura, hashes, .. } => {
+            Self::Pinned {
+                kura,
+                hashes,
+                budget,
+                ..
+            } => {
                 let count = match hashes {
                     PinnedHashes::Slice(values) => values.len(),
                     PinnedHashes::Captured(values) => values.len(),
                     PinnedHashes::Snapshot { prefix, .. } => prefix.len() + 1,
                 };
-                (*kura, count)
+                (*kura, count, budget.clone())
             }
             Self::Frames { .. } => return Ok(None),
         };
@@ -120,19 +132,20 @@ impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
         if target <= height {
             return Err(ChainReadError::NotInView { height: target }.into());
         }
-        kura.walk_checkpoint_prefix_lookup(
-            self.chain_id(),
-            *self.network_id(),
-            count,
-            &hash_at,
-            observe,
-        )
-        .map_err(|error| {
-            error.map_rejection(|error| ChainReadError::Malformed {
-                height,
-                reason: error.to_string(),
+        if !window.belongs_to(&budget) {
+            return Err(ExecutionAttemptError::Deferred(
+                retained_query_authority::invariant(),
+            ));
+        }
+        window
+            .recheck(kura, self.chain_id(), *self.network_id(), count, &hash_at)
+            .map(Some)
+            .map_err(|error| {
+                error.map_rejection(|error| ChainReadError::Malformed {
+                    height,
+                    reason: error.to_string(),
+                })
             })
-        })
     }
 }
 
@@ -189,18 +202,38 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
         height: u64,
         genesis: (HashOf<IrohaHeader>, Hash32, Hash32),
     ) -> Result<CertifiedBlock, ExecutionAttemptError<ChainReadError>> {
-        if !matches!(self.source, ChainSource::State(_)) || self.terminal.is_some() {
-            return Err(ChainReadError::NotInView { height }.into());
-        }
+        let view = match &self.source {
+            ChainSource::State(view) if self.terminal.is_none() => *view,
+            _ => return Err(ChainReadError::NotInView { height }.into()),
+        };
         self.root.require_current(height)?;
+        let kura = view.kura();
+        let cut = kura
+            .checkpoint_prefix_height()
+            .filter(|cut| height > *cut)
+            .ok_or(ChainReadError::NotInView { height })?;
+        // A funded proof-window recheck only lends the cut. Attestation also
+        // needs the original genesis decision from the interior of the prefix.
+        let hashes = view.block_hashes();
         let mut first = None;
-        let sealed = self
-            .source
-            .portable_checkpoint_observing(height, &mut |parent| {
-                if parent.header().height().get() == GENESIS_HEIGHT {
-                    first = Some((parent.header().hash(), parent.core_hash(), parent.result()));
-                }
-                Ok(())
+        let sealed = kura
+            .walk_checkpoint_prefix_lookup(
+                view.chain_id(),
+                *view.network_id(),
+                hashes.len(),
+                &|index| hashes.get(index).copied(),
+                &mut |parent| {
+                    if parent.header().height().get() == GENESIS_HEIGHT {
+                        first = Some((parent.header().hash(), parent.core_hash(), parent.result()));
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|error| {
+                error.map_rejection(|error| ChainReadError::Malformed {
+                    height: cut,
+                    reason: error.to_string(),
+                })
             })?
             .ok_or(ChainReadError::NotInView { height })?;
         if first != Some(genesis) {

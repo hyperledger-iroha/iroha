@@ -36,6 +36,7 @@ REQUIRED = {
         "native_amx_network::refusal::revoked_before_signing_preserves_unsigned_prepare_until_exact_owner_regrant",
         "native_amx_network::refusal::bank_refusal_survives_quorum_loss_and_delayed_abort_after_owner_revocation",
         "native_amx_network::refusal::delayed::signed_vote_survives_queue_refusal_partition_and_first_prepare_lag",
+        "native_amx_network::refusal::delayed::signed_prepare_survives_bank_queue_refusal_partition_and_certified_abort",
         "native_amx_network::crashes::after_plan",
         "native_amx_network::crashes::after_attempt_opened",
         "native_amx_network::crashes::after_build_started",

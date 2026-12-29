@@ -150,14 +150,15 @@ fn four_full_validators_heal_and_restart() -> Result<()> {
             .map(|p| anchored_prefix(network, p, 1))
             .collect::<Result<Vec<_>>>()?;
         let genesis = proof(&peers[0], 1, prefixes[0].root_scope())?;
-        let source = Source::from_genesis(&genesis, &network.chain_id().to_string())?;
+        let chain_id = network.chain_id();
+        let source = Source::from_genesis(&genesis, chain_id.as_ref())?;
         let stores = peers
             .iter()
             .map(Stores::for_peer)
             .collect::<Result<Vec<_>>>()?;
         for (peer, prefix) in peers.iter().zip(&prefixes) {
             let frame = proof(peer, 1, prefix.root_scope())?;
-            let other = Source::from_genesis(&frame, &network.chain_id().to_string())?;
+            let other = Source::from_genesis(&frame, chain_id.as_ref())?;
             ensure!(
                 other.genesis_result == source.genesis_result && other.instance == source.instance,
                 "different executed genesis on {}",

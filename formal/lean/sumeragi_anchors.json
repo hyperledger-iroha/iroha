@@ -1283,7 +1283,7 @@
     "crates/iroha_core/src/block.rs::pub(super) fn from_execution(block: ValidBlock,": "7b180b5b3bb26bcb0a1e3b18fb0189258682c75c4dfd353ca24398745e892535",
     "crates/iroha_data_model/src/block/mod.rs::pub fn executed_block_wire_identity(": "eecf9ec209377e18ed903065581a5db1730726cf4f4cc3cf3e5fd20d9df78b79",
     "crates/iroha_data_model/src/block/mod.rs::pub fn set_commit_certificate(": "de1323cb03ca92644bdeae946fcd4729fcfc69603265ffb4b52a2b905010bdd4",
-    "crates/iroha_data_model/src/block/shared.rs::pub fn initialize(self, block: SignedBlock)": "7f4409ccc999c988a0418cb40adbbb888fec971e4316ef15565f0ee376e7567a",
+    "crates/iroha_data_model/src/block/shared.rs::pub fn initialize(self, block: SignedBlock)": "69193451edd831a310e3c89d5e20acec84b51f2bafc07031f62f6cfaf4e1dd1d",
     "crates/iroha_data_model/src/block/shared.rs::pub fn ptr_eq(left: &Self, right: &Self)": "b6a56da0c382d8d2b9f6e4240e3cc7d866c703e36c8e3fa000842c2fecc2d0c8"
   },
   "Sumeragi.LaneLiveness": {

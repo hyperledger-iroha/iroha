@@ -3,21 +3,23 @@ import Iroha.Isi.Runtime.TairaActivation
 /-! The one-use SORA Parliament bootstrap certificate for each authorized Taira deployment. The signed boundary authenticates
 the deployment, four plan signatures, ordered roster, registered proposer and exact release
 addition. The deployment projection includes both Taira chain/ledger pairs for this instruction.
-For ledger 2536, `Crypto.certified` checks the chain, predecessor and proposer digest, then
-either the published authorization and notice or the historical authorization and exact plan.
-The historical schedule is never queued and requires the original signed transaction in block 2,282.
+For ledger 2536, `Crypto.certified` requires the pinned chain, predecessor and proposer digest.
+It checks either the published authorization and notice or the consumed authorization and
+exact original plan, including its notice. The consumed authorization is never queued and
+requires the original signed transaction in block 2,282. Neither authorization permits other
+activation kinds on 2536.
 The handler consumes the matching kind/plan marker and stores the complete frame. -/
 
 namespace Iroha.Isi.Runtime.ChangeSets
 
 /-- Queue admission rejects the historical authorization before checking the roster or plan. -/
 def bootstrapQueue (cert : Certificate) (valid : Bool) : Bool :=
-  cert.authorization != committed2536Authority && valid
+  queueOriginAllowed .parliamentBootstrap cert && valid
 
 theorem committed_bootstrap_never_queued {cert : Certificate}
     (historical : cert.authorization = committed2536Authority) (valid : Bool) :
     bootstrapQueue cert valid = false := by
-  simp [bootstrapQueue, historical]
+  simp [bootstrapQueue, queueOriginAllowed, historical]
 
 def scheduleBootstrap (c : Crypto) (index : List Nat) (who : AccountId) (cert : Certificate) :=
   taira c index .parliamentBootstrap who cert
@@ -72,24 +74,27 @@ theorem bootstrap_from_signed {c index who cert} {w after : World State} (fresh 
   exact ⟨global, account, certified, fun later => bootstrap_spent (s := { after.fam with boundary := none })
     (bootstrap_records ran).2.1 c later⟩
 
-/-- Even a certified historical plan can only arm and run at its original signed boundary. -/
+/-- The consumed authorization cannot enter the queue. A successful execution from a fresh
+overlay fixes both its plan and the original block, parent, intent and instruction. -/
 theorem bootstrap_original_history {c index who} {cert : Certificate} {w after : World State}
     (fresh : w.fam.boundary = none) (historical : cert.authorization = committed2536Authority)
     (ran : (scheduleBootstrap c index who cert).run
       { w with fam := arm c .parliamentBootstrap cert w.fam } = .ok ((), after)) :
-    cert.plan = committed2536Plan ∧ w.fam.height = 2282 ∧
-    w.fam.signedSchedule = some committed2536Context ∧
-    ∀ valid, bootstrapQueue cert valid = false := by
-  have marker := bootstrap_authority ran
-  have armed : (arm c .parliamentBootstrap cert w.fam).boundary ≠ none := by
-    change (arm c .parliamentBootstrap cert w.fam).boundary = some _ at marker
-    simp [marker]
-  have checked := (arm_authority fresh armed).1
-  rw [boundaryOk, Bool.and_eq_true] at checked
+    queueOriginAllowed .parliamentBootstrap cert = false ∧ cert.plan = committed2536Plan ∧
+      w.fam.height = 2282 ∧ w.fam.signedSchedule = some committed2536Context ∧
+      ∀ valid, bootstrapQueue cert valid = false := by
+  have authorized := bootstrap_authority ran
+  have set : (arm c .parliamentBootstrap cert w.fam).boundary ≠ none := by
+    change (arm c .parliamentBootstrap cert w.fam).boundary = some _ at authorized
+    simp [authorized]
+  have allowed := (arm_authority fresh set).1
+  simp only [boundaryOk, Bool.and_eq_true] at allowed
+  have excluded : queueOriginAllowed .parliamentBootstrap cert = false := by
+    simp [queueOriginAllowed, historical]
   have history : cert.plan = committed2536Plan ∧ w.fam.height = 2282 ∧
       w.fam.signedSchedule = some committed2536Context := by
-    simpa [signedHistory, historical] using checked.2
-  exact ⟨history.1, history.2.1, history.2.2, committed_bootstrap_never_queued historical⟩
+    simpa [signedHistory, excluded] using allowed.2
+  exact ⟨excluded, history.1, history.2.1, history.2.2, committed_bootstrap_never_queued historical⟩
 
 /-- The authority read by a later transaction from the retained canonical certificate
 and the activated row. Its proposal identity and notice must still match that certificate. -/

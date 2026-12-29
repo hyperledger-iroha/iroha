@@ -2,12 +2,11 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
-    process::Stdio,
     time::Duration,
 };
 
 use eyre::{Result, WrapErr as _, ensure, eyre};
-use iroha_fs::PrivateDirectory;
+use iroha_fs::{PrivateDirectory, ProcessStdio};
 use iroha_kaigi_route::client::RelayTarget;
 use iroha_test_network::{ResolvedAsyncChild, ResolvedProgram, resolve_development_binary};
 use tokio::{
@@ -78,9 +77,9 @@ impl Server {
             .arg(fixture.path(&format!("{name}.json")))
             .current_dir(root)
             .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(log))
+            .stdin(ProcessStdio::null())
+            .stdout(ProcessStdio::piped())
+            .stderr(log)
             .kill_on_drop(true);
         let mut child = command
             .spawn_async()

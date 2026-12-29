@@ -593,6 +593,7 @@ NONSHIPPING_EXPLICIT_OPT_IN_DEPENDENCY_ALLOWLIST: tuple[
 # whose consumer feature is not such an opt-in is refused.
 EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("iroha", "test-fixtures", "iroha_data_model/test-fixtures"),
+    # Only the unpublished offline cut tool selects this source. Remove with the import.
     ("iroha_adoption_import", "cut-run", "iroha_core/taira-cut"),
     ("iroha_cli", "cli_integration_harness", "iroha_cli_lib/cli_integration_harness"),
     ("iroha_config", "sm-ffi-openssl", "iroha_crypto/sm-ffi-openssl"),

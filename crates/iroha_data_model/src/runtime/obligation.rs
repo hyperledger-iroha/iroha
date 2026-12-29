@@ -272,6 +272,36 @@ fn blocking(selection: &RootSelectionV1, definition: &DefinitionId, height: u64)
         })
 }
 
+/// Storage for the four arrays of an ephemeral execution selection and its wire IDs.
+/// A metered executor retains its allocation owners while the selection is installed.
+pub trait ExecutionSelectionStorage {
+    /// Keep local allocation refusal separate from a rejected closure.
+    type Error: From<ObligationError>;
+
+    /// Begin materialization with the exact number of wire IDs in this selection.
+    ///
+    /// # Errors
+    /// The caller could not admit the allocation bookkeeping.
+    fn begin(&mut self, bindings: usize) -> Result<(), Self::Error>;
+
+    /// Supply an empty array with space for exactly the requested entries.
+    ///
+    /// # Errors
+    /// The original pool or allocator refused the requested layout.
+    fn array<T>(&mut self, len: usize) -> Result<Vec<T>, Self::Error>;
+}
+
+struct OrdinaryStorage;
+impl ExecutionSelectionStorage for OrdinaryStorage {
+    type Error = ObligationError;
+    fn begin(&mut self, _: usize) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn array<T>(&mut self, len: usize) -> Result<Vec<T>, Self::Error> {
+        Ok(Vec::with_capacity(len))
+    }
+}
+
 impl CompletionCaptureV1 {
     /// Capture the completion closure of `terminal_effects` from `selection` at `height`.
     ///
@@ -294,12 +324,56 @@ impl CompletionCaptureV1 {
         terminal_effects: &[String],
         height: u64,
     ) -> Result<Self, ObligationError> {
+        Self::capture_roots(
+            selection,
+            lookup,
+            terminal_effects.iter().map(String::as_str),
+            height,
+            true,
+        )
+    }
+
+    /// Capture a native operation which cannot call a contract. An implementation's
+    /// declared host dependency is still reached normally. Only unrelated host roots
+    /// are omitted before resolving the bindings and choosing a default implementation.
+    ///
+    /// # Errors
+    /// Returns the same binding, restriction and closure failures as [`Self::capture`].
+    pub fn capture_native(
+        selection: &RootSelectionV1,
+        lookup: &impl DefinitionLookup,
+        terminal_effects: &[&str],
+        height: u64,
+    ) -> Result<Self, ObligationError> {
+        Self::capture_roots(
+            selection,
+            lookup,
+            terminal_effects.iter().copied(),
+            height,
+            false,
+        )
+    }
+
+    fn capture_roots<'a>(
+        selection: &RootSelectionV1,
+        lookup: &impl DefinitionLookup,
+        terminal_effects: impl ExactSizeIterator<Item = &'a str>,
+        height: u64,
+        include_host_roots: bool,
+    ) -> Result<Self, ObligationError> {
         let mut terminal = Vec::with_capacity(terminal_effects.len());
         let mut reached: BTreeMap<&str, &BindingV1> = BTreeMap::new();
         let mut pending = Vec::new();
+        let mut visited = BTreeSet::new();
+        // Queue each vertex once, including in dense cyclic declaration graphs.
+        let mut enqueue = |pending: &mut Vec<_>, id| {
+            if visited.insert(id) {
+                pending.push(id);
+            }
+        };
         for wire_id in terminal_effects {
             let bound = binding(&selection.bindings, wire_id)
-                .ok_or_else(|| ObligationError::Unbound(wire_id.clone()))?;
+                .ok_or_else(|| ObligationError::Unbound(wire_id.to_owned()))?;
             if let Some(restricted) = [bound.interface, bound.implementation]
                 .into_iter()
                 .find(|definition| blocking(selection, definition, height))
@@ -308,10 +382,15 @@ impl CompletionCaptureV1 {
             }
             terminal.push(bound.clone());
             reached.insert(bound.wire_id.as_str(), bound);
-            pending.extend([bound.interface, bound.implementation]);
+            enqueue(&mut pending, bound.interface);
+            enqueue(&mut pending, bound.implementation);
         }
-        let host_profiles: Vec<DefinitionId> = selection
-            .active
+        let host_roots = if include_host_roots {
+            selection.active.as_slice()
+        } else {
+            &[]
+        };
+        let host_profiles: Vec<DefinitionId> = host_roots
             .iter()
             .copied()
             .filter(|id| {
@@ -321,12 +400,10 @@ impl CompletionCaptureV1 {
                 )
             })
             .collect();
-        pending.extend(host_profiles.iter().copied());
-        let mut visited = BTreeSet::new();
+        for &id in &host_profiles {
+            enqueue(&mut pending, id);
+        }
         while let Some(definition) = pending.pop() {
-            if !visited.insert(definition) {
-                continue;
-            }
             let descriptor = lookup
                 .definition(&definition)
                 .ok_or(ObligationError::Unpublished(definition))?;
@@ -335,14 +412,11 @@ impl CompletionCaptureV1 {
                 && bound.interface == definition
             {
                 reached.insert(bound.wire_id.as_str(), bound);
-                pending.push(bound.implementation);
+                enqueue(&mut pending, bound.implementation);
             }
-            pending.extend(
-                descriptor
-                    .typed_dependencies()
-                    .into_iter()
-                    .map(|(_, id)| id),
-            );
+            for (_, id) in descriptor.typed_dependencies() {
+                enqueue(&mut pending, id);
+            }
         }
         // The implementation most reached interfaces are bound to answers them by default; the
         // rest are listed. Ties go to the smaller identity.
@@ -360,6 +434,7 @@ impl CompletionCaptureV1 {
                 Some(bound.implementation) != default_implementation
                     && binding(&terminal, &bound.wire_id).is_none()
             })
+            .take(MAX_NESTED_BINDINGS + 1)
             .map(|bound| (*bound).clone())
             .collect();
         if nested.len() > MAX_NESTED_BINDINGS {
@@ -454,27 +529,33 @@ impl CompletionCaptureV1 {
         &self,
         lookup: &impl DefinitionLookup,
     ) -> Result<BTreeSet<DefinitionId>, ObligationError> {
-        let mut pending: Vec<DefinitionId> =
-            vec![self.kernel, self.commitment_profile, self.services_profile];
-        pending.extend(self.host_profiles.iter().copied());
-        pending.extend(self.default_implementation);
-        for bound in self.terminal.iter().chain(&self.nested) {
-            pending.extend([bound.interface, bound.implementation]);
-        }
         let mut closure = BTreeSet::new();
-        while let Some(definition) = pending.pop() {
-            if !closure.insert(definition) {
-                continue;
+        let mut pending = Vec::new();
+        let mut enqueue = |pending: &mut Vec<_>, id| {
+            if closure.insert(id) {
+                pending.push(id);
             }
+        };
+        for id in [self.kernel, self.commitment_profile, self.services_profile]
+            .into_iter()
+            .chain(self.host_profiles.iter().copied())
+            .chain(self.default_implementation)
+            .chain(
+                self.terminal
+                    .iter()
+                    .chain(&self.nested)
+                    .flat_map(|bound| [bound.interface, bound.implementation]),
+            )
+        {
+            enqueue(&mut pending, id);
+        }
+        while let Some(definition) = pending.pop() {
             let descriptor = lookup
                 .definition(&definition)
                 .ok_or(ObligationError::Unpublished(definition))?;
-            pending.extend(
-                descriptor
-                    .typed_dependencies()
-                    .into_iter()
-                    .map(|(_, id)| id),
-            );
+            for (_, id) in descriptor.typed_dependencies() {
+                enqueue(&mut pending, id);
+            }
         }
         Ok(closure)
     }
@@ -497,6 +578,21 @@ impl CompletionCaptureV1 {
         current: &RootSelectionV1,
         lookup: &impl DefinitionLookup,
     ) -> Result<RootSelectionV1, ObligationError> {
+        self.execution_selection_with(current, lookup, &mut OrdinaryStorage)
+    }
+
+    /// Construct the same canonical selection using the executor's allocation owner.
+    /// Every binding is resolved by this method, independently of the storage policy.
+    ///
+    /// # Errors
+    /// Returns the same closure failures as [`Self::execution_selection`] or the
+    /// original storage refusal before the selection can enter execution.
+    pub fn execution_selection_with<S: ExecutionSelectionStorage>(
+        &self,
+        current: &RootSelectionV1,
+        lookup: &impl DefinitionLookup,
+        storage: &mut S,
+    ) -> Result<RootSelectionV1, S::Error> {
         self.validate()?;
         if (self.kernel, self.commitment_profile, self.services_profile)
             != (
@@ -507,12 +603,41 @@ impl CompletionCaptureV1 {
         {
             return Err(ObligationError::ExecutionContext(
                 "the kernel, commitment or execution services profile changed".into(),
-            ));
+            )
+            .into());
         }
         let closure = self.closure(lookup)?;
-        let mut active = Vec::new();
-        let mut installed_storage = Vec::new();
-        let mut bindings = Vec::new();
+        let mut active_count = 0;
+        let mut storage_count = 0;
+        let mut binding_count = 0;
+        for id in &closure {
+            match lookup
+                .definition(id)
+                .ok_or(ObligationError::Unpublished(*id))?
+            {
+                DefinitionDescriptorV1::Kernel(_)
+                | DefinitionDescriptorV1::CommitmentProfile(_)
+                | DefinitionDescriptorV1::ServicesProfile(_) => {}
+                DefinitionDescriptorV1::Storage(_) => storage_count += 1,
+                DefinitionDescriptorV1::Interface(_) => {
+                    active_count += 1;
+                    binding_count += 1;
+                }
+                _ => active_count += 1,
+            }
+        }
+        let retained = || {
+            current
+                .restrictions
+                .iter()
+                .filter(|entry| closure.contains(&entry.definition))
+        };
+        storage.begin(binding_count)?;
+        let mut active = storage.array(active_count)?;
+        let mut installed_storage = storage.array(storage_count)?;
+        let mut bindings = storage.array(binding_count)?;
+        let mut restrictions = storage.array(retained().count())?;
+        restrictions.extend(retained().cloned());
         for id in &closure {
             let descriptor = lookup
                 .definition(id)
@@ -525,7 +650,8 @@ impl CompletionCaptureV1 {
                     if current.installed_storage.binary_search(id).is_err() {
                         return Err(ObligationError::ExecutionContext(format!(
                             "captured storage {id} is no longer installed"
-                        )));
+                        ))
+                        .into());
                     }
                     installed_storage.push(*id);
                 }
@@ -533,15 +659,18 @@ impl CompletionCaptureV1 {
                     if current.active.binary_search(id).is_err() {
                         return Err(ObligationError::ExecutionContext(format!(
                             "captured definition {id} is no longer active"
-                        )));
+                        ))
+                        .into());
                     }
                     active.push(*id);
                     if let DefinitionDescriptorV1::Interface(interface) = descriptor {
                         let implementation = self
                             .implementation_for(&interface.wire_id, id, lookup)
                             .ok_or_else(|| ObligationError::Unbound(interface.wire_id.clone()))?;
+                        let mut bytes = storage.array(interface.wire_id.len())?;
+                        bytes.extend_from_slice(interface.wire_id.as_bytes());
                         bindings.push(BindingV1 {
-                            wire_id: interface.wire_id.clone(),
+                            wire_id: String::from_utf8(bytes).expect("copied a valid wire ID"),
                             interface: *id,
                             implementation,
                         });
@@ -549,7 +678,7 @@ impl CompletionCaptureV1 {
                 }
             }
         }
-        bindings.sort_by(|left, right| left.wire_id.cmp(&right.wire_id));
+        bindings.sort_unstable_by(|left, right| left.wire_id.cmp(&right.wire_id));
         let selection = RootSelectionV1 {
             kernel: self.kernel,
             commitment_profile: self.commitment_profile,
@@ -557,12 +686,7 @@ impl CompletionCaptureV1 {
             installed_storage,
             active,
             bindings,
-            restrictions: current
-                .restrictions
-                .iter()
-                .filter(|entry| closure.contains(&entry.definition))
-                .cloned()
-                .collect(),
+            restrictions,
             completion_closures: Vec::new(),
         };
         selection

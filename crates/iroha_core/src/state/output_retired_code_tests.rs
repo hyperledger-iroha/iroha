@@ -27,7 +27,7 @@ use iroha_data_model::{
     smart_contract::{ContractAddress, ContractArtifactId, manifest::ContractManifest},
     transaction::{
         IvmBytecode, SignedTransaction,
-        error::TransactionRejectionReason,
+        error::{TransactionLimitError, TransactionRejectionReason},
         executable::{ContractInvocation, ExecutableBatchItem},
     },
 };
@@ -100,11 +100,11 @@ struct Observed {
     rows: String,
     ok: bool,
     reason: String,
-    admission: Option<IvmAdmissionError>,
+    rejection: Option<TransactionRejectionReason>,
     events: usize,
     gas: u64,
     applied: Vec<(String, Vec<u8>)>,
-    root: Hash,
+    root: iroha_data_model::sumeragi_finality::KeyedStateRoot,
 }
 
 /// Network admission and overlay preparation project the header failure onto the
@@ -358,6 +358,16 @@ fn outputs<'a>(block: &'a StateBlock<'_>) -> &'a RetainedExecutionOutputs {
 fn execute_once(state: &State, source: &SignedBlock) -> Observed {
     let (mut block, _recording) = recorded_network_block(state, source);
     block.reserve_ordinary_execution_outputs(source).unwrap();
+    let keyed = crate::runtime::keyed_state::selected(block.world.runtime_selection.get());
+    if keyed {
+        // A keyed execution root also commits the signed carrier's membership.
+        block
+            .stage_prepaid_ordinary_carrier_membership(
+                source,
+                source.header().height().try_into().unwrap(),
+            )
+            .unwrap();
+    }
     block
         .produce_ordinary_execution_outputs(source, |producer| {
             producer.execute_network_sources(None)?;
@@ -377,13 +387,8 @@ fn execute_once(state: &State, source: &SignedBlock) -> Observed {
     Observed {
         ok: failed.is_none(),
         reason: failed.map_or_else(String::new, |row| format!("{:?}", row.result())),
-        admission: match failed {
-            Some(ExecutionOutputV1::Network(row)) => match row.result.as_ref() {
-                Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                    error,
-                ))) => Some(error.clone()),
-                _ => None,
-            },
+        rejection: match failed {
+            Some(ExecutionOutputV1::Network(row)) => row.result.as_ref().err().cloned(),
             _ => None,
         },
         events: rows
@@ -392,10 +397,16 @@ fn execute_once(state: &State, source: &SignedBlock) -> Observed {
             .sum(),
         gas: block.gas_used_in_block,
         applied,
-        root: WorldStateAccumulator::capture(&block.world)
-            .unwrap()
-            .baseline_root()
-            .unwrap(),
+        root: if keyed {
+            block.world_state_transition().unwrap().world_state_root
+        } else {
+            // Unkeyed fixtures seed World directly, outside the change journal.
+            WorldStateAccumulator::capture(&block.world)
+                .unwrap()
+                .root(block.world.runtime_selection.get())
+                .unwrap()
+                .into()
+        },
         rows: format!("{rows:?}"),
     }
 }
@@ -477,10 +488,25 @@ fn every_dispatch_refuses_a_retained_original_and_leaves_its_state() {
             let cold = execute_once(&state, &source);
             let case = format!("{format:?} {caller:?}: {}", cold.reason);
             assert!(!cold.ok, "{case}");
-            if matches!(caller, Caller::Network | Caller::ByValue) {
-                assert_eq!(cold.admission, Some(expected_admission(format)), "{case}");
-            } else {
-                assert!(cold.reason.contains(&format.refusal()), "{case}");
+            match caller {
+                Caller::Network => assert_eq!(
+                    cold.rejection,
+                    Some(TransactionRejectionReason::Validation(
+                        ValidationFail::IvmAdmission(expected_admission(format),)
+                    )),
+                    "{case}"
+                ),
+                // Explicit bytecode is parsed during the earlier transaction limit check.
+                Caller::ByValue => assert_eq!(
+                    cold.rejection,
+                    Some(TransactionRejectionReason::LimitCheck(
+                        TransactionLimitError {
+                            reason: format!("Failed to parse IVM metadata: {}", format.refusal()),
+                        }
+                    )),
+                    "{case}"
+                ),
+                _ => assert!(cold.reason.contains(&format.refusal()), "{case}"),
             }
             assert_eq!((cold.events, &cold.applied), (0, &rows), "{case}");
             // Nothing prepared remains that a repeated or later run could use.
@@ -570,7 +596,12 @@ fn a_node_restored_from_a_snapshot_refuses_a_retained_original_alike() {
         let source = chain.proposal(None, vec![tx]);
         let expected = execute_once(chain.state(), &source);
         assert!(!expected.ok);
-        assert_eq!(expected.admission, Some(expected_admission(format)));
+        assert_eq!(
+            expected.rejection,
+            Some(TransactionRejectionReason::Validation(
+                ValidationFail::IvmAdmission(expected_admission(format),)
+            ))
+        );
         assert_eq!((expected.events, &expected.applied), (0, &rows));
         assert_eq!(execute_once(&restored, &source), expected);
     }

@@ -32,12 +32,15 @@ def committed2536Context : SignedScheduleContext where
   intent := 0x54aaac223e34f99a4a01186ef6905efcaf32925eeca8641a29242e19c5f7b9fb
   instruction := 0x6e9dae8b5d709e24165d93b28b386157be99585508545c20995a9e1e96519c18
 
-/-- Only the signed scheduling boundary checks the original block and transaction.
-An activated receipt remains readable in later blocks. -/
+/-- The queue excludes the consumed Parliament authorization before checking a new schedule. -/
+def queueOriginAllowed (kind : Activation) (cert : Certificate) : Bool :=
+  kind != .parliamentBootstrap || cert.authorization != committed2536Authority
+
+/-- Only signed execution at the original location can consume the historical plan.
+Later reads of the retained certificate still verify the plan and signatures. -/
 def signedHistory (kind : Activation) (cert : Certificate) (s : State) : Bool :=
-  if kind = .parliamentBootstrap ∧ cert.authorization = committed2536Authority then
+  queueOriginAllowed kind cert ||
     decide (cert.plan = committed2536Plan ∧ s.height = 2282 ∧ s.signedSchedule = some committed2536Context)
-  else true
 
 /-- `prepare_signed_boundary` and the activation-specific context checks. -/
 def boundaryOk (c : Crypto) (kind : Activation) (cert : Certificate) (s : State) : Bool :=

@@ -550,9 +550,9 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             source,
         } = transport;
         #[cfg(all(test, sumeragi_p2p_mutation = "NET1"))]
-        let peer_matches = source.peer == *peer.id();
+        let peer_matches = source.peer.as_ref() == peer.id();
         #[cfg(not(all(test, sumeragi_p2p_mutation = "NET1")))]
-        let peer_matches = transport.source.peer == *peer.id();
+        let peer_matches = transport.source.peer.as_ref() == peer.id();
         if !peer_matches {
             return Err(Error::Format);
         }
