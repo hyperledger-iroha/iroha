@@ -80,6 +80,7 @@ pub use runtime_upgrade::{
 pub use self::registration_input::RegisterParliamentCredentialV1;
 
 pub(crate) use self::policy::check_body_size;
+pub(crate) use self::purpose::{TAIRA_2536_COMMITTED_AUTHORIZATION, TAIRA_2536_COMMITTED_PLAN};
 pub use self::{
     ballot::{
         AdmissionStampV1, AnonymousBallotAuthorizationV1, AnonymousBallotCorpusEntryV1,

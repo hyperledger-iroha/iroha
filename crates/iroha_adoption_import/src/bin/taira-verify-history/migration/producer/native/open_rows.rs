@@ -20,7 +20,6 @@ use iroha_core::{
     smartcontracts::isi::ram_lfe::validate_program_policy_for_chain, state::taira_successor::cold,
 };
 use iroha_data_model::{
-    ChainId,
     account::{AccountClass, AccountId, address::ChainDiscriminantGuard},
     asset::{ASSET_ISSUER_USAGE_POLICY_METADATA_KEY, AssetId},
     bond::BondEntitlementId,
@@ -29,6 +28,7 @@ use iroha_data_model::{
     ram_lfe::{RamLfeProgramId, RamLfeProgramPolicy},
     sumeragi_finality::pq::TAIRA_CHAIN_ID_V1,
 };
+use iroha_model_base::chain::ChainId;
 use iroha_primitives::numeric::Quantity;
 use norito::json::{self, JsonDeserialize, Map, Value};
 use std::{

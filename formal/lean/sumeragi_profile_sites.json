@@ -3663,7 +3663,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::status_message::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/intake.rs}, _2: &Held) -> Hash32": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::status_message::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/intake.rs}, _2: &machine::Held) -> Hash32": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -3902,7 +3902,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::clone(_1: &Held) -> Held": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::clone(_1: &machine::Held) -> machine::Held": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4133,7 +4133,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::custody_class::{closure#3}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &Held) -> bool": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::custody_class::{closure#3}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4842,7 +4842,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::named_bodies::{closure#4}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &&Held) -> bool": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::named_bodies::{closure#4}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &&machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4860,7 +4860,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::named_bodies::{closure#5}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &Held) -> (u64, Hash32)": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::named_bodies::{closure#5}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &machine::Held) -> (u64, Hash32)": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4952,7 +4952,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::needed_bodies::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &Held) -> Hash32": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::needed_bodies::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &machine::Held) -> Hash32": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5785,7 +5785,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::after_body::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: &Held) -> bool": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::after_body::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8012,7 +8012,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::certified_results::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::certified_results::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8114,7 +8114,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::check_held::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::check_held::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8298,7 +8298,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::maybe_execute::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Held) -> Hash32": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::maybe_execute::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &machine::Held) -> Hash32": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8415,7 +8415,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_outcome::{closure#0}(_1: &{closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_outcome::{closure#0}(_1: &{closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8434,7 +8434,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_outcome::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_outcome::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8493,7 +8493,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_proposal::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_proposal::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8512,7 +8512,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_proposal::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_proposal::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8713,7 +8713,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::try_prepare::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::try_prepare::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8733,7 +8733,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::try_prepare::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Held) -> Hash32": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::try_prepare::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &machine::Held) -> Hash32": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -10529,7 +10529,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::commit_height::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &Held) -> bool": {
+  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::commit_height::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -12957,7 +12957,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::repush_proposal::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/timers.rs}, _2: &Held) -> std::option::Option<&AvailableBody>": {
+  "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::repush_proposal::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/timers.rs}, _2: &machine::Held) -> std::option::Option<&AvailableBody>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [

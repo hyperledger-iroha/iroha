@@ -28,7 +28,7 @@ use std::{
 use iroha_config_base::toml::TomlSource;
 use iroha_crypto::{HashOf, PublicKey};
 use iroha_data_model::{
-    ChainId, NetworkId,
+    NetworkId,
     block::BlockHeader,
     sumeragi_finality::{
         pq::TAIRA_CHAIN_ID_V1,
@@ -36,6 +36,7 @@ use iroha_data_model::{
     },
 };
 use iroha_fs::{PrivateDirectory, PublishMode};
+use iroha_model_base::chain::ChainId;
 use norito::codec::Encode as _;
 use sha2::{Digest, Sha256};
 

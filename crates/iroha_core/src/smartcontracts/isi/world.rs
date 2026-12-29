@@ -14807,7 +14807,7 @@ pub mod isi {
         if role != ConsensusKeyRole::Validator || listed.contains(&algorithm) {
             return Ok(None);
         }
-        if cfg!(all(test, sumeragi_core_mutation = "HC1045")) {
+        if cfg!(all(test, sumeragi_core_mutation = "HC1110")) {
             return Ok(Some(algorithm));
         }
         let height = state_transaction.block_height();

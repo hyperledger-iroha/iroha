@@ -46,6 +46,7 @@ pub use global_foundation::{
     private_swap_genesis_parameter_v1, sccp_citizen_referenda_genesis_parameter_v1,
     sccp_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
 };
+mod ironwood_signing_keys;
 pub(crate) mod ivm_c10;
 mod kagemusha_spartan;
 pub(crate) mod kaigi_sessions;
@@ -1128,6 +1129,9 @@ impl ReleaseCatalog {
             ])?;
             catalog.guarded_child_foundation = Some((guarded.id()?, guarded, definitions));
         }
+        // Compile exactly this family after every generic service projection.
+        // It cannot implicitly opt another service or a founding recipe into it.
+        catalog.compile_ironwood_signing_keys()?;
         catalog.memo = None;
 
         Ok(catalog)

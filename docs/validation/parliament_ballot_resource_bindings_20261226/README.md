@@ -112,10 +112,11 @@ The separate context and diagnostic inventories include Norito's
 Prepaid validation still returns a fixed `InvalidValue` without calling
 that closure. The diagnostic allocation bounds are unchanged.
 
-The ballot module also re-exports a deployment-specific bootstrap
-authorization constant. It changes neither the compact envelope nor
-the signed registration fields. Bootstrap authority still requires
-the matching deployment and activated plan. Equal-scale quantities now
+The ballot module re-exports the authorization and plan identities for
+the Taira 2536 receipt committed at height 2,282. That decision requires
+the exact historical plan and signed transaction in its original block.
+The compact envelope and signed registration fields are unchanged.
+Equal-scale quantities now
 compare borrowed mantissas directly. The other scales use the existing
 inline product comparison. Neither branch adds a diagnostic owner.
 

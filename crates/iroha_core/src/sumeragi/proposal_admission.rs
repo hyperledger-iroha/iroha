@@ -120,7 +120,7 @@ impl NativeProposalAdmission {
 
 impl ProposalAdmissionOwner for NativeProposalAdmission {
     fn defer_reservation(&self) -> bool {
-        !cfg!(all(test, sumeragi_core_mutation = "HC1110"))
+        !cfg!(all(test, sumeragi_core_mutation = "HC1045"))
             && self.source.block_hash.is_none()
             && !self.inputs_current()
     }

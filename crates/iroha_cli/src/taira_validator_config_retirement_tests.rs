@@ -34,7 +34,7 @@ fn retirement_expands_only_base_kura_and_preserves_explicit_caps() {
     for (keep, retire) in [
         ("", ""),
         (
-            "[kura]\nmax_disk_usage_bytes = 536870912\n[zk]\nenable_verifiers = true\n",
+            "[kura]\nmax_disk_usage_bytes = 536870912\n[zk]\nenable_verifiers = true\n[soracloud_runtime]\n",
             SHIPPED_EGRESS,
         ),
     ] {
@@ -48,6 +48,32 @@ fn retirement_expands_only_base_kura_and_preserves_explicit_caps() {
         assert!(!changed);
         assert_eq!(again.as_slice(), output.as_slice());
     }
+}
+
+#[test]
+fn retirement_expands_the_shipped_taira_profile_without_changing_other_fields() {
+    let original = include_bytes!("../../../configs/soranexus/taira/config.toml");
+    let (output, changed) = project(original).unwrap();
+    assert!(changed);
+    let mut expected: toml::Table = toml::from_str(std::str::from_utf8(original).unwrap()).unwrap();
+    let storage = expected["nexus"]["storage"].as_table_mut().unwrap();
+    storage.insert(
+        "local_budget_bytes".into(),
+        toml::Value::Integer(5_368_709_120),
+    );
+    storage.insert(
+        "disk_budget_weights".into(),
+        toml::Value::Table(toml::toml! {
+            kura_blocks_bps = 4000
+            wsv_snapshots_bps = 1000
+            sorafs_bps = 5000
+        }),
+    );
+    let actual: toml::Table = toml::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
+    assert_eq!(actual, expected);
+    let (again, changed) = project(&output).unwrap();
+    assert!(!changed);
+    assert_eq!(again.as_slice(), output.as_slice());
 }
 
 #[test]

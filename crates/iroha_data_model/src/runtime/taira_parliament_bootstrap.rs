@@ -14,6 +14,7 @@ use crate::{
     NetworkId,
     account::AccountId,
     governance::anonymous_ballot::{
+        TAIRA_2536_COMMITTED_AUTHORIZATION, TAIRA_2536_COMMITTED_PLAN,
         TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
         TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
     },
@@ -163,6 +164,33 @@ impl TairaParliamentBootstrapPlanV1 {
             && proposer_sha256 == TAIRA_2536_PROPOSER_SHA256
     }
 
+    /// Select the already executed decision for the block and queue checks.
+    /// This discriminator alone does not authenticate a plan.
+    #[must_use]
+    pub fn is_committed_2536(&self) -> bool {
+        self.authorization_digest == TAIRA_2536_COMMITTED_AUTHORIZATION
+    }
+
+    /// This receipt predates the published 2536 notice. Bind every byte of
+    /// its canonical plan, including the original notice, roster and expiry.
+    /// Calling id() here would recurse through validate().
+    fn matches_committed_2536(
+        &self,
+        proposer_sha256: [u8; 32],
+    ) -> Result<bool, TairaParliamentBootstrapErrorV1> {
+        if !self.is_committed_2536()
+            || !is_taira_2536_parliament_deployment(&self.chain_id, self.network_id)
+            || self.change_set.predecessor.0 != TAIRA_2536_PREDECESSOR
+            || proposer_sha256 != TAIRA_2536_PROPOSER_SHA256
+        {
+            return Ok(false);
+        }
+        check_size(self)?;
+        let bytes = codec(|| norito::encode_canonical(self))?;
+        let id = Hash::new_from_chunks(&[TAIRA_PARLIAMENT_BOOTSTRAP_ID_DOMAIN_V1, &bytes]);
+        Ok(id.as_ref() == &TAIRA_2536_COMMITTED_PLAN)
+    }
+
     /// Validate all State-independent invariants and the encoded size bound.
     ///
     /// # Errors
@@ -176,8 +204,9 @@ impl TairaParliamentBootstrapPlanV1 {
         }
         if self.network_id.as_bytes() == &TAIRA_2536_NETWORK {
             use sha2::{Digest, Sha256};
-            let proposer = Sha256::digest(self.runtime_proposer.id_bytes().as_bytes());
-            if !self.matches_2536_decision(proposer.into()) {
+            let proposer: [u8; 32] =
+                Sha256::digest(self.runtime_proposer.id_bytes().as_bytes()).into();
+            if !self.matches_2536_decision(proposer) && !self.matches_committed_2536(proposer)? {
                 return Err(Shape("plan differs from the Taira 2536 owner decision"));
             }
         } else if self.authorization_digest != TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 {

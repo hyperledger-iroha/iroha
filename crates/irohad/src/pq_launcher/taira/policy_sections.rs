@@ -60,6 +60,7 @@ const HEADER: &str = "policy-sections v1";
 
 /// What is compared, in the order of the output. The first five are sections of the State root.
 /// The last two compare chain identity and local crypto defaults separately from State.
+/// Crypto admission and monetary policy come from committed State.
 const SECTIONS: [&str; 7] = [
     "state.oracle",
     "state.gov",
@@ -180,6 +181,21 @@ identity_private_key = "{streaming_private}"
     .map_err(|_| refused("no placeholder configuration"))
 }
 
+/// Typed account fields are decoded by the reader, before Root::parse enters
+/// its own scope. Select the file's network for that first pass as well.
+pub(super) fn account_scope(table: &toml::Table) -> io::Result<ChainDiscriminantGuard> {
+    let Some(value) = table.get("chain_discriminant") else {
+        return Ok(ChainDiscriminantGuard::enter(
+            iroha_config::parameters::defaults::common::chain_discriminant(),
+        ));
+    };
+    let discriminant = value
+        .as_integer()
+        .and_then(|number| u16::try_from(number).ok())
+        .ok_or_else(|| refused("invalid chain_discriminant"))?;
+    Ok(ChainDiscriminantGuard::enter(discriminant))
+}
+
 /// Read the named top-level settings of a seat's file with the node's own functions, as a node
 /// started with `--sora`. Everything else is a placeholder.
 ///
@@ -201,6 +217,7 @@ pub(super) fn node_view(path: &Path, seat: &toml::Table, names: &[&str]) -> io::
         nexus.remove("storage");
     }
     let invalid = || refused("the node refuses a policy setting; its --check-config says which");
+    let _literals = account_scope(&table)?;
     let source = TomlSource::new(path.to_path_buf(), table);
     let (reader, _) = open_node_config_source(source, NodeConfigOptions { sora: true })
         .map_err(|_| invalid())?

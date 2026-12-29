@@ -20,9 +20,9 @@ use iroha_data_model::{
         manifest::{
             AccessSetHints, ContractEnumTypeDescriptorV1, ContractErrorMessage,
             ContractErrorTypeDescriptor, ContractEventDescriptorV1, ContractManifest,
-            ContractManifestSignaturePayload, ContractPermissionDescriptorV1, EntryPointKind,
-            EntrypointAuthorizationV1, EntrypointParamDescriptor, KotobaTranslationEntry,
-            ManifestProvenance, StateDescriptor, TriggerCallback,
+            ContractPermissionDescriptorV1, EntryPointKind, EntrypointAuthorizationV1,
+            EntrypointParamDescriptor, KotobaTranslationEntry, ManifestProvenance, StateDescriptor,
+            TriggerCallback,
         },
     },
     trigger::{TriggerId, action::Repeats},
@@ -265,7 +265,10 @@ mod tests {
             curve::CurveId, protocol_domains,
         },
         events::{EventFilterBox, execute_trigger::ExecuteTriggerEventFilter},
-        smart_contract::{contract_code_hash, manifest::TriggerDescriptor},
+        smart_contract::{
+            contract_code_hash,
+            manifest::{ContractManifestSignaturePayload, TriggerDescriptor},
+        },
     };
     use iroha_model_base::topology::DataSpaceId;
     use norito::json::JsonKeyCodec as _;

@@ -760,7 +760,7 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (1105, "sumeragi/lanes/store/retirement.rs"),
     (1106, "sumeragi/lanes/store/recovery.rs"),
     (1108, "sumeragi/lanes/executor.rs"),
-    (1110, "sumeragi/proposal_admission.rs"),
+    (1045, "sumeragi/proposal_admission.rs"),
 ])
 def test_lane_isolation_and_retirement_controls_bind_their_native_cause(number, owner):
     identifier = f"HC{number}"
@@ -5189,7 +5189,12 @@ def test_detached_native_amx_source_reuses_the_borrowed_engine_and_original_guar
     assert owner.count("AllocatedAmxRecordProofV1::from_original_witness(") == 1
     engine = owner.split("struct OriginalAmxSource {", 1)[1].split("/// Original State cut", 1)[0]
     assert "StateReadOnly" not in engine and "&'" not in engine
-    assert "certified: Option<CertifiedBlock>" in engine and "read: Option<NativeContextRead>" in engine
+    assert "certified: Option<AmxTerminalReceipt>" in engine and "read: Option<NativeContextRead>" in engine
+    receipt = (source / "sumeragi/certified_chain/terminal_selection.rs").read_text()
+    carrier = receipt.split("struct AmxTerminalReceipt {", 1)[1].split("}", 1)[0]
+    assert "certified: CertifiedBlock" in carrier and "schedule: AllocationReservation" in carrier
+    assert ".certified_terminal_amx(source.height)?" in owner
+    assert "if !source.belongs_to(&self.source.budget)" in owner
     assert "budget: AllocationBudget" in engine and "source_started: bool" in engine
     owned = owner.split("pub struct NativeAmxRecordProofOwnedV1", 1)[1].split("impl<'v, V: StateReadOnly>", 1)[0]
     assert "source: OriginalAmxSource" in owned
@@ -6575,10 +6580,21 @@ def test_returned_native_amx_context_mutation_uses_exact_original_graph_custody(
     assert "AllocationBudget::new" not in owner
     assert "into_uncharged" not in retained and "fn uncharged(" not in retained
     production = (core / "sumeragi/amx/native.rs").read_text()
-    source = production.split("fn authenticated_global_source(", 1)[1].split("impl Execute for RegisterAmxParticipantV1", 1)[0]
-    assert source.index("RetainedGlobalSource::admit") < source.index("authenticate_global_successor") < source.index(".validate()")
+    source = production.split("fn authenticated_global_source(", 1)[1].split("\n}", 1)[0]
+    assert (
+        source.index("AmxParentPrefix::start(")
+        < source.index("original.instance_and_epoch()")
+        < source.index("RetainedGlobalSource::admit(instance, epoch, budget)")
+        < source.index(".authenticate_successor(successor_wire, budget)")
+        < source.index(".validate()")
+        < source.index("Ok(global)")
+    )
     assert 'sumeragi_core_mutation = "HC219"' not in production
-    assert "TODO(S6)" in production
+    parent = (core / "sumeragi/certified_chain/amx_parent.rs").read_text()
+    successor = parent.split("fn authenticate_successor(", 1)[1].split("\n    }", 1)[0]
+    assert "!self.prefix.belongs_to(budget) || !self.schedules.belongs_to(budget)" in successor
+    assert "step.has_genesis_anchor()" in successor
+    assert "TODO(S6)" in (core / "sumeragi/amx/mod.rs").read_text()
     controls = (core / "sumeragi/amx/native/tests/returned_context.rs").read_text()
     for boundary in ("CertifiedTestChain::start(config)", "global.commit_at(1_500", "global.committed(2)",
                      "committee_pointer", "key_pointers", "pop_pointers", "retained_allocation_layout()",

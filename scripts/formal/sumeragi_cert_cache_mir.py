@@ -49,7 +49,7 @@ ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "formal/lean/Sumeragi/CompiledCertCacheProgram.lean"
 MACHINE = "crates/iroha_sumeragi/src/machine/"
 # Structs whose field projections are spelled `Struct.field` in the normalized programs.
-STRUCTS = ("Core", "CertCache", "Qc", "TimeoutCert", "Proposal", "Held", "TcEntry", "SafetyRecord",
+STRUCTS = ("Core", "CertCache", "Qc", "TimeoutCert", "Proposal", "machine::Held", "TcEntry", "SafetyRecord",
            "HeightConfig", "EpochConfig", "TimeoutVote", "Vote", "Status")
 
 
@@ -173,6 +173,9 @@ def _base(typ):
     """`&mut machine::Core` -> `Core`; generic arguments are dropped."""
     t = re.sub(r"^&(?:mut )?", "", typ.strip())
     t = re.sub(r"<.*$", "", t)
+    # The predecessor safety record has its own Held with a different layout.
+    if t == "machine::Held":
+        return t
     return t.rsplit("::", 1)[-1]
 
 

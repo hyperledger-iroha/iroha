@@ -36,6 +36,7 @@ def mutate_item(mir, method, old, new):
 @pytest.mark.parametrize(("method", "old", "new"), [
     ("try_commit::{closure#1}", "_3 = Eq(move _4, move _5);", "_3 = const true;"),
     ("try_prepare::{closure#1}", "_3 = Eq(move _4, move _5);", "_3 = Ne(move _4, move _5);"),
+    ("try_prepare::{closure#2}", "_2: &machine::Held", "_2: &predecessor::Held"),
     # Rewire both calls and the incoming Some/None join, preserving operand definitions.
     ("try_commit", "PERSIST_AFTER_CAST", ""),
     ("record_vote", "bb52: {\n        _135 = const false;\n        ((*_88).8: std::option::Option<types::signatures::IndividualWire>) = move _81;",

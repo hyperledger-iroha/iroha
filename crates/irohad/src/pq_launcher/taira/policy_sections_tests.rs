@@ -289,9 +289,34 @@ policy_dir = '{}'
 
 /// What the node makes of the whole file.
 fn complete(table: &toml::Table) -> Config {
+    let _literals = account_scope(table).unwrap();
     let mut config = Config::from_toml_source(TomlSource::inline(table.clone())).unwrap();
     SoraProfileSelection::from_table(table).apply(&mut config);
     config
+}
+
+#[test]
+fn typed_accounts_use_the_declared_network_and_reject_another_prefix() {
+    let _ambient = ChainDiscriminantGuard::enter(753);
+    let seat = Seat::network(1);
+    seat.set("oracle.slash_receiver", &format!("\"{}\"", validator(65).0));
+    let table: toml::Table = fs::read_to_string(seat.config()).unwrap().parse().unwrap();
+    node_view(&seat.config(), &table, &POLICIES).unwrap();
+    let mut wrong = table;
+    wrong.insert("chain_discriminant".into(), toml::Value::Integer(753));
+    assert!(node_view(&seat.config(), &wrong, &POLICIES).is_err());
+    for invalid in [
+        toml::Value::Integer(-1),
+        toml::Value::Integer(65536),
+        "369".into(),
+    ] {
+        wrong.insert("chain_discriminant".into(), invalid);
+        assert!(account_scope(&wrong).is_err());
+    }
+    assert_eq!(
+        iroha_data_model::account::address::chain_discriminant(),
+        753
+    );
 }
 
 fn node_state() -> State {

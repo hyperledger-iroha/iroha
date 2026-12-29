@@ -356,8 +356,9 @@ def callSites : List String := [
   "timeout.rs::advance_to | propose(copy _)",
   "timers.rs::rebroadcast | resend_recorded_proposal(copy _)"]
 
-/-- Every write or mutable loan of `Core.fresh_build`, `Core.build`, `Core.safety`,
-`FreshBuild.authoring` and `SafetyRecord.proposal`. -/
+/-- Every write, drop or mutable loan of `Core.fresh_build`, `Core.build`, `Core.safety`,
+`FreshBuild.authoring` and `SafetyRecord.proposal`. The four drops in `give_back` dispose
+of a locally decoded record on normal and cleanup paths. -/
 def stateWriters : List String := [
   "proposal.rs::try_prepare | _ = &mut Core.safety;",
   "propose.rs::propose | Core.build = move _;",
@@ -415,7 +416,11 @@ def stateWriters : List String := [
   "propose.rs::on_payload_authored | _ = &mut FreshBuild.authoring;",
   "propose.rs::propose_block | drop(SafetyRecord.proposal);",
   "propose.rs::propose_block | SafetyRecord.proposal = move _;",
-  "propose.rs::propose_block | SafetyRecord.proposal = move _;"]
+  "propose.rs::propose_block | SafetyRecord.proposal = move _;",
+  "give_back | drop(SafetyRecord.proposal);",
+  "give_back | drop(SafetyRecord.proposal) -> [return: bb87, unwind terminate(cleanup)];",
+  "give_back | drop(SafetyRecord.proposal);",
+  "give_back | drop(SafetyRecord.proposal) -> [return: bb108, unwind terminate(cleanup)];"]
 
 /-- The `Core` methods and closures run between a decision and `accept_proposal`; none
 writes or mutably borrows `Core.view` or `Core.high_tc`. -/

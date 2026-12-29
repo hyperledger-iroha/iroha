@@ -240,6 +240,7 @@ impl ReleaseCatalog {
                 contract.map(|c| &c.addition),
                 false,
             )
+            && self.supports_signing_key_binding(selection)
     }
 
     /// Rebind a single frozen inventory of native owners to one additional service.

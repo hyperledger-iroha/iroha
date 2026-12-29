@@ -168,7 +168,7 @@ impl Run for CodeRebindArgs {
             context.output_instructions() && !context.input_instructions(),
             "contract code rebind only emits instructions: pass --emit-instructions and give the output to `tx prepare`"
         );
-        let code = load_code_bytes(Some(self.code_file), None)?;
+        let code = load_code_bytes(Some(&self.code_file), None)?;
         let key_pair = context.config().key_pair.clone();
         with_contract_rebind_instructions(
             &self.contract_address,

@@ -76,7 +76,7 @@ OPERATORS = {
     "tcRuleView": ("headerFilter", r"_3 = (Gt|Ge|Ne)\(move _4, const 0_u64\)", ("Gt", "Ge", "Ne")),
     "acceptView": ("acceptFilter", r"_3 = (Gt|Ge|Ne)\(move _4, const 0_u64\)", ("Gt", "Ge", "Ne")),
     "expectedField": ("acceptField", r"_0 = copy Qc\.(result|block_hash);", ("result", "block_hash")),
-    "heldField": ("certifiedHeld", r"_3 = &Held\.(bh|ad);", ("bh", "ad")),
+    "heldField": ("certifiedHeld", r"_3 = &machine::Held\.(bh|ad);", ("bh", "ad")),
     "lockField": ("certifiedLock", r"_3 = &Qc\.(block_hash|result);", ("block_hash", "result")),
     "lockResult": ("certified", r"_23 = copy Qc\.(result|block_hash);", ("result", "block_hash")),
     "behind": ("onProposal", r"_56 = (Lt|Le)\(copy _5, move _57\)", ("Lt", "Le")),
@@ -120,8 +120,8 @@ JUSTIFY_EXPECTED = {
     'onProposal': """()
 bb0: _90 = const false; _89 = const false; _92 = const false; _91 = const false; _90 = const true; _91 = const true; _89 = const true; _5 = copy Proposal.view; _7 = &_3; _87 = no_retag copy Core.crypto; _93 = copy (_87.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _8 = &(*_93); _6 = message::Proposal::block_hash(move _7, copy _8) => bb1;
 bb1: _10 = &_3; _88 = no_retag copy Core.crypto; _94 = copy (_88.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _11 = &(*_94); _9 = message::Proposal::att_digest(move _10, copy _11) => bb2;
-bb2: _14 = &Core.proposal; _13 = @Option::<Held>::as_ref(move _14) => bb3;
-bb3: _16 = &_5; _17 = &_6; _18 = &_9; _19 = &Proposal.sig; _15 = {closure on_proposal::{closure#0}} { w: move _16, bh: move _17, ad: move _18, p: move _19 }; _12 = @Option::<&Held>::is_some_and::<{closure on_proposal::{closure#0}}>(move _13, move _15) => bb4;
+bb2: _14 = &Core.proposal; _13 = @Option::<machine::Held>::as_ref(move _14) => bb3;
+bb3: _16 = &_5; _17 = &_6; _18 = &_9; _19 = &Proposal.sig; _15 = {closure on_proposal::{closure#0}} { w: move _16, bh: move _17, ad: move _18, p: move _19 }; _12 = @Option::<&machine::Held>::is_some_and::<{closure on_proposal::{closure#0}}>(move _13, move _15) => bb4;
 bb4: switchInt(copy _12) -> [0: bb5, otherwise: bb10];
 bb5: _21 = &Core.topo; _20 = Topology::leader(move _21, copy _5) => bb6;
 bb6: _27 = &(*_1); _28 = &Core.cfg; _26 = Core::verifier(move _27, copy _28) => bb7;
@@ -139,8 +139,8 @@ bb17: _43 = &(*_1); _42 = Core::same_height(move _43, copy _36) => bb18;
 bb18: switchInt(move _42) -> [0: bb39, otherwise: bb19];
 bb19: _45 = &_3; _44 = proposal::<impl Core>::check_held(copy _1, copy _45, copy _6, copy _9) => bb20;
 bb20: switchInt(move _44) -> [0: bb25, otherwise: bb21];
-bb21: _48 = &Core.proposal; _47 = @Option::<Held>::as_ref(move _48) => bb22;
-bb22: _50 = &_6; _51 = &_9; _49 = {closure on_proposal::{closure#1}} { bh: move _50, ad: move _51 }; _46 = @Option::<&Held>::is_some_and::<{closure on_proposal::{closure#1}}>(move _47, move _49) => bb23;
+bb21: _48 = &Core.proposal; _47 = @Option::<machine::Held>::as_ref(move _48) => bb22;
+bb22: _50 = &_6; _51 = &_9; _49 = {closure on_proposal::{closure#1}} { bh: move _50, ad: move _51 }; _46 = @Option::<&machine::Held>::is_some_and::<{closure on_proposal::{closure#1}}>(move _47, move _49) => bb23;
 bb23: switchInt(move _46) -> [0: bb39, otherwise: bb24];
 bb24: _91 = const false; _54 = move Proposal.header; _89 = const false; _55 = move _4; _53 = PayloadManifest { header: move _54, availability: move _55 }; _52 = proposal::<impl Core>::on_manifest(copy _1, move _53) => bb73;
 bb25: _57 = copy Core.view; _56 = @behind(copy _5, move _57); switchInt(move _56) -> [0: bb27, otherwise: bb26];
@@ -268,7 +268,7 @@ bb2: _11 = &Proposal.view; _10 = {closure accept_proposal::{closure#1}} { p: mov
 bb3: _12 = @Option::<&Qc>::map::<Hash32, {closure accept_proposal::{closure#2}}>(copy _6, const ZeroSized: {closure accept_proposal::{closure#2}}) => bb4;
 bb4: _16 = &Core.blocks; _17 = &_4; _15 = BTreeMap::<Hash32, AvailableBody>::contains_key::<Hash32>(move _16, copy _17) => bb5;
 bb5: _14 = Not(move _15); _19 = &(*_1); _20 = &Proposal.view; _21 = &_2; _22 = &_6; _18 = {closure accept_proposal::{closure#3}} { self: move _19, p: move _20, from: move _21, q: move _22 }; _13 = core::bool::<impl bool>::then::<@Vec<types::PublicKey>, {closure accept_proposal::{closure#3}}>(move _14, move _18) => bb6;
-bb6: _33 = const true; _34 = const false; _25 = move _3; _24 = Held { p: move _25, bh: copy _4, ad: copy _5, expected: copy _12 }; _23 = @Option::<Held>::Some(move _24); drop(Core.proposal) => bb7;
+bb6: _33 = const true; _34 = const false; _25 = move _3; _24 = machine::Held { p: move _25, bh: copy _4, ad: copy _5, expected: copy _12 }; _23 = @Option::<machine::Held>::Some(move _24); drop(Core.proposal) => bb7;
 bb7: Core.proposal = move _23; _27 = copy Core.now; _26 = @Option::<u64>::Some(move _27); Core.t_prop = move _26; _28 = discriminant(_13); switchInt(move _28) -> [1: bb9, 0: bb10, otherwise: bb18];
 bb9: _33 = const false; _29 = move ((_13 as Some).0: @Vec<types::PublicKey>); _31 = copy Core.height; _30 = machine::sync::<impl Core>::want(copy _1, copy _4, move _31, copy _29) => bb19;
 bb10: _32 = proposal::<impl Core>::maybe_execute(copy _1) => bb11;
@@ -287,10 +287,10 @@ bb3: return;""",
 bb0: _0 = copy Qc.@expectedField; return;""",
     'certified': """@Vec<Hash32>
 bb0: _3 = @Vec::<Hash32>::new() => bb1;
-bb1: _6 = &Core.proposal; _5 = @Option::<Held>::as_ref(move _6) => bb2;
-bb2: _8 = &_2; _7 = {closure certified_results::{closure#0}} { bh: move _8 }; _4 = @Option::<&Held>::filter::<{closure certified_results::{closure#0}}>(move _5, move _7) => bb3;
+bb1: _6 = &Core.proposal; _5 = @Option::<machine::Held>::as_ref(move _6) => bb2;
+bb2: _8 = &_2; _7 = {closure certified_results::{closure#0}} { bh: move _8 }; _4 = @Option::<&machine::Held>::filter::<{closure certified_results::{closure#0}}>(move _5, move _7) => bb3;
 bb3: _9 = discriminant(_4); switchInt(move _9) -> [1: bb4, 0: bb5, otherwise: bb12];
-bb4: _10 = copy ((_4 as Some).0: &machine::Held); _12 = &mut _3; _13 = copy Held.expected; _11 = <@Vec<Hash32> as Extend<Hash32>>::extend::<@Option<Hash32>>(move _12, move _13) => bb13;
+bb4: _10 = copy ((_4 as Some).0: &machine::Held); _12 = &mut _3; _13 = copy machine::Held.expected; _11 = <@Vec<Hash32> as Extend<Hash32>>::extend::<@Option<Hash32>>(move _12, move _13) => bb13;
 bb5: _16 = &Core.high_pqc; _15 = @Option::<Qc>::as_ref(move _16) => bb6;
 bb6: _18 = &_2; _17 = {closure certified_results::{closure#1}} { bh: move _18 }; _14 = @Option::<&Qc>::filter::<{closure certified_results::{closure#1}}>(move _15, move _17) => bb7;
 bb7: _19 = discriminant(_14); switchInt(move _19) -> [1: bb8, 0: bb9, otherwise: bb12];
@@ -300,7 +300,7 @@ bb12: unreachable;
 bb13: goto -> bb5;
 bb14: goto -> bb9;""",
     'certifiedHeld': """bool
-bb0: _4 = no_retag copy (*_2); _3 = &Held.@heldField; _5 = no_retag copy (_1.0: &types::Hash32); _0 = <Hash32 as PartialEq>::eq(move _3, copy _5) => bb1;
+bb0: _4 = no_retag copy (*_2); _3 = &machine::Held.@heldField; _5 = no_retag copy (_1.0: &types::Hash32); _0 = <Hash32 as PartialEq>::eq(move _3, copy _5) => bb1;
 bb1: return;""",
     'certifiedLock': """bool
 bb0: _4 = no_retag copy (*_2); _3 = &Qc.@lockField; _5 = no_retag copy (_1.0: &types::Hash32); _0 = <Hash32 as PartialEq>::eq(move _3, copy _5) => bb1;
