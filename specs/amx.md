@@ -312,6 +312,23 @@ argument size, authorization, proof, replay and gas checks apply. A standalone
 call must carry all claims in its proof. A proof covering two transfers cannot
 be split across independent redemptions.
 
+For two transfers in one source execution, select the
+[paired AXT host](runtime/ivm_host_profiles.md#paired-axt-spending) and sign
+both spends for that deployed contract. Pack them in invocation order with
+[`AxtAnchoredSpendPairV1::from_spends`](../crates/iroha_data_model/src/nexus/axt/pair.rs).
+The spends must share the finalized anchor, proof with positive expiry,
+success receipt and identical source evidence. Each keeps its own signed
+authorization, handle, intent, amount fields and transfer occurrence. The
+issuer nonces, physical transfer coordinates and proof positions must differ.
+
+Pass the canonical Norito pair frame directly as `bytes raw` in one signed
+binary argument record. The entrypoint calls `axt::stage_anchored_pair(pair: raw)`
+between `axt::begin` and `axt::commit`. The compiler passes the existing
+argument buffer to the host. The full record including schema and Blob framing
+must fit 1 MiB. VM heap and gas limits still apply. Core restores the original
+two spends for the envelope and applies all authorization, proof, replay and
+family budget checks atomically. Failure of either spend consumes neither.
+
 Core maps local FASTPQ allocation failure to operational deferral in the block,
 Core host, lane relay and fee sponsor vault consumers. The current-source
 tests and a fresh compiler-captured schema baseline remain required for the

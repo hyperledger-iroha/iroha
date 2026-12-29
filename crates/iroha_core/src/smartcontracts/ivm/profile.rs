@@ -46,11 +46,13 @@ impl ResolvedIvmProfile {
         static C10_RUNTIME_LIFECYCLE: OnceLock<ResolvedIvmProfile> = OnceLock::new();
         static C10_GENERIC_CARRIER: OnceLock<ResolvedIvmProfile> = OnceLock::new();
         static C10_ORACLE: OnceLock<ResolvedIvmProfile> = OnceLock::new();
+        static C10_AXT_PAIR: OnceLock<ResolvedIvmProfile> = OnceLock::new();
         let compiled = match id.policy() {
             SyscallPolicy::AbiV1 => &C10_ABI_V1,
             SyscallPolicy::AbiV1RuntimeLifecycle => &C10_RUNTIME_LIFECYCLE,
             SyscallPolicy::AbiV1GenericCarrier => &C10_GENERIC_CARRIER,
             SyscallPolicy::AbiV1Oracle => &C10_ORACLE,
+            SyscallPolicy::AbiV1AxtPair => &C10_AXT_PAIR,
         };
         *compiled.get_or_init(|| Self::compile(id))
     }
@@ -124,6 +126,16 @@ pub(crate) fn activates(
     profile: ResolvedIvmProfile,
 ) -> bool {
     if *id == DefinitionId([0; 32]) || *id != profile.definition_id() {
+        return false;
+    }
+    // Recheck the receipt owner even for a cached artifact. The host alone
+    // grants no authority to use a shared proof on a root without receipts.
+    if profile.id() == IvmProfileId::C10_AXT_PAIR
+        && iroha_data_model::runtime::axt_source_receipts::selected(
+            world.runtime_selection(),
+            &crate::runtime::change_set::PublishedDefinitions(world.runtime_definitions()),
+        ) != Ok(true)
+    {
         return false;
     }
     matches!(
@@ -236,10 +248,16 @@ mod tests {
         for id in IvmProfileId::IMPLEMENTED {
             let profile = ResolvedIvmProfile::of_id(id);
             assert_eq!(profile.id(), id);
-            assert_eq!(
-                profile.metering_id(),
-                <[u8; 32]>::from(ivm::gas::schedule_hash())
-            );
+            let ordinary = <[u8; 32]>::from(ivm::gas::schedule_hash());
+            if id == IvmProfileId::C10_AXT_PAIR {
+                assert_ne!(profile.metering_id(), ordinary);
+                assert_eq!(
+                    profile.metering_id(),
+                    <[u8; 32]>::from(ivm::gas::schedule_hash_for_policy(id.policy()).unwrap())
+                );
+            } else {
+                assert_eq!(profile.metering_id(), ordinary);
+            }
             assert_eq!(profile.is_implicit(), id == IvmProfileId::C10_ABI_V1);
         }
         assert_ne!(

@@ -230,9 +230,8 @@ of intervening calls still require a proof.
 checks the constructor's writes at byte granularity, including both
 initializers and all three copies. [PlanStorage](PlanStorage.lean)
 applies the result to the payment in `PlanBounds.captured_witness`.
-The world pointer, journal tag and origin must lie outside the
-288-byte stack region and 80-byte output buffer. Given this separation,
-the journal representation at entry suffices for the selector.
+The constructor preserves the world pointer, journal tag and origin
+when they lie outside the 288-byte stack region and 80-byte output buffer.
 The runner replays this corollary separately after `PlanBounds`.
 
 [DispatchOrigin.verified](../lean/tools/FastpqDispatchOrigin.lean)
@@ -255,13 +254,98 @@ of the conversion to `u32`. Overflow returns the derived origin.
 follows the selected value from the buffer passed in X8 through the
 meter's eight-byte and four-byte loads to the lifecycle argument.
 
+[DispatchGuards.verified](../lean/tools/FastpqDispatchGuards.lean)
+joins all eight origin tests to that execution for the singleton transfer.
+[DispatchFlags](../lean/tools/FastpqDispatchFlags.lean) tests journal
+or seal presence, the direct-body bit, callback depth and entrypoint
+index presence. [DispatchSlot](../lean/tools/FastpqDispatchSlot.lean)
+reads the ordinary instruction vector and compares the candidate's
+address with the signed slot. [DispatchGuardFrame](../lean/tools/FastpqDispatchGuardFrame.lean)
+extends the constructor's preservation proof to the seal, depth,
+entrypoint tag and 24-byte vector header under the same separation rule.
+The native proof assumes that the represented vector
+matches the meter's input and intervening calls preserve the live fields.
+
+[DispatchIdentity](../lean/tools/FastpqDispatchIdentity.lean) links
+successful memo replies to the hash installed by admission.
+[DispatchDigest](../lean/tools/FastpqDispatchDigest.lean) carries the
+three 33-byte options through fee construction under the same separation
+rule. It checks the stack copies and tag stores for the network entrypoint,
+call and transaction comparisons. [DispatchCompare](../lean/tools/FastpqDispatchCompare.lean)
+uses the option tags before reading the payloads. With both tags present
+it uses the zero result of a 32-byte `memcmp`.
+
+[DispatchWarm.trace](../lean/tools/FastpqDispatchWarm.lean) specializes
+the selector trace to two cache hits. It follows the acquire load, the
+tag and digest stores, the successful `Result::expect` arm and both
+hash returns. [DispatchMemo.observed_iff](../lean/tools/FastpqDispatchMemo.lean)
+requires the published bytes to equal the external digest only when
+the synchronization word is zero.
+
+[PlanPublication.captured_witness](PlanPublication.lean) extends the
+same payment witness to a first hit or a successful first miss.
+[DispatchWriter](../lean/tools/FastpqDispatchWriter.lean) starts with a
+typed computation result or a prepared identity and follows the stores
+to the transaction. [DispatchAtomic](../lean/tools/FastpqDispatchAtomic.lean)
+models claims, waiter registration and the completion or poison exchange.
+[DispatchPublication](../lean/tools/FastpqDispatchPublication.lean)
+proves that only the owner initializes the cell and completion freezes
+the published value. [DispatchAcquire](../lean/tools/FastpqDispatchAcquire.lean)
+derives the hit condition under a per-byte ordering assumption equivalent
+to reading the latest stores. [DispatchCache](../lean/tools/FastpqDispatchCache.lean)
+follows the winning value through both hash returns and origin selection.
+[DispatchLookup](../lean/tools/FastpqDispatchLookup.lean) constructs a cold
+lookup, a hit and a retry for every valid frame.
+The runner replays this corollary separately.
+[CheckPublication](CheckPublication.lean) checks its transitive axioms
+and follows proof terms to the payment, both writer paths, the ordering
+argument and the retry construction. The theorem assumes valid frames,
+normal lookup returns and the modeled histories for one immutable
+transaction. Native serialization, library calls, waiter lifetimes and
+wakeup, and the Arm memory ordering proof remain open.
+
+[PlanComparison.captured_witness](PlanComparison.lean) uses the block
+position and authentication result from the same charged payment as the
+AIR witness. It recovers the external slot and prepared owner and follows
+the first four MIR rows into the fee constructor. Under the arm64 calling
+convention the selected pointer goes into X0. The proof recovers that
+pointer from both the result buffer and the accessor. It follows the
+Network writes and specializes the selector to direct instruction zero.
+The proof requires a live journal or seal, zero callback depth and
+preservation of the affected bytes. Distinct references that Rust compares
+structurally remain outside this path.
+
+The same theorem follows the selected input through receipt retention,
+admission, the ordered worker results and the quarantine decision.
+For a missing receipt the node must verify the payload signature. With
+a receipt the node first compares the full signed body hash. Either
+encoding can fail locally. The proof distinguishes a deferred block
+from a completed rejection. On the successor path, only admitted
+signed inputs marked for quarantine compete for the frozen allowance.
+The theorem identifies the overlay argument after the dispatch guards
+pass. It does not establish that the runtime satisfies those guards
+or that every overlay attempt commits. See the
+[Network proof guide](../lean/README.md) for the host assumptions.
+
+For each comparison, the theorem constructs a process snapshot from the
+State field and the selector's temporary option. Lean relates the three
+field offsets in the development archive to the linked Core test, follows
+the calls through the lazy stub, and proves the 32-byte comparison using
+the captured arm64e platform routine. The selected image, loader contract
+and valid operand ranges are explicit. These snapshots leave production
+code generation, whole-image loading and concurrent binding open.
+[CheckComparison](CheckComparison.lean) checks the axiom list and follows
+the proof back to the writer and comparison instructions. The runner
+checks this corollary separately from the twenty payment exports. Set
+`FASTPQ_DISPATCH_MEMCMP_LIVE=1` on the matching macOS build with
+`llvm-mc` on PATH to include the live library comparison.
+
 [DispatchJournal](../lean/tools/FastpqDispatchJournal.lean) derives
 tag 255 for an absent journal from the getter's test of the journal's
 first word. A seal alone keeps lifecycle tracking enabled while the
 callback runs directly. When a journal is present the scope installs
 the selected origin, then restores the saved one in any journal
-remaining after the callback. The proofs assume that predicate calls
-return the typed results. They also require valid state and journal
+remaining after the callback. The proofs require valid state and journal
 layouts, the Core calling convention, private spill slots and normal
 helper returns.
 
@@ -285,7 +369,8 @@ borrows and private stack storage preserved across intervening calls.
 Native panic refusal, payload ownership and resumption remain open.
 
 [DispatchSites](../lean/tools/FastpqDispatchSites.lean) collects the
-56 direct calls in the retained windows, including 20 `memcpy` sites.
+83 direct calls in the joint proof, including 20 `memcpy` and
+three `memcmp` sites.
 [DispatchLink](../lean/tools/FastpqDispatchLink.lean) checks both
 branch decoders. [DispatchImage.verified](../lean/tools/FastpqDispatchImage.lean)
 joins these calls and the four `PAGE21`/`PAGEOFF12` relocations for
@@ -295,14 +380,26 @@ when their targets agree. The four callback words exclude direct calls.
 With symbol addresses and prior text fixed, the installed image is
 unique and preserves all other words.
 
-The runner compares 67 instruction windows, their 910 words and each
-direct call's owner, byte offset and target with the arm64 records.
+The runner compares the 98 instruction windows and 1,265 words of this
+image with the arm64 records. The two-hit corollary adds 15 windows,
+163 words and nine calls. The two writers and Rust's `Once` queue add
+35 windows, 810 words and 47 calls. The checks identify the owner, byte
+offset and target of each direct call. [DispatchPublishLink](../lean/tools/FastpqDispatchPublishLink.lean)
+checks these 47 calls, five page pairs and both callback tables at a
+sample placement.
 The unwind records also include two indirect `BLR` sites. Symbol binding,
 veneers and the final executable mappings remain open. To compare the
 MIR edges, set `FASTPQ_DISPATCH_MIR` to the full Core dump or the
 retained selection. To re-extract the objects, set
 `FASTPQ_DISPATCH_RLIB` to the pinned `iroha_core` archive and
 `FASTPQ_DISPATCH_ITERATOR_RLIB` to the pinned `iroha_data_model` archive.
+Set `FASTPQ_DISPATCH_PROVIDER_DEPS` to the directory containing that
+archive and the matching `toml`, `num_bigint` and `k256` archives.
+The directory supplies the 28 writer windows. With the Core archive
+the runner also checks the 13 digest windows and 15 cache and return
+windows. Set `FASTPQ_DISPATCH_STDLIB` to the output of
+`rustc +1.99.1 --print target-libdir` on arm64 macOS to compare all
+seven queue windows against `libstd`.
 The [meter replay commands](../lean/README.md#metered-instruction-dispatch)
 also run the caller, iterator and unwind comparisons separately.
 

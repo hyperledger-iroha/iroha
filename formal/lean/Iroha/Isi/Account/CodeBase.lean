@@ -31,10 +31,10 @@ structure Manifest where
   provenance : Option (Nat × Nat)
   deriving BEq, DecidableEq, Inhabited
 
-/-- Contract admission uses the ordinary ABI V1 policy or the selected lifecycle policy.
-The descriptor-owned generic carrier never admits a deployed contract. -/
+/-- The selectable contract profiles in the ABI V1 descriptor order. The generic
+carrier belongs to descriptor execution and the Oracle candidate is dormant. -/
 inductive Profile where
-  | abiV1 | lifecycle
+  | abiV1 | lifecycle | axtPair
   deriving BEq, DecidableEq, Inhabited
 
 structure Host where
@@ -52,7 +52,9 @@ structure Runtime where
   hosts : Nat → Option Host
   hostId : Profile → Nat
   abiHash : Profile → Nat
-  metering : Nat
+  metering : Profile → Nat
+  published : Registry.DeferredCapture.Published
+  axt : Registry.DeferredCapture.AxtRequirements
 
 def Runtime.service (r : Runtime) := r.c10ServicesProfiles.contains r.selection.services
 
@@ -75,8 +77,11 @@ def Runtime.newC10Registration (r : Runtime) (wire : String) (height : UInt64) :
 def Runtime.c10HostId (r : Runtime) := r.hostId .abiV1
 
 def Runtime.activates (r : Runtime) (p : Profile) (id : Nat) : Bool :=
-  id == r.hostId p && (r.hosts id).any (fun h =>
-    h.version == 1 && h.abiHash == r.abiHash p && h.metering == r.metering)
+  id != 0 && id == r.hostId p &&
+    (p != .axtPair ||
+      Registry.DeferredCapture.receiptSelection r.selection r.published r.axt == some true) &&
+    (r.hosts id).any (fun h =>
+      h.version == 1 && h.abiHash == r.abiHash p && h.metering == r.metering p)
 
 structure Verified where
   cycles : Nat
@@ -118,11 +123,16 @@ structure State where
 
 def cap (s : State) := s.capParameter.getD (16 * 1024 * 1024)
 
-/-- Only an exact, active lifecycle definition selects its named policy. All other
-headers reach the ordinary ABI V1 verifier, which still authenticates the hash. -/
+/-- Resolve the first matching ABI hash before checking the selected root.
+The ordinary parser authenticates the header even when a named host is unavailable. -/
 def profile (s : State) (b : Bytes) : Profile :=
-  if s.verify.advertisedHash b == some (s.runtime.abiHash .lifecycle) &&
-      s.runtime.selection.active.any (s.runtime.activates .lifecycle) then .lifecycle else .abiV1
+  let hash := s.verify.advertisedHash b
+  let declared := [Profile.abiV1, .lifecycle, .axtPair].find?
+    (fun p => hash == some (s.runtime.abiHash p))
+  match declared with
+  | some p => if p == .abiV1 || s.runtime.selection.active.any (s.runtime.activates p)
+              then p else .abiV1
+  | none => .abiV1
 
 /-- The common header binds the selected host policy. Only a ZK trace declares a
 positive bound. Upgrades authenticate both current-format artifacts. A retained

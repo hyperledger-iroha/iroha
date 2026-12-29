@@ -35,10 +35,25 @@ fn candidate_metering_cannot_replace_a_live_schedule() {
     let candidate = hex!("5c464b3a2413043ccc7f4430e28714ef2619015b56ce180d9639199baf8f4dbd");
     assert_eq!(schedule_hash().as_ref(), &ordinary);
     for id in IvmProfileId::IMPLEMENTED {
-        assert_eq!(
-            schedule_hash_for_policy(id.policy()).unwrap().as_ref(),
-            &ordinary
-        );
+        let hash = schedule_hash_for_policy(id.policy()).unwrap();
+        let pair =
+            host_syscall_metering_spec(id.policy(), syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR);
+        if id == IvmProfileId::C10_AXT_PAIR {
+            let spec = pair.unwrap();
+            assert_eq!(spec.formula, HostSyscallGasFormula::ByteLinear);
+            assert_eq!(spec.minimum_gas, ivm::gas::HOST_BYTE_GAS_BASE);
+            assert_eq!(
+                spec.quote_strategy,
+                HostSyscallQuoteStrategy::InputOutputBounded
+            );
+            assert_eq!(
+                hex::encode(hash.as_ref()),
+                "c03bbea2a0fecae887d6b465d9f2481aafd3bc4e724027a1425fa010a385a165"
+            );
+        } else {
+            assert_eq!(pair, None);
+            assert_eq!(hash.as_ref(), &ordinary);
+        }
         assert_eq!(host_syscall_metering_spec(id.policy(), READING), None);
     }
     assert_eq!(

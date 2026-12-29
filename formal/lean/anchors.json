@@ -2429,7 +2429,7 @@
   "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(": "8b3bedb55fa07c25998caaaf077ac6ce840653c35d7be49c281268efa9868fc8",
   "crates/iroha_core/src/smartcontracts/ivm/host.rs::pub(crate) fn apply_to_transaction_with_lifecycle(": "a181cc5cd54c7c264782553cd3168ff8731cf077efd4c6bdaf7e36cedcff8f32",
   "crates/iroha_core/src/smartcontracts/ivm/host_profile.rs::pub(crate) fn ensure_new_capture(": "ab09bc7fc77f58bc57b6e53262a220670e3ee78df2bda19f223c1ac8c090d368",
-  "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn activates(": "6f2a3bdfd0f54fa706a1f5b398d8dd5ede7d393275decd44af60d5053aeec94c",
+  "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn activates(": "93b1c3f46bd4adf81086453cf85d1ea2d6a13472741e97d6ef1b93650c9fcbdb",
   "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn is_selected(": "7f95a36de76389f85ea3d3892b9b10840701d0998c9c34bccc43cb212d691ff3",
   "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn resolve_artifact(": "23492adb6a45c935bf1c7776a34b271977e6d2932f839cdddee2122141298ccd",
   "crates/iroha_core/src/smartcontracts/limits.rs::pub fn enforce_json_size(": "2bb21836fc2f11396f196d3ebee1cc236bc27bbe9387e0ac78d1ee795c199d19",

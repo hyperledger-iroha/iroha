@@ -1082,10 +1082,12 @@ mod tests {
             }",
         )
         .unwrap();
-        let check = |limit: &str| {
+        let check = |profile: &str, limit: &str| {
             let cli = crate::Cli::try_parse_from([
                 "koto",
                 "verify",
+                "--host-profile",
+                profile,
                 "--max-ivm-gas",
                 limit,
                 "--include-artifacts",
@@ -1118,7 +1120,7 @@ mod tests {
             };
             crate::build(options)
         };
-        let (outcome, success) = check("1000");
+        let (outcome, success) = check(crate::C10_HOST_PROFILE, "1000");
         outcome.unwrap();
         let gas = success["checkers"]
             .as_array()
@@ -1135,7 +1137,7 @@ mod tests {
         assert_eq!(entry["name"].as_str(), Some("active"));
         let upper = entry["upper_bound"].as_u64().unwrap();
         let lower = (upper - 1).to_string();
-        let (outcome, failure) = check(&lower);
+        let (outcome, failure) = check(crate::C10_HOST_PROFILE, &lower);
         outcome.expect_err("a tighter cap requires a new check");
         assert_eq!(failure["proved"], Value::Bool(false));
         assert!(failure["subject"].get("artifact_hex").is_none());
@@ -1159,6 +1161,21 @@ mod tests {
                 .contains("E_GAS_BOUND")
         );
         assert_eq!(bytes, std::fs::read(&artifact).unwrap());
+        let pair = ivm::syscalls::AXT_PAIR_HOST_PROFILE;
+        let (outcome, paired) = check(pair, "1000");
+        outcome.unwrap();
+        assert_eq!(paired["subject"]["host_profile"].as_str(), Some(pair));
+        let gas = paired["checkers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"].as_str() == Some("ivm-gas"))
+            .unwrap();
+        let schedule = ivm::gas::schedule_hash_for_policy(ivm::SyscallPolicy::AbiV1AxtPair)
+            .expect("the paired host has a gas schedule");
+        assert_ne!(schedule, ivm::gas::schedule_hash());
+        assert_eq!(gas["schedule_hash"], Value::String(schedule.to_string()));
+        assert_eq!(gas["status"].as_str(), Some("checked"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

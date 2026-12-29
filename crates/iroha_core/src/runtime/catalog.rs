@@ -28,6 +28,7 @@
 //! until a governed change set ([`ReleaseCatalog::activation`]) moves the root to them.
 
 pub(crate) mod additions;
+mod axt_pair;
 mod axt_source_receipts;
 mod build_memo;
 mod child_admin;
@@ -1091,6 +1092,7 @@ impl ReleaseCatalog {
         catalog.compile_retirement()?;
         catalog.compile_generic_carriers()?;
         catalog.compile_oracle_profile()?;
+        catalog.compile_axt_pair_profile()?;
         // Every native bundle of the release now exists.
         super::multisig_registration::compile(&mut catalog)?;
         super::sorafs_reliability::compile(&mut catalog)?;
@@ -1628,6 +1630,15 @@ impl ReleaseCatalog {
         effective_height: u64,
         qualification: [u8; 32],
     ) -> Result<ChangeSetV1, CatalogError> {
+        if module == super::AXT_PAIR_MODULE {
+            return self.draft_axt_pair_profile(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
         if module == iroha_data_model::runtime::axt_source_receipts::MODULE {
             return self.draft_axt_source_receipts(
                 current,
@@ -2189,10 +2200,17 @@ impl ReleaseCatalog {
         .chain(selection.installed_storage.iter().copied())
         .chain(selection.active.iter().copied())
         .find(|id| !self.executes_definition(id))
-        .or_else(|| {
-            self.axt_source_receipts_enabled(selection)
-                .err()
-                .map(|_| selection.services_profile)
+        .or_else(|| match self.axt_source_receipts_enabled(selection) {
+            Err(_) => Some(selection.services_profile),
+            Ok(false) => {
+                let pair = axt_pair::profile().definition_id();
+                selection
+                    .active
+                    .binary_search(&pair)
+                    .is_ok()
+                    .then_some(pair)
+            }
+            Ok(true) => None,
         })
         .or_else(|| self.unsupported_stock(selection))
     }

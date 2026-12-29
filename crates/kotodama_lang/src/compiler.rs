@@ -1772,7 +1772,7 @@ pub struct CompilerOptions {
     pub force_zk: bool,
     /// Exact named ABI V1 host profile required by the generated artifact.
     /// Generic carriers accept only raw programs. Kotodama emits contracts
-    /// for the ordinary or lifecycle host and test harnesses for the ordinary host.
+    /// for the ordinary, lifecycle or AXT pair host and test harnesses for the ordinary host.
     /// This compiler option grants no root permission; governance must select the same profile.
     pub host_policy: crate::SyscallPolicy,
     /// Trace bound written into the header of a ZK-mode artifact: one built with `force_zk` or
@@ -3137,7 +3137,11 @@ impl Compiler {
             (crate::SyscallPolicy::AbiV1RuntimeLifecycle, CompilerMode::Test) => {
                 Some("the contract lifecycle host profile requires a deployable CNTR artifact")
             }
+            (crate::SyscallPolicy::AbiV1AxtPair, CompilerMode::Test) => {
+                Some("the AXT pair host profile requires a deployable CNTR artifact")
+            }
             (crate::SyscallPolicy::AbiV1RuntimeLifecycle, CompilerMode::Production)
+            | (crate::SyscallPolicy::AbiV1AxtPair, CompilerMode::Production)
             | (crate::SyscallPolicy::AbiV1, _) => None,
         };
         if let Some(message) = incompatible {
@@ -7980,6 +7984,19 @@ impl Compiler {
                             }
                             push_syscall(&mut code, syscalls::SYSCALL_AXT_STAGE_ANCHORED_SPEND);
                         }
+                        Instr::StageAnchoredPair { pair } => {
+                            // Linked typed programs also reach this point without a source check.
+                            if self.opts.host_policy != crate::SyscallPolicy::AbiV1AxtPair {
+                                return Err("axt::stage_anchored_pair requires the governed AXT pair host profile".to_owned());
+                            }
+                            load_pointer(pair, 10, scratch1, DRK::Blob, &mut code)?;
+                            // B6 verifies the original owned Blob synchronously. Only a code
+                            // literal needs publication before the host can consume it.
+                            if string_map.contains_key(&(func_idx, *pair)) {
+                                code.extend_from_slice(&publish_tlv);
+                            }
+                            push_syscall(&mut code, syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR);
+                        }
                         Instr::VerifyDsProof { dsid, proof } => {
                             load_pointer(dsid, 10, scratch1, DRK::DataSpaceId, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
@@ -8786,10 +8803,10 @@ impl Compiler {
         let (bytes, manifest, _report) = self.compile_source_with_manifest_and_report(src)?;
         Ok((bytes, manifest))
     }
-    /// A lifecycle contract owns its privileged entrypoints in its deployed CNTR image.
+    /// Named contract hosts require their privileged entrypoints in the deployed CNTR image.
     /// Validate and lower the complete source before selecting the test roots, so state
     /// initialization, trigger targets and references to private helpers are checked intact.
-    pub(crate) fn compile_lifecycle_test_harness(
+    pub(crate) fn compile_named_contract_test_harness(
         &self,
         program: TypedProgram,
         source_name: &str,
@@ -10305,7 +10322,7 @@ fn record_isi_access(
                 .reads
                 .insert(format!("axt:dataspace:{}:proof", dsid.as_u64()));
         }
-        ir::Instr::StageAnchoredSpend { .. } => {
+        ir::Instr::StageAnchoredSpend { .. } | ir::Instr::StageAnchoredPair { .. } => {
             apply_fallback(access_set, hint_diagnostics, HINT_SKIP_OPAQUE_ISI);
         }
         ir::Instr::AxtCommit => {}
@@ -11984,6 +12001,7 @@ fn classify_ir_access(instr: &ir::Instr) -> IrAccessClass {
         ir::Instr::StageAnchoredSpend { .. } => {
             access_class_for_builtin(Builtin::StageAnchoredSpend)
         }
+        ir::Instr::StageAnchoredPair { .. } => access_class_for_builtin(Builtin::StageAnchoredPair),
         ir::Instr::VerifyDsProof { .. } => access_class_for_builtin(Builtin::VerifyDsProof),
         ir::Instr::AxtCommit => access_class_for_builtin(Builtin::AxtCommit),
         ir::Instr::SoracloudHostCall { .. } => {

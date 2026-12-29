@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::traps::VM_ERROR_COUNT;
 use super::{source_scan as scan, *};
 use crate::{
-    ExecutionDeferral, HostOutputResource, IVM, Perm, SyscallPolicy, VMError, VmTrapKind,
+    ExecutionDeferral, HostOutputResource, IVM, IvmProfileId, Perm, SyscallPolicy, VMError,
+    VmTrapKind,
     host::host_syscall_metering_spec,
     instruction::wide,
     numeric::{NumericFaultV1, PointerAbiFaultV1},
@@ -687,38 +688,73 @@ fn opcode_traps_and_obligation_profiles_are_consistent() {
     );
 }
 
+fn implemented_syscalls() -> BTreeSet<u32> {
+    IvmProfileId::IMPLEMENTED
+        .into_iter()
+        .flat_map(|profile| syscalls::syscalls_for_policy(profile.policy()))
+        .copied()
+        .collect()
+}
+
 #[test]
-fn syscall_inventory_matches_the_abi_list_and_canonical_names() {
-    let abi = syscalls::abi_syscall_list();
+fn syscall_inventory_matches_all_implemented_profiles_and_canonical_names() {
+    assert_eq!(
+        syscalls::syscalls_for_policy(SyscallPolicy::AbiV1),
+        syscalls::abi_syscall_list()
+    );
+    let implemented = implemented_syscalls();
+    assert_eq!(SYSCALL_COUNT, implemented.len());
     assert_eq!(
         SYSCALLS
             .iter()
             .map(|entry| entry.number)
             .collect::<Vec<_>>(),
-        abi,
-        "inventory and abi_syscall_list() must name the same syscalls in order"
+        implemented.into_iter().collect::<Vec<_>>(),
+        "inventory must contain the sorted union of all implemented profiles"
     );
-    assert_eq!(SYSCALL_COUNT, abi.len());
-    for number in abi {
-        let entry = syscall_entry(*number)
-            .unwrap_or_else(|| panic!("syscall 0x{number:X} is not inventoried"));
+    for profile in IvmProfileId::IMPLEMENTED {
+        let policy = profile.policy();
         assert_eq!(
-            Some(entry.name),
-            syscalls::syscall_name(*number),
-            "syscall 0x{number:X} name differs from ABI_V1_SYSCALL_METADATA"
+            SYSCALLS
+                .iter()
+                .filter(|entry| entry.admitting_policies().any(|p| p == policy))
+                .map(|entry| entry.number)
+                .collect::<Vec<_>>(),
+            syscalls::syscalls_for_policy(policy),
+            "inventory differs from {profile:?}"
         );
     }
     for entry in SYSCALLS.iter() {
-        assert!(
-            syscalls::is_syscall_allowed(SyscallPolicy::AbiV1, entry.number),
-            "{} is inventoried but not in the ABI",
-            entry.name
+        assert_eq!(syscall_entry(entry.number), Some(entry));
+        assert_eq!(
+            Some(entry.name),
+            syscalls::syscall_name(entry.number),
+            "syscall 0x{:X} has a noncanonical name",
+            entry.number
         );
-        assert!(syscalls::syscall_name(entry.number).is_some());
     }
     assert!(syscall_entry(u32::MAX).is_none());
     let unique: BTreeSet<_> = SYSCALLS.iter().map(|entry| entry.name).collect();
     assert_eq!(unique.len(), SYSCALLS.len(), "syscall names are unique");
+}
+
+#[test]
+fn anchored_pair_is_inventoried_only_for_its_governed_profile() {
+    let number = syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR;
+    assert_eq!(number, 0xB6);
+    assert!(!syscalls::abi_syscall_list().contains(&number));
+    let entry = syscall_entry(number).expect("governed AXT pair must be inventoried");
+    assert_eq!(entry.relation, SyscallRelation::Axt);
+    assert_eq!(entry.status(), CoverageStatus::Uncovered);
+    assert_eq!(
+        entry.admitting_policies().collect::<Vec<_>>(),
+        [IvmProfileId::C10_AXT_PAIR.policy()]
+    );
+    assert!(!syscalls::is_generic_program_syscall_allowed(
+        IvmProfileId::C10_AXT_PAIR.policy(),
+        number
+    ));
+    assert!(host_syscall_metering_spec(SyscallPolicy::AbiV1, number).is_none());
 }
 
 /// Compare the `SYSCALL_*` constants declared by `source` with the inventory
@@ -754,10 +790,12 @@ fn syscall_constants_are_inventoried_or_host_private() {
             "{}",
             entry.name
         );
-        assert!(!syscalls::is_syscall_allowed(
-            SyscallPolicy::AbiV1,
-            entry.number
-        ));
+        for profile in IvmProfileId::IMPLEMENTED {
+            assert!(!syscalls::is_syscall_allowed(
+                profile.policy(),
+                entry.number
+            ));
+        }
         assert!(syscall_entry(entry.number).is_none());
         assert!(syscalls::syscall_name(entry.number).is_none());
     }
@@ -776,8 +814,16 @@ fn syscall_relations_agree_with_the_access_and_metering_registries() {
             entry.name,
             entry.relation
         );
-        let spec = host_syscall_metering_spec(SyscallPolicy::AbiV1, entry.number)
-            .unwrap_or_else(|| panic!("{} has no registered metering spec", entry.name));
+        let mut specs = entry.admitting_policies().map(|policy| {
+            host_syscall_metering_spec(policy, entry.number)
+                .unwrap_or_else(|| panic!("{} has no metering spec in {policy:?}", entry.name))
+        });
+        let spec = specs
+            .next()
+            .expect("an implemented profile admits the syscall");
+        for other in specs {
+            assert_eq!(spec, other, "{} needs separate metering rows", entry.name);
+        }
         assert_eq!(
             entry.relation == SyscallRelation::Numeric,
             syscalls::is_numeric_v1_syscall(entry.number),
@@ -804,7 +850,10 @@ fn syscall_relations_agree_with_the_access_and_metering_registries() {
                 entry.name
             );
         }
-        if syscalls::GENERIC_PROGRAM_DENIED_SYSCALLS_V1.contains(&entry.number) {
+        if entry
+            .admitting_policies()
+            .any(|policy| !syscalls::is_generic_program_syscall_allowed(policy, entry.number))
+        {
             assert!(
                 !matches!(
                     entry.relation,
@@ -956,7 +1005,7 @@ fn default_syscall_exclusions_are_empty_and_completion_stays_open() {
     assert!(COMPLETE_RELATION.is_none());
     assert!(completion_open());
     let counts = summary();
-    assert_eq!(counts.syscalls, syscalls::abi_syscall_list().len());
+    assert_eq!(counts.syscalls, implemented_syscalls().len());
     assert_eq!(counts.syscalls_complete, 0);
     assert_eq!(counts.opcodes_complete, 0);
     assert_eq!(counts.trap_kinds_complete, 0);
@@ -2845,7 +2894,23 @@ fn rendered_inventory_matches_the_tracked_artifact() {
         assert!(rendered.contains(file.path), "{} is rendered", file.path);
     }
     assert_eq!(rows("opcodes"), 58);
-    assert_eq!(rows("syscalls"), syscalls::abi_syscall_list().len());
+    assert_eq!(rows("syscalls"), implemented_syscalls().len());
+    let pair_index = SYSCALLS
+        .binary_search_by_key(&syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR, |entry| {
+            entry.number
+        })
+        .expect("governed pair row");
+    let pair = field("syscalls").as_array().expect("syscall rows")[pair_index]
+        .as_object()
+        .expect("pair metadata");
+    for (key, expected) in [
+        ("name", norito::json::Value::from("AXT_STAGE_ANCHORED_PAIR")),
+        ("contract_bound", norito::json::Value::from(true)),
+        ("gas_formula", norito::json::Value::from("ByteLinear")),
+        ("metering", norito::json::Value::from("Reserved")),
+    ] {
+        assert_eq!(pair.get(key), Some(&expected), "pair metadata {key}");
+    }
     assert_eq!(rows("host_private_syscalls"), HOST_PRIVATE_SYSCALLS.len());
     assert_eq!(rows("syscall_relations"), SyscallRelation::COUNT);
     assert_eq!(rows("trap_kinds"), TRAP_KINDS.len());

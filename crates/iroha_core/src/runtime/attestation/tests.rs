@@ -612,14 +612,20 @@ fn the_release_advertises_dormant_profiles_while_each_root_requires_its_selectio
         |id| crate::smartcontracts::ivm::profile::ResolvedIvmProfile::of_id(id).definition_id();
     let ordinary = definition(ivm::IvmProfileId::C10_ABI_V1);
     let lifecycle = definition(ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE);
+    let pair = definition(ivm::IvmProfileId::C10_AXT_PAIR);
     assert_eq!(required, [ordinary]);
-    let mut all = [ordinary, lifecycle];
+    let mut all = [ordinary, lifecycle, pair];
     all.sort();
     assert_eq!(implemented, all);
     let mut selected = catalog.baseline.clone();
     selected.active.push(lifecycle);
     selected.active.sort();
-    assert_eq!(active_host_profiles(&selected, &catalog.definitions), all);
+    let mut required_without_pair = [ordinary, lifecycle];
+    required_without_pair.sort();
+    assert_eq!(
+        active_host_profiles(&selected, &catalog.definitions),
+        required_without_pair
+    );
     let state = crate::state::State::new_for_testing(
         crate::state::World::default(),
         crate::kura::Kura::blank_kura_for_testing(),

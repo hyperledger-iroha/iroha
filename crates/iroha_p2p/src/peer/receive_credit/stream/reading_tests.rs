@@ -22,7 +22,7 @@ fn reader_accepts_only_alignment_funded_by_the_envelope() {
 }
 
 #[tokio::test]
-async fn buffered_records_take_one_prefixed_header_read_and_one_body_read_each() {
+async fn buffered_data_needs_two_reads_and_the_following_idle_ping_needs_one() {
     struct Input<'a> {
         bytes: &'a [u8],
         reads: Vec<usize>,
@@ -59,7 +59,7 @@ async fn buffered_records_take_one_prefixed_header_read_and_one_body_read_each()
         bytes: &wire,
         reads: Vec::new(),
     };
-    for (header, body) in [(data, plaintext.len() + overhead), (ping, overhead)] {
+    for header in [data, ping] {
         assert!(
             reading
                 .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
@@ -67,9 +67,12 @@ async fn buffered_records_take_one_prefixed_header_read_and_one_body_read_each()
                 .unwrap()
         );
         assert_eq!(reading.parsed, Some(header));
-        assert_eq!(input.reads, [4 + header.bytes().unwrap().len(), body]);
+        let prefix_and_header = 4 + header.bytes().unwrap().len();
         if header == data {
+            assert_eq!(input.reads, [prefix_and_header, plaintext.len() + overhead]);
             assert_eq!(input.bytes, next.as_slice());
+        } else {
+            assert_eq!(input.reads, [prefix_and_header + overhead]);
         }
         input.reads.clear();
         reading.reset();
@@ -430,21 +433,33 @@ async fn invalid_header_length_fails_on_the_fourth_prefix_byte() {
     let canonical = u32::try_from(Header::layout().unwrap().frame_len()).unwrap();
     let ping = Header::ping(binding.incoming, 1).unwrap();
     let mut buffered = record::seal_record(&crypto(), &ping, &[]).unwrap();
+    let next = buffered.clone();
+    buffered.extend_from_slice(&next);
+    let mut funded = Ledger::new(pool(3).bind(peer(43).id()).unwrap());
+    funded
+        .request(Header::request(binding.incoming, Class::Low, 1, 256).unwrap())
+        .unwrap();
+    funded.next_grant().unwrap().unwrap();
     for length in [0, canonical - 1, canonical + 1, u32::MAX] {
         let prefix = length.to_be_bytes();
-        // Even when the entire canonical record is already buffered, the
-        // advertised length must match before consuming any sealed bytes.
         buffered[..4].copy_from_slice(&prefix);
-        let mut input = buffered.as_slice();
-        let mut reading = Reading::new(8, overhead).unwrap();
-        assert!(matches!(
-            reading
-                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
-                .await,
-            Err(Error::Format)
-        ));
-        assert_eq!(input.len(), overhead);
-        assert_eq!(reading.body.capacity(), 0);
+        // The bad prefix cannot increase the read limit or allocate a body.
+        // With an unspent grant even the fixed control suffix stays unread.
+        for (state, remaining) in [
+            (&mut ledger, next.len()),
+            (&mut funded, next.len() + overhead),
+        ] {
+            let mut input = buffered.as_slice();
+            let mut reading = Reading::new(8, overhead).unwrap();
+            assert!(matches!(
+                reading
+                    .advance::<ChaCha20Poly1305>(&mut input, state, &binding, false)
+                    .await,
+                Err(Error::Format)
+            ));
+            assert_eq!(input, &buffered[buffered.len() - remaining..]);
+            assert_eq!(reading.body.capacity(), 0);
+        }
         for split in 0..4 {
             let mut reading = Reading::new(8, overhead).unwrap();
             let (mut first, mut last) = prefix.split_at(split);

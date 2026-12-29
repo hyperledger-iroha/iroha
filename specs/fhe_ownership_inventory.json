@@ -16840,6 +16840,14 @@
    "files": [{"path": "scripts/formal/fastpq_plan_moves.py", "patterns": ["fhe"], "evidence": "17extend_from_sliceCs8jV9Dl8l391_9iroha_fhe"}]
   },
   {
+   "id": "formal.fastpq_dispatch_symbols",
+   "component": "scripts/formal",
+   "role": "incidental",
+   "tasks": [],
+   "summary": "The FASTPQ dispatch checker matches the computed and prepared OnceLock vtables. Their mangled Rust symbols start with __RNSNv, which the scanner splits at RNS. Neither symbol describes residue number arithmetic.",
+   "files": [{"path": "scripts/formal/fastpq_dispatch_writer.py", "patterns": ["rns"], "evidence": "__RNSNvYNCINvMs0_"}]
+  },
+  {
    "id": "formal.isi_models",
    "component": "formal/lean",
    "role": "consumer",

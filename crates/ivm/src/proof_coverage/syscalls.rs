@@ -1,14 +1,16 @@
 //! Every ABI V1 syscall mapped to its whole-invocation relation obligations.
 //!
-//! Numbers come from `abi_syscall_list()` and names from
-//! `ABI_V1_SYSCALL_METADATA` through `syscall_name`; tests compare this table
-//! against both in each direction, so an added, removed or renamed syscall
-//! fails until it is inventoried. No syscall has a proof relation today: each
-//! result, trap and statement binding is tracked separately and starts
-//! uncovered.
+//! Numbers come from the union of `syscalls_for_policy` over all implemented
+//! profiles. Tests compare the table against that union and `syscall_name`
+//! so an added, removed or renamed syscall fails until it is inventoried.
+//! No syscall has a proof relation today. Each result, trap and statement
+//! binding is tracked separately and starts uncovered.
 
 use super::{CoverageStatus, Obligation};
-use crate::syscalls::{self, SyscallAccess};
+use crate::{
+    IvmProfileId, SyscallPolicy,
+    syscalls::{self, SyscallAccess},
+};
 
 /// Relation class shared by syscalls with the same proof obligations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,7 +47,7 @@ pub enum SyscallRelation {
     CipherPrecompile,
     /// Verifies a proof on behalf of the guest.
     GuestProofVerification,
-    /// AXT envelope lifecycle, including its dataspace proof check.
+    /// AXT envelope lifecycle, including its data space proof check.
     Axt,
     /// Guest heap allocation or growth.
     HeapMemory,
@@ -304,7 +306,7 @@ impl SyscallRelation {
 /// One ABI V1 syscall and the current state of its three proof bindings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyscallEntry {
-    /// Canonical syscall number from `abi_syscall_list()`.
+    /// Canonical syscall number admitted by at least one implemented profile.
     pub number: u32,
     /// Canonical name from `syscall_name`.
     pub name: &'static str,
@@ -333,6 +335,14 @@ impl SyscallEntry {
             trap: CoverageStatus::Uncovered,
             statement: CoverageStatus::Uncovered,
         }
+    }
+
+    /// Policies contributing to this row, in descriptor order.
+    pub(super) fn admitting_policies(&self) -> impl Iterator<Item = SyscallPolicy> {
+        IvmProfileId::IMPLEMENTED
+            .into_iter()
+            .map(IvmProfileId::policy)
+            .filter(move |&policy| syscalls::is_syscall_allowed(policy, self.number))
     }
 
     /// Combined status: complete only when all three bindings are complete,
@@ -378,8 +388,8 @@ macro_rules! sc {
     };
 }
 
-/// Number of ABI V1 syscalls.
-pub const SYSCALL_COUNT: usize = 243;
+/// Number of distinct syscall numbers across implemented ABI V1 profiles.
+pub const SYSCALL_COUNT: usize = 244;
 
 /// Every ABI V1 syscall in ascending number order.
 pub const SYSCALLS: &[SyscallEntry; SYSCALL_COUNT] = &[
@@ -492,6 +502,7 @@ pub const SYSCALLS: &[SyscallEntry; SYSCALL_COUNT] = &[
     sc!(SYSCALL_AXT_COMMIT, Axt),
     sc!(SYSCALL_VERIFY_DS_PROOF, Axt),
     sc!(SYSCALL_AXT_STAGE_ANCHORED_SPEND, Axt),
+    sc!(SYSCALL_AXT_STAGE_ANCHORED_PAIR, Axt),
     sc!(SYSCALL_ESCROW_OPEN_OFFER, LedgerEffect),
     sc!(SYSCALL_ESCROW_ACCEPT, LedgerEffect),
     sc!(SYSCALL_ESCROW_MARK_PAYMENT_SENT, LedgerEffect),
@@ -634,7 +645,7 @@ pub const SYSCALLS: &[SyscallEntry; SYSCALL_COUNT] = &[
     sc!(SYSCALL_ASSET_SAME_UID, LedgerQuery),
 ];
 
-// The table is binary-searched and compared with the sorted ABI list.
+// The table is binary-searched and compared with the sorted profile union.
 const _: () = {
     let mut index = 1;
     while index < SYSCALLS.len() {
@@ -670,7 +681,7 @@ macro_rules! host_private {
     };
 }
 
-/// Kotodama test-runner helpers outside `abi_syscall_list()`.
+/// Kotodama test-runner helpers outside all implemented profiles.
 ///
 /// Production hosts reject them as `UnknownSyscall`; the relation must prove
 /// that rejection and never a test-helper semantic.

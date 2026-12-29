@@ -72,7 +72,7 @@ _FIELDS = (
     rf"word\(at - 2\) == encode_ri\(ADDI, 13, {_NUMBER}, 0\)",
     rf"word\(at - 1\) == encode_ri\(ADDI, 14, {_NUMBER}, 0\)",
 )
-_SHAPE = "d1fbec94b62fa3be4da155edc703ffb4b7629af7ada0287f6a0b6d86409938b6"
+_SHAPE = "ad3b3616b7986d70402791f5bda3bc6e92d3b1cfd8ebb0e7acf3046c888f10ae"
 _OPERATORS = {"<=": "≤", "<": "<", ">=": "≥", ">": ">", "==": "=", "!=": "≠"}
 
 

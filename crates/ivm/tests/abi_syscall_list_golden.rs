@@ -279,6 +279,26 @@ fn assert_strictly_increasing(values: &[u32]) {
 }
 
 #[test]
+fn axt_pair_adds_only_the_governed_contract_syscall() {
+    use ivm::{IvmProfileId, syscalls};
+    let pair = syscalls::SYSCALL_AXT_STAGE_ANCHORED_PAIR;
+    assert_eq!(pair, 0xB6);
+    let mut expected = syscalls::abi_syscall_list().to_vec();
+    let index = expected.binary_search(&pair).unwrap_err();
+    expected.insert(index, pair);
+    for id in IvmProfileId::IMPLEMENTED {
+        let policy = id.policy();
+        if id == IvmProfileId::C10_AXT_PAIR {
+            assert_eq!(syscalls::syscalls_for_policy(policy), expected);
+            assert!(syscalls::is_syscall_allowed(policy, pair));
+        } else {
+            assert!(!syscalls::is_syscall_allowed(policy, pair));
+        }
+        assert!(!syscalls::is_generic_program_syscall_allowed(policy, pair));
+    }
+}
+
+#[test]
 fn named_runtime_lifecycle_profile_keeps_the_exact_v1_syscall_numbers() {
     use ivm::{SyscallPolicy, syscalls};
     let interface = syscalls::abi_syscall_list();
