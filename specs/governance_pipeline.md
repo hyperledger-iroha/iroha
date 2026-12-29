@@ -629,11 +629,38 @@ project the canonical outer carrier.
 
 # Citizen referenda
 
-The baseline has no production instruction that creates a PLAIN referendum, so its
-ballots have no subject outside a bootstrap. The release addition
-`iroha.governance.referenda.v1` gives that right to citizens. A root that does not
-select it executes exactly as before: the instruction is unknown, both tables are
-empty and absent from snapshots, and every ballot keeps the baseline permission rule.
+The baseline has no production instruction that creates a PLAIN referendum. A
+governed root can give citizens that right by selecting one of two implementations.
+Until selection, the creation instruction is unknown, both tables are empty and
+absent from snapshots, and every ballot keeps the baseline permission rule.
+
+- `iroha.governance.referenda.v1` uses the bond escrow and slash receiver of the
+  network's committed governance policy.
+- `iroha.governance.referenda.keyless.v1` fixes those two roles to the protocol
+  accounts derived by `iroha_config::profile::keyless_role_account` from
+  `ProfileId::SoraNexusV1` and, respectively, `KeylessRole::BondEscrow` and
+  `KeylessRole::SlashReceiver`. The derivation is part of this implementation.
+  Validators never consult a local profile or accept a proposer-supplied address.
+  New citizen ballots use the committed citizenship bond asset
+  (`gov.citizenship_asset_id`) and its own fixed decimal scale. This choice is
+  unconditional. A missing definition or scale refuses creation. The original
+  module and standalone ballots continue to use `gov.voting_asset_id`.
+
+Each change set installs the same two storage definitions and the same creation
+interface. It binds creation, `CastPlainBallot` and `UpdatePlainConviction` to one
+implementation in the same transition. A partial or mixed binding fails the
+selection check. The keyless change starts from a root without citizen referenda.
+It requires its own governed activation even on a root with anonymous Parliament.
+Selecting Parliament alone leaves citizen referenda disabled. No intermediate
+activation of the original citizen module is needed.
+
+On a keyless root, creation checks that both roles are distinct protocol accounts
+without controllers. After validating the referendum, it registers any missing
+role in the same transaction without assigning a controller or changing any
+balance. Only a new citizen referendum's frozen asset and custody change. The genesis
+policy, citizenship escrow, existing referenda and live locks keep their original
+terms. A first vote and any increase pay the frozen escrow. Slash, restitution
+and expiry use the custody stored on the lock.
 
 `CreateCitizenReferendumV1 { referendum_id, title, question, details_digest,
 start_height, end_height }` is accepted when all of these hold:
@@ -658,8 +685,8 @@ start_height, end_height }` is accepted when all of these hold:
 | Shortest window, both ends counted | `min(notice, longest)` |
 | Longest window, both ends counted | `longest` |
 
-Creation freezes `PlainVotingContextV1::Conviction` from the current configuration and
-stores a `Proposed`, `Pending` PLAIN record in `world.governance_referenda`, the words
+Creation freezes `PlainVotingContextV1::Conviction` from the governance policy
+with the selected asset, scale and custody above. It stores a `Proposed`, `Pending` PLAIN record in `world.governance_referenda`, the words
 and author in `world.citizen_referenda`, and the author's latest ID in
 `world.citizen_referendum_proposers`. Opening, tallying, closing and the return of
 bonds are the standalone rules above. A decision is recorded; it executes nothing.

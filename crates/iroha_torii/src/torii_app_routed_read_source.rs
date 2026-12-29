@@ -1071,32 +1071,25 @@ fn execute_torii_explorer_asset_definition_local_source_read_admitted(
         definition_id,
     );
     let zero_locked_quantity = iroha_primitives::numeric::Quantity::zero();
-    let (locked_quantity, circulating_quantity) = if definition_id == &app.state.gov.voting_asset_id
+    let locked = match routing::explorer_governance_locked(
+        &world,
+        visibility,
+        definition_id,
+        &app.state.gov,
+        &zero_locked_quantity,
+    ) {
+        Ok(value) => value,
+        Err(error) => return error_response_with_format(error, ResponseFormat::Json),
+    };
+    let locked_quantity = locked.as_deref();
+    let circulating_quantity = match locked_quantity
+        .map(|quantity| {
+            routing::explorer_circulating_quantity(&definition.total_quantity, quantity)
+        })
+        .transpose()
     {
-        let locked = world
-            .assets_iter()
-            .find(|entry| {
-                entry.id().definition() == definition_id
-                    && entry.id().account() == &app.state.gov.bond_escrow_account
-                    && entry.id().scope() == &iroha_data_model::asset::AssetBalanceScope::Global
-            })
-            .map_or(&zero_locked_quantity, |entry| entry.value.as_ref());
-        let circulating = match definition.total_quantity.checked_sub(locked) {
-            Ok(circulating) => circulating,
-            Err(error) => {
-                return error_response_with_format(
-                    Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-                        iroha_data_model::query::error::QueryExecutionFail::Conversion(format!(
-                            "governance locked quantity exceeds total issuance: {error}"
-                        )),
-                    )),
-                    ResponseFormat::Json,
-                );
-            }
-        };
-        (Some(locked), Some(circulating))
-    } else {
-        (None, None)
+        Ok(value) => value,
+        Err(error) => return error_response_with_format(error, ResponseFormat::Json),
     };
     let source = ToriiExplorerAssetDefinitionJsonSource {
         definition,
