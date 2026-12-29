@@ -21,16 +21,12 @@ def noticed (kind : Activation) (cert : Certificate) (s : State) : Bool :=
   | .readScope | .parliamentBootstrap => decide (s.height ≤ cert.changeSet.effective) &&
       decide (cert.notice.blocks ≤ cert.changeSet.effective - s.height)
 
-/-- The consumed 2536 authorization and its canonical plan. Digest identities in this
-projection read the original 32 bytes in big-endian order. -/
-def committedAuthorization2536 : Nat :=
-  0x1905168a84688aab19aabdc64edc9bb965674cfbf9e5c3e3cec20e30636b8840
+/-- Historical authorization and exact plan in the Taira 2536 receipt. -/
+def committed2536Authority : Nat := 0x1905168a84688aab19aabdc64edc9bb965674cfbf9e5c3e3cec20e30636b8840
+def committed2536Plan : Nat := 0x4b517b5da45f210ceaef63cba0b16e0f97bdc9740957714bf65c9f253392d25b
 
-def committedPlan2536 : Nat :=
-  0x4b517b5da45f210ceaef63cba0b16e0f97bdc9740957714bf65c9f253392d25b
-
-/-- The four digests in `committed_parliament::matches_history`. -/
-def committedOrigin2536 : SignedOrigin where
+/-- The four digests compared by `committed_parliament::matches_history`. -/
+def committed2536Context : SignedScheduleContext where
   parent := 0x37b0e1c65efe496f21d0b4efc7e969018b9d1179152bbe1cd3e743982ea206d1
   block := 0xaf01d33df4446516efbd1eea985f14073525a3e42bceeea604209d6f47695b1f
   intent := 0x54aaac223e34f99a4a01186ef6905efcaf32925eeca8641a29242e19c5f7b9fb
@@ -38,22 +34,22 @@ def committedOrigin2536 : SignedOrigin where
 
 /-- The queue excludes the consumed Parliament authorization before checking a new schedule. -/
 def queueOriginAllowed (kind : Activation) (cert : Certificate) : Bool :=
-  kind != .parliamentBootstrap || cert.authorization != committedAuthorization2536
+  kind != .parliamentBootstrap || cert.authorization != committed2536Authority
 
 /-- Only signed execution at the original location can consume the historical plan.
 Later reads of the retained certificate still verify the plan and signatures. -/
-def signedOriginOk (kind : Activation) (cert : Certificate) (s : State) : Bool :=
+def signedHistory (kind : Activation) (cert : Certificate) (s : State) : Bool :=
   queueOriginAllowed kind cert ||
-    decide (cert.plan = committedPlan2536 ∧ s.height = 2282 ∧ s.signedOrigin = some committedOrigin2536)
+    decide (cert.plan = committed2536Plan ∧ s.height = 2282 ∧ s.signedSchedule = some committed2536Context)
 
-/-- `prepare_signed_boundary` including `validate_boundary` / `validate_context`. -/
+/-- `prepare_signed_boundary` and the activation-specific context checks. -/
 def boundaryOk (c : Crypto) (kind : Activation) (cert : Certificate) (s : State) : Bool :=
   s.globalScope && s.taira && c.certified kind cert &&
     (kind != .timeIronwood || cert.authorization == c.ownerDigest) &&
     (kind != .parliamentBootstrap || s.registeredAccount cert.runtimeProposer) &&
     cert.chain == s.chain && cert.network == s.network && cert.committee == s.roster &&
     s.nowMs != 0 && decide (s.nowMs ≤ cert.expiresMs) && noticed kind cert s &&
-    reusable kind s && c.authorized kind s cert.changeSet && signedOriginOk kind cert s
+    reusable kind s && c.authorized kind s cert.changeSet && signedHistory kind cert s
 
 /-- Successful World projection of `prepare_signed_boundary` for the sole signed instruction. -/
 def arm (c : Crypto) (kind : Activation) (cert : Certificate) (s : State) : State :=

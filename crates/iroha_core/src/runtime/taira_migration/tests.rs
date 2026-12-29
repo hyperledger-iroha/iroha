@@ -565,22 +565,47 @@ fn a_receipt_that_nobody_signed_still_needs_everything_else() {
     }
 }
 
-/// The runtime change cannot wait for the first block of this release. A State is refused when it
-/// is opened under a selection that the release does not implement, so nothing could execute that
-/// block. If this test fails, the change may stay inside the first block.
+/// Both compiled profiles retain the same trigger lifecycle. Only the reviewed successor
+/// adds the SORA Parliament result service and qualifies for the migration receipt.
 #[test]
-fn this_release_cannot_open_the_services_selected_before_the_cut() {
+fn migration_receipt_rejects_the_compiled_predecessor_profile() {
+    use iroha_data_model::governance::anonymous_ballot::{
+        RUNTIME_ENACTMENT_RESULT_SERVICE_CLOSURE_V1, RUNTIME_ENACTMENT_RESULT_SERVICE_V1,
+    };
+
     let catalog = crate::runtime::release_catalog().unwrap();
-    let mut selection = catalog.baseline.clone();
-    assert_eq!(catalog.unsupported(&selection), None);
-    selection.services_profile = DefinitionId(pin(SERVICES));
-    assert_eq!(catalog.unsupported(&selection), None);
+    assert_eq!(catalog.unsupported(&catalog.baseline), None);
     let original = DefinitionId(pin(ORIGINAL_SERVICES));
-    selection.services_profile = original;
-    assert_eq!(catalog.unsupported(&selection), Some(original));
+    let reviewed = DefinitionId(pin(SERVICES));
+    let trigger = Hash::new(TRIGGER_LIFECYCLE_SERVICE_CLOSURE).into();
+    let result = Hash::new(RUNTIME_ENACTMENT_RESULT_SERVICE_CLOSURE_V1).into();
+    for (profile, has_result) in [(original, false), (reviewed, true)] {
+        assert!(catalog.executes_definition(&profile));
+        assert!(
+            catalog
+                .service_enabled(profile, "trigger_lifecycle", trigger)
+                .unwrap()
+        );
+        assert_eq!(
+            catalog
+                .service_enabled(profile, RUNTIME_ENACTMENT_RESULT_SERVICE_V1, result)
+                .unwrap(),
+            has_result,
+        );
+    }
+
+    let mut receipt_scope = scope();
+    assert_eq!(receipt_scope.services, reviewed.0);
+    receipt_scope.check().unwrap();
+    receipt_scope.services = original.0;
+    assert_eq!(
+        receipt_scope.check().unwrap_err(),
+        "unreviewed Taira migration scope"
+    );
 }
 
-/// Name every definition of the captured selection that this release cannot execute.
+/// Identify unsupported definitions in the complete captured selection. A compiled
+/// services profile alone says nothing about support for its historical bindings.
 ///
 /// - `TAIRA_REAL_SELECTION`: `world.runtime_selection` of a captured State, as JSON text.
 #[test]
@@ -606,5 +631,9 @@ fn the_captured_selection_is_not_executable_as_it_stands() {
     .collect();
     eprintln!("the release cannot execute {}: {missing:?}", missing.len());
     assert_eq!(catalog.unsupported(&selection), missing.first().copied());
-    assert!(missing.contains(&selection.services_profile));
+    assert!(
+        !missing.is_empty(),
+        "the complete captured selection must be refused"
+    );
+    assert!(!missing.contains(&selection.services_profile));
 }

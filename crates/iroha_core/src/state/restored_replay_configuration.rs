@@ -72,3 +72,62 @@ impl State {
         Ok(())
     }
 }
+
+impl State {
+    /// Bind a newly received sparse prefix only after the complete keyed image and
+    /// original certified successor agree. A later snapshot cannot supply this authority.
+    fn prepare_portable_checkpoint_geometry(
+        &self,
+        geometry: &ConfiguredPrimaryReplayGeometry,
+        configured_hash: Hash,
+    ) -> Result<(), LaneLifecycleError> {
+        let Some(height) = self
+            .kura
+            .unbound_portable_geometry_height()
+            .map_err(|error| LaneLifecycleError::ConfiguredCatalogBaseline(error.to_string()))?
+        else {
+            return Ok(());
+        };
+        let verified = self.verified_restored_keyed_cut().map_err(|error| {
+            match error.into_local_deferral() {
+                Ok(reason) => LaneLifecycleError::ParameterDeferred(reason),
+                Err(error) => LaneLifecycleError::ConfiguredCatalogBaseline(error.to_string()),
+            }
+        })?;
+        if verified.as_ref().map(|(claim, _)| claim.tip.height()) != Some(height) {
+            return Err(LaneLifecycleError::ConfiguredCatalogBaseline(
+                "unbound portable geometry requires its authenticated checkpoint State".into(),
+            ));
+        }
+        drop(verified);
+        let nexus = self.nexus_snapshot();
+        let incarnations = self.lane_incarnations_snapshot();
+        let activation_heights = self.lane_incarnation_activation_heights_snapshot();
+        let lineage = self.lane_incarnation_lineage_snapshot();
+        validate_lane_incarnation_lineage(
+            &nexus.lane_catalog,
+            &incarnations,
+            &activation_heights,
+            &lineage,
+        )?;
+        self.kura
+            .bind_portable_checkpoint_geometry(
+                configured_hash,
+                &crate::kura::GeometryBindingRequest {
+                    previous: &geometry.lane_config,
+                    updated: &nexus.lane_config,
+                    previous_incarnations: &geometry.incarnations,
+                    updated_incarnations: &incarnations,
+                    previous_activation_heights: &geometry.activation_heights,
+                    updated_activation_heights: &activation_heights,
+                    previous_lineage_root: lane_incarnation_lineage_root(
+                        &self.network_id,
+                        &geometry.lineage,
+                    ),
+                    updated_lineage_root: lane_incarnation_lineage_root(&self.network_id, &lineage),
+                    transition_height: height,
+                },
+            )
+            .map_err(|error| LaneLifecycleError::ConfiguredCatalogBaseline(error.to_string()))
+    }
+}

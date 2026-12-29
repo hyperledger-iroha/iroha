@@ -371,10 +371,10 @@ theorem keep_tc : lockExit lockTc = .keep := by decide
 
 /-- The proposal for `x`'s block at view 1, justified by `rawTc`. -/
 noncomputable def prop1 : CompiledJustifyProgram.ProposalIn :=
-  ⟨1, some tW.head, bhId, true, false, 5, true, true, false, 1, none, none, none⟩
+  ⟨1, some tW.head, bhId, true, false, 5, true, true, false, 1, none, none, none, none⟩
 
 theorem prop1_eq : prop1 = ⟨1, some ⟨5, 0, true, some (toQC rawQc)⟩, bhId, true, false, 5, true, true, false, 1,
-    none, none, none⟩ := rfl
+    none, none, none, none⟩ := rfl
 
 def held1 : CompiledJustifyProgram.Held := ⟨1, bhId, some resultId⟩
 
@@ -395,7 +395,7 @@ theorem prop1_view : prop1.view ≠ 0 := by
   decide
 
 theorem prop1_enters : CompiledJustifyProgram.justifyEnters prop1 = some tW.head := by
-  have none : CompiledJustifyProgram.justifyDefect prop1.view prop1.justify prop1.height prop1.verified = none := by
+  have none : CompiledJustifyProgram.justifyDefect prop1.view prop1.justify prop1.height prop1.verified prop1.exclusion = none := by
     rw [prop1_eq]
     decide
   unfold CompiledJustifyProgram.justifyEnters
@@ -424,7 +424,7 @@ theorem step3 : EStep B D s3 (tcSegs (some lockTc) 0 s3.view false) s4 :=
 /-- **The held proposal**, stored by `on_proposal` after the compiled `verify_tc`. -/
 theorem accepted1 : CAccepted B D held1 :=
   CAccepted.received prop1_accepts tW rfl cache0 cache0_fresh tcCall rfl rfl (fun _ => tc_accepts)
-    (fun h => by cases h) tcCall_ok rfl
+    (fun h => by cases h) tcCall_ok rfl (by intro a h; cases h)
 
 def controls1 : PrepareInput := {Instance.prepareControls with timeout := some 0, proposal := some (1, bhId)}
 
@@ -503,6 +503,14 @@ theorem learned_x : HonestPrepareQC H 0 x := (rules K).learned 0 rfl 1 0 x rfl
 /-- `justified`, derived, at the Prepare of view 1: an honest-member TC of view 0 whose high
 QC (if any) carries `x`. -/
 theorem justified_x : ∃ tc : HonestTimeoutCert H 0, ∀ u y, tc.high = some (u, y) → x = y :=
+  by
+    obtain ⟨tc, high⟩ := VerifierContracts.tc_sound (qcSetting B) (tcSetting B) tc_accepts
+    refine ⟨tc, fun u y hy => ?_⟩
+    rw [high] at hy
+    exact (Prod.mk.inj (Option.some.inj hy)).2
+
+theorem justified_event_x :
+    ∃ tc : HonestTimeoutCert H 0, ∀ u y, tc.high = some (u, y) → x = y ∨ HonestOverride H 0 u y.blockHash :=
   (rules K).justified 0 rfl 5 0 x rfl
 
 /-- **`CompiledSafety.commitAgreement` applied to the instance.** -/

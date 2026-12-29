@@ -12,7 +12,7 @@ use bytes::Bytes;
 use futures_util::SinkExt as _;
 use iroha_crypto::soranet::certificate::CapabilityToggle;
 use iroha_data_model::soranet::kaigi_route::{
-    KAIGI_ROUTE_FRAME_MAX_BYTES_V1, KAIGI_ROUTE_REVOKED_SESSIONS_MAX_V1, KaigiCircuitBindingV1,
+    KAIGI_ROUTE_FRAME_MAX_BYTES_V1, KAIGI_ROUTE_REVOKED_SESSIONS_MAX_V1, KaigiCircuitBindingV1, KaigiRoutePathV1,
     KaigiRouteCloseV1 as Close, KaigiRouteGrantBodyV1, KaigiRouteGrantV1, KaigiRouteOpenV1,
     KaigiRouteRecordKindV1 as Kind, KaigiRouteTicketV1,
 };
@@ -128,7 +128,7 @@ async fn a_credential_opens_only_the_route_it_was_signed_for() {
             CHANNEL,
             Box::new(|binding| {
                 good(&KaigiCircuitBindingV1 {
-                    stream_id: binding.stream_id + 4,
+                    path: match binding.path { KaigiRoutePathV1::Stream(id) => KaigiRoutePathV1::Stream(id+4), _ => unreachable!() },
                     ..*binding
                 })
             }),
@@ -812,6 +812,30 @@ async fn a_hub_that_cannot_be_reached_makes_the_route_unavailable() {
     let member = world.member().await;
     let mut stream = world.open(&member, &world.ticket(|_| ())).await;
     assert_eq!(stream.closed().await, Close::Unavailable);
+}
+
+#[tokio::test]
+async fn hub_close_proofs_are_forwarded_once_only_on_their_original_route() {
+    use iroha_data_model::soranet::kaigi_route::KaigiHubCloseV1;
+
+    let mut world = World::start(|_| ()).await;
+    let member = world.member().await;
+    let ticket = world.ticket(|_| ());
+    let (mut stream, mut peer) = world.join(&member, &ticket).await;
+    let proof = KaigiHubCloseV1::sign(
+        &ticket.digest().expect("opening"), [7; 32], Close::Slow, &key(HUB),
+    ).expect("signed close").encode_wire().expect("encoded");
+    peer.write(Kind::HubClose, &proof).await;
+    assert_eq!(stream.record().await, (Kind::HubClose, proof.clone()));
+    assert!(stream.read().await.expect("finished").is_none());
+    assert_eq!(peer.closed().await, Close::Slow);
+    let other = world.ticket(|_| ());
+    let (mut stream, mut peer) = world.join(&member, &other).await;
+    peer.write(Kind::HubClose, &proof).await;
+    assert_eq!(stream.closed().await, Close::Unavailable);
+    assert_eq!(peer.closed().await, Close::Unavailable);
+    let counters = world.stop().await;
+    assert_eq!((counters.active, counters.closed[Close::Slow as usize]), (0, 1));
 }
 
 #[tokio::test]

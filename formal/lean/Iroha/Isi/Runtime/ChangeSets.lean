@@ -132,9 +132,9 @@ structure Certificate where
   runtimeProposer : AccountId
   deriving DecidableEq
 
-/-- Original block and signed entrypoint identities at the execution boundary.
-The instruction digest covers the sole canonical instruction in that entrypoint. -/
-structure SignedOrigin where
+/-- Digests of the executing block and the sole signed schedule, as unsigned big-endian integers.
+The host supplies the entrypoint intent and the SHA-256 of the canonical instruction. -/
+structure SignedScheduleContext where
   parent : Nat
   block : Nat
   intent : Nat
@@ -177,8 +177,8 @@ structure State where
   globalScope : Bool := false
   /-- Committed account lookup for the bootstrap proposer. -/
   registeredAccount : AccountId → Bool := fun _ => false
-  /-- Missing parent or signed origin cannot establish a historical execution. -/
-  signedOrigin : Option SignedOrigin := none
+  /-- Original transaction context. Missing parent or sole signed instruction gives no context. -/
+  signedSchedule : Option SignedScheduleContext := none
 
 structure Crypto where
   verify : Attestation → Bool

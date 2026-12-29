@@ -34,6 +34,8 @@ const PUBLIC_ORIGINALS: [&[u8]; 3] = [
 pub(crate) struct ArchiveFixture {
     _home: tempfile::TempDir,
     root: PrivateDirectory,
+    // Only the local archive mutation tests need the staging handle after setup.
+    #[cfg(test)]
     staged: PrivateDirectory,
     origin: TairaOriginV1,
     proofs: Vec<SumeragiFinalityProof>,
@@ -87,6 +89,7 @@ impl ArchiveFixture {
         Self {
             _home: home,
             root,
+            #[cfg(test)]
             staged,
             origin,
             proofs,
@@ -110,6 +113,7 @@ impl ArchiveFixture {
     }
 
     /// Private export directory. Negative tests damage files here.
+    #[cfg(test)]
     pub(crate) fn staged(&self) -> &PrivateDirectory {
         &self.staged
     }
@@ -223,6 +227,22 @@ pub(crate) fn store_adopted_journal(
     current: &[SignedBlock],
 ) {
     assert_eq!(hashes.len(), frames.len() + current.len());
+    // A stopped seat has no State to provision its configured primary. Bind the same
+    // genesis and initial lane identity before making any canonical journal nonempty.
+    // Fixtures that already installed State must agree with that durable binding.
+    if let Some(&genesis) = hashes.first() {
+        let catalog = LaneCatalog::default();
+        let lanes = LaneConfig::from_catalog(&catalog);
+        let incarnation = crate::state::derive_static_lane_incarnations(&catalog)[&LaneId::SINGLE];
+        kura.bind_lane_storage_network(NetworkId::from_genesis_hash(genesis))
+            .expect("bind the adopted journal to its archived genesis");
+        kura.establish_or_verify_configured_primary_geometry_anchor(
+            lanes.primary(),
+            incarnation,
+            LaneLifecycleParameterV1::catalog_hash(&catalog),
+        )
+        .expect("anchor the configured primary before populating the adopted journal");
+    }
     {
         let mut store = kura.block_store.lock();
         let mut offset = 0;

@@ -39,7 +39,7 @@ RESTART = r"^fn restart::<impl at crates/iroha_sumeragi/src/machine/restart\.rs:
 ROUND = r"^fn round::<impl at crates/iroha_sumeragi/src/machine/round\.rs:[^\n>]+>::"
 INTAKE = r"^fn intake::<impl at crates/iroha_sumeragi/src/machine/intake\.rs:[^\n>]+>::"
 CHECK = SAFETY + r"check_consistency\("
-TIMEOUT_QC = SAFETY + r"check_consistency::\{closure#3\}::\{closure#0\}\("
+TIMEOUT_QC = SAFETY + r"check_consistency::\{closure#4\}::\{closure#0\}\("
 DECODE = SAFETY + r"decode\("
 
 
@@ -66,6 +66,9 @@ def test_program_states_every_conjunct(gate, mir):
         "(r.parentCommitQc.all (parentOk chk r))",
         "(r.lock.all (prepareQcHere chk r))",
         "(r.highTc.all (tcHere chk r))",
+        "(r.alternateTc.all (alternateOk chk r))",
+        "(permitsFresh tc2 tc4)",
+        "decide (q.fields.view ≤ w.view)",
         "(r.timeout.all (timeoutOk chk r))",
         "(r.proposal.all (proposalOk chk r))",
         "(decide (qc.fields.view ≤ timeout.view))",
@@ -93,12 +96,17 @@ def test_deleting_the_carried_view_conjunct_changes_the_program(gate, mir):
     (TIMEOUT_QC, "_5 = copy ((*_2).4: u64);", "_5 = copy ((*_2).3: u64);"),
     # The lock's height test inverted.
     (SAFETY + r"check_consistency::\{closure#0\}\(", "_6 = Eq(move _7, move _8);", "_6 = Ne(move _7, move _8);"),
+    # Reversing the high-binding check no longer qualifies as unknown syntax.
+    (SAFETY + r"check_consistency::\{closure#5\}::\{closure#1\}\(", "<Hash32 as PartialEq>::eq", "<Hash32 as PartialEq>::ne"),
+    # The recovered witness compares the proposal justification with itself.
+    (SAFETY + r"check_consistency::\{closure#5\}\(", "permits_fresh_with(copy _11, copy _20)", "permits_fresh_with(copy _11, copy _11)"),
+    (SAFETY + r"check_consistency::\{closure#3\}::\{closure#0\}\(", "_3 = Le(move _4, move _5)", "_3 = Ge(move _4, move _5)"),
     # The justification's view test inverted.
-    (SAFETY + r"check_consistency::\{closure#4\}\(", "_14 = Eq(move _15, copy _11);", "_14 = Ne(move _15, copy _11);"),
+    (SAFETY + r"check_consistency::\{closure#5\}\(", "_15 = Eq(move _16, copy _12);", "_15 = Ne(move _16, copy _12);"),
     # The justification of view `v - 2`.
-    (SAFETY + r"check_consistency::\{closure#4\}\(", "checked_sub(move _6, const 1_u64)", "checked_sub(move _6, const 2_u64)"),
+    (SAFETY + r"check_consistency::\{closure#5\}\(", "checked_sub(move _6, const 1_u64)", "checked_sub(move _6, const 2_u64)"),
     # The lock conjunct short-circuited.
-    (CHECK, "switchInt(move _19) -> [0: bb23, otherwise: bb16];", "switchInt(move _19) -> [0: bb16, otherwise: bb16];"),
+    (CHECK, "switchInt(move _19) -> [0: bb26, otherwise: bb16];", "switchInt(move _19) -> [0: bb16, otherwise: bb16];"),
     # The kind of `prepare_qc_here` changed.
     (PROMOTED + r"check_consistency::\{closure#0\}::promoted\[0\]", "_1 = VoteKind::Prepare;", "_1 = VoteKind::Commit;"),
     # `decode` continuing past an `Err` from `check_consistency`.
@@ -136,11 +144,11 @@ def test_semantic_mutations_change_the_program(gate, mir, header, before, after)
      "_37 = Frobnicate(copy _1);\n        _6 = &((*_1).8: std::option::Option<types::signatures::IndividualWire>);"),
     # The earlier vote is read by the signature verifier, outside this MIR fragment.
     (CHECK, "_6 = &((*_1).8: std::option::Option<types::signatures::IndividualWire>);",
-     "_6 = &((*_1).12: std::option::Option<(safety::RecordedVote, types::signatures::IndividualWire)>);"),
-    # An unknown call.
-    (SAFETY + r"check_consistency::\{closure#4\}::\{closure#0\}\(", "<Hash32 as PartialEq>::eq", "<Hash32 as PartialEq>::ne"),
+     "_6 = &((*_1).13: std::option::Option<(safety::RecordedVote, types::signatures::IndividualWire)>);"),
+    # An unknown comparison. Rust equality and inequality are both modeled.
+    (SAFETY + r"check_consistency::\{closure#5\}::\{closure#1\}\(", "<Hash32 as PartialEq>::eq", "<Hash32 as PartialEq>::unknown"),
     # An unknown terminator.
-    (CHECK, "_4 = const false;\n        goto -> bb25;", "_4 = const false;\n        tailcall bb25;"),
+    (CHECK, "_4 = const false;\n        goto -> bb28;", "_4 = const false;\n        tailcall bb28;"),
     # A different record field read.
     (SAFETY + r"check_consistency::\{closure#0\}\(", "_8 = copy ((*_17).3: u64);", "_8 = copy ((*_17).4: u64);"),
     # A new caller of `read_record`.
@@ -157,7 +165,7 @@ def test_semantic_mutations_change_the_program(gate, mir, header, before, after)
     # `take_restore` leaving a record in the slot.
     (ROUND + r"take_restore\(", "_15 = std::option::Option::<SafetyRecord>::None;", "_15 = copy _99;"),
     # `enter_height` passing `restore_round` another record.
-    (ROUND + r"enter_height\(", "_94 = move ((_90 as Some).0: safety::SafetyRecord);", "_94 = move _95;"),
+    (ROUND + r"enter_height\(", "_95 = move ((_91 as Some).0: safety::SafetyRecord);", "_95 = move _96;"),
 ])
 def test_unknown_shapes_are_rejected(gate, mir, header, before, after):
     with pytest.raises(gate.Unsupported):
@@ -173,10 +181,10 @@ def test_unreachable_extra_block_is_rejected(gate, mir):
 
 
 def test_new_closure_is_rejected(gate, mir):
-    """An eighth closure of `check_consistency`."""
+    """An extra closure of `check_consistency`."""
     (start,) = re.compile(TIMEOUT_QC, re.M).finditer(mir)
     end = mir.index("\n}", start.end()) + 2
-    item = mir[start.start():end].replace("{closure#3}::{closure#0}(", "{closure#3}::{closure#1}(", 1)
-    item = item.replace("267:33: 267:37", "268:33: 268:37")
+    item = mir[start.start():end].replace("{closure#4}::{closure#0}(", "{closure#4}::{closure#1}(", 1)
+    item = re.sub(r"(?<=safety.rs:)\d+:\d+: \d+:\d+", "9999:1: 9999:2", item, count=1)
     with pytest.raises(gate.Unsupported):
         gate.generate(mir[:end] + "\n\n" + item + mir[end:])

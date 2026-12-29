@@ -220,6 +220,14 @@ fn phase_failures_and_late_or_cancelled_results_use_only_closed_diagnostics() {
             "retaining the original generated service selection",
         ),
         (
+            Phase::ValidatorStart,
+            "starting the four owned validator processes",
+        ),
+        (
+            Phase::ValidatorListeners,
+            "waiting for all four validators to adopt their reserved listeners",
+        ),
+        (
             Phase::InitialReadiness,
             "proving the original readiness transaction",
         ),

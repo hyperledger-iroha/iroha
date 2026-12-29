@@ -72,7 +72,7 @@ private theorem rules : HonestRules H where
       | 0 | 1 | 2 | 3 | 4 | 5 | 6 | _+7 =>
         simp [roundEvent] at event
         all_goals obtain ⟨rfl, rfl⟩ := event
-        all_goals exact ⟨tc, fun u y eq => by cases eq; rfl⟩
+        all_goals exact ⟨tc, fun u y eq => Or.inl (by cases eq; rfl)⟩
     · simp [H, active] at event
 
 /-- The cross-view theorem's premises have a concrete witness with one silent key,

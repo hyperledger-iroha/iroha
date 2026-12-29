@@ -69,6 +69,12 @@ impl AvailabilitySchedule for PinnedLane {
         self.instance
     }
 
+    fn lane_cut_tip(&self) -> Option<iroha_core::sumeragi::lanes::original::LaneCutTip> {
+        // This test creates the whole incarnation from fresh genesis. Frame one
+        // already uses the current encoding and has no archived Taira predecessor.
+        None
+    }
+
     fn height_config(
         &self,
         _height: u64,
@@ -177,6 +183,10 @@ fn inspect(
         instance,
         config: lane_height_config(record)?,
     });
+    ensure!(
+        schedule.lane_cut_tip().is_none(),
+        "unexpected archived lane prefix"
+    );
     let directory = peer
         .kura_store_dir()
         .join("lanes")

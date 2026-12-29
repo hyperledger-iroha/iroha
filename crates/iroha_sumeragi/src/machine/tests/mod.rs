@@ -7,6 +7,7 @@ mod build_and_roles;
 mod cluster;
 mod control;
 mod epochs;
+mod exclusion;
 mod fuzz;
 mod handlers;
 mod idle_demotion;
@@ -770,7 +771,7 @@ impl H {
     ) -> ProposalMessage {
         let parent_qc = self.core.tip.commit_qc.clone();
         let bh = self.bh(block);
-        let ad = preimage::att_digest(&self.v.crypto, justify.as_ref(), parent_qc.as_ref());
+        let ad = preimage::att_digest(&self.v.crypto, justify.as_ref(), parent_qc.as_ref(), None);
         let msg = preimage::prop_preimage(
             &I,
             &self.config(self.height()).epoch.id,
@@ -786,6 +787,7 @@ impl H {
                 height: self.height(),
                 view,
                 header: block.header().clone(),
+                exclusion: None,
                 justify,
                 parent_qc,
                 sig: self.sign_as(signer, &msg),

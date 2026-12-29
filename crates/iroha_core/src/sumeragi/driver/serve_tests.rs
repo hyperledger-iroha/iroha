@@ -503,6 +503,7 @@ fn admitted_maximum_frames_fit_frame_overhead_and_the_block_sync_frame() {
             height: u64::MAX,
             view: u64::MAX,
             header: header.clone(),
+            exclusion: None,
             justify: Some(TimeoutCert {
                 instance: h(1),
                 epoch,
@@ -535,7 +536,7 @@ fn admitted_maximum_frames_fit_frame_overhead_and_the_block_sync_frame() {
     });
     // Measured canonical lengths; a change to any carrier must update them deliberately.
     for (label, message, measured) in [
-        ("proposal", &proposal, 3_430_159),
+        ("proposal", &proposal, 3_430_161),
         ("one-entry sync response", &one_entry, 3_429_011),
     ] {
         let bytes = message.encode().unwrap();

@@ -174,10 +174,12 @@ impl SuffixAuthor {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn keys(&self) -> &[KeyPair] {
         &self.keys
     }
 
+    #[cfg(test)]
     pub(crate) fn instance(&self) -> Hash32 {
         self.instance
     }
@@ -187,6 +189,7 @@ impl SuffixAuthor {
     }
 
     /// Epoch in force at the next height.
+    #[cfg(test)]
     pub(crate) fn epoch(&self) -> &ValidatorEpochContextV1 {
         &self.epoch
     }

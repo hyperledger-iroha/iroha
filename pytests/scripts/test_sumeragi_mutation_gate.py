@@ -5187,12 +5187,40 @@ def test_detached_native_amx_source_reuses_the_borrowed_engine_and_original_guar
     assert owner.count("AllocatedAmxRecordProofV1::from_original_witness(") == 1
     engine = owner.split("struct OriginalAmxSource {", 1)[1].split("/// Original State cut", 1)[0]
     assert "StateReadOnly" not in engine and "&'" not in engine
-    assert "certified: Option<CertifiedBlock>" in engine and "read: Option<NativeContextRead>" in engine
+    assert "certified: Option<AmxTerminalReceipt>" in engine and "read: Option<NativeContextRead>" in engine
     assert "budget: AllocationBudget" in engine and "source_started: bool" in engine
+    terminal = (source / "sumeragi/certified_chain/terminal_selection.rs").read_text()
+    receipt = terminal.split("struct AmxTerminalReceipt {", 1)[1].split("}", 1)[0]
+    assert "certified: CertifiedBlock" in receipt and "schedule: AllocationReservation" in receipt
+    acquisition = decoder_controls(owner)
+    acquisition("acquire_original_source", """
+        self.initialize_original_chain()?;
+        self.certify_original_source()?;
+        self.open_original_archive()
+    """)
+    acquisition("certify_original_source", """
+        if source.certified.is_none() {
+            source.certified = Some(
+                self.chain.as_mut().expect("").certified_terminal_amx(source.height)?,
+            );
+        }
+    """)
+    acquisition("open_original_archive", """
+        if source.read.is_none() {
+            source.read = Some(
+                NativeContextArchive::open_existing(
+                    self.view.kura(), source.budget.clone(),
+                    self.view.kura().native_context_archive_max_bytes(),
+                )?.read_job(
+                    source.height, source.certified.as_ref().expect("").block_hash(),
+                ),
+            );
+        }
+    """)
     owned = owner.split("pub struct NativeAmxRecordProofOwnedV1", 1)[1].split("impl<'v, V: StateReadOnly>", 1)[0]
     assert "source: OriginalAmxSource" in owned
     assert "pub fn new" not in owned and "impl Clone" not in owner
-    transfer = owner.split("pub fn try_detach(", 1)[1].split("/// Observe one actual", 1)[0]
+    transfer = named_rust_function(owner, "try_detach")
     assert transfer.index("borrowed portable observer must finish before detach") < transfer.index("self.acquire_original_source()?")
     assert "if !source.source_started" in transfer
     assert transfer.count("recheck_namespace()?") == 2
@@ -6573,10 +6601,35 @@ def test_returned_native_amx_context_mutation_uses_exact_original_graph_custody(
     assert "AllocationBudget::new" not in owner
     assert "into_uncharged" not in retained and "fn uncharged(" not in retained
     production = (core / "sumeragi/amx/native.rs").read_text()
-    source = production.split("fn authenticated_global_source(", 1)[1].split("impl Execute for RegisterAmxParticipantV1", 1)[0]
-    assert source.index("RetainedGlobalSource::admit") < source.index("authenticate_global_successor") < source.index(".validate()")
+    decoder_controls(production)("authenticated_global_source", """
+        let original = crate::sumeragi::certified_chain::AmxParentPrefix::start(
+            chain_id, parent, genesis_wire, budget,
+        ).map_err(|error| error.map_rejection(|error| invalid(error.to_string())))?;
+        let (instance, epoch) = original.instance_and_epoch();
+        let global = RetainedGlobalSource::admit(instance, epoch, budget)
+            .map_err(global_source_graph_error)?;
+        original.authenticate_successor(successor_wire, budget)
+            .map_err(|error| error.map_rejection(|error| invalid(error.to_string())))?;
+        global.canonical().validate().map_err(|error| invalid(error.to_string()))?;
+        Ok(global)
+    """)
     assert 'sumeragi_core_mutation = "HC219"' not in production
-    assert "TODO(S6)" in production
+    parent = (core / "sumeragi/certified_chain/amx_parent.rs").read_text()
+    decoder_controls(parent)("AmxParentPrefix::authenticate_successor", """
+        let height = GENESIS_HEIGHT + 1;
+        if !self.prefix.belongs_to(budget) || !self.schedules.belongs_to(budget) {
+            return Err(ExecutionAttemptError::Deferred(retained_query_authority::invariant(),));
+        }
+        check_bound(wire, height)?;
+    """, """
+        let prefix = &mut self.prefix.as_mut_slice()[0];
+        let anchored = advance.complete_prepared_with_finish(prefix, artifacts, budget, |step| {
+            step.has_genesis_anchor()
+        })?;
+        if !anchored { return Err(ChainReadError::ForeignGenesis.into()); }
+        schedule_custody::check_prefix(&prefix.prefix.schedule)?;
+        schedule_custody::check_outcome(&prefix.prefix.tip.commitment().schedule)
+    """)
     controls = (core / "sumeragi/amx/native/tests/returned_context.rs").read_text()
     for boundary in ("CertifiedTestChain::start(config)", "global.commit_at(1_500", "global.committed(2)",
                      "committee_pointer", "key_pointers", "pop_pointers", "retained_allocation_layout()",
@@ -7441,9 +7494,35 @@ def test_terminal_verification_slot_mutation_has_exact_owner_and_both_native_con
     assert source.count(needle) == 1
     assert f'#[cfg(all(test, {needle}))]' in source
     assert "frame: AdmittedFrameRead" in source
-    assert "self.frame.initialize(" in source
-    assert "self.frame.take_committed()" in source
-    mutation = source.split(needle, 1)[1].split("return Err(cause)", 1)[0]
+    decode = named_rust_function(source, "decode_from")
+    assert (decode.index("self.acquire_body()?")
+            < decode.index("match self.initialize_frame(height, prefix, budget)")
+            < decode.index(needle)
+            < decode.index("schedule_custody::check_outcome")
+            < decode.index("self.frame.take_committed()"))
+    decoder_controls(source)("initialize_frame", """
+        let block = self.body.as_ref().expect("");
+        if !block.belongs_to(budget) {
+            return Err(ExecutionAttemptError::Deferred(retained_query_authority::invariant(),));
+        }
+        if self.frame.committed.is_none() {
+            self.frame.committed = Some(admit_verification_slot(budget)?);
+        }
+        if self.frame.result.is_none() {
+            self.frame.result = Some(admit_verification_slot(budget)?);
+        }
+        if self.schedule.is_none() {
+    """, """
+        let header = if height == GENESIS_HEIGHT {
+            None
+        } else {
+            Some(self.artifacts.complete(block, budget)?.header().clone())
+        };
+        self.frame.initialize_prepared(
+            block.clone(), height, prefix.tip.root_scope, prefix.validation, budget, header,
+        )
+    """)
+    mutation = decode.split(needle, 1)[1].split("return Err(cause)", 1)[0]
     assert "ExecutionAttemptError::Deferred(_)" in mutation
     assert "self.frame = AdmittedFrameRead::default();" in mutation
     assert "AllocationBudget::new" not in source
@@ -7686,8 +7765,11 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
         if !eligible_context(wire.len()) { return None; }
         let slot = self.0[(height & 1) as usize].try_lock().ok()?;
         let old = slot.as_ref()?;
-        (old.ordinary && old.image.registry.same_installation(registry) && old.image.wire.as_slice() == wire)
-            .then_some(ResultOverlap::Checked(wire, old.source_digest))
+        if !old.ordinary || !old.image.registry.same_installation(registry) { return None; }
+        let image = old.image.clone();
+        let digest = old.source_digest;
+        drop(slot);
+        (image.wire.as_slice() == wire).then_some((ResultOverlap::Checked(wire, digest), image))
     """)
     cache("decode_prepared", """
         let wire = input.as_slice();
@@ -7695,8 +7777,10 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
             || wire.first() != Some(&SignedBlock::WIRE_VERSION)
         { return CheckedWire::decode_prepared(decoder, input); }
         let registry = Registry::capture();
-        if let Some(overlap) = self.checked_for_overlap(height, wire, &registry) {
-            return CheckedWire::decode_prepared_inner(decoder, input, overlap);
+        if let Some((overlap, image)) = self.checked_for_overlap(height, wire, &registry) {
+            let mut checked = CheckedWire::decode_prepared_inner(decoder, input, overlap)?;
+            checked.provisional = Some(ParentProjection::Compared { source: wire, image, });
+            return Ok(checked);
         }
         let overlap = resident
             .filter(|body| body.header().height().get() == height && eligible(body))
@@ -7705,7 +7789,9 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
             CheckedWire::decode_prepared_inner(decoder, input, overlap)
         });
         let mut checked = checked?;
-        if registry.current() { checked.provisional = projections.map(|(ids, _)| ids); }
+        if registry.current() {
+            checked.provisional = projections.map(|(ids, _)| ParentProjection::Computed(ids));
+        }
         Ok(checked)
     """)
     prepared("decode_with_parent_result", """
@@ -7760,12 +7846,12 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
             let slot = self.slot(&resident).try_lock().ok()?;
             let old = slot.as_ref()?;
             let accepted = if prepared { old.prepared } else { old.ordinary };
-            if !accepted || !old.image.registry.same_installation(&registry) || old.image.wire.as_slice() != wire {
+            if !accepted || !old.image.registry.same_installation(&registry) {
                 return None;
             }
             (old.identities.clone(), old.image.clone())
         };
-        if !eligible(&resident) { return None; }
+        if image.wire.as_slice() != wire || !eligible(&resident) { return None; }
         let frame = wire.strip_prefix(&[SignedBlock::WIRE_VERSION])?;
         crate::block::verify_ordinary_frame(resident.as_ref(), frame).ok()?;
         registry.current().then_some(MeasuredBlockWire {
@@ -7774,10 +7860,7 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
     """)
     cache("into_measured_parent", """
         match self.prepared_registry.take() {
-            Some(registry) => {
-                let provisional = self.provisional.take().map(|ids| (ids, None));
-                cache.measure_checked(self, shell, registry, true, provisional)
-            }
+            Some(registry) => cache.measure_checked(self, shell, registry, true, None),
             None => self.into_measured(shell),
         }
     """)
@@ -7788,7 +7871,7 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
         }
         if let Ok(mut slot) = self.slot(&checked.block).try_lock()
             && let Some(old) = slot.as_mut()
-            && old.merge(wire, &registry, prepared)
+            && old.merge(wire, &registry, prepared, checked.provisional.as_ref())
         {
             let identities = old.identities.clone();
             let image = old.image.clone();
@@ -7799,6 +7882,10 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
                 identities: Some(identities), parent_image: Some(image),
             };
         }
+        let provisional = match checked.provisional.take() {
+            Some(ParentProjection::Computed(ids)) => Some((ids, None)),
+            _ => provisional,
+        };
         let (mut measured, digest) = match provisional {
             Some((identities, digest)) => (
                 MeasuredBlockWire {
@@ -7816,7 +7903,7 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
         let ids = measured.reusable()?;
         if !eligible_context(wire.len()) || !registry.current() { return None; }
         let mut slot = self.slot(measured.block()).try_lock().ok()?;
-        if let Some(old) = slot.as_mut() && old.merge(wire, &registry, prepared) {
+        if let Some(old) = slot.as_mut() && old.merge(wire, &registry, prepared, None) {
             return Some(old.image.clone());
         }
         static BUDGET: OnceLock<AllocationBudget> = OnceLock::new();
@@ -7834,8 +7921,15 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
         Some(image)
     """)
     cache("merge", """
-        if !self.image.registry.same_installation(registry) || self.image.wire.as_slice() != wire {
-            return false;
+        if !self.image.registry.same_installation(registry) { return false; }
+        let compared = prepared && self.ordinary && matches!(
+            prior, Some(ParentProjection::Compared { source, image })
+                if std::ptr::eq(*source, wire) && Image::ptr_eq(image, &self.image)
+        );
+        if !compared && self.image.wire.as_slice() != wire { return false; }
+        #[cfg(all(test, feature = ""))]
+        if compared {
+            tests::IMAGE_HITS.set(tests::IMAGE_HITS.get() + 1);
         }
         self.ordinary |= !prepared;
         self.prepared |= prepared;
@@ -8257,8 +8351,11 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "checked.provisional = projections.map("),
     ("parent", "old.ordinary"),
     ("parent", "old.image.registry.same_installation(registry)"),
-    ("parent", "old.image.wire.as_slice() == wire"),
-    ("parent", "ResultOverlap::Checked(wire, old.source_digest)"),
+    ("parent", "let digest = old.source_digest"),
+    ("parent", "image.wire.as_slice() == wire"),
+    ("parent", "ResultOverlap::Checked(wire, digest)"),
+    ("parent", "checked.provisional = Some(ParentProjection::Compared"),
+    ("parent", "source: wire,"),
     ("parent", "previous.ptr_eq(current)"),
     ("parent", "self.same_installation(&Self::capture())"),
     ("signatures", "input.belongs_to(&self.budget)"),
@@ -8285,7 +8382,11 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "old.image.registry.same_installation(&registry)"),
     ("parent", "old.image.wire.as_slice() != wire"),
     ("parent", "crate::block::verify_ordinary_frame(resident.as_ref(), frame)"),
-    ("parent", "cache.measure_checked(self, shell, registry, true, provisional)"),
+    ("parent", "image.wire.as_slice() != wire || !eligible(&resident)"),
+    ("parent", "cache.measure_checked(self, shell, registry, true, None)"),
+    ("parent", "checked.provisional.as_ref()"),
+    ("parent", "Some(ParentProjection::Computed(ids)) => Some((ids, None))"),
+    ("parent", "old.merge(wire, &registry, prepared, None)"),
     ("parent", "self.observe(&measured, wire, registry, prepared, digest)"),
     ("parent", "let image = old.image.clone()"),
     ("parent", "return Some(old.image.clone())"),
@@ -8296,6 +8397,10 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "image: image.clone()"),
     ("parent", "(old.identities.clone(), old.image.clone())"),
     ("parent", "self.image.registry.same_installation(registry)"),
+    ("parent", "let compared = prepared"),
+    ("parent", "std::ptr::eq(*source, wire)"),
+    ("parent", "Image::ptr_eq(image, &self.image)"),
+    ("parent", "!compared && self.image.wire.as_slice() != wire"),
     ("parent", "self.image.wire.as_slice() != wire"),
     ("parent", "self.ordinary |= !prepared"),
     ("parent", "self.prepared |= prepared"),

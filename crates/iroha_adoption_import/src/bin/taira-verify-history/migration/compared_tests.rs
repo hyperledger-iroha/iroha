@@ -185,10 +185,24 @@ fn a_change_in_the_old_state_alone_is_refused() {
             "1759: account_roles",
             with_table(source, "account_roles", &without_first_row),
         ),
-        // A stake share.
+        // Removing a share leaves the validator's recorded stake inconsistent.
+        (
+            "1760: public_lane_validators",
+            with_table(source, "public_lane_stake_shares", &without_first_share),
+        ),
+        // A share filed under another staker's key fails the share check itself.
         (
             "1760: public_lane_stake_shares",
-            with_table(source, "public_lane_stake_shares", &without_first_share),
+            with_table(source, "public_lane_stake_shares", &|table| {
+                let mut table: Value = json::from_str(table).unwrap();
+                let rows = table
+                    .get_mut("blocks")
+                    .and_then(Value::as_array_mut)
+                    .unwrap();
+                let other = rows[1].get("value").unwrap().clone();
+                *rows[0].get_mut("value").unwrap() = other;
+                json::to_json(&table).unwrap()
+            }),
         ),
         // An offline payout.
         (

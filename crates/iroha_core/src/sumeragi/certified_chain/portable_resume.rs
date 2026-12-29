@@ -193,6 +193,56 @@ pub(super) fn portable_parent(
 }
 
 impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
+    /// Rewalk the sealed prefix from the attestation's exact genesis decision, then
+    /// authenticate the original full successor and every native frame up to the target.
+    /// Neither a prior genesis-only read nor a shared prefix may skip this source check.
+    #[inline(never)]
+    pub(in crate::sumeragi) fn certified_portable_attestation(
+        &self,
+        height: u64,
+        genesis: (HashOf<IrohaHeader>, Hash32, Hash32),
+    ) -> Result<CertifiedBlock, ExecutionAttemptError<ChainReadError>> {
+        let view = match &self.source {
+            ChainSource::State(view) if self.terminal.is_none() => *view,
+            _ => return Err(ChainReadError::NotInView { height }.into()),
+        };
+        self.root.require_current(height)?;
+        let kura = view.kura();
+        let cut = kura
+            .checkpoint_prefix_height()
+            .filter(|cut| height > *cut)
+            .ok_or(ChainReadError::NotInView { height })?;
+        // A funded proof-window recheck only lends the cut. Attestation also
+        // needs the original genesis decision from the interior of the prefix.
+        let hashes = view.block_hashes();
+        let mut first = None;
+        let sealed = kura
+            .walk_checkpoint_prefix_lookup(
+                view.chain_id(),
+                *view.network_id(),
+                hashes.len(),
+                &|index| hashes.get(index).copied(),
+                &mut |parent| {
+                    if parent.header().height().get() == GENESIS_HEIGHT {
+                        first = Some((parent.header().hash(), parent.core_hash(), parent.result()));
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|error| {
+                error.map_rejection(|error| ChainReadError::Malformed {
+                    height: cut,
+                    reason: error.to_string(),
+                })
+            })?
+            .ok_or(ChainReadError::NotInView { height })?;
+        if first != Some(genesis) {
+            return Err(ChainReadError::ForeignGenesis.into());
+        }
+        let mut prefix = self.join_portable_successor(&sealed)?;
+        self.check_certificate_at_prefix(&mut prefix, self.source.block(height)?, height)
+    }
+
     pub(super) fn portable_native_prefix(
         &self,
         target: u64,
@@ -200,8 +250,15 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
         let Some(sealed) = self.source.portable_checkpoint(target)? else {
             return Ok(None);
         };
+        self.join_portable_successor(&sealed).map(Some)
+    }
+
+    fn join_portable_successor(
+        &self,
+        sealed: &VerifiedPortableCheckpointV1,
+    ) -> Result<VerifiedPrefix, ExecutionAttemptError<ChainReadError>> {
         let mut parent = portable_parent(
-            &sealed,
+            sealed,
             self.instance,
             self.root_scope,
             AuthorityOwner::Transient,
@@ -226,13 +283,13 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
             None,
             None,
         )?;
-        Ok(Some(VerifiedPrefix {
+        Ok(VerifiedPrefix {
             tip: original,
             schedule: prepared.schedule,
             authority: prepared.authority,
             validation: parent.validation,
             proof_source: None,
-        }))
+        })
     }
 }
 

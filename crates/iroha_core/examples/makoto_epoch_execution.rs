@@ -485,6 +485,7 @@ fn elected(dest: &Path, capture: Capture) -> Result<()> {
             height,
             view: 0,
             header: authorized.header().clone(),
+            exclusion: None,
             justify: None,
             parent_qc,
             sig: Signature([0; 96]),

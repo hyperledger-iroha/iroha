@@ -9,10 +9,10 @@ Theorems over `CompiledOwnProposalProgram`, the projection of the reviewed MIR o
 `resend_recorded_proposal`.
 
 A leader votes Prepare for its own proposal without `on_proposal`: one of four
-callers hands `send_proposal(me, block, justify)` a block and a justification, and
+callers supplies `send_proposal` with a block and its signed attachments, and
 `send_proposal` ends with `accept_proposal(None, proposal, bh, ad)`
 (`CompiledJustifyProgram.accept`) when no proposal is held. `Rule P view justify bh`
-is the view-change rule at one proposal: at view zero no TC; above it a TC for
+describes the ordinary branch. At view zero there is no TC. Later views use a TC for
 `view − 1` with property `P` whose PrepareQC, when present, names `bh`.
 
 * `rule_propose`, `rule_repropose`: `propose` and `try_repropose` take the TC from
@@ -23,14 +23,14 @@ is the view-change rule at one proposal: at view zero no TC; above it a TC for
   TC of `view − 1` and carries no PrepareQC.
 * `rule_authored`: the fresh block of `request_authoring` and `on_payload_authored`
   is justified by `Core.high_tc` read at `request_authoring`, which tests the TC's
-  view but not its PrepareQC (`authoring_ignores_lock`). The rule holds under
-  `gate`: that TC carries no PrepareQC. `gate` is the hypothesis that a fresh build
-  at view `w + 1` was started by `propose`'s fresh arm for the same TC
-  (`propose_build`); see `Sent.authored`.
+  view. At reservation a high requires exclusion evidence. The plain rule holds under
+  `gate` when that TC carries no PrepareQC. `authored_gate` derives the condition
+  from the plain reservation. The separate `OverrideSent` branch handles a high
+  with its authenticated exclusion witness.
 * `rule_resend`: the resend path re-sends the recorded proposal of the view; the rule
   holds when the record satisfies it. `recorded_rule` shows the record `propose_block`
   writes satisfies it whenever its call does.
-* `own_rule`: the rule for every `accept_proposal(None, ..)` call, by source.
+* `own_rule`: the stronger rule for each no-exclusion call, by source.
 * `own_view_zero`: at view zero an own proposal carries no TC, and the held proposal
   expects no result (`accept_zero`).
 
@@ -354,35 +354,58 @@ theorem recorded_rule {P : TcHead → Prop} {b : BlockIn} {o : BlockOut} (blocke
     exact rule
   · simp [has] at hr
 
-/-- **Fresh value under a lock, at the function level.** `request_authoring` stores
-`TC(view − 1)` whatever its PrepareQC, and `on_payload_authored` → `propose_block` →
-`send_proposal` then accept a fresh block whose hash differs from the PrepareQC's while the
-held proposal expects the PrepareQC's result. A real execution reaches this only if a fresh
-build runs at a view whose `Core.high_tc` carries a PrepareQC, which `gate` excludes. -/
-theorem authoring_ignores_lock :
-    ∃ (a : AuthoringIn) (d : AuthoredIn) (b : BlockIn) (o : BlockOut) (s : SendIn) (tc : TcHead) (q : QC),
-      a.highTc = some tc ∧ tc.high = some q ∧ requestAuthoring a = some (some tc) ∧
-      d.authoring = some (some tc) ∧ d.originView = a.view ∧
-      onPayloadAuthored d = some (b.body, b.justify) ∧ proposeBlock b = some o ∧
-      s.body = o.body ∧ s.justify = o.justify ∧ s.view = d.view ∧
-      (sendProposal s).accepts = some (a.view, some tc, s.hash s.body) ∧
-      s.hash s.body ≠ q.fields.value.blockHash ∧
-      (accept a.view (some tc) (s.hash s.body)).expected = some q.fields.value.result := by
-  let q : QC := ⟨⟨.prepare, 1, 0, 5, 0, ⟨7, 8⟩⟩, [0, 1, 2], 0⟩
-  let tc : TcHead := ⟨5, 0, true, some q⟩
-  let me : Me := ⟨0, 1⟩
-  let a : AuthoringIn := ⟨some me, 1, some tc⟩
-  let d : AuthoredIn := ⟨false, some me, true, false, false, some 3, 3, some (some tc), false, 5, 5, 1, 1,
-    false, false, false, true, false, 0, 40⟩
-  let b : BlockIn := ⟨some me, 40, some tc, fun x => x, 1, true⟩
-  let o : BlockOut := ⟨me, 40, some tc, some ⟨1, 40, some tc⟩⟩
-  let s : SendIn := ⟨40, some tc, fun x => x, none, some 9, 1, none⟩
-  exact ⟨a, d, b, o, s, tc, q, rfl, rfl, by decide, rfl, rfl, by decide, by decide, rfl, rfl, rfl,
-    by decide, by decide, by decide⟩
+/-- At reservation a high can be overridden only with the exact current
+contrary TC and the same pair comparison used by receiving validators. -/
+theorem authored_override {i : AuthoredIn} {b : Nat} {tc : TcHead}
+    {e : Option Exclusion} (high : tc.high.isSome = true)
+    (sent : authoredAttachments i = some (b, some tc, e)) :
+    ∃ w, e = some w ∧ i.alternate = some w ∧ permitsFresh tc w = true ∧
+      (accept i.view (required (some tc) e) b).expected = none := by
+  unfold authoredAttachments at sent
+  split at sent
+  · contradiction
+  split at sent
+  · contradiction
+  · cases sent
+  next body original _ =>
+    cases alt : i.alternate with
+    | none =>
+      simp only [alt] at sent
+      split at sent
+      · contradiction
+      · cases sent
+        contradiction
+    | some w =>
+      by_cases ok : permitsFresh original w = true
+      · simp only [alt, Option.filter_some, ok, ite_true, Option.map_some] at sent
+        split at sent
+        · cases sent
+          exact ⟨w, rfl, rfl, ok, rfl⟩
+        · cases sent
+          contradiction
+      · simp only [alt, Option.filter_some, ok] at sent
+        split at sent
+        · contradiction
+        · cases sent
+          contradiction
 
-/-! ## Every own proposal -/
+/-- The plain fresh-authoring branch cannot silently ignore a PrepareQC. -/
+theorem authored_gate {a : AuthoringIn} {d : AuthoredIn} {j : Option TcHead} {b : Nat}
+    {just : Option TcHead} (stored : requestAuthoring a = some j)
+    (taken : d.authoring = some j) (sent : onPayloadAuthored d = some (b, just))
+    (tc : TcHead) (hh : a.highTc = some tc) (nextView : tc.view.toNat + 1 = a.view.toNat) :
+    tc.high = none := by
+  rcases requestAuthoring_some stored with ⟨zero, _⟩ | ⟨t, rfl, high, _⟩
+  · simp [zero] at nextView
+  · rw [hh] at high
+    cases high
+    cases h : tc.high with
+    | none => rfl
+    | some _ => simp [onPayloadAuthored, taken, h] at sent
 
-/-- The compiled calls that reach `send_proposal(me, block, justify)`, observed as `s`, by
+/-! ## Ordinary own proposals -/
+
+/-- The plain calls that reach `send_proposal` without an exclusion, observed as `s`, by
 caller (call-site inventory `CompiledOwnProposalProgram.callSites`). `P` is the property of
 every TC a source may carry. Hypotheses:
 
@@ -394,10 +417,9 @@ every TC a source may carry. Hypotheses:
 * `taken`, `origin`: the justification and origin view `on_payload_authored` reads from
   `fresh_build.authoring` are those `request_authoring` stored (writer inventory
   `stateWriters`: only `request_authoring` sets it, only `on_payload_authored` takes it).
-* `gate`: at `request_authoring`, `Core.high_tc` of `view − 1` carries no PrepareQC. [rust]
-  the build state machine: a fresh build above view zero is started only by `propose`'s
-  fresh arm (`propose_build`), `reset_view` clears it at every view change and
-  `on_verified_tc` replaces `high_tc` only by a TC of a higher view.
+* `gate` says the preceding TC carried no PrepareQC. The plain reservation
+  establishes this through `authored_gate`. A build started by `retry_excluded_high`
+  can instead use the exclusion branch, covered by `OverrideSent`.
 * `rule`: the record's proposal obeys the rule. `recorded_rule` for a record
   `propose_block` wrote; [rust] `SafetyRecord::check_consistency` for a restored one;
   `SafetyRecord::fresh` records none. -/
@@ -521,7 +543,7 @@ theorem sent_repropose : Sent P send :=
 theorem sent_authored : Sent P ⟨40, some tcNoLock, fun x => x, none, some 9, 4, none⟩ :=
   .authored ⟨some me, 4, some tcNoLock⟩ (some tcNoLock) rfl
     ⟨false, some me, true, false, false, some 3, 3, some (some tcNoLock), false, 5, 5, 4, 4,
-      false, false, false, true, false, 0, 40⟩ rfl rfl
+      false, false, false, true, false, 0, 40, none⟩ rfl rfl
     ⟨some me, 40, some tcNoLock, fun x => x, 4, true⟩
     ⟨me, 40, some tcNoLock, some ⟨4, 40, some tcNoLock⟩⟩ rfl rfl rfl rfl rfl
     (fun _ h _ => by cases h; rfl) (fun _ h => by cases h; rfl)

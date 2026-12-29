@@ -14,6 +14,8 @@
 //!
 //! [`CertifiedTestChain::commit_at`]: crate::sumeragi::test_chain::CertifiedTestChain::commit_at
 
+/// Offline, full-capacity device images for the four-daemon F40 test.
+pub mod f40;
 mod native_fixture;
 /// Genuine native signatures over synthetic execution results for integration tests.
 pub use native_fixture::NativeFinalityFixture;

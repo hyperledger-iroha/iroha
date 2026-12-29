@@ -36,9 +36,9 @@ def replace_in_item(mir, header, old, new):
 
 JUSTIFY = "::justify_defect(_1: &message::Proposal"
 HEADER = "::header_defect(_1: &message::Proposal"
-HEADER_FILTER = "::header_defect::{closure#2}(_1:"
-ACCEPT_FILTER = "::accept_proposal::{closure#1}(_1:"
-ACCEPT_FIELD = "::accept_proposal::{closure#2}(_1:"
+HEADER_FILTER = "::header_defect::{closure#1}(_1:"
+ACCEPT_FILTER = "::accept_proposal::{closure#0}(_1:"
+ACCEPT_FIELD = "::accept_proposal::{closure#1}(_1:"
 CERTIFIED = "::certified_results(_1: &Core, _2: Hash32)"
 ON_PROPOSAL = "::on_proposal(_1: &mut Core, _2: &types::PublicKey, _3: message::Proposal"
 CHECK_JUSTIFY = "::check_justify(_1: &mut Core, _2: &message::Proposal)"
@@ -56,12 +56,19 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
 
 @pytest.mark.parametrize(("header", "old", "new", "lean"), [
     # A TC of another height would justify the proposal.
-    (JUSTIFY, "_14 = Ne(move _15, copy _2)", "_14 = Eq(move _15, copy _2)", "tc.height == height"),
+    (JUSTIFY, "_17 = Ne(move _18, copy _2)", "_17 = Eq(move _18, copy _2)", "tc.height == height"),
     # A TC two views below would justify the proposal.
-    (JUSTIFY, "checked_sub(copy _11, const 1_u64)", "checked_sub(copy _11, const 2_u64)", "checkedSub view 2"),
+    (JUSTIFY, "checked_sub(copy _14, const 1_u64)", "checked_sub(copy _14, const 2_u64)", "checkedSub view 2"),
+    ("::permits_fresh_with(_1:", "_12 = Le(move _13, move _14)", "_12 = Lt(move _13, move _14)",
+     "decide (w.tc.view < tc.view)"),
+    ("::permits_fresh_with::{closure#0}(_1:", "_3 = Le(move _4, move _5)", "_3 = Ge(move _4, move _5)",
+     "decide (q.fields.view ≥ w.tc.view)"),
+    ("::permits_fresh_with::{closure#0}::{closure#0}(_1:",
+     "_0 = <Hash32 as PartialEq>::ne(move _3, move _4)", "_0 = <Hash32 as PartialEq>::eq(move _3, move _4)",
+     "a.fields.value.blockHash == q.fields.value.blockHash"),
     # The TC rule inverted.
-    (HEADER, "_61 = <Hash32 as PartialEq>::ne(move _62, move _63)",
-     "_61 = <Hash32 as PartialEq>::eq(move _62, move _63)", "if bh == q.fields.value.blockHash"),
+    (HEADER, "_59 = <Hash32 as PartialEq>::ne(move _60, move _61)",
+     "_59 = <Hash32 as PartialEq>::eq(move _60, move _61)", "if bh == q.fields.value.blockHash"),
     (HEADER_FILTER, "_3 = Gt(move _4, const 0_u64)", "_3 = Ge(move _4, const 0_u64)", "decide (view ≥ 0)"),
     (ACCEPT_FILTER, "_3 = Gt(move _4, const 0_u64)", "_3 = Ge(move _4, const 0_u64)", "decide (view ≥ 0) && !noTcRule)).map"),
     # The expected result taken from the block hash.
@@ -87,10 +94,19 @@ def test_disabled_tc_rule_reaches_lean(gate, reducer_mir):
     ("::check_justify::{closure#0}(_1:", "switchInt(move _3) -> [0: bb3, otherwise: bb2];",
      "switchInt(move _3) -> [0: bb2, otherwise: bb2];"),
     # Accept whatever justify_defect returned.
-    (ON_PROPOSAL, "switchInt(move _39) -> [1: bb16, 0: bb17, otherwise: bb70];",
-     "switchInt(move _39) -> [1: bb17, 0: bb17, otherwise: bb70];"),
+    (ON_PROPOSAL, "switchInt(move _39) -> [1: bb16, 0: bb17, otherwise: bb76];",
+     "switchInt(move _39) -> [1: bb17, 0: bb17, otherwise: bb76];"),
     # check_justify runs the TC handler whatever the defect.
-    (CHECK_JUSTIFY, "switchInt(move _5) -> [0: bb6, otherwise: bb3];", "switchInt(move _5) -> [0: bb3, otherwise: bb3];"),
+    (CHECK_JUSTIFY, "switchInt(move _5) -> [0: bb10, otherwise: bb3];", "switchInt(move _5) -> [0: bb3, otherwise: bb3];"),
+    # Reject replacing a comparison with a self-comparison, even at the same field offset.
+    ("::permits_fresh_with(_1:", "_13 = copy ((*_2).3: u64)", "_13 = copy ((*_1).3: u64)"),
+    ("::permits_fresh_with(_1:", "_13 = copy ((*_2).3: u64)", "_13 = copy ((*_2).30: u64)"),
+    ("::permits_fresh_with(_1:", "_13 = copy ((*_2).3: u64)", "_13 = copy ((*_2).3: u32)"),
+    ("::permits_fresh_with(_1:", "_8 = &((*_2).1: types::EpochId)", "_8 = &((*_1).1: types::EpochId)"),
+    ("::justify_defect::{closure#0}(_1:", "switchInt(move _3) -> [0: bb3, otherwise: bb2]",
+     "switchInt(move _3) -> [0: bb3, otherwise: bb3]"),
+    ("::required_high::{closure#0}(_1:", "is_none(move _3)", "is_some(move _3)"),
+    ("::att_digest(_1: &message::Proposal", "move _5, move _7", "move _5, move _3"),
     # A missing justification is accepted above view zero.
     (JUSTIFY, "switchInt(move _8) -> [0: bb5, 1: bb4, otherwise: bb3];",
      "switchInt(move _8) -> [0: bb7, 1: bb4, otherwise: bb3];"),

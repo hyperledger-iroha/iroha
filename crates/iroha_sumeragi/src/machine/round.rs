@@ -241,6 +241,7 @@ impl Core {
         self.timeouts = vec![None; cfg.committee.n()];
         self.high_pqc = None;
         self.high_tc = None;
+        self.alternate_tc = None;
         self.exec.clear();
         self.cert_cache.reset(4 * cfg.committee.n());
         self.reported.clear();

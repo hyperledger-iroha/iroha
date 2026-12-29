@@ -35999,6 +35999,17 @@
           ]
         },
         {
+          "reason": "The Ironwood proposal must follow the signing-key activation at height 3720. This comparison enforces the order of governed selections and places no limit on work or payload size.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/runtime/ironwood/parliament.rs",
+              "sites": {
+                "height <= 3720": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "A voting upgrade selects an election at E, prepares at E+1 and activates at E+2. The checks prevent overlapping orders and premature activation. They govern election timing.",
           "files": [
             {

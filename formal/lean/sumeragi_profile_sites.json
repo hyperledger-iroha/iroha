@@ -14,7 +14,7 @@
     "Sumeragi.ProfileSites.capacity_of_vec",
     "Sumeragi.ProfileSites.capacity_of_max"
    ],
-   "note": "enter_height's 4 * cfg.committee.n() (round.rs:245). CompiledEnter.Capacity is exactly this product's bound; it holds for every committee vector of elements of at least 4 bytes (PublicKey is 24) and for MAX_COMMITTEE_SIZE = 1024."
+   "note": "enter_height's 4 * cfg.committee.n() (round.rs:246). CompiledEnter.Capacity is exactly this product's bound; it holds for every committee vector of elements of at least 4 bytes (PublicKey is 24) and for MAX_COMMITTEE_SIZE = 1024."
   },
   "enter-debug-bound": {
    "class": "reachable-harmless",
@@ -43,7 +43,7 @@
    "lean": [
     "Sumeragi.ProfileSites.report_cap_fits"
    ],
-   "note": "Core::report's 3 * (3 * self.n() + 1) (machine/mod.rs:869). Fits usize for every committee vector of elements of at least 8 bytes. The pool translator checks report's MIR text and projects it away, so no generated definition carries the cap."
+   "note": "Core::report's 3 * (3 * self.n() + 1) (machine/mod.rs:873). Fits usize for every committee vector of elements of at least 8 bytes. The pool translator checks report's MIR text and projects it away, so no generated definition carries the cap."
   },
   "iterator-count": {
    "class": "unreachable",
@@ -164,7 +164,7 @@
    "lean": [
     "Sumeragi.ProfileSites.recent_headers_capacity"
    ],
-   "note": "restart blank's VecDeque::with_capacity(headers.len() - skip) (machine/restart.rs:176; read by the view-invariant and resend translators). In the MIR, skip is usize::saturating_sub of an earlier Vec::len of the same vector (bb12-bb14, shared borrows, nothing else in the chain), which --check re-establishes at the site (PREMISES). recent_headers_capacity: with saturating_sub as core documents it, the overflow flag is false for every len and window, and the capacity is min len window."
+   "note": "restart blank's VecDeque::with_capacity(headers.len() - skip) (machine/restart.rs:182; read by the view-invariant and resend translators). In the MIR, skip is usize::saturating_sub of an earlier Vec::len of the same vector (bb12-bb14, shared borrows, nothing else in the chain), which --check re-establishes at the site (PREMISES). recent_headers_capacity: with saturating_sub as core documents it, the overflow flag is false for every len and window, and the capacity is min len window."
   },
   "default-sizes": {
    "class": "unreachable",
@@ -183,7 +183,7 @@
    "lean": [
     "Sumeragi.ProfileSites.replay_footprint_fits"
    ],
-   "note": "Core::footprint adds the live Pools::len and frozen Prepare vector length (machine/mod.rs:718). The gate checks those exact operands. The bound assumes at most three live views of two vote kinds with n seats each, at most 2n replay slots, and a committee vector of elements of at least 8 bytes on the 64-bit target."
+   "note": "Core::footprint adds the live Pools::len and frozen Prepare vector length (machine/mod.rs:722). The gate checks those exact operands. The bound assumes at most three live views of two vote kinds with n seats each, at most 2n replay slots, and a committee vector of elements of at least 8 bytes on the 64-bit target."
   }
  },
  "scans": [
@@ -585,6 +585,20 @@
     "const-eval overflow": 0
    }
   },
+  "const propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::retry_excluded_high::promoted[0]: &Build =": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
   "const restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_matches_tip::{closure#0}::promoted[0]: &VoteKind =": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
@@ -900,6 +914,7 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
+    "build_state_mir",
     "enter_mir"
    ],
    "independent": {
@@ -928,6 +943,7 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
+    "build_state_mir",
     "enter_mir"
    ],
    "independent": {
@@ -3663,7 +3679,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::status_message::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/intake.rs}, _2: &Held) -> Hash32": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::status_message::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/intake.rs}, _2: &machine::Held) -> Hash32": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -3902,20 +3918,6 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::clone(_1: &Held) -> Held": {
-   "section": "reducer",
-   "crate": "iroha_sumeragi",
-   "readers": [
-    "justify_mir"
-   ],
-   "independent": {
-    "bounds": 0,
-    "division": 0,
-    "unwrap": 0,
-    "panic": 0,
-    "const-eval overflow": 0
-   }
-  },
   "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::clone(_1: &Mine) -> Mine": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
@@ -3970,6 +3972,22 @@
    "crate": "iroha_sumeragi",
    "readers": [
     "wanted_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::clone(_1: &machine::Held) -> machine::Held": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "justify_mir",
+    "record_check_mir"
    ],
    "independent": {
     "bounds": 0,
@@ -4133,7 +4151,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::custody_class::{closure#3}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &Held) -> bool": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::custody_class::{closure#3}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4176,6 +4194,20 @@
     "restore_view_mir",
     "signing_trace_mir",
     "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::eq(_1: &Build, _2: &Build) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir"
    ],
    "independent": {
     "bounds": 0,
@@ -4842,7 +4874,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::named_bodies::{closure#4}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &&Held) -> bool": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::named_bodies::{closure#4}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &&machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4860,7 +4892,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::named_bodies::{closure#5}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &Held) -> (u64, Hash32)": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::named_bodies::{closure#5}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &machine::Held) -> (u64, Hash32)": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4952,7 +4984,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::needed_bodies::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &Held) -> Hash32": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::needed_bodies::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &machine::Held) -> Hash32": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5785,7 +5817,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::after_body::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: &Held) -> bool": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::after_body::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -6579,6 +6611,22 @@
     "const-eval overflow": 0
    }
   },
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::att_digest(_1: &message::Proposal, _2: &dyn crypto::Crypto) -> Hash32": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "justify_mir",
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
   "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::byte(_1: VoteKind) -> u8": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
@@ -6815,6 +6863,7 @@
     "justify_mir",
     "learn_mir",
     "own_proposal_mir",
+    "record_check_mir",
     "timeout_link_mir",
     "timeout_pool_mir"
    ],
@@ -6884,7 +6933,9 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
-    "justify_mir"
+    "build_state_mir",
+    "justify_mir",
+    "record_check_mir"
    ],
    "independent": {
     "bounds": 0,
@@ -6894,25 +6945,13 @@
     "const-eval overflow": 0
    }
   },
-  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::header_defect::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/message.rs}, _2: &TimeoutCert) -> std::option::Option<&Qc>": {
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::header_defect::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/message.rs}, _2: &&Qc) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
-    "justify_mir"
-   ],
-   "independent": {
-    "bounds": 0,
-    "division": 0,
-    "unwrap": 0,
-    "panic": 0,
-    "const-eval overflow": 0
-   }
-  },
-  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::header_defect::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/message.rs}, _2: &&Qc) -> bool": {
-   "section": "reducer",
-   "crate": "iroha_sumeragi",
-   "readers": [
-    "justify_mir"
+    "build_state_mir",
+    "justify_mir",
+    "record_check_mir"
    ],
    "independent": {
     "bounds": 0,
@@ -6958,7 +6997,25 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
-    "justify_mir"
+    "build_state_mir",
+    "justify_mir",
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::justify_defect::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/message.rs}, _2: &TimeoutCert) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "justify_mir",
+    "record_check_mir"
    ],
    "independent": {
     "bounds": 0,
@@ -6995,6 +7052,54 @@
     "timeout_pool_mir",
     "verifier_mir",
     "verifier_mir.tc"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::permits_fresh_with(_1: &TimeoutCert, _2: &TimeoutCert) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "justify_mir",
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::permits_fresh_with::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/message.rs}, _2: &Qc) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "justify_mir",
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::permits_fresh_with::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/message.rs}, _2: &Qc) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "justify_mir",
+    "record_check_mir"
    ],
    "independent": {
     "bounds": 0,
@@ -7044,6 +7149,38 @@
    "crate": "iroha_sumeragi",
    "readers": [
     "pool_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::required_high(_1: &message::Proposal) -> std::option::Option<&Qc>": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "justify_mir",
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::required_high::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/message.rs}, _2: &&Qc) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "justify_mir",
+    "record_check_mir"
    ],
    "independent": {
     "bounds": 0,
@@ -7259,6 +7396,7 @@
     "intake_mir",
     "justify_mir",
     "learn_mir",
+    "record_check_mir",
     "timeout_link_mir",
     "timeout_pool_mir"
    ],
@@ -7290,6 +7428,126 @@
    "crate": "iroha_sumeragi",
    "readers": [
     "validate_height_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn predecessor::<impl at crates/iroha_sumeragi/src/safety/predecessor.rs>::from(_1: Certificate) -> Qc": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "cache_writers_mir",
+    "cert_cache_mir",
+    "commit_height_ir",
+    "enter_mir",
+    "form_tc_mir",
+    "install_mir",
+    "intake_mir",
+    "justify_mir",
+    "learn_mir",
+    "own_proposal_mir",
+    "record_check_mir",
+    "restore_view_mir",
+    "signer_keys_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir",
+    "tmo_encoder_mir",
+    "verifier_mir",
+    "verifier_mir.tc"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn predecessor::<impl at crates/iroha_sumeragi/src/safety/predecessor.rs>::from(_1: TimeoutCertificate) -> TimeoutCert": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "cache_writers_mir",
+    "cert_cache_mir",
+    "enter_mir",
+    "form_tc_mir",
+    "justify_mir",
+    "learn_mir",
+    "own_proposal_mir",
+    "record_check_mir",
+    "restore_view_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir",
+    "tmo_encoder_mir",
+    "verified_tc_mir",
+    "verifier_mir",
+    "verifier_mir.tc"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn predecessor::<impl at crates/iroha_sumeragi/src/safety/predecessor.rs>::from(_1: predecessor::Record) -> SafetyRecord": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "cache_writers_mir",
+    "cert_cache_mir",
+    "enter_mir",
+    "intake_mir",
+    "own_proposal_mir",
+    "record_check_mir",
+    "restore_view_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn predecessor::<impl at crates/iroha_sumeragi/src/safety/predecessor.rs>::from::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/safety/predecessor.rs}, _2: predecessor::Proposal) -> RecordedProposal": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "enter_mir",
+    "own_proposal_mir",
+    "record_check_mir",
+    "restore_view_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn predecessor::<impl at crates/iroha_sumeragi/src/safety/predecessor.rs>::from::{closure#3}(_1: {closure@crates/iroha_sumeragi/src/safety/predecessor.rs}, _2: predecessor::Timeout) -> RecordedTimeout": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "enter_mir",
+    "record_check_mir",
+    "restore_view_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir"
    ],
    "independent": {
     "bounds": 0,
@@ -7898,6 +8156,7 @@
     "build_state_mir",
     "intake_mir",
     "justify_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "signing_trace_mir",
@@ -7912,12 +8171,13 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::accept_proposal::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &TimeoutCert) -> std::option::Option<&Qc>": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::accept_proposal::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&Qc) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
     "build_state_mir",
     "justify_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "signing_trace_mir",
@@ -7932,12 +8192,13 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::accept_proposal::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&Qc) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::accept_proposal::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Qc) -> Hash32": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
     "build_state_mir",
     "justify_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "signing_trace_mir",
@@ -7952,27 +8213,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::accept_proposal::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Qc) -> Hash32": {
-   "section": "reducer",
-   "crate": "iroha_sumeragi",
-   "readers": [
-    "build_state_mir",
-    "justify_mir",
-    "resend_mir",
-    "restore_view_mir",
-    "signing_trace_mir",
-    "verified_tc_mir",
-    "view_invariant_mir"
-   ],
-   "independent": {
-    "bounds": 0,
-    "division": 0,
-    "unwrap": 0,
-    "panic": 0,
-    "const-eval overflow": 0
-   }
-  },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::accept_proposal::{closure#3}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}) -> std::vec::Vec<types::PublicKey>": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::accept_proposal::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}) -> std::vec::Vec<types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -7998,6 +8239,7 @@
     "build_state_mir",
     "justify_mir",
     "own_proposal_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "signing_trace_mir",
@@ -8012,13 +8254,14 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::certified_results::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::certified_results::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
     "build_state_mir",
     "justify_mir",
     "own_proposal_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "signing_trace_mir",
@@ -8040,6 +8283,7 @@
     "build_state_mir",
     "justify_mir",
     "own_proposal_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "signing_trace_mir",
@@ -8060,6 +8304,7 @@
    "readers": [
     "build_state_mir",
     "justify_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "signing_trace_mir",
@@ -8080,6 +8325,7 @@
    "readers": [
     "build_state_mir",
     "justify_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "signing_trace_mir",
@@ -8114,7 +8360,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::check_held::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::check_held::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8142,6 +8388,7 @@
     "justify_mir",
     "learn_mir",
     "own_proposal_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "signing_trace_mir",
@@ -8166,6 +8413,7 @@
     "cache_writers_mir",
     "justify_mir",
     "learn_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "signing_trace_mir",
@@ -8298,7 +8546,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::maybe_execute::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Held) -> Hash32": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::maybe_execute::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &machine::Held) -> Hash32": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8415,7 +8663,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_outcome::{closure#0}(_1: &{closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_outcome::{closure#0}(_1: &{closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8434,7 +8682,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_outcome::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_outcome::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8479,6 +8727,7 @@
     "build_state_mir",
     "intake_mir",
     "justify_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "signing_trace_mir",
@@ -8493,7 +8742,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_proposal::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_proposal::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8512,7 +8761,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_proposal::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_proposal::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8537,6 +8786,7 @@
    "readers": [
     "build_state_mir",
     "justify_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "signing_trace_mir",
@@ -8713,7 +8963,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::try_prepare::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&Held) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::try_prepare::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &&machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8733,7 +8983,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::try_prepare::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &Held) -> Hash32": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::try_prepare::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}, _2: &machine::Held) -> Hash32": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -9010,6 +9260,46 @@
     "const-eval overflow": 0
    }
   },
+  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::on_payload_authored::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: &&TimeoutCert) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "own_proposal_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::on_payload_authored::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: &&Box<TimeoutCert>) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "own_proposal_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
   "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::on_payload_built(_1: &mut Core, _2: u64, _3: std::option::Option<BuiltPayload>) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
@@ -9170,7 +9460,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::propose_block(_1: &mut Core, _2: AvailableBody, _3: std::option::Option<TimeoutCert>) -> ()": {
+  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::propose_block(_1: &mut Core, _2: AvailableBody, _3: std::option::Option<TimeoutCert>, _4: std::option::Option<Box<TimeoutCert>>) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -9365,7 +9655,83 @@
     "const-eval overflow": 0
    }
   },
-  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>) -> ()": {
+  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::retry_excluded_high(_1: &mut Core, _2: Hash32) -> ()": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::retry_excluded_high::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: &TimeoutCert) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::retry_excluded_high::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: &Qc) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::retry_excluded_high::{closure#0}::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: &TimeoutCert) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>, _5: std::option::Option<Box<TimeoutCert>>) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -9374,6 +9740,7 @@
     "justify_mir",
     "learn_mir",
     "own_proposal_mir",
+    "record_check_mir",
     "resend_mir",
     "restore_view_mir",
     "sign_sites_mir",
@@ -10169,7 +10536,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_round_certificates_verify::{closure#3}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/restart.rs}, _2: &RecordedProposal) -> std::option::Option<&TimeoutCert>": {
+  "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_round_certificates_verify::{closure#3}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/restart.rs}, _2: &RecordedProposal) -> std::iter::Chain<std::option::Iter<'_, TimeoutCert>, std::option::IntoIter<&TimeoutCert>>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -10529,7 +10896,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::commit_height::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &Held) -> bool": {
+  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::commit_height::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &machine::Held) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -11290,7 +11657,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency::{closure#3}(_1: {closure@crates/iroha_sumeragi/src/safety.rs}, _2: &RecordedTimeout) -> bool": {
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency::{closure#3}(_1: {closure@crates/iroha_sumeragi/src/safety.rs}, _2: &TimeoutCert) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -11304,7 +11671,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency::{closure#3}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/safety.rs}, _2: &Qc) -> bool": {
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency::{closure#3}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/safety.rs}, _2: &TimeoutCert) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -11318,7 +11685,35 @@
     "const-eval overflow": 0
    }
   },
-  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency::{closure#4}(_1: {closure@crates/iroha_sumeragi/src/safety.rs}, _2: &RecordedProposal) -> bool": {
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency::{closure#3}::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/safety.rs}, _2: &Qc) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency::{closure#3}::{closure#0}::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/safety.rs}, _2: &Qc) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency::{closure#4}(_1: {closure@crates/iroha_sumeragi/src/safety.rs}, _2: &RecordedTimeout) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -11333,6 +11728,48 @@
    }
   },
   "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency::{closure#4}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/safety.rs}, _2: &Qc) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency::{closure#5}(_1: {closure@crates/iroha_sumeragi/src/safety.rs}, _2: &RecordedProposal) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency::{closure#5}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/safety.rs}, _2: &Qc) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency::{closure#5}::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/safety.rs}, _2: &Qc) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -12223,6 +12660,63 @@
     "const-eval overflow": 0
    }
   },
+  "fn timeout::<impl at crates/iroha_sumeragi/src/machine/timeout.rs>::on_verified_tc::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/timeout.rs}, _2: &Qc) -> Hash32": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn timeout::<impl at crates/iroha_sumeragi/src/machine/timeout.rs>::on_verified_tc::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/timeout.rs}, _2: &Qc) -> Hash32": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn timeout::<impl at crates/iroha_sumeragi/src/machine/timeout.rs>::remember_alternate(_1: &mut Core, _2: &TimeoutCert) -> ()": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
   "fn timeout::<impl at crates/iroha_sumeragi/src/machine/timeout.rs>::sign_timeout(_1: &mut Core, _2: u64) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
@@ -12569,6 +13063,101 @@
     "signing_trace_mir",
     "timeout_link_mir",
     "timeout_pool_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn timeout::<impl at crates/iroha_sumeragi/src/machine/timeout.rs>::useful_alternate(_1: &Core, _2: &TimeoutCert) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn timeout::<impl at crates/iroha_sumeragi/src/machine/timeout.rs>::useful_alternate::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/timeout.rs}, _2: &TimeoutCert) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn timeout::<impl at crates/iroha_sumeragi/src/machine/timeout.rs>::useful_alternate::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/timeout.rs}, _2: &Qc) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn timeout::<impl at crates/iroha_sumeragi/src/machine/timeout.rs>::useful_alternate::{closure#0}::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/timeout.rs}, _2: &Qc) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "verified_tc_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn timeout::<impl at crates/iroha_sumeragi/src/machine/timeout.rs>::useful_alternate::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/timeout.rs}, _2: &Box<TimeoutCert>) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
     "verified_tc_mir",
     "view_invariant_mir"
    ],
@@ -12957,7 +13546,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::repush_proposal::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/timers.rs}, _2: &Held) -> std::option::Option<&AvailableBody>": {
+  "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::repush_proposal::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/timers.rs}, _2: &machine::Held) -> std::option::Option<&AvailableBody>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -13535,6 +14124,7 @@
     "intake_mir",
     "justify_mir",
     "plan_mir",
+    "record_check_mir",
     "signer_keys_mir",
     "timeout_link_mir",
     "timeout_pool_mir",
@@ -14889,6 +15479,28 @@
  },
  "sites": [
   {
+   "section": "node",
+   "crate": "iroha_core",
+   "item": "fn driver::<impl at crates/iroha_core/src/sumeragi/driver/mod.rs>::effect(_1: &mut driver::Kernel, _2: iroha_sumeragi::api::Action) -> ()",
+   "block": "bb21",
+   "line": "crates/iroha_core/src/sumeragi/driver/mod.rs:640-682",
+   "op": "ub:align",
+   "types": [],
+   "detail": "box",
+   "verdict": "ub-box"
+  },
+  {
+   "section": "node",
+   "crate": "iroha_core",
+   "item": "fn driver::<impl at crates/iroha_core/src/sumeragi/driver/mod.rs>::effect(_1: &mut driver::Kernel, _2: iroha_sumeragi::api::Action) -> ()",
+   "block": "bb76",
+   "line": "crates/iroha_core/src/sumeragi/driver/mod.rs:640-682",
+   "op": "ub:null",
+   "types": [],
+   "detail": "box",
+   "verdict": "ub-box"
+  },
+  {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn api::<impl at crates/iroha_sumeragi/src/api.rs>::default() -> LocalParams",
@@ -15623,7 +16235,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::footprint(_1: &Core) -> Footprint",
    "block": "bb2",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:720",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:722",
    "op": "add",
    "types": [
     "usize",
@@ -15637,7 +16249,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::footprint(_1: &Core) -> Footprint",
    "block": "bb6",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:718-741",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:720-743",
    "op": "callee",
    "types": [],
    "detail": "iterator count/sum: <std::iter::Flatten<std::slice::Iter<'_, std::option::Option<TimeoutVote>>> as Iterator>::count",
@@ -15648,7 +16260,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::handle(_1: &mut Core, _2: u64, _3: Event) -> std::vec::Vec<Action>",
    "block": "bb9",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:466-528",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:468-530",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15659,7 +16271,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::handle(_1: &mut Core, _2: u64, _3: Event) -> std::vec::Vec<Action>",
    "block": "bb57",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:466-528",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:468-530",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -15670,7 +16282,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::report(_1: &mut Core, _2: EvKey, _3: Evidence) -> ()",
    "block": "bb1",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:871",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:873",
    "op": "mul",
    "types": [
     "usize",
@@ -15684,7 +16296,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::report(_1: &mut Core, _2: EvKey, _3: Evidence) -> ()",
    "block": "bb2",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:871",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:873",
    "op": "add",
    "types": [
     "usize",
@@ -15698,7 +16310,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::report(_1: &mut Core, _2: EvKey, _3: Evidence) -> ()",
    "block": "bb3",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:871",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:873",
    "op": "mul",
    "types": [
     "usize",
@@ -15712,10 +16324,10 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::report(_1: &mut Core, _2: EvKey, _3: Evidence) -> ()",
    "block": "bb7",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:870-883",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:872-885",
    "op": "callee",
    "types": [],
-   "detail": "iterator count/sum: <Filter<std::collections::btree_set::Iter<'_, EvKey>, {closure@crates/iroha_sumeragi/src/machine/mod.rs:874:21: 874:24}> as Iterator>::count",
+   "detail": "iterator count/sum: <Filter<std::collections::btree_set::Iter<'_, EvKey>, {closure@crates/iroha_sumeragi/src/machine/mod.rs:876:21: 876:24}> as Iterator>::count",
    "verdict": "iterator-count"
   },
   {
@@ -15723,7 +16335,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::verifier(_1: &Core, _2: &HeightConfig) -> Verifier<'_>",
    "block": "bb0",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:957-964",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:960-967",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15734,7 +16346,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::verifier(_1: &Core, _2: &HeightConfig) -> Verifier<'_>",
    "block": "bb2",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:957-964",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:960-967",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -15745,7 +16357,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::verify_qc_cached(_1: &mut Core, _2: &Qc) -> bool",
    "block": "bb2",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:967-990",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:970-993",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15756,7 +16368,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::verify_qc_cached(_1: &mut Core, _2: &Qc) -> bool",
    "block": "bb5",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:967-990",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:970-993",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15767,7 +16379,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::verify_qc_cached(_1: &mut Core, _2: &Qc) -> bool",
    "block": "bb22",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:967-990",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:970-993",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -15778,7 +16390,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::verify_qc_cached(_1: &mut Core, _2: &Qc) -> bool",
    "block": "bb23",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:967-990",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:970-993",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -15789,7 +16401,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::verify_tc_cached(_1: &mut Core, _2: &TimeoutCert) -> bool",
    "block": "bb2",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:993-1020",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:996-1023",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15800,7 +16412,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::verify_tc_cached(_1: &mut Core, _2: &TimeoutCert) -> bool",
    "block": "bb23",
-   "line": "crates/iroha_sumeragi/src/machine/mod.rs:993-1020",
+   "line": "crates/iroha_sumeragi/src/machine/mod.rs:996-1023",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -15955,7 +16567,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::header_defect(_1: &message::Proposal, _2: Hash32, _3: u64, _4: (Hash32, Hash32), _5: &HeightConfig, _6: &Topology, _7: Hash32, _8: impl Fn(Defect) -> bool) -> std::option::Option<Defect>",
    "block": "bb1",
-   "line": "crates/iroha_sumeragi/src/message.rs:179-231",
+   "line": "crates/iroha_sumeragi/src/message.rs:198-248",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15965,8 +16577,8 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::header_defect(_1: &message::Proposal, _2: Hash32, _3: u64, _4: (Hash32, Hash32), _5: &HeightConfig, _6: &Topology, _7: Hash32, _8: impl Fn(Defect) -> bool) -> std::option::Option<Defect>",
-   "block": "bb31",
-   "line": "crates/iroha_sumeragi/src/message.rs:179-231",
+   "block": "bb30",
+   "line": "crates/iroha_sumeragi/src/message.rs:198-248",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16137,7 +16749,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::on_payload_authored(_1: &mut Core, _2: u64, _3: AvailableBody) -> ()",
    "block": "bb26",
-   "line": "crates/iroha_sumeragi/src/machine/propose.rs:316-384",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:337-420",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16147,8 +16759,30 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::on_payload_authored(_1: &mut Core, _2: u64, _3: AvailableBody) -> ()",
-   "block": "bb66",
-   "line": "crates/iroha_sumeragi/src/machine/propose.rs:316-384",
+   "block": "bb79",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:337-420",
+   "op": "ub:null-ref",
+   "types": [],
+   "detail": "box",
+   "verdict": "ub-box"
+  },
+  {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::on_payload_authored::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: &&Box<TimeoutCert>) -> bool",
+   "block": "bb0",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:408-408",
+   "op": "ub:align",
+   "types": [],
+   "detail": "box",
+   "verdict": "ub-box"
+  },
+  {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::on_payload_authored::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: &&Box<TimeoutCert>) -> bool",
+   "block": "bb2",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:408-408",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16159,7 +16793,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::request_authoring(_1: &mut Core, _2: u64, _3: ByteSequence<SharedBytes<PayloadDomain>>, _4: &ByteSequence<InlineBytes<2048, ControlDomain>>) -> ()",
    "block": "bb12",
-   "line": "crates/iroha_sumeragi/src/machine/propose.rs:269-313",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:290-334",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16170,7 +16804,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::request_authoring(_1: &mut Core, _2: u64, _3: ByteSequence<SharedBytes<PayloadDomain>>, _4: &ByteSequence<InlineBytes<2048, ControlDomain>>) -> ()",
    "block": "bb41",
-   "line": "crates/iroha_sumeragi/src/machine/propose.rs:269-313",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:290-334",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -16181,7 +16815,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::request_build(_1: &mut Core) -> ()",
    "block": "bb6",
-   "line": "crates/iroha_sumeragi/src/machine/propose.rs:72-104",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:93-125",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16192,7 +16826,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::request_build(_1: &mut Core) -> ()",
    "block": "bb14",
-   "line": "crates/iroha_sumeragi/src/machine/propose.rs:72-104",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:93-125",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -16201,9 +16835,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>) -> ()",
-   "block": "bb6",
-   "line": "crates/iroha_sumeragi/src/machine/propose.rs:417-541",
+   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>, _5: std::option::Option<Box<TimeoutCert>>) -> ()",
+   "block": "bb7",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:460-597",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16212,9 +16846,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>) -> ()",
-   "block": "bb20",
-   "line": "crates/iroha_sumeragi/src/machine/propose.rs:417-541",
+   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>, _5: std::option::Option<Box<TimeoutCert>>) -> ()",
+   "block": "bb21",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:460-597",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16223,9 +16857,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>) -> ()",
-   "block": "bb27",
-   "line": "crates/iroha_sumeragi/src/machine/propose.rs:417-541",
+   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>, _5: std::option::Option<Box<TimeoutCert>>) -> ()",
+   "block": "bb28",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:460-597",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16234,9 +16868,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>) -> ()",
-   "block": "bb97",
-   "line": "crates/iroha_sumeragi/src/machine/propose.rs:417-541",
+   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>, _5: std::option::Option<Box<TimeoutCert>>) -> ()",
+   "block": "bb101",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:460-597",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -16245,9 +16879,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>) -> ()",
-   "block": "bb98",
-   "line": "crates/iroha_sumeragi/src/machine/propose.rs:417-541",
+   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>, _5: std::option::Option<Box<TimeoutCert>>) -> ()",
+   "block": "bb102",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:460-597",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16256,9 +16890,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>) -> ()",
-   "block": "bb99",
-   "line": "crates/iroha_sumeragi/src/machine/propose.rs:417-541",
+   "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>, _5: std::option::Option<Box<TimeoutCert>>) -> ()",
+   "block": "bb103",
+   "line": "crates/iroha_sumeragi/src/machine/propose.rs:460-597",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16297,7 +16931,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::blank(_1: LocalParams, _2: Init, _3: std::vec::Vec<machine::LocalKey>, _4: (Box<dyn crypto::Crypto>, AllocationBudget), _5: u64, _6: BTreeMap<u64, ConfigSlot>, _7: HeightConfig) -> Core",
    "block": "bb24",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:154-275",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:154-276",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16307,8 +16941,8 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::blank(_1: LocalParams, _2: Init, _3: std::vec::Vec<machine::LocalKey>, _4: (Box<dyn crypto::Crypto>, AllocationBudget), _5: u64, _6: BTreeMap<u64, ConfigSlot>, _7: HeightConfig) -> Core",
-   "block": "bb111",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:154-275",
+   "block": "bb112",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:154-276",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -16319,7 +16953,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_matches_tip(_1: &Core, _2: &SafetyRecord) -> bool",
    "block": "bb1",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:409-437",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:411-439",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16330,7 +16964,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_matches_tip(_1: &Core, _2: &SafetyRecord) -> bool",
    "block": "bb3",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:409-437",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:411-439",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16341,7 +16975,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_matches_tip(_1: &Core, _2: &SafetyRecord) -> bool",
    "block": "bb16",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:409-437",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:411-439",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16352,7 +16986,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_matches_tip(_1: &Core, _2: &SafetyRecord) -> bool",
    "block": "bb17",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:409-437",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:411-439",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16363,7 +16997,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_matches_tip::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/restart.rs}, _2: &HeightConfig) -> bool",
    "block": "bb0",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:428-428",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:430-430",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16374,7 +17008,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_matches_tip::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/restart.rs}, _2: &HeightConfig) -> bool",
    "block": "bb7",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:428-428",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:430-430",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16385,7 +17019,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_round_certificates_verify::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/restart.rs}, _2: &HeightConfig) -> bool",
    "block": "bb0",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:453-453",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:455-455",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16396,7 +17030,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_round_certificates_verify::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/restart.rs}, _2: &HeightConfig) -> bool",
    "block": "bb2",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:453-453",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:455-455",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16407,7 +17041,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_round_certificates_verify::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/restart.rs}, _2: &HeightConfig) -> bool",
    "block": "bb5",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:453-453",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:455-455",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16418,7 +17052,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_round_certificates_verify::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/restart.rs}, _2: &HeightConfig) -> bool",
    "block": "bb6",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:453-453",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:455-455",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16429,7 +17063,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_round_certificates_verify::{closure#4}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/restart.rs}, _2: &HeightConfig) -> bool",
    "block": "bb0",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:471-471",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:480-480",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16440,7 +17074,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_round_certificates_verify::{closure#4}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/restart.rs}, _2: &HeightConfig) -> bool",
    "block": "bb7",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:471-471",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:480-480",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16451,7 +17085,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_round_certificates_verify::{closure#5}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/restart.rs}, _2: &HeightConfig) -> bool",
    "block": "bb0",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:475-475",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:484-484",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16462,7 +17096,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::record_round_certificates_verify::{closure#5}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/restart.rs}, _2: &HeightConfig) -> bool",
    "block": "bb7",
-   "line": "crates/iroha_sumeragi/src/machine/restart.rs:475-475",
+   "line": "crates/iroha_sumeragi/src/machine/restart.rs:484-484",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16495,7 +17129,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb4",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16506,7 +17140,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb7",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16517,7 +17151,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb19",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16528,7 +17162,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb20",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16539,7 +17173,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb23",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16550,7 +17184,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb24",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16561,7 +17195,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb30",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16572,7 +17206,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb31",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16583,7 +17217,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb36",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16594,7 +17228,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb40",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16605,7 +17239,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb44",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16616,7 +17250,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb51",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16627,7 +17261,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb57",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16638,7 +17272,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb107",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -16649,7 +17283,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb108",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16660,7 +17294,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb109",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16671,7 +17305,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb110",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16682,7 +17316,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb111",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -16693,7 +17327,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb112",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16704,7 +17338,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb113",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -16715,7 +17349,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb114",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16726,7 +17360,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb115",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -16737,7 +17371,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb116",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -16748,7 +17382,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb117",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -16759,7 +17393,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb118",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16770,7 +17404,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::applied_config_updates(_1: &Core, _2: u64, _3: &BlockHeader, _4: AppliedConfig) -> std::option::Option<std::vec::Vec<(u64, ConfigSlot)>>",
    "block": "bb119",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:468-542",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:469-543",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16803,7 +17437,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::enter_height(_1: &mut Core, _2: u64, _3: bool) -> ()",
    "block": "bb3",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:203-266",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:203-267",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16814,7 +17448,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::enter_height(_1: &mut Core, _2: u64, _3: bool) -> ()",
    "block": "bb6",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:203-266",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:203-267",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16825,7 +17459,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::enter_height(_1: &mut Core, _2: u64, _3: bool) -> ()",
    "block": "bb7",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:203-266",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:203-267",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16849,8 +17483,8 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::enter_height(_1: &mut Core, _2: u64, _3: bool) -> ()",
-   "block": "bb44",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:245",
+   "block": "bb46",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:246",
    "op": "mul",
    "types": [
     "usize",
@@ -16863,30 +17497,30 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::enter_height(_1: &mut Core, _2: u64, _3: bool) -> ()",
-   "block": "bb91",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:203-266",
-   "op": "ub:null",
-   "types": [],
-   "detail": "box",
-   "verdict": "ub-box"
-  },
-  {
-   "section": "reducer",
-   "crate": "iroha_sumeragi",
-   "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::enter_height(_1: &mut Core, _2: u64, _3: bool) -> ()",
-   "block": "bb92",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:203-266",
-   "op": "ub:null",
-   "types": [],
-   "detail": "box",
-   "verdict": "ub-box"
-  },
-  {
-   "section": "reducer",
-   "crate": "iroha_sumeragi",
-   "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::enter_height(_1: &mut Core, _2: u64, _3: bool) -> ()",
    "block": "bb93",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:203-266",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:203-267",
+   "op": "ub:null",
+   "types": [],
+   "detail": "box",
+   "verdict": "ub-box"
+  },
+  {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::enter_height(_1: &mut Core, _2: u64, _3: bool) -> ()",
+   "block": "bb94",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:203-267",
+   "op": "ub:null",
+   "types": [],
+   "detail": "box",
+   "verdict": "ub-box"
+  },
+  {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::enter_height(_1: &mut Core, _2: u64, _3: bool) -> ()",
+   "block": "bb95",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:203-267",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16897,7 +17531,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::prune_probe(_1: &mut Core) -> ()",
    "block": "bb7",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:273-291",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:274-292",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16908,7 +17542,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::prune_probe(_1: &mut Core) -> ()",
    "block": "bb16",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:273-291",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:274-292",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -16919,7 +17553,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys(_1: &mut Core) -> ()",
    "block": "bb2",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:331-384",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:332-385",
    "op": "callee",
    "types": [],
    "detail": "Enumerate counter (constructed): <std::slice::Iter<'_, machine::LocalKey> as Iterator>::enumerate",
@@ -16930,7 +17564,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys(_1: &mut Core) -> ()",
    "block": "bb29",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:331-384",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:332-385",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16941,7 +17575,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys(_1: &mut Core) -> ()",
    "block": "bb39",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:331-384",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:332-385",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16952,7 +17586,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::topology_of(_1: &Core, _2: u64) -> std::option::Option<Topology>",
    "block": "bb6",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:294-312",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:295-313",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16963,7 +17597,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::topology_of(_1: &Core, _2: u64) -> std::option::Option<Topology>",
    "block": "bb12",
-   "line": "crates/iroha_sumeragi/src/machine/round.rs:294-312",
+   "line": "crates/iroha_sumeragi/src/machine/round.rs:295-313",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -16974,7 +17608,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::abstain_below(_1: &RestartPlan) -> u64",
    "block": "bb3",
-   "line": "crates/iroha_sumeragi/src/safety.rs:458-463",
+   "line": "crates/iroha_sumeragi/src/safety.rs:490-495",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -16985,7 +17619,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::abstain_below(_1: &RestartPlan) -> u64",
    "block": "bb5",
-   "line": "crates/iroha_sumeragi/src/safety.rs:458-463",
+   "line": "crates/iroha_sumeragi/src/safety.rs:490-495",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -16996,7 +17630,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::local_fault(_1: &RestartPlan) -> std::option::Option<LocalFault>",
    "block": "bb3",
-   "line": "crates/iroha_sumeragi/src/safety.rs:479-487",
+   "line": "crates/iroha_sumeragi/src/safety.rs:511-519",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -17007,7 +17641,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::local_fault(_1: &RestartPlan) -> std::option::Option<LocalFault>",
    "block": "bb6",
-   "line": "crates/iroha_sumeragi/src/safety.rs:479-487",
+   "line": "crates/iroha_sumeragi/src/safety.rs:511-519",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -17018,7 +17652,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::record(_1: &RestartPlan) -> std::option::Option<&SafetyRecord>",
    "block": "bb5",
-   "line": "crates/iroha_sumeragi/src/safety.rs:471-476",
+   "line": "crates/iroha_sumeragi/src/safety.rs:503-508",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -17029,7 +17663,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::record(_1: &RestartPlan) -> std::option::Option<&SafetyRecord>",
    "block": "bb7",
-   "line": "crates/iroha_sumeragi/src/safety.rs:471-476",
+   "line": "crates/iroha_sumeragi/src/safety.rs:503-508",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -17040,7 +17674,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn select_signer(_1: &[(&types::PublicKey, u64, bool)], _2: &Committee, _3: u64) -> SignerChoice",
    "block": "bb1",
-   "line": "crates/iroha_sumeragi/src/safety.rs:573-593",
+   "line": "crates/iroha_sumeragi/src/safety.rs:605-625",
    "op": "callee",
    "types": [],
    "detail": "Enumerate counter (constructed): <std::slice::Iter<'_, (&types::PublicKey, u64, bool)> as Iterator>::enumerate",
@@ -17051,7 +17685,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn select_signer(_1: &[(&types::PublicKey, u64, bool)], _2: &Committee, _3: u64) -> SignerChoice",
    "block": "bb4",
-   "line": "crates/iroha_sumeragi/src/safety.rs:573-593",
+   "line": "crates/iroha_sumeragi/src/safety.rs:605-625",
    "op": "callee",
    "types": [],
    "detail": "Enumerate counter: <Enumerate<std::slice::Iter<'_, (&types::PublicKey, u64, bool)>> as Iterator>::next",
@@ -17097,6 +17731,28 @@
    "block": "bb18",
    "line": "crates/iroha_sumeragi/src/machine/timeout.rs:65-89",
    "op": "ub:null-ref",
+   "types": [],
+   "detail": "box",
+   "verdict": "ub-box"
+  },
+  {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "item": "fn timeout::<impl at crates/iroha_sumeragi/src/machine/timeout.rs>::useful_alternate::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/timeout.rs}, _2: &Box<TimeoutCert>) -> bool",
+   "block": "bb0",
+   "line": "crates/iroha_sumeragi/src/machine/timeout.rs:215-215",
+   "op": "ub:align",
+   "types": [],
+   "detail": "box",
+   "verdict": "ub-box"
+  },
+  {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "item": "fn timeout::<impl at crates/iroha_sumeragi/src/machine/timeout.rs>::useful_alternate::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/timeout.rs}, _2: &Box<TimeoutCert>) -> bool",
+   "block": "bb1",
+   "line": "crates/iroha_sumeragi/src/machine/timeout.rs:215-215",
+   "op": "ub:null",
    "types": [],
    "detail": "box",
    "verdict": "ub-box"
@@ -17371,28 +18027,6 @@
    "types": [],
    "detail": "iterator count/sum: <Filter<std::vec::IntoIter<bool>, {closure@crates/iroha_sumeragi/src/machine/votes.rs:81:33: 81:39}> as Iterator>::count",
    "verdict": "iterator-count"
-  },
-  {
-   "section": "node",
-   "crate": "iroha_core",
-   "item": "fn driver::<impl at crates/iroha_core/src/sumeragi/driver/mod.rs>::effect(_1: &mut driver::Kernel, _2: iroha_sumeragi::api::Action) -> ()",
-   "block": "bb21",
-   "line": "crates/iroha_core/src/sumeragi/driver/mod.rs:639-681",
-   "op": "ub:align",
-   "types": [],
-   "detail": "box",
-   "verdict": "ub-box"
-  },
-  {
-   "section": "node",
-   "crate": "iroha_core",
-   "item": "fn driver::<impl at crates/iroha_core/src/sumeragi/driver/mod.rs>::effect(_1: &mut driver::Kernel, _2: iroha_sumeragi::api::Action) -> ()",
-   "block": "bb76",
-   "line": "crates/iroha_core/src/sumeragi/driver/mod.rs:639-681",
-   "op": "ub:null",
-   "types": [],
-   "detail": "box",
-   "verdict": "ub-box"
   }
  ]
 }

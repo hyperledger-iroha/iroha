@@ -66,12 +66,12 @@ theorem bootstrap_from_signed {c index who cert} {w after : World State} (fresh 
 
 /-- The consumed authorization cannot enter the queue. A successful execution from a fresh
 overlay fixes both its plan and the original block, parent, intent and instruction. -/
-theorem bootstrap_committed_origin {c index who} {cert : Certificate} {w after : World State}
-    (fresh : w.fam.boundary = none) (historical : cert.authorization = committedAuthorization2536)
+theorem bootstrap_original_history {c index who} {cert : Certificate} {w after : World State}
+    (fresh : w.fam.boundary = none) (historical : cert.authorization = committed2536Authority)
     (ran : (scheduleBootstrap c index who cert).run
       { w with fam := arm c .parliamentBootstrap cert w.fam } = .ok ((), after)) :
-    queueOriginAllowed .parliamentBootstrap cert = false ∧ cert.plan = committedPlan2536 ∧
-      w.fam.height = 2282 ∧ w.fam.signedOrigin = some committedOrigin2536 := by
+    queueOriginAllowed .parliamentBootstrap cert = false ∧ cert.plan = committed2536Plan ∧
+      w.fam.height = 2282 ∧ w.fam.signedSchedule = some committed2536Context := by
   have authorized := bootstrap_authority ran
   have set : (arm c .parliamentBootstrap cert w.fam).boundary ≠ none := by
     change (arm c .parliamentBootstrap cert w.fam).boundary = some _ at authorized
@@ -80,7 +80,7 @@ theorem bootstrap_committed_origin {c index who} {cert : Certificate} {w after :
   simp only [boundaryOk, Bool.and_eq_true] at allowed
   have excluded : queueOriginAllowed .parliamentBootstrap cert = false := by
     simp [queueOriginAllowed, historical]
-  exact ⟨excluded, by simpa [signedOriginOk, excluded] using allowed.2⟩
+  exact ⟨excluded, by simpa [signedHistory, excluded] using allowed.2⟩
 
 /-- The authority read by a later transaction from the retained canonical certificate
 and the activated row. Its proposal identity and notice must still match that certificate. -/
@@ -92,6 +92,11 @@ def activeBootstrap (c : Crypto) (s : State) : Option Certificate := do
       r.changeSet == cert.changeSet && r.notice == cert.notice && r.window == 1 && r.status == .activated cert.changeSet.effective then
     some cert
   else none
+
+/-- Reading an activated receipt never depends on the requesting transaction's digests. -/
+theorem active_bootstrap_context_independent (c : Crypto) (s : State) (ctx : Option SignedScheduleContext) :
+    activeBootstrap c { s with signedSchedule := ctx } = activeBootstrap c s := by
+  rfl
 
 theorem active_bootstrap_iff {c s cert} :
     activeBootstrap c s = some cert ↔
@@ -158,7 +163,7 @@ isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
   model := scheduleBootstrap
   characterization := [bootstrap_ok]
   effects := [bootstrap_within]
-  authority := [bootstrap_authority, bootstrap_from_signed, bootstrap_committed_origin]
+  authority := [bootstrap_authority, bootstrap_from_signed, bootstrap_original_history]
   invariant := [bootstrap_records]
 
 end Iroha.Isi.Runtime.ChangeSets
