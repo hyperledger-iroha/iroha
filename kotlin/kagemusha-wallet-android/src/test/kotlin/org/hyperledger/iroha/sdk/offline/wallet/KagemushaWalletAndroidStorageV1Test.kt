@@ -143,37 +143,47 @@ class KagemushaWalletAndroidStorageV1Test {
     private class Opener : KagemushaWalletAndroidStorageV1.DescriptorOpener {
         val descriptor = FileDescriptor()
         val events = mutableListOf<String>()
-        var enabled = false
-        var settingFailure: Throwable? = null
-        var ignoreSetting = false
-        override fun open(directory: File, atomicCloseOnExec: Boolean): FileDescriptor {
-            events += "open:$atomicCloseOnExec"; enabled = atomicCloseOnExec; return descriptor
+        var enabled = true
+        var verifyFailure: Throwable? = null
+        override val closeOnExecFlag: Int
+            get() { events += "flag"; return 0x80000 }
+        override fun open(path: File, flags: Int, mode: Int): FileDescriptor {
+            events += "open:${flags.toString(16)}:${mode.toString(16)}"
+            return descriptor
         }
-        override fun enableCloseOnExec(descriptor: FileDescriptor) { events += "set"; settingFailure?.let { throw it }; if (!ignoreSetting) enabled = true }
-        override fun closeOnExecEnabled(descriptor: FileDescriptor): Boolean { events += "get"; return enabled }
+        override fun closeOnExecEnabled(descriptor: FileDescriptor): Boolean {
+            events += "get"
+            verifyFailure?.let { throw it }
+            return enabled
+        }
         override fun close(descriptor: FileDescriptor) { events += "close" }
     }
 
-    @Test fun `API26 uses immediate public fcntl path and verifies before returning`() {
+    @Test fun `API26 opens atomically without touching newer Android fields or methods`() {
         val opener = Opener()
-        assertSame(opener.descriptor, KagemushaWalletAndroidStorageV1.openDirectory(directory, 26, opener))
-        assertEquals(listOf("open:false", "set", "get"), opener.events)
+        assertSame(opener.descriptor, KagemushaWalletAndroidStorageV1.openDescriptor(directory, 0x42, 0x180, 26, opener))
+        assertEquals(listOf("open:80042:180"), opener.events)
     }
 
-    @Test fun `API27 and newer select atomic close on exec and verify it`() {
-        for (api in listOf(27, 37)) {
+    @Test fun `API27 and newer open atomically and read back only when supported`() {
+        for (api in listOf(27, 29, 30, 37)) {
             val opener = Opener()
-            assertSame(opener.descriptor, KagemushaWalletAndroidStorageV1.openDirectory(directory, api, opener))
-            assertEquals(listOf("open:true", "get"), opener.events)
+            assertSame(opener.descriptor, KagemushaWalletAndroidStorageV1.openDescriptor(directory, 0x800, 0, api, opener))
+            val expected = listOf("flag", "open:80800:0")
+            assertEquals(if (api < 30) expected else expected + "get", opener.events)
         }
     }
 
-    @Test fun `API26 setting failure or failed verification closes the descriptor`() {
+    @Test fun `failed readback or missing flag closes the descriptor`() {
         val denied = IOException("fcntl")
-        val refused = Opener().apply { settingFailure = denied }
-        assertSame(denied, assertFails { KagemushaWalletAndroidStorageV1.openDirectory(directory, 26, refused) })
-        val noop = Opener().apply { ignoreSetting = true }
-        assertFailsWith<IllegalStateException> { KagemushaWalletAndroidStorageV1.openDirectory(directory, 26, noop) }
-        for (opener in listOf(refused, noop)) assertEquals("close", opener.events.last())
+        val refused = Opener().apply { verifyFailure = denied }
+        assertSame(denied, assertFails { KagemushaWalletAndroidStorageV1.openDescriptor(directory, 0, 0, 30, refused) })
+        val inheritable = Opener().apply { enabled = false }
+        assertFailsWith<IllegalStateException> {
+            KagemushaWalletAndroidStorageV1.openDescriptor(directory, 0, 0, 37, inheritable)
+        }
+        for (opener in listOf(refused, inheritable)) {
+            assertEquals(listOf("flag", "open:80000:0", "get", "close"), opener.events)
+        }
     }
 }

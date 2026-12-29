@@ -216,7 +216,29 @@ def native_case_results(path: Path, expected: dict) -> dict:
     return cases
 
 
+# Snapshot replay authenticates an entire prefix within the node's real deadline.
+# Run it alone on its assigned worker so other Core tests cannot starve the replay.
+ELECTION_REPLAY = (
+    "sumeragi::pq_beacon::tests::rotation::snapshot::"
+    "a_restart_continues_past_a_snapshot_that_cannot_apply_the_next_election"
+)
+
+
 def run_harness(binary: str, suite: dict, selected: dict | None = None) -> dict:
+    """Run the original executable and account for every assigned case once."""
+    if binary != "iroha_core" or selected is None or ELECTION_REPLAY not in selected or len(selected) == 1:
+        return run_batch(binary, suite, selected)
+    rest = dict(selected)
+    replay = {ELECTION_REPLAY: rest.pop(ELECTION_REPLAY)}
+    result = run_batch(binary, suite, replay)
+    other = run_batch(binary, suite, rest)
+    result["cases"].update(other["cases"])
+    if result["cases"] != selected:
+        raise ValueError(f"incomplete isolated Core results: {binary}")
+    return result
+
+
+def run_batch(binary: str, suite: dict, selected: dict | None) -> dict:
     executable = Path(suite["path"])
     if digest(executable) != suite["sha256"]:
         raise ValueError(f"wrong executable for {binary}")

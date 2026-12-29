@@ -287,19 +287,9 @@ object KagemushaWalletAndroidStorageV1 {
             catch (error: ErrnoException) { if (error.errno != OsConstants.EEXIST) throw error }
         }
         override fun openWitness(path: File, create: Boolean): FileDescriptor {
-            var flags = OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK or
+            val flags = OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK or
                 if (create) OsConstants.O_RDWR or OsConstants.O_CREAT or OsConstants.O_EXCL else OsConstants.O_RDONLY
-            if (Build.VERSION.SDK_INT >= 27) flags = flags or OsConstants.O_CLOEXEC
-            val descriptor = Os.open(path.path, flags, 0x180)
-            try {
-                if (Build.VERSION.SDK_INT == 26) AndroidDescriptorOpener.enableCloseOnExec(descriptor)
-                check(AndroidDescriptorOpener.closeOnExecEnabled(descriptor))
-                return descriptor
-            } catch (failure: Throwable) {
-                try { Os.close(descriptor) }
-                catch (close: Throwable) { if (close !== failure) failure.addSuppressed(close) }
-                throw failure
-            }
+            return openDescriptor(path, flags, 0x180, Build.VERSION.SDK_INT, AndroidDescriptorOpener)
         }
         override fun readWitness(descriptor: FileDescriptor): ByteArray {
             Os.lseek(descriptor, 0, OsConstants.SEEK_SET)
@@ -323,7 +313,12 @@ object KagemushaWalletAndroidStorageV1 {
                 offset += written
             }
         }
-        override fun openDirectory(directory: File): FileDescriptor = openDirectory(directory, Build.VERSION.SDK_INT, AndroidDescriptorOpener)
+        override fun openDirectory(directory: File): FileDescriptor {
+            // O_DIRECTORY is not a public Android constant. NONBLOCK prevents a raced FIFO
+            // from hanging. Mandatory lstat/fstat directory identity checks precede mutation.
+            val flags = OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK
+            return openDescriptor(directory, flags, 0, Build.VERSION.SDK_INT, AndroidDescriptorOpener)
+        }
         override fun fstat(descriptor: FileDescriptor): Stat = Os.fstat(descriptor).let {
             Stat(it.st_mode, it.st_uid, it.st_gid, it.st_dev, it.st_ino, it.st_nlink)
         }
@@ -333,19 +328,23 @@ object KagemushaWalletAndroidStorageV1 {
     }
 
     internal interface DescriptorOpener {
-        fun open(directory: File, atomicCloseOnExec: Boolean): FileDescriptor
-        fun enableCloseOnExec(descriptor: FileDescriptor)
+        val closeOnExecFlag: Int
+        fun open(path: File, flags: Int, mode: Int): FileDescriptor
         fun closeOnExecEnabled(descriptor: FileDescriptor): Boolean
         fun close(descriptor: FileDescriptor)
     }
 
-    internal fun openDirectory(directory: File, apiLevel: Int, opener: DescriptorOpener): FileDescriptor {
+    internal fun openDescriptor(
+        path: File, flags: Int, mode: Int, apiLevel: Int, opener: DescriptorOpener,
+    ): FileDescriptor {
         check(apiLevel >= 26)
-        val descriptor = opener.open(directory, apiLevel >= 27)
+        // Every supported Android ABI has O_CLOEXEC in its API 26 NDK fcntl.h.
+        // The Java constant is public from 27 and Os.fcntlInt only from 30.
+        // Set the bit during open on every API, before another thread can exec.
+        val closeOnExec = if (apiLevel == 26) O_CLOEXEC_API_26 else opener.closeOnExecFlag
+        val descriptor = opener.open(path, flags or closeOnExec, mode)
+        if (apiLevel < 30) return descriptor
         try {
-            // O_CLOEXEC is public from API27. API26 uses the public fcntl API immediately;
-            // unlike the newer open flag, this does not promise atomic fork/exec exclusion.
-            if (apiLevel == 26) opener.enableCloseOnExec(descriptor)
             check(opener.closeOnExecEnabled(descriptor)) { "Wallet storage descriptor is inheritable" }
             return descriptor
         } catch (failure: Throwable) {
@@ -356,21 +355,20 @@ object KagemushaWalletAndroidStorageV1 {
     }
 
     private object AndroidDescriptorOpener : DescriptorOpener {
-        override fun open(directory: File, atomicCloseOnExec: Boolean): FileDescriptor {
-            // O_DIRECTORY is not a public Android constant. NONBLOCK prevents a raced FIFO
-            // from hanging; mandatory lstat/fstat directory identity checks precede mutation.
-            var flags = OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK
-            if (atomicCloseOnExec) flags = flags or OsConstants.O_CLOEXEC
-            return Os.open(directory.path, flags, 0)
+        override val closeOnExecFlag: Int
+            get() = if (Build.VERSION.SDK_INT >= 27) OsConstants.O_CLOEXEC else error("O_CLOEXEC requires API 27")
+
+        override fun open(path: File, flags: Int, mode: Int): FileDescriptor =
+            Os.open(path.path, flags, mode)
+
+        override fun closeOnExecEnabled(descriptor: FileDescriptor): Boolean {
+            if (Build.VERSION.SDK_INT < 30) error("fcntlInt requires API 30")
+            return Os.fcntlInt(descriptor, OsConstants.F_GETFD, 0) and OsConstants.FD_CLOEXEC != 0
         }
-        override fun enableCloseOnExec(descriptor: FileDescriptor) {
-            Os.fcntlInt(descriptor, OsConstants.F_SETFD, OsConstants.FD_CLOEXEC)
-        }
-        override fun closeOnExecEnabled(descriptor: FileDescriptor): Boolean =
-            Os.fcntlInt(descriptor, OsConstants.F_GETFD, 0) and OsConstants.FD_CLOEXEC != 0
         override fun close(descriptor: FileDescriptor) = Os.close(descriptor)
     }
 
+    private const val O_CLOEXEC_API_26 = 0x80000
     private const val TYPE_MASK = 0xf000
     private const val DIRECTORY = 0x4000
     private const val PERMISSION_BITS = 0xfff

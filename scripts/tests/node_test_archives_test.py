@@ -245,6 +245,29 @@ class NodeTestArchives(unittest.TestCase):
         with self.assertRaises(ValueError), contextlib.redirect_stdout(io.StringIO()):
             ci.run_harness("iroha_core", suite)
 
+    @unittest.skipUnless(shutil.which("rustc"), "requires rustc")
+    def test_election_replay_runs_alone_and_retains_exact_worker_coverage(self):
+        suite = self.suites["iroha_core"]
+        source = self.root / "replay.rs"
+        source.write_text(
+            '#[test] fn replay() { std::fs::write("pid", std::process::id().to_string()).unwrap() }\n'
+            '#[test] fn ordinary() { assert_ne!(std::fs::read_to_string("pid").unwrap(), '
+            'std::process::id().to_string()) }\n'
+            '#[test] fn ordinary_extra() { panic!("another worker") }\n'
+            '#[test] #[ignore] fn deferred() { panic!("ignored") }\n'
+        )
+        subprocess.run(["rustc", "--test", source, "-o", suite["path"]], check=True)
+        suite["sha256"] = ci.digest(Path(suite["path"]))
+        selected = {"replay": "ok", "ordinary": "ok", "deferred": "ignored"}
+        suite["cases"] = {**selected, "ordinary_extra": "ok"}
+        with patch.object(ci, "ELECTION_REPLAY", "replay"), contextlib.redirect_stdout(io.StringIO()):
+            result = ci.run_harness("iroha_core", suite, selected)
+            self.assertEqual(result["cases"], selected)
+            self.assertEqual(result["sha256"], suite["sha256"])
+            self.assertEqual(len(selected), 3)
+            with self.assertRaisesRegex(ValueError, "failed or incomplete"):
+                ci.run_harness("iroha_core", suite, suite["cases"])
+
     @unittest.skipUnless(shutil.which("rustc"), "the native libtest control needs rustc")
     def test_core_workers_use_exact_names_and_require_the_complete_archive(self):
         suite = self.suites["iroha_core"]

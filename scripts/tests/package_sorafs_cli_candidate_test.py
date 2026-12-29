@@ -233,6 +233,18 @@ def test_candidate_archive_uses_windows_binary_names(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize("target", ["x86_64-apple-darwin", MACOS_TARGET])
+def test_macos_signer_inventory_matches_shipped_launchd_assets(target: str) -> None:
+    launchd = Path("external_software_signer/launchd")
+    source = Path(__file__).resolve().parents[2] / "configs/sorafs" / launchd
+    prefix = f"{candidate.SIGNER_ASSET_ROOT}/{launchd.as_posix()}/"
+    required = {
+        name.removeprefix(prefix) for name in candidate._signer_inventory(target)
+        if name.startswith(prefix)
+    }
+    assert required == {path.name for path in source.iterdir() if path.is_file()}
+
+
 def test_candidate_archive_closes_macos_signer_launchd_inventory(
     tmp_path: Path,
 ) -> None:

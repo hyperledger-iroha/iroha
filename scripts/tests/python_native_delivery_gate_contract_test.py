@@ -115,6 +115,38 @@ def test_privacy_distribution_inventory_rejects_unsupported_markers(tmp_path, ma
     assert "unsupported requirement or environment marker" in result.stderr
 
 
+@pytest.mark.parametrize("mutation", [
+    None, "verify_installed_wheel", "preflight_private_wheel", "SOURCE_BEFORE_PIN", "extra",
+])
+def test_privacy_isolated_wheel_and_source_pin_calls(tmp_path, mutation):
+    source = PRIVACY.read_text()
+    extra = '"${VENV_DIR}/bin/python" -I -B \\\n  unexpected.py\n'
+    if mutation:
+        if mutation != "extra":
+            marker = mutation + ('="$(' if mutation == "SOURCE_BEFORE_PIN" else "() {")
+            position = source.index(marker)
+            source = source[:position] + source[position:].replace(' -I -B', ' -B', 1)
+        # Keep the aggregate count unchanged when removing a required flag.
+        source += extra
+    guard = tmp_path / "guard.sh"
+    guard.write_text(source)
+    harness = HARNESS.read_text()
+    start = harness.index('"${TEST_PYTHON}" -I - "${PYTHON_GUARD_PATH}"')
+    end = harness.index("\nPY\n", start) + len("\nPY\n")
+    script = tmp_path / "check.sh"
+    script.write_text("set -euo pipefail\n" + harness[start:end], newline="\n")
+    result = subprocess.run(
+        [BASH, str(script)],
+        env=dict(os.environ, PYTHON_GUARD_PATH=guard.as_posix(), TEST_PYTHON=sys.executable),
+        capture_output=True, text=True, check=False,
+    )
+    if mutation is None:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+        assert "privacy Python" in result.stderr
+
+
 def dispatch_script() -> str:
     source = HARNESS.read_text()
     start = source.index("  '# BEGIN explicitly inert source-pin dispatch control.'")

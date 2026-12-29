@@ -58,7 +58,7 @@ internal interface KagemushaWalletAndroidKeyGenBuilderV1 {
     /** `setAlgorithmParameterSpec(ECGenParameterSpec(curve))`. */
     fun algorithmParameterSpec(curve: String)
 
-    /** `setDigests(*digests)`. */
+    /** `setDigests(KeyProperties.DIGEST_SHA256)` for the payment key. */
     fun digests(digests: List<String>)
 
     /** `setAttestationChallenge(challenge)`. */
@@ -222,7 +222,8 @@ private class KagemushaWalletAndroidSystemKeyGenBuilderV1(
     }
 
     override fun digests(digests: List<String>) {
-        builder.setDigests(*digests.toTypedArray())
+        require(digests.singleOrNull() == KeyProperties.DIGEST_SHA256) { "payment keys require SHA-256 only" }
+        builder.setDigests(KeyProperties.DIGEST_SHA256)
     }
 
     override fun attestationChallenge(challenge: ByteArray) {
