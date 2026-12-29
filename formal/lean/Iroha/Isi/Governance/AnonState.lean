@@ -98,6 +98,8 @@ structure Attempt where
   bodies : Table Body BodyState
   /-- Canonical Norito frame length of the retained proposal, including provenance. -/
   proposalBytes : Nat
+  /-- The stored proposal is an economic mandate. -/
+  isEconomic : Bool
 
 abbrev Step := List (Bool × Err) × Attempt
 

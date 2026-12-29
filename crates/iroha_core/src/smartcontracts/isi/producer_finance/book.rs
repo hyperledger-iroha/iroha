@@ -1,12 +1,12 @@
 //! Per-facility accounting. Every transition runs on an unpublished copy. The
 //! transaction publishes the copy only after all authorization and cash legs succeed.
 use super::*;
-use guidance::{
-    BrakeStateV1, DrawSlotV1, ObservationV1, project_schedule, quarter_close, reserve_room,
-    uncovered,
-};
+use guidance::{BrakeStateV1, ObservationV1, reserve_room};
+#[cfg(test)]
+use guidance::{DrawSlotV1, project_schedule, quarter_close, uncovered};
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::smartcontracts::isi::producer_finance::Book")]
 pub(super) struct Book {
     pub(super) terms: MandateV1,
     pub(super) action: EconomicActionV1,
@@ -87,7 +87,7 @@ impl Book {
             return Err(R::Conflict);
         }
         self.action = auth.action;
-        self.terms = m.clone();
+        self.terms.clone_from(m);
         self.validate()
     }
 
@@ -118,7 +118,11 @@ impl Book {
         }
         Ok(())
     }
+}
 
+// Unpublished order and observation transitions for the funded pilot.
+#[cfg(test)]
+impl Book {
     pub(super) fn admits(&self, height: u64) -> bool {
         !matches!(
             self.action,
@@ -180,7 +184,7 @@ impl Book {
         let p = self.period(height)?;
         let policy = self.terms.path.ok_or(R::Unauthorized)?;
         let q = policy.quota(p, height, self.prior_brakes, self.vintage.as_ref())?;
-        if q.budget != self.budget || q.state != self.brakes {
+        if (q.budget, q.state) != (self.budget, self.brakes) {
             return Err(R::Stale);
         }
         let mut slots = Vec::new();

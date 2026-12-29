@@ -23,10 +23,21 @@ def _sorted_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def _load_json(path: Path) -> Dict[str, Any]:
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError(f"duplicate JSON field {key!r} in {path}")
+            fields[key] = value
+        return fields
+
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid JSON in {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"expected a JSON object in {path}")
+    return payload
 
 
 def _logical_summary_path(
@@ -50,8 +61,8 @@ def _logical_summary_path(
 def _load_metadata(path: Path) -> Dict[str, Any]:
     metadata = _load_json(path)
     for key in ("instruction_manifest", "builder_index"):
-        if key not in metadata:
-            raise ValueError(f"metadata missing `{key}` block: {path}")
+        if not isinstance(metadata.get(key), dict):
+            raise ValueError(f"metadata requires a `{key}` object in {path}")
     return metadata
 
 
@@ -92,10 +103,9 @@ def build_codegen_metadata(
     }
 
 
-def _compare(actual: int | str, expected: Optional[int | str], label: str, errors: List[str]) -> None:
-    if expected is None:
-        return
-    if actual != expected:
+def _compare(actual: int | str, expected: object, label: str, errors: List[str]) -> None:
+    # Missing and null expectations fail. JSON true and 1.0 must not equal a count of 1.
+    if type(actual) is not type(expected) or actual != expected:
         errors.append(f"{label} mismatch: expected {expected}, got {actual}")
 
 

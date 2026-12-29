@@ -314,14 +314,20 @@ mod runtime_upgrade;
 /// The governed producer finance instruction verified the caller and parent operation.
 /// The frozen generic creator cannot introduce a new economic proposal.
 pub(crate) fn create_economic_attempt(
-    proposal: &[u8],
-    attempt_sequence: u32,
+    operation: &iroha_data_model::governance::economics::OperationV1,
     authority: &AccountId,
     state: &mut StateTransaction<'_, '_>,
 ) -> Result<(), Error> {
     use iroha_data_model::governance::{
         anonymous_ballot::{AnonymousBallotCodecErrorV1, framing::decode_enc_bounded},
-        economics::{MAX_OPERATION_BYTES, authority::EconomicProposalV1},
+        economics::{ActionV1, MAX_OPERATION_BYTES, authority::EconomicProposalV1},
+    };
+    let ActionV1::CreateEconomicAttempt {
+        proposal,
+        attempt_sequence,
+    } = &operation.action
+    else {
+        return Err(refused("expected an economic proposal"));
     };
     let proposal: EconomicProposalV1 =
         decode_enc_bounded(proposal, "economic proposal", MAX_OPERATION_BYTES).map_err(
@@ -332,13 +338,20 @@ pub(crate) fn create_economic_attempt(
                 other => refused(other),
             },
         )?;
+    if proposal.motion.facility != operation.facility
+        || iroha_crypto::Hash::new(&proposal.motion.mandate).as_ref() != &operation.mandate
+    {
+        return Err(refused(
+            "economic proposal does not match the signed operation",
+        ));
+    }
     if proposal.motion.recusals.binary_search(authority).is_err() {
         return Err(refused("the economic proposer must be recused"));
     }
     create_attempt(
         CreateAnonymousParliamentAttemptV1 {
             proposal: ProposalKind::EconomicMandate(Box::new(proposal)),
-            attempt_sequence,
+            attempt_sequence: *attempt_sequence,
         },
         state,
     )

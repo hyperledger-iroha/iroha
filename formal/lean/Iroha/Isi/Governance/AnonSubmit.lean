@@ -20,14 +20,27 @@ def Transition.manager : Transition → Bool
   | .escalateRisk _ | .closeQualificationEarly | .closePhaseEarly .. => true
   | _ => false
 
+/-- Apply economic recusals after the ordinary citizenship and bond checks on both draws. -/
+def candidates (s : State) (a : Attempt) : List AccountId :=
+  let cs := eligible s a.policy.minimumBond
+  if a.isEconomic then cs.filter (s.economicEligible a.content) else cs
+
+/-- The economic pipeline fixes the risk and deadlines and binds findings to the public record. -/
+def economicTransition (s : State) (a : Attempt) (t : Transition) : Bool :=
+  if a.isEconomic then
+    match t with
+    | .endorsePublicFinding inst root => s.findingMatches a inst root
+    | _ => !t.manager
+  else true
+
 def dispatch (env : Env) (s : State) (who : AccountId) (id : Nat) (a : Attempt) : Transition → Step
   | .escalateRisk t => escalate a id t
   | .closeQualificationEarly => closeQualification a id s.now
   | .registerInitialSortition =>
-    let cs := eligible s a.policy.minimumBond
+    let cs := candidates s a
     initialSortition env.electionId a id s.height s.now (s.snapshotOk cs) cs
   | .registerSortitionRetry =>
-    let cs := eligible s a.policy.minimumBond
+    let cs := candidates s a
     retrySortition env.electionId a id s.height s.now (s.snapshotOk cs) cs
   | .recordInvitationResponse e b y => respond a id e b who y s.now
   | .closePhaseEarly i p => closePhase a id i p s.now
@@ -38,7 +51,8 @@ def canManage : Perm := ⟨"CanManageParliament", []⟩
 
 def submitChecks (env : Env) (who : AccountId) (id : Nat) (t : Transition) (valid : Bool) (w : World State)
     (a : Attempt) : List (Bool × Err) :=
-  [(valid, .malformed), (!t.manager || w.authz.holds who canManage, .unauthorized)] ++
+  [(valid, .malformed), (!t.manager || w.authz.holds who canManage, .unauthorized),
+   (economicTransition w.fam a t, .policy)] ++
   (dispatch env w.fam who id a t).1
 
 namespace Submit
@@ -212,10 +226,10 @@ theorem dispatch_core {env s who id a t} (h : ∀ g ∈ (dispatch env s who id a
     exact ⟨h (a.isActive id, .policy) (by simp [dispatch, closeQualification]), refl rfl rfl rfl rfl rfl rfl rfl rfl⟩
   | registerInitialSortition =>
     exact ⟨h (a.isActive id, .policy) (by simp [dispatch, initialSortition]),
-      core_generation _ a _ _ _ (s.snapshotOk (eligible s a.policy.minimumBond)) _⟩
+      core_generation _ a _ _ _ (s.snapshotOk (candidates s a)) _⟩
   | registerSortitionRetry =>
     exact ⟨h (a.isActive id, .policy) (by simp [dispatch, retrySortition]),
-      core_generation _ a _ _ _ (s.snapshotOk (eligible s a.policy.minimumBond)) _⟩
+      core_generation _ a _ _ _ (s.snapshotOk (candidates s a)) _⟩
   | recordInvitationResponse e b y =>
     exact ⟨h (a.isActive id, .policy) (by simp [dispatch, respond, invitation]), refl rfl rfl rfl rfl rfl rfl rfl rfl⟩
   | closePhaseEarly i p =>

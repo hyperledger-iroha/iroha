@@ -40,20 +40,30 @@ fn grant() -> EconomicProposalV1 {
 }
 
 #[test]
-fn economic_mandate_requires_the_successor_parliament_layout() {
-    use crate::isi::{governance::CreateParliamentGovernanceAttemptV1, layout_successors::LAYOUTS};
+fn economic_mandate_requires_the_successor_parliament_attempt_layout() {
+    use crate::isi::{
+        framed_instruction_payload,
+        governance::CreateParliamentGovernanceAttemptV1,
+        layout_successors::{LAYOUTS, Successor},
+    };
 
-    let instruction = CreateParliamentGovernanceAttemptV1 {
+    let attempt = CreateParliamentGovernanceAttemptV1 {
         proposal: ProposalKind::EconomicMandate(Box::new(grant())),
         attempt_sequence: 0,
     };
+    let envelope = attempt.successor_envelope().unwrap();
+    let (id, frame) = framed_instruction_payload(&envelope).unwrap();
     let pair = LAYOUTS
         .iter()
         .find(|pair| pair.installed == CreateParliamentGovernanceAttemptV1::WIRE_ID)
-        .expect("Parliament attempt layout pair");
-    let frame = norito::encode_canonical(&instruction).unwrap();
-    pair.validate(pair.successor, &frame).unwrap();
+        .unwrap();
+    assert_eq!(id, pair.successor);
+    pair.validate(id, &frame).unwrap();
     assert!(pair.validate(pair.installed, &frame).is_err());
+    assert_eq!(
+        norito::decode_canonical::<CreateParliamentGovernanceAttemptV1>(&frame).unwrap(),
+        attempt
+    );
 }
 
 #[test]

@@ -99,7 +99,17 @@ The candidate hashes the following bytes in order using Iroha `Hash::new`.
    The JSON construction and typed getter bases determine measured charges.
    The host TLV envelope size enters the pointer and input publication
    quotes. The JSON node, schema and literal limits and the Oracle reading
-   word count are additional admission and memory bounds.
+   word count are additional admission and memory bounds. The final two
+   inputs bind the execution summary base (128) and rate per event (2).
+   Its serialized payload uses the common byte rate.
+
+Nested calls use the common schema base for argument and return capture,
+materialization and each visited node. The completed table uses the call
+word charge. Heap copies and pointer envelopes use the common byte rate.
+These prices agree with the [nested call model](../../formal/lean/Kotodama/CallBudget.lean).
+The [observer model](../../formal/lean/Kotodama/ObserverBudget.lean) assumes
+the six event counts and encoded summary size are stable through publication.
+Installed profiles retain their original schedule identity and charges.
 
 The getter tests compare the quoted and measured Option allowance with
 the prepared pricing input and the ABI layout. Utility tests check the

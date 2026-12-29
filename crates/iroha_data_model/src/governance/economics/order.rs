@@ -89,8 +89,8 @@ impl CommitmentV1 {
         if self.purpose != m.purpose
             || self.days == 0
             || self.days > m.limits.term_days
-            || self.due <= self.quote_until
-            || !(m.starts..=self.title_until).contains(&self.quote_until)
+            || !(m.starts..self.due).contains(&self.quote_until)
+            || self.title_until < self.quote_until
             || self.principal == 0
             || !(1..=16).contains(&self.schedule.len())
             || !(2..=8).contains(&self.providers.len())
@@ -130,8 +130,7 @@ impl CommitmentV1 {
                 || c.condition == [0; 32]
                 || c.amount == 0
                 || c.earliest <= self.quote_until
-                || c.earliest > c.deadline
-                || c.deadline > last_release
+                || !(c.earliest..=last_release).contains(&c.deadline)
                 || (c.earliest - m.starts) / m.limits.period
                     != (c.deadline - m.starts) / m.limits.period
                 || (i > 0 && c.earliest < self.schedule[i - 1].earliest)

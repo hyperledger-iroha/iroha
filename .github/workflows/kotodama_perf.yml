@@ -42,6 +42,8 @@ on:
       - "scripts/kotodama_baseline_rustc.py"
       - "ci/provision_hosted_build_swap.py"
       - "scripts/check_kotodama_docs.py"
+      - "fixtures/oracle/*.json"
+      - "scripts/tests/regenerate_current_rust_contract_artifact_test.py"
       - "scripts/regenerate_current_rust_contract_artifact.py"
       - "scripts/regenerate_kotodama_goldens.py"
       - "scripts/ivm_artifacts.tsv"

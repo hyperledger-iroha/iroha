@@ -13,6 +13,7 @@ struct Milestone {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::smartcontracts::isi::producer_finance::Loan")]
 pub(super) struct Loan {
     pub(super) c: CommitmentV1,
     pub(super) revision: u64,
@@ -161,17 +162,17 @@ impl Loan {
     pub(super) fn step(
         &mut self,
         book: &mut Book,
-        m: &MandateV1,
-        a: &AccountId,
+        mandate: &MandateV1,
+        signer: &AccountId,
         op: &OperationV1,
-        h: u64,
+        height: u64,
         cash: &mut Vec<Cash>,
     ) -> Result<()> {
         use ActionV1::*;
         use StageV1::*;
-        let t = self.stage;
-        let funding = m.funding;
-        let current = book.terms == *m && book.admits(h);
+        let stage = self.stage;
+        let funding = mandate.funding;
+        let current = book.terms == *mandate && book.admits(height);
         if op.business != self.c.order || op.mandate != self.c.mandate || op.prior != self.revision
         {
             return Err(R::Stale);
@@ -184,45 +185,48 @@ impl Loan {
             return Err(R::Closed);
         }
         match &op.action {
-            Quote(q) if t == Quoting => {
-                self.accept_quote(a, h)?;
-                if q.application != digest(&self.c)?
-                    || q.rights != self.c.rights
-                    || q.group == [0; 32]
-                    || self.c.groups.contains(&q.group)
-                    || self.quotes.values().any(|v| v.group == q.group)
+            Quote(quote) if stage == Quoting => {
+                self.accept_quote(signer, height)?;
+                if quote.application != digest(&self.c)?
+                    || quote.rights != self.c.rights
+                    || quote.group == [0; 32]
+                    || self.c.groups.contains(&quote.group)
+                    || self.quotes.values().any(|v| v.group == quote.group)
                 {
                     return Err(R::Conflict);
                 }
-                if q.evidence == [0; 32] || q.fx == Some([0; 32]) || q.dealer < self.c.dealer {
+                if quote.evidence == [0; 32]
+                    || quote.fx == Some([0; 32])
+                    || quote.dealer < self.c.dealer
+                {
                     return Err(R::Evidence);
                 }
-                if q.fee > m.limits.fee
-                    || q.valid_until < self.c.quote_until
-                    || q.protection > self.c.principal
+                if quote.fee > mandate.limits.fee
+                    || quote.valid_until < self.c.quote_until
+                    || quote.protection > self.c.principal
                 {
                     return Err(R::InvalidTerms);
                 }
-                self.quotes.insert(a.clone(), *q);
+                self.quotes.insert(signer.clone(), *quote);
             }
-            Refuse(reason) if t == Quoting => {
-                self.accept_quote(a, h)?;
+            Refuse(reason) if stage == Quoting => {
+                self.accept_quote(signer, height)?;
                 if *reason == [0; 32] {
                     return Err(R::Evidence);
                 }
-                self.refusals.insert(a.clone(), *reason);
+                self.refusals.insert(signer.clone(), *reason);
             }
-            Decline if t == Quoting || (t == Selected && !self.subscribed) => {
-                require(a, &self.c.producer)?;
+            Decline if stage == Quoting || (stage == Selected && !self.subscribed) => {
+                require(signer, &self.c.producer)?;
                 self.stage = Closed;
             }
-            Choose(provider) if t == Quoting => {
-                require(a, &self.c.producer)?;
-                if h <= self.c.quote_until || self.quotes.len() + self.refusals.len() < 2 {
+            Choose(provider) if stage == Quoting => {
+                require(signer, &self.c.producer)?;
+                if height <= self.c.quote_until || self.quotes.len() + self.refusals.len() < 2 {
                     return Err(R::Pending);
                 }
                 let quote = self.quotes.get(provider).ok_or(R::Evidence)?;
-                if h > quote.valid_until || h > self.c.title_until {
+                if height > quote.valid_until || height > self.c.title_until {
                     return Err(R::Expired);
                 }
                 self.selected = Some(provider.clone());
@@ -231,28 +235,28 @@ impl Loan {
             Approve {
                 selection,
                 evidence,
-            } if t == Selected => {
-                if !self.approvers(m).contains(&a) {
+            } if stage == Selected => {
+                if !self.approvers(mandate).contains(&signer) {
                     return Err(R::Unauthorized);
                 }
                 if *selection != self.selection()? || *evidence == [0; 32] {
                     return Err(R::Evidence);
                 }
-                if self.approvals.contains_key(a) {
+                if self.approvals.contains_key(signer) {
                     return Err(R::Duplicate);
                 }
-                self.approvals.insert(a.clone(), *evidence);
+                self.approvals.insert(signer.clone(), *evidence);
             }
-            Subscribe if t == Selected => {
-                require(a, self.provider()?)?;
+            Subscribe if stage == Selected => {
+                require(signer, self.provider()?)?;
                 if self.subscribed {
                     return Err(R::Duplicate);
                 }
-                if h > self.quote()?.valid_until || h > self.c.title_until {
+                if height > self.quote()?.valid_until || height > self.c.title_until {
                     return Err(R::Expired);
                 }
                 if !self
-                    .approvers(m)
+                    .approvers(mandate)
                     .into_iter()
                     .all(|role| self.approvals.contains_key(role))
                 {
@@ -268,28 +272,28 @@ impl Loan {
                 self.subscribed = true;
                 self.protection = stake;
             }
-            Reserve if t == Selected => {
-                require(a, &m.manager)?;
+            Reserve if stage == Selected => {
+                require(signer, &mandate.manager)?;
                 if !self.subscribed {
                     return Err(R::Pending);
                 }
-                if h > self.quote()?.valid_until
-                    || h > self.c.title_until
-                    || h > self.c.schedule.first().ok_or(R::Evidence)?.earliest
+                if height > self.quote()?.valid_until
+                    || height > self.c.title_until
+                    || height > self.c.schedule.first().ok_or(R::Evidence)?.earliest
                 {
                     return Err(R::Expired);
                 }
-                book.reserve(m, &self.c, self.protection, h)?;
+                book.reserve(mandate, &self.c, self.protection, height)?;
                 self.undrawn = self.c.principal;
                 self.stage = Reserved;
             }
-            Deposit if t == Reserved => {
-                if h > self.c.schedule[0].deadline {
+            Deposit if stage == Reserved => {
+                if height > self.c.schedule.first().ok_or(R::Evidence)?.deadline {
                     return Err(R::Expired);
                 }
-                let (done, amount) = if *a == self.c.producer {
+                let (done, amount) = if *signer == self.c.producer {
                     (&mut self.owner_paid, self.c.own)
-                } else if *a == self.c.buyer {
+                } else if *signer == self.c.buyer {
                     (&mut self.buyer_paid, self.c.deposits)
                 } else {
                     return Err(R::Unauthorized);
@@ -300,9 +304,9 @@ impl Loan {
                 *done = true;
                 cash.push(Cash::Lock(amount));
             }
-            Start if t == Reserved => {
-                require(a, &m.manager)?;
-                if h > self.c.schedule[0].deadline {
+            Start if stage == Reserved => {
+                require(signer, &mandate.manager)?;
+                if height > self.c.schedule.first().ok_or(R::Evidence)?.deadline {
                     return Err(R::Expired);
                 }
                 if (!self.owner_paid && self.c.own > 0) || (!self.buyer_paid && self.c.deposits > 0)
@@ -315,12 +319,12 @@ impl Loan {
                 ));
                 self.stage = Working;
             }
-            Inspect(proof) | Resolve(proof) if t == Working => {
+            Inspect(proof) | Resolve(proof) if stage == Working => {
                 let resolve = matches!(op.action, Resolve(_));
                 require(
-                    a,
+                    signer,
                     if resolve {
-                        &m.appeal
+                        &mandate.appeal
                     } else {
                         &self.c.inspector
                     },
@@ -334,7 +338,7 @@ impl Loan {
                 if proof.inspection == [0; 32] || claim.condition != proof.condition {
                     return Err(R::Evidence);
                 }
-                if h < claim.earliest {
+                if height < claim.earliest {
                     return Err(R::Pending);
                 }
                 let row = self.milestones.get_mut(&proof.claim).ok_or(R::Evidence)?;
@@ -353,14 +357,14 @@ impl Loan {
                     row.inspection = Some(*proof);
                 }
             }
-            Dispute { claim, objection } if t == Working => {
+            Dispute { claim, objection } if stage == Working => {
                 if ![
                     &self.c.producer,
                     &self.c.supplier,
                     &self.c.buyer,
                     self.provider()?,
                 ]
-                .contains(&a)
+                .contains(&signer)
                 {
                     return Err(R::Unauthorized);
                 }
@@ -377,8 +381,8 @@ impl Loan {
                 claim,
                 status,
                 evidence,
-            } if t == Working => {
-                require(a, &m.custodian)?;
+            } if stage == Working => {
+                require(signer, &mandate.custodian)?;
                 let row = self.milestones.get_mut(claim).ok_or(R::Evidence)?;
                 if *evidence == [0; 32] {
                     return Err(R::Evidence);
@@ -391,12 +395,12 @@ impl Loan {
                 }
                 row.settlement = Some((*status, *evidence));
             }
-            Release(id) if t == Working => {
-                require(a, &m.manager)?;
+            Release(id) if stage == Working => {
+                require(signer, &mandate.manager)?;
                 if matches!(
                     book.action,
                     EconomicActionV1::Suspend | EconomicActionV1::Terminate
-                ) || h > m.expires
+                ) || height > mandate.expires
                 {
                     return Err(R::Closed);
                 }
@@ -406,10 +410,10 @@ impl Loan {
                     .iter()
                     .find(|c| c.id == *id)
                     .ok_or(R::Evidence)?;
-                if h < claim.earliest {
+                if height < claim.earliest {
                     return Err(R::Pending);
                 }
-                if h > claim.deadline || h > self.c.title_until {
+                if height > claim.deadline || height > self.c.title_until {
                     return Err(R::Expired);
                 }
                 let row = self.milestones.get_mut(id).ok_or(R::Evidence)?;
@@ -429,47 +433,47 @@ impl Loan {
                     return Err(R::Evidence);
                 }
                 row.paid = true;
-                let n = claim.amount;
-                self.outstanding = add(self.outstanding, n)?;
-                self.undrawn = sub(self.undrawn, n)?;
-                let b = &mut book.totals;
-                b.outstanding = add(b.outstanding, n)?;
-                b.undrawn = sub(b.undrawn, n)?;
-                b.released = add(b.released, n)?;
+                let amount = claim.amount;
+                self.outstanding = add(self.outstanding, amount)?;
+                self.undrawn = sub(self.undrawn, amount)?;
+                let totals = &mut book.totals;
+                totals.outstanding = add(totals.outstanding, amount)?;
+                totals.undrawn = sub(totals.undrawn, amount)?;
+                totals.released = add(totals.released, amount)?;
                 if funding == FundingV1::Productive {
-                    b.reserved_issue = sub(b.reserved_issue, n)?;
-                    b.issued = add(b.issued, n)?;
-                    cash.push(Cash::Issue(self.c.supplier.clone(), n));
+                    totals.reserved_issue = sub(totals.reserved_issue, amount)?;
+                    totals.issued = add(totals.issued, amount)?;
+                    cash.push(Cash::Issue(self.c.supplier.clone(), amount));
                 } else {
-                    cash.push(Cash::Pay(self.c.supplier.clone(), n));
+                    cash.push(Cash::Pay(self.c.supplier.clone(), amount));
                 }
                 if self.undrawn == 0 {
                     self.stage = Current;
                 }
             }
-            Expire if matches!(t, Quoting | Selected | Reserved | Working) => {
-                self.expire(book, m, h, cash)?;
+            Expire if matches!(stage, Quoting | Selected | Reserved | Working) => {
+                self.expire(book, mandate, height, cash)?;
             }
-            Repay(n) if matches!(t, Current | StageV1::Workout | Working) => {
-                if ![&self.c.producer, &self.c.buyer].contains(&a) {
+            Repay(amount) if matches!(stage, Current | StageV1::Workout | Working) => {
+                if ![&self.c.producer, &self.c.buyer].contains(&signer) {
                     return Err(R::Unauthorized);
                 }
-                if *n == 0 || *n > self.outstanding {
+                if *amount == 0 || *amount > self.outstanding {
                     return Err(R::Limit);
                 }
                 book.discharge(
                     self.c.cluster,
                     add(self.outstanding, self.undrawn)?,
-                    *n,
+                    *amount,
                     self.protection,
                 )?;
-                self.outstanding = sub(self.outstanding, *n)?;
-                book.totals.outstanding = sub(book.totals.outstanding, *n)?;
-                cash.push(Cash::Lock(*n));
-                self.collect(book, m, *n, cash)?;
+                self.outstanding = sub(self.outstanding, *amount)?;
+                book.totals.outstanding = sub(book.totals.outstanding, *amount)?;
+                cash.push(Cash::Lock(*amount));
+                self.collect(book, mandate, *amount, cash)?;
             }
-            PayFee if t == Current && self.outstanding == 0 => {
-                require(a, &self.c.producer)?;
+            PayFee if stage == Current && self.outstanding == 0 => {
+                require(signer, &self.c.producer)?;
                 let fee = self.quote()?.fee;
                 if fee == 0 {
                     return Err(R::Closed);
@@ -479,9 +483,9 @@ impl Loan {
                 book.totals.fees = add(book.totals.fees, fee)?;
                 self.stage = Closed;
             }
-            ActionV1::Workout(evidence) if t == Current && self.outstanding > 0 => {
-                require(a, &m.manager)?;
-                if h <= self.c.due {
+            ActionV1::Workout(evidence) if stage == Current && self.outstanding > 0 => {
+                require(signer, &mandate.manager)?;
+                if height <= self.c.due {
                     return Err(R::Pending);
                 }
                 if *evidence == [0; 32] {
@@ -490,8 +494,8 @@ impl Loan {
                 self.workout = Some(*evidence);
                 self.stage = StageV1::Workout;
             }
-            WriteOff(r) if t == StageV1::Workout => {
-                require(a, &m.auditor)?;
+            WriteOff(r) if stage == StageV1::Workout => {
+                require(signer, &mandate.auditor)?;
                 if r.valuation == [0; 32]
                     || r.outstanding != self.outstanding
                     || r.protected != self.outstanding.min(self.protection)
@@ -505,7 +509,7 @@ impl Loan {
                     self.protection,
                 )?;
                 self.lost = sub(self.outstanding, r.protected)?;
-                self.collect(book, m, r.protected, cash)?;
+                self.collect(book, mandate, r.protected, cash)?;
                 self.protection = sub(self.protection, r.protected)?;
                 book.totals.realized = add(book.totals.realized, self.lost)?;
                 book.totals.outstanding = sub(book.totals.outstanding, self.outstanding)?;
@@ -513,7 +517,7 @@ impl Loan {
                 self.loss = Some(op.operation);
                 self.stage = Impaired;
             }
-            Recover { loss, amount } if t == Impaired => {
+            Recover { loss, amount } if stage == Impaired => {
                 if Some(*loss) != self.loss
                     || *amount == 0
                     || *amount > sub(self.lost, self.recovered)?
@@ -523,7 +527,7 @@ impl Loan {
                 self.recovered = add(self.recovered, *amount)?;
                 book.totals.recovered = add(book.totals.recovered, *amount)?;
                 cash.push(Cash::Lock(*amount));
-                self.collect(book, m, *amount, cash)?;
+                self.collect(book, mandate, *amount, cash)?;
             }
             _ => return Err(R::Closed),
         }
@@ -544,7 +548,7 @@ impl Loan {
                     };
             }
         }
-        self.validate(m)?;
+        self.validate(mandate)?;
         book.validate()
     }
 

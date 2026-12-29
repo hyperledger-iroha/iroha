@@ -445,6 +445,7 @@ def test_refresh_with_denied_dependency_never_writes_config(
     [
         "\n# A manifest comment still changes the reviewed input.\n",
         "\n[features]\nnew-feature = []\n",
+        '\n[[bin]]\nname = "cli"\npath = "src/bin/cli.rs"\ndoc = false\n',
     ],
 )
 def test_real_manifest_edit_with_unchanged_counts_requires_review(

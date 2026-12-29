@@ -36,7 +36,7 @@ def aid : Nat := 2077
 
 /-- The attempt as the block-start pass leaves it at stage 1, with qualification started at 90. -/
 def a0 : Attempt :=
-  ⟨aid, 77, 0, none, false, 0, false, 1, .active, policy, 0, 80, some 90, none, [], [], 512⟩
+  ⟨aid, 77, 0, none, false, 0, false, 1, .active, policy, 0, 80, some 90, none, [], [], 512, false⟩
 
 def seat (n : Nat) : Seat := ⟨n, m n⟩
 
@@ -84,7 +84,7 @@ def mk (a : Attempt) : World State :=
   ⟨⟨fun _ => none, fun _ => none, fun _ => 0, fun _ => false⟩, authz, st a⟩
 
 /-- A request for a fresh attempt about content 55. -/
-def request : Request := ⟨55, none, false, false, true, 0, [.rules, .policy]⟩
+def request : Request := ⟨55, none, false, false, false, true, 0, [.rules, .policy]⟩
 
 theorem create_succeeds : (CreateAttempt.exec env (m 14) request 0).succeeds (mk a0) = true := by
   decide +kernel
@@ -96,7 +96,7 @@ example : (CreateAttempt.exec env (m 14) { request with isSccp := true } 0).succ
 /-- A runtime upgrade attempt is created by its proposer from the one-use signed original 77. -/
 theorem runtime_succeeds :
     (CreateRuntimeUpgradeAttempt.exec env (m 11) 77 true
-      (.initial 9 true ⟨66, some (m 11), true, false, true, 0, [.rules, .policy]⟩)).succeeds (mk a0) = true := by
+      (.initial 9 true ⟨66, some (m 11), true, false, false, true, 0, [.rules, .policy]⟩)).succeeds (mk a0) = true := by
   decide +kernel
 witness "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1" := runtime_succeeds
 
@@ -104,7 +104,7 @@ witness "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1" := run
 theorem bootstrap_proposer_only :
     let w := { mk a0 with fam := { st a0 with bootstrapProposer := some (m 12) } }
     let submits := fun signer => (CreateRuntimeUpgradeAttempt.exec env signer 77 true
-      (.initial 9 true ⟨66, some signer, true, false, true, 0, [.rules, .policy]⟩)).succeeds w
+      (.initial 9 true ⟨66, some signer, true, false, false, true, 0, [.rules, .policy]⟩)).succeeds w
     submits (m 12) = true ∧ submits (m 13) = false := by decide +kernel
 
 
