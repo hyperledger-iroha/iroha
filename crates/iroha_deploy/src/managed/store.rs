@@ -423,6 +423,7 @@ impl ManagedStore {
         selected_generation_tests::before_operation();
         let _operation = acquire(&directory, "operation.lock", &request.name)?;
         let mut reservations = None;
+        let mut pending_check = None;
         let previous = generation::read_optional(&directory)?;
         if let (GenerationPolicy::RetainOnly(expected), Some(retained)) =
             (generation_policy, previous.as_ref())
@@ -494,6 +495,19 @@ impl ManagedStore {
             }
             let ports = LocalnetPorts::reserve()?;
             mark("ports_reserved");
+            if matches!(root_kind, RootKind::Global) {
+                runtime::startup_remaining_until(
+                    started,
+                    request.startup_timeout,
+                    startup_deadline_ns,
+                )?;
+                programs.validate()?;
+                pending_check = Some(preflight::DaemonCheck::prepare_global(
+                    &daemon.path,
+                    directory.path(),
+                )?);
+                mark("daemon_preflight_spawned");
+            }
             let retained = generation::prepare_selected(
                 &directory,
                 request,
@@ -525,10 +539,11 @@ impl ManagedStore {
                 startup_deadline_ns,
             )
             .and_then(|remaining| {
-                preflight::daemon_refusal(
-                    &retained.daemon.path,
+                let check = pending_check.ok_or_else(|| {
+                    Error::Invalid("fresh global generation has no daemon preflight".into())
+                })?;
+                check.check(
                     &retained.prepared.peers[0].config_path,
-                    &retained.root_kind,
                     Instant::now() + remaining,
                     request.startup_timeout,
                 )

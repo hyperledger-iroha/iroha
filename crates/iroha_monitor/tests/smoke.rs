@@ -104,6 +104,40 @@ fn redirected_run_skips_audio_even_with_an_explicit_player() {
     );
     assert!(output.starts_with("[headless] DEMO"), "{output}");
 }
+#[cfg(unix)]
+#[test]
+fn headless_interrupt_exits_cleanly_after_polling_starts() {
+    let _serial = crate::serial_guard();
+    let mut child = Command::new(monitor_bin())
+        .args([
+            "--spawn-lite",
+            "--no-audio",
+            "--interval",
+            "200",
+            "--headless-max-frames",
+            "15",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn interruptible monitor");
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(lines.next().unwrap().unwrap().starts_with("[headless]"));
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .expect("send Ctrl+C to test monitor")
+            .success()
+    );
+    // The frame cap bounds the test if the interrupt is lost.
+    let remaining = lines.count();
+    assert!(child.wait().unwrap().success());
+    assert!(
+        remaining < 14,
+        "monitor ran to its frame limit despite Ctrl+C"
+    );
+}
+
 #[test]
 fn headless_max_frames_triggers_auto_exit() {
     let _serial = crate::serial_guard();

@@ -128,6 +128,7 @@ fn runtime_reconciliation_keeps_read_only_key_config_bytes_mode_and_inode() -> e
         startup: StartupArgs {
             check_config: false,
             json: false,
+            managed_wait_for_generation: false,
             check_storage: false,
             check_replay: false,
             attest_runtime_floor: None,
