@@ -27,7 +27,7 @@ class PublicCaptureTests(unittest.TestCase):
     def test_frozen_inputs_are_accounted_for(self):
         frozen = inventory(B6 / "B6_ARTIFACTS_SHA256SUMS")
         archived = inventory(ARCHIVE)
-        self.assertEqual(len(archived), 71)
+        self.assertEqual(len(archived), 78)
         for path, digest in archived.items():
             self.assertEqual(path.suffix, ".template")
             self.assertEqual(frozen[path], digest, path)
