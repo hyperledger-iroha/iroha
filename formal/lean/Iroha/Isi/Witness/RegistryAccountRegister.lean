@@ -79,6 +79,43 @@ theorem register_account_effect :
     (match (AccountCreation.exec noFee alice carolPayload).run creationWorld with
       | .ok ((), v) => accountRegistered v | .error _ => false) = true := by decide +kernel
 
+/-- Run a direct registration and observe its refusal or the number of charged creations. -/
+private def directMultisig (root : Option AccountCreation.ExecutionRoot)
+    (members : List (Nat × UInt16))
+    (policy : Alias.Check (Option Iroha.Isi.Asset.Admission.Policy) := .ok none)
+    (genesis : Bool := false) : Err ⊕ Nat :=
+  let ctl := Rekey.Admission.Controller.multisig 1 members
+  let id := creationControllers.account ctl
+  let i : AccountCreation.Payload := ⟨⟨id, [], none, []⟩, none, some ctl⟩
+  let s := {creationState with
+    accountClass := fun _ => .multisig, validPolicy := fun _ _ => true, recordBound := fun _ _ => true
+    executionRoot := root, admission := policy, initialGenesis := genesis}
+  let unpaid : AccountCreation.Charge := fun _ _ _ => .fail .arithmetic
+  match (AccountCreation.exec unpaid alice i).run {creationWorld with fam := s} with
+  | .error e => .inl e
+  | .ok (_, v) => .inr v.fam.createdTx
+
+/-- A weight of two still names one member. Only implicit receipt with fewer than two
+members needs a root read. Genesis bypasses even the admission policy read. -/
+theorem direct_multisig_admission :
+    directMultisig (some .dataspace) [(1, 2)] = .inl .policy ∧
+    directMultisig (some .dataspace) [(1, 1), (3, 1)] = .inr 1 ∧
+    directMultisig (some .global) [(1, 2)] = .inr 1 ∧
+    directMultisig (some .dataspace) [(1, 2)] (.ok (some {implicitReceive := false})) = .inr 1 ∧
+    directMultisig none [(1, 2)] = .inl .invalidParameter ∧
+    directMultisig none [(1, 1), (3, 1)] = .inr 1 ∧
+    directMultisig none [(1, 2)] (.ok (some {implicitReceive := false})) = .inr 1 ∧
+    directMultisig none [(1, 2)] (.error .policy) = .inl .policy ∧
+    directMultisig none [(1, 2)] (.error .policy) true = .inr 0 := by
+  decide +kernel
+
+/-- The member check runs before an unpaid fee, which in turn precedes an exhausted quota. -/
+theorem direct_multisig_refusal_order :
+    let p : Iroha.Isi.Asset.Admission.Policy := {fee := some ⟨gold, 1, none⟩, txCap := 0}
+    directMultisig (some .dataspace) [(1, 2)] (.ok (some p)) = .inl .policy ∧
+    directMultisig (some .global) [(1, 2)] (.ok (some p)) = .inl .arithmetic := by
+  decide +kernel
+
 witness "iroha.register" / "Account" := register_account_succeeds
 
 end Iroha.Isi.Witness.Registry

@@ -13,6 +13,28 @@ def bobKey : AssetKey := ⟨bob, def1, .global⟩
 theorem transfer_succeeds : (Transfer.exec alice aliceKey bob numericUnits5).succeeds numWorld = true := by
   decide +kernel
 
+private def signedInput (selector : String) : Transfer.Origin :=
+  { debit := some ⟨7, bob, selector, alice, def1, numericUnits5⟩
+    genesis := false, instructionIndex := 0, rootSnapshot := some 1, effectSnapshot := some 1
+    rootAnyone := true, context := some (7, selector, bob) }
+
+private def debitSucceeds (o : Transfer.Origin) (units : Nat) : Bool :=
+  let q := units * 10 ^ 28
+  let authority := Transfer.debitAuthority o bob aliceKey bob q
+  (Transfer.exec authority aliceKey bob q).succeeds numWorld
+
+/-- Bob is the invoked subject and has no ordinary permission to debit Alice. -/
+theorem signed_swap_debit :
+    let exact := signedInput "route_exact_in_base"
+    let pool := signedInput "swap_exact_in"
+    debitSucceeds exact 5 = true ∧ debitSucceeds exact 4 = false ∧
+    debitSucceeds pool 4 = true ∧ debitSucceeds pool 6 = false ∧
+    debitSucceeds {exact with instructionIndex := 1} 5 = false ∧
+    debitSucceeds {exact with effectSnapshot := some 2} 5 = false ∧
+    debitSucceeds {exact with context := none} 5 = false ∧
+    debitSucceeds {exact with debit := none} 5 = false := by
+  decide +kernel
+
 theorem mint_succeeds : (Mint.exec alice bobKey numericUnits5).succeeds numWorld = true := by
   decide +kernel
 

@@ -2511,6 +2511,20 @@ identities. For a refusal it compares the exact error class and drops the transa
 The projection omits events, permission epochs, cache invalidations and the per-transaction
 counters of account admission. The lifecycle cases explicitly identify the indexes they observe.
 
+The Lean witnesses and focused Rust tests also exercise two cases outside these vector worlds.
+
+- Direct account registration and fresh native multisig registration count the members of the
+  revealed, validated controller. Outside initial genesis, implicit receipt with fewer than two
+  members requires the global root. The handler rejects a private root with a policy error and
+  missing or malformed scope with `invalid_parameter` before charging a fee or consuming quota.
+  This check is separate from the executor's earlier scope check. See `RegistryAccountRegister`,
+  `RegistryMultisigRegister` and `private_root_home_tests.rs`.
+- For a signed SoraSwap input, `Transfer.grant_free_iff` assumes the host validated the live
+  authorization and resolved the direct call, including its image, ABI and custody checks.
+  Only the first queued instruction can use the matching debit. Only `swap_exact_in` permits
+  a smaller positive amount. The transfer then uses the owner's ordinary movement checks.
+  See `signed_swap_debit` in `AssetNumeric.lean` and the tests in `executor/swap_output.rs`.
+
 | Vectors | Instructions | Cases |
 | --- | --- | --- |
 | `asset_numeric.json` | numeric `iroha.mint`, `iroha.burn`, `iroha.transfer` of `Asset` | 50 |
