@@ -249,6 +249,49 @@ fn private_implicit_registration_requires_two_distinct_multisig_members() {
 }
 
 #[test]
+fn multisig_registration_reads_root_only_for_small_implicit_policies() {
+    use iroha_data_model::{
+        account::{MultisigMember, MultisigPolicy, NewAccount},
+        isi::error::InvalidParameterError,
+        parameter::{custom::CustomParameter, system::consensus_metadata::handshake_meta_id},
+    };
+    use iroha_test_samples::BOB_KEYPAIR;
+
+    let chain = original_private_chain();
+    let mut block = chain.state().block(header(&chain));
+    let mut tx = block.transaction_for_callback_testing();
+    bind(&mut tx);
+    tx.world
+        .set_parameter_for_testing(Parameter::Custom(CustomParameter::new(
+            handshake_meta_id(),
+            "null".parse::<iroha_primitives::json::Json>().unwrap(),
+        )))
+        .unwrap();
+    // Exercise the registration handler directly, after the executor's own scope gate.
+    let registration = |members| {
+        let policy = MultisigPolicy::new(1, members).unwrap();
+        Register::account(
+            NewAccount::with_revealed_controller(AccountController::multisig(policy)).unwrap(),
+        )
+    };
+    let alice = MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 2).unwrap();
+    assert_eq!(
+        registration(vec![alice.clone()]).execute(&ALICE_ID, &mut tx),
+        Err(InstructionExecutionError::InvalidParameter(
+            InvalidParameterError::SmartContract(
+                "instruction execution requires immutable root scope".into(),
+            ),
+        ))
+    );
+    assert_eq!(tx.implicit_account_creations_in_tx, 0);
+    let bob = MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 1).unwrap();
+    registration(vec![alice, bob])
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap();
+    assert_eq!(tx.implicit_account_creations_in_tx, 1);
+}
+
+#[test]
 fn single_member_registration_keeps_global_and_explicit_only_admission() {
     use iroha_data_model::account::{
         AccountAdmissionMode, AccountAdmissionPolicy, MultisigMember, MultisigPolicy, NewAccount,
