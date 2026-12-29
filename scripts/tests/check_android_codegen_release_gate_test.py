@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import os
 import re
+import shutil
 import subprocess
 
 import pytest
@@ -299,3 +300,34 @@ def test_android_codegen_owner_doc_describes_authenticated_completion() -> None:
     assert "both" in owner_doc
     assert "final `COMPLETED.json` receipt" in owner_doc
     assert "never interrupt an in-flight child" in owner_doc
+
+
+def test_android_parity_summary_can_be_tracked_without_local_logs(tmp_path: Path) -> None:
+    """A fresh checkout must allow the parity input without collecting other output."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, env=env, check=True)
+    (tmp_path / ".gitignore").write_text(read(".gitignore"), encoding="utf-8")
+    ignored = subprocess.run(
+        [
+            "git", "check-ignore", "--no-index",
+            "artifacts/android/codegen_parity_summary.json", "artifacts/android/local.log",
+        ],
+        cwd=tmp_path, env=env, capture_output=True, text=True, check=True,
+    )
+    assert ignored.stdout.splitlines() == ["artifacts/android/local.log"]
+
+
+def test_android_checked_in_hash_tree_matches_generated_docs(tmp_path: Path) -> None:
+    """Repeat the gate's hash projection over the tracked files without invoking Cargo."""
+    docs = REPO_ROOT / "specs/sdk/android/generated"
+    stage = tmp_path / "generated"
+    shutil.copytree(docs, stage, symlinks=True)
+    output = stage / "codegen_hash_tree.json"
+    output.unlink()
+    gate = read("ci/check_android_codegen.sh")
+    start = gate.index("write_hash_tree() {")
+    end = gate.index("run_replay() {", start)
+    command = gate[start:end] + '\nwrite_hash_tree "$1" "$2"'
+    subprocess.run(["bash", "-eu", "-c", command, "hash-tree", stage, output], check=True)
+    assert output.read_bytes() == (docs / output.name).read_bytes()
