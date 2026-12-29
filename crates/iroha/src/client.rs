@@ -99,6 +99,7 @@ mod confirmation_poll_tests;
 #[cfg(test)]
 mod transaction_wait_tests;
 mod workflow_ledger;
+pub use iroha_payment::client::workflow_ledger::verified_account_transaction;
 pub use workflow_ledger::AccountWorkflowContext;
 #[cfg(test)]
 mod workflow_ledger_tests;

@@ -569,9 +569,10 @@ impl<V> std::fmt::Debug for QuantityArchiveMap<V> {
     }
 }
 impl<V> QuantityArchiveMap<V> {
-    /// Index positions only. Every key and payload stays in the original
-    /// admitted storage. The index survives growth because growth preserves
-    /// physical order. Never allocate scratch during a child publication.
+    /// Keep a 16-bit hash tag beside each one-based position. The index has
+    /// at most 65,536 slots and is at most half full, so both fields fit in
+    /// the original u32. Growth preserves positions and all keys stay in
+    /// the original admitted storage. Never allocate during publication.
     pub(super) fn plan_appends(&mut self, count: usize, scratch: &AllocationBudget) {
         if count < 128 || self.is_frozen() || !self.is_empty() || self.positions.is_some() {
             return;
@@ -589,16 +590,23 @@ impl<V> QuantityArchiveMap<V> {
     /// abandoned *before* inserting a key that would exceed the same bound.
     /// Zero denotes vacant, and a stored position is one-based. There are
     /// no removals or tombstones while the index is live.
-    fn probe(&self, slots: &[u32], hash: &Hash) -> Result<usize, Option<usize>> {
+    fn probe(&self, slots: &[u32], hash: &Hash) -> Result<usize, Option<(usize, u32)>> {
+        const TAG: u32 = 0xffff_0000;
         let bytes: &[u8] = hash.as_ref();
-        let start = u32::from_le_bytes(bytes[..4].try_into().expect("hash prefix")) as usize;
+        let prefix = u32::from_le_bytes(bytes[..4].try_into().expect("hash prefix"));
         let rows = self.rows();
         for offset in 0..48 {
-            let slot = start.wrapping_add(offset) & (slots.len() - 1);
-            let pos = slots[slot] as usize;
-            if pos == 0 {
-                return Err(Some(slot));
+            let slot = (prefix as usize).wrapping_add(offset) & (slots.len() - 1);
+            let word = slots[slot];
+            if word == 0 {
+                return Err(Some((slot, prefix & TAG)));
             }
+            // Most lookups probe an absent parent key. Skip the large, cold
+            // row on a tag mismatch, but always compare the complete key on a hit.
+            if (word ^ prefix) & TAG != 0 {
+                continue;
+            }
+            let pos = (word & !TAG) as usize;
             if rows[pos - 1].0 == *hash {
                 return Ok(pos - 1);
             }
@@ -840,21 +848,36 @@ impl<V> QuantityArchiveMap<V> {
                     self.rows.as_mut().expect("indexed row").as_mut_slice()[pos].1 = value;
                     return;
                 }
-                Err(Some(slot)) if self.len() < slots.capacity() / 2 => {
+                Err(Some((slot, tag))) if self.len() < slots.capacity() / 2 => {
                     let rows = self
                         .rows
                         .as_mut()
                         .expect("original reserved archive backing");
                     rows.push_reserved((hash, value));
-                    // The table has at most 65,536 slots and stays at most half full.
+                    let position = u16::try_from(rows.as_slice().len()).expect("bounded position");
                     self.positions
                         .as_mut()
                         .expect("index in use")
-                        .as_mut_slice()[slot] =
-                        u32::try_from(rows.as_slice().len()).expect("bounded position");
+                        .as_mut_slice()[slot] = tag | u32::from(position);
                     return;
                 }
                 Err(_) => self.finish_appends(),
+            }
+        }
+        // A rollback-local transfer creates the only row and its fee replaces
+        // that exact key. Neither case can split a sorted run. An indexed
+        // parent must still install its position above, even for its first row.
+        if let Some(rows) = &mut self.rows {
+            match rows.as_mut_slice() {
+                [] => {
+                    rows.push_reserved((hash, value));
+                    return;
+                }
+                [(key, current)] if *key == hash => {
+                    *current = value;
+                    return;
+                }
+                _ => {}
             }
         }
         let position = self.position(&hash);
@@ -1020,6 +1043,37 @@ mod tests {
             assert_eq!(frozen.rows().as_ptr(), original);
             assert!(frozen.rows().iter().copied().eq(expected.into_iter()));
             assert_eq!(scratch.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn tagged_positions_require_the_full_key_even_after_wraparound_and_growth() {
+        let budget = AllocationBudget::new(1 << 20);
+        let mut map = QuantityArchiveMap::default();
+        map.plan_appends(128, &budget);
+        let key = |tag: u16, suffix: u8| {
+            let mut bytes = [0xff; 32];
+            bytes[2..4].copy_from_slice(&tag.to_le_bytes());
+            bytes[4] = suffix;
+            Hash::prehashed(bytes)
+        };
+        let keys = [key(0, 1), key(0xffff, 2), key(0, 3), key(0xffff, 4)];
+        for (i, &hash) in keys.iter().enumerate() {
+            if let Some(next) = map.prepare_growth(None, i + 1, &budget).unwrap() {
+                map.grow(next);
+            }
+            assert!(map.get(&hash).is_none());
+            map.insert_reserved(hash, i);
+            map.insert_reserved(hash, 10 + i);
+        }
+        let slots = map.positions.as_ref().unwrap().as_slice();
+        assert_eq!(slots[slots.len() - 1], 1);
+        assert_eq!(&slots[..3], &[0xffff_0002, 3, 0xffff_0004]);
+        assert!(map.get(&key(0xffff, 5)).is_none());
+        assert!(map.get(&key(1, 2)).is_none());
+        map.merge_tail();
+        for (i, hash) in keys.iter().enumerate() {
+            assert_eq!(map.get(hash), Some(&(10 + i)));
         }
     }
 
@@ -1229,7 +1283,13 @@ mod tests {
             let key = Hash::new(i.to_le_bytes());
             let mut child = QuantityArchiveMap::default();
             child.grow(QuantityArchiveMap::reserve(1, &budget).unwrap());
+            let child_ptr = child.rows().as_ptr();
+            let paid = budget.reserved_bytes();
+            child.insert_reserved(key, u64::MAX);
             child.insert_reserved(key, u64::from(i));
+            assert_eq!(child.rows(), &[(key, u64::from(i))]);
+            assert_eq!(child.rows().as_ptr(), child_ptr);
+            assert_eq!(budget.reserved_bytes(), paid);
             let old_ptr = map.rows().as_ptr();
             let required = map.merged_len(&child).unwrap();
             let successor = map.prepare_growth(None, required, &budget).unwrap();

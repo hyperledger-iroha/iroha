@@ -1883,6 +1883,9 @@ impl Builtin {
     pub const fn signature(self) -> BuiltinSignature {
         use BuiltinSignature as S;
         let signature = match self {
+            Self::PointerConstructor(PointerConstructor::AxtAnchoredSpendV1) => {
+                S::new(&["string|bytes"], "AxtAnchoredSpendV1")
+            }
             Self::PointerConstructor(constructor) => {
                 S::new(&["string"], constructor.return_type_name())
             }
@@ -2871,7 +2874,12 @@ mod tests {
             assert_eq!(builtin.source_name(), canonical);
             assert_eq!(Builtin::from_source_name(canonical), Some(builtin));
             assert_eq!(Builtin::from_source_name(constructor.name()), None);
-            assert_eq!(builtin.signature().parameters, &["string"]);
+            let input = if constructor == PointerConstructor::AxtAnchoredSpendV1 {
+                "string|bytes"
+            } else {
+                "string"
+            };
+            assert_eq!(builtin.signature().parameters, &[input]);
         }
     }
     #[test]

@@ -534,6 +534,72 @@ fn deserialize_structured_instructions_roundtrip() {
     }
 }
 #[test]
+fn structured_permission_revocations_preserve_the_full_alias_scope() {
+    use iroha_data_model::alias_setup::ResolvedAccountAliasV1;
+    use iroha_executor_data_model::permission::account::CanDelegateAccountAliasResolution;
+
+    let dataspace_id = (1_u64 << 40) + 17;
+    let scope = AccountAliasPermissionScope::Alias(ResolvedAccountAliasV1::new(
+        "clock@payments".parse().expect("alias"),
+        DataSpaceId::new(dataspace_id),
+    ));
+    let permissions = [
+        Permission::from(CanManageAccountAlias {
+            scope: scope.clone(),
+        }),
+        Permission::from(CanDelegateAccountAliasResolution {
+            scope: scope.clone(),
+        }),
+        Permission::from(CanResolveAccountAlias { scope }),
+    ];
+    let expected = permissions
+        .iter()
+        .map(|permission| {
+            InstructionBox::from(Revoke::account_permission(
+                permission.clone(),
+                ALICE_ID.clone(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let destination = account_literal(&ALICE_ID).expect("canonical account id");
+    let authored = Value::Array(
+        permissions.iter().map(|permission| {
+            let name = permission.name();
+            norito::json!({"Revoke": {"Permission": {
+                "destination": destination,
+                "object": {"name": name, "payload": {"scope": {
+                    "scope": "alias",
+                    "value": {"canonical_name": {"label": "clock", "domain": null, "dataspace": "payments"},
+                              "dataspace_id": dataspace_id}
+                }}}
+            }}})
+        }).collect(),
+    );
+    assert_eq!(from_value(&authored).expect("decode revocations"), expected);
+    assert_eq!(instructions_to_value(&expected), authored);
+    let mut stream = String::new();
+    serialize(&expected, &mut stream);
+    let mut parser = Parser::new(&stream);
+    assert_eq!(deserialize(&mut parser).expect("decode stream"), expected);
+}
+
+#[test]
+fn structured_permission_revocations_reject_ambiguous_fields() {
+    let destination = account_literal(&ALICE_ID).expect("canonical account id");
+    for fields in [
+        norito::json!({"object": {"name": "CanSetParameters"}}),
+        norito::json!({"destination": destination}),
+        norito::json!({"destination": "invalid", "object": {"name": "CanSetParameters"}}),
+        norito::json!({"destination": destination, "object": {"name": false}}),
+        norito::json!({"destination": destination, "object": {"name": "CanSetParameters", "extra": 1}}),
+        norito::json!({"destination": destination, "object": {"name": "CanSetParameters"}, "extra": 1}),
+    ] {
+        let invalid = norito::json!({"Revoke": {"Permission": fields}});
+        assert!(value_to_instruction(invalid).is_err());
+    }
+}
+
+#[test]
 fn scoped_alias_permission_grants_preserve_payloads_through_genesis_json() {
     let account_id = ALICE_ID.clone();
     let universal = AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL);

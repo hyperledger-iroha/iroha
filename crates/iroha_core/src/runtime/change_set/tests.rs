@@ -1173,8 +1173,9 @@ fn block_start_lapses_a_change_set_that_would_strand_a_live_amx_transaction() {
 
     let state = scheduled_state(&change, &validators(), 4);
     {
-        let mut amx = state.world.sumeragi_amx.block();
-        *amx.get_mut() = SumeragiAmxState {
+        let budget = state.ivm_execution_budget();
+        let mut world = state.world.try_block(&budget).unwrap();
+        let source = SumeragiAmxState {
             dataspaces: Vec::new(),
             transactions: vec![AmxGlobalEntryV1 {
                 begin: AmxBeginV1 {
@@ -1190,7 +1191,9 @@ fn block_start_lapses_a_change_set_that_would_strand_a_live_amx_transaction() {
                 decided: None,
             }],
         };
-        amx.commit();
+        *world.sumeragi_amx.get_mut() =
+            crate::sumeragi::amx::RetainedGlobalAmx::admit(&source, &budget).unwrap();
+        world.commit();
     }
     let (lapsed, selection) = status(&state);
     assert_eq!(lapsed, Some(ChangeSetStatusV1::Lapsed(150)));

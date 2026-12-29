@@ -6,6 +6,8 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
     "isi_catalog", ROOT / "scripts" / "formal" / "isi_catalog.py"
@@ -13,7 +15,11 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC is not None and SPEC.loader is not None
 isi_catalog = importlib.util.module_from_spec(SPEC)
 sys.modules["isi_catalog"] = isi_catalog
-SPEC.loader.exec_module(isi_catalog)
+sys.path.insert(0, str(ROOT / "scripts" / "formal"))
+try:
+    SPEC.loader.exec_module(isi_catalog)
+finally:
+    sys.path.pop(0)
 
 
 def entry(wire: str, variant: str = "", kinds=("characterization", "effects", "authority", "witness"), axioms=()):
@@ -107,6 +113,29 @@ def test_rust_items_end_at_their_closing_brace(tmp_path, monkeypatch):
     assert "after" not in text
 
 
+def test_constant_anchor_reaches_the_last_record_and_excludes_the_next_item(tmp_path, monkeypatch):
+    declaration = 'pub(crate) const ROWS: [Row; 2] = [\n'
+    body = '    Row { label: r#"];"#, bytes: [1; 4] },\n    /* ]; */ Row { label: "b", bytes: [2; 4] },\n];\n'
+    path = tmp_path / "file.rs"
+    path.write_text(declaration + body + "fn after() {}\n", encoding="utf-8")
+    monkeypatch.setattr(isi_catalog, "ROOT", tmp_path)
+    anchor = "file.rs::const ROWS:"
+    _, _, text = isi_catalog.rust_item(anchor)
+    assert text == declaration + body
+    path.write_text(text.replace("[2; 4]", "[3; 4]"), encoding="utf-8")
+    assert isi_catalog.digest(isi_catalog.rust_item(anchor)[2]) != isi_catalog.digest(text)
+    for broken in ("    Row { bytes: [0; 4] },\n", "  (];\n"):
+        path.write_text(declaration + broken, encoding="utf-8")
+        with pytest.raises(isi_catalog.CatalogError, match="constant"):
+            isi_catalog.rust_item(anchor)
+
+
+def test_retired_profile_anchor_includes_all_three_stamps():
+    _, _, text = isi_catalog.rust_item("crates/iroha_core/src/runtime/retired_host_profile.rs::const STAMPS:")
+    assert text.count("Stamp {") == 3 and text.rstrip().endswith("];")
+    assert "fn stamped_on" not in text
+
+
 def test_layout_does_not_change_a_digest():
     assert isi_catalog.digest("fn a() {\n    b();\n}") == isi_catalog.digest("fn a() { b(); }")
     assert isi_catalog.digest("fn a() { b(); }") != isi_catalog.digest("fn a() { c(); }")
@@ -125,6 +154,30 @@ def test_the_report_counts_theorems_and_groups_families():
     assert report["totals"]["proved"] == 8
     assert [unit["name"] for unit in report["units"]] == ["a", "b/X"]
     assert all(unit["kind"] == "Family" for unit in report["units"])
+
+
+def test_catalog_import_order_is_case_sensitive_by_component(tmp_path, monkeypatch):
+    monkeypatch.setattr(isi_catalog, "LEAN", tmp_path)
+    modules = tmp_path / "Iroha" / "Isi"
+    (modules / "AXT").mkdir(parents=True)
+    for name in ("Asset.lean", "AXT.lean", "AXT/Spend.lean"):
+        (modules / name).touch()
+    assert isi_catalog.root_module().splitlines() == [
+        "import Iroha.Core.Witness",
+        "import Iroha.Isi.AXT.Spend",
+        "import Iroha.Isi.AXT",
+        "import Iroha.Isi.Asset",
+    ]
+
+
+def test_ledger_write_sites_use_repository_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(isi_catalog, "ROOT", tmp_path)
+    source = tmp_path / "crates" / "iroha_core" / "src" / "ledger.rs"
+    source.parent.mkdir(parents=True)
+    source.write_text("fn apply() { state.assets.insert(id, amount); }", encoding="utf-8")
+    assert isi_catalog.write_sites() == [
+        {"file": "crates/iroha_core/src/ledger.rs", "kind": "balance", "count": 1}
+    ]
 
 
 def test_only_refresh_writes_the_root_module(tmp_path, monkeypatch, capsys):

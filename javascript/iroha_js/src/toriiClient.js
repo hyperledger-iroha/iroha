@@ -27385,8 +27385,8 @@ function normalizeSumeragiNativeEvidence(value, context) {
     }
     const peerId = requireExactNonEmptyString(offender.peer_id, `${offenderContext}.peer_id`);
     // Literal validation does not replace Core's historical signature verification.
-    if (!/^ea0130[0-9A-F]{96}$/u.test(peerId)) {
-      rejectType(`${offenderContext}.peer_id must be a canonical BLS-normal public key`);
+    if (!/^(?:ea0130[0-9A-F]{96}|ee01a00f[0-9A-F]{3904})$/u.test(peerId)) {
+      rejectType(`${offenderContext}.peer_id must be a canonical consensus public key`);
     }
     if (peers.has(peerId)) {
       rejectRange(`${offenderContext}.peer_id must be unique`);

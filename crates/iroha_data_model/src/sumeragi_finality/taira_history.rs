@@ -11,12 +11,15 @@
 
 mod boundary;
 pub use boundary::TairaEncodingBoundaryV1;
+pub(super) mod checkpoint_root;
 mod lanes;
 pub mod migration;
 mod origin;
 mod sccp;
 mod source_anchor;
 pub use source_anchor::{TairaHeaderCursorV1, TairaSourceAnchorV1};
+#[cfg(any(test, all(feature = "test-fixtures", feature = "transparent_api")))]
+mod test_before_archived;
 #[cfg(test)]
 mod tests;
 
@@ -231,6 +234,11 @@ pub(super) fn advance(
     native: &mut SumeragiFinalityVerifier,
     proof: &SumeragiFinalityProof,
 ) -> Result<ArchivedEdge, FinalityReadError> {
+    // A test can name the committee that it signed A with. No release contains this.
+    #[cfg(any(test, all(feature = "test-fixtures", feature = "transparent_api")))]
+    if let Some(named) = test_before_archived::advance(native, proof) {
+        return named;
+    }
     let height = proof.height();
     need(
         matches!(&native.genesis, GenesisOrigin::TairaArchive(_))
@@ -444,4 +452,25 @@ fn field<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], codec::Error> {
         .ok_or(codec::Error::LengthMismatch)?;
     *rest = tail;
     Ok(value)
+}
+
+// Chain readers lane: test-only seam, gated exactly like `sumeragi_finality::test_fixtures`.
+#[cfg(any(test, all(feature = "test-fixtures", feature = "transparent_api")))]
+impl TairaHistoryV1 {
+    /// Replace the schedule that the last archived decision certified. For tests only.
+    ///
+    /// The keys of the original committee are not available to tests, so no test can sign the
+    /// first current block for it. With `schedule` naming test keys, every other check of that
+    /// block and of its successors stays the production check. The identity of the tip, its
+    /// result and its beacon do not change.
+    #[must_use]
+    pub fn with_test_committee_for_tests(mut self, schedule: ScheduleOutcome) -> Self {
+        let mut tip = self
+            .native
+            .decisions
+            .last_entry()
+            .expect("initialized by genesis");
+        tip.get_mut().schedule = schedule;
+        self
+    }
 }

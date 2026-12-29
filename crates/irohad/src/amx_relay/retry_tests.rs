@@ -373,36 +373,36 @@ async fn relay_replacement_bound_exhaustion_never_claims_delivery() {
     replacement_case(&[true, true, true]).await;
 }
 
+// Exercise the real relay adapter and file workflow. Only the transport
+// response is scripted. The one admitted send still needs a native proof.
+struct Transport {
+    account: Arc<Account>,
+    response: DispatchOutcome,
+    calls: AtomicUsize,
+}
+impl WorkflowLedger for Transport {
+    fn dispatch<'a>(
+        &'a self,
+        bytes: &'a [u8],
+        identity: &'a TransactionIdentityV1,
+    ) -> WorkflowFuture<'a, DispatchOutcome> {
+        Box::pin(async move {
+            assert_eq!(self.account.identify(bytes).unwrap(), *identity);
+            assert_eq!(self.calls.fetch_add(1, Ordering::Relaxed), 0);
+            self.response.clone()
+        })
+    }
+    fn committed_outcome<'a>(
+        &'a self,
+        _: &'a TransactionIdentityV1,
+    ) -> WorkflowFuture<'a, CommittedOutcome> {
+        panic!("transport cannot confirm delivery")
+    }
+}
+
 #[tokio::test]
 async fn validated_backpressure_preserves_signed_custody_and_prior_ambiguity_on_restart() {
     use iroha::workflow::contract::MAX_DISPATCHES_PER_IDENTITY_V1;
-
-    // Exercise the real relay adapter and file workflow. Only the transport
-    // response is scripted. The one admitted send still needs a native proof.
-    struct Transport {
-        account: Arc<Account>,
-        response: DispatchOutcome,
-        calls: AtomicUsize,
-    }
-    impl WorkflowLedger for Transport {
-        fn dispatch<'a>(
-            &'a self,
-            bytes: &'a [u8],
-            identity: &'a TransactionIdentityV1,
-        ) -> WorkflowFuture<'a, DispatchOutcome> {
-            Box::pin(async move {
-                assert_eq!(self.account.identify(bytes).unwrap(), *identity);
-                assert_eq!(self.calls.fetch_add(1, Ordering::Relaxed), 0);
-                self.response.clone()
-            })
-        }
-        fn committed_outcome<'a>(
-            &'a self,
-            _: &'a TransactionIdentityV1,
-        ) -> WorkflowFuture<'a, CommittedOutcome> {
-            panic!("transport cannot confirm delivery")
-        }
-    }
 
     let directory = tempfile::tempdir().unwrap();
     let (mut ledger, account, digest) = retry_fixture(&[false], None);
@@ -689,4 +689,285 @@ async fn run_boundary(root: &Path, index: usize, mode: Interruption) {
     );
     assert_eq!(account.signs.load(Ordering::Relaxed), 1, "{cut:?} {after}");
     assert_eq!(account.sent.load(Ordering::Relaxed), 1, "{cut:?} {after}");
+}
+
+#[tokio::test]
+async fn certified_expiry_requires_complete_history_strictly_after_signed_deadline() {
+    assert!(!certified_expiry(1, 21, 20, false));
+    assert!(!certified_expiry(2, 21, 20, true));
+    assert!(
+        !certified_expiry(2, 20, 20, false),
+        "the signed carrier remains admissible at equality"
+    );
+    assert!(certified_expiry(2, 21, 20, false));
+
+    for observe_before_reload in [false, true] {
+        expiry_across_restart(observe_before_reload, false).await;
+    }
+}
+
+#[tokio::test]
+async fn certified_expiry_after_backpressure_preserves_zero_admissions() {
+    expiry_across_restart(false, true).await;
+}
+
+async fn expiry_across_restart(observe_before_reload: bool, backpressure: bool) {
+    use iroha::workflow::AttemptEvidenceKindV1;
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::transaction::TransactionBuilder;
+    // H2 has the last admissible timestamp, H3 is the first certified
+    // exclusion and H4 contains the replacement. No successor is available.
+    let (mut ledger, original, digest) = retry_fixture(&[false, false, false], None);
+    let mut draft =
+        TransactionBuilder::from_payload(original.transactions[0].payload().clone()).unwrap();
+    draft.set_ttl(Duration::from_millis(1));
+    let expired = draft.sign(KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519).private_key());
+    expired.verify_signature().unwrap();
+    let expired_id = TransactionIdentityV1 {
+        signed_transaction_hash: *Hash::from(expired.hash()).as_ref(),
+        entrypoint_hash: *Hash::from(expired.hash_as_entrypoint()).as_ref(),
+    };
+    assert!(!original.identities.contains(&expired_id));
+    let account = Arc::new(Account {
+        transactions: vec![expired, original.transactions[2].clone()],
+        identities: vec![expired_id, original.identities[2]],
+        signs: AtomicUsize::new(0),
+        sent: Arc::new(AtomicUsize::new(0)),
+        receipts: None,
+    });
+    let refused = Arc::new(Transport {
+        account: account.clone(),
+        response: DispatchOutcome::NotAdmitted {
+            code: WorkflowErrorCode::LocalResourceUnavailable,
+            detail: "validated queue backpressure".into(),
+        },
+        calls: AtomicUsize::new(0),
+    });
+    ledger.dispatch = if backpressure {
+        refused.clone()
+    } else {
+        account.clone()
+    };
+    let source = ledger.source.clone();
+    let directory = tempfile::tempdir().unwrap();
+    let plan = WorkflowPlanV1 {
+        kind: WorkflowKindV1::AmxRelay,
+        instance: "certified_expiry".into(),
+        driver: super::super::driver_identity(),
+        request_context_digest: *digest.as_ref(),
+        steps: vec![
+            StepDescriptorV1::transaction("relay", *digest.as_ref())
+                .with_max_transaction_identities(super::super::MAX_CARRIER_IDENTITIES),
+        ],
+    };
+    let options = WorkflowRunOptions {
+        observation_timeout: Duration::ZERO,
+        poll_interval: Duration::from_millis(1),
+        retransmit_identical_bytes: false,
+        retry_rejected_step: true,
+    };
+
+    // The outer workflow is deliberately left pending through the first
+    // expiry publication. A new process must recover that cut without a read.
+    for (turn, available) in [
+        &[1_u64, 3][..],   // H2 missing, even though H3 is available
+        &[2][..],          // exact deadline
+        &[3][..],          // the one remaining exclusion proof
+        &[][..],           // crash before workflow acknowledgement
+        &[1, 2, 3, 4][..], // independent walk for the new identity
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut proofs = BTreeMap::new();
+        for &height in available {
+            let proof = source
+                .proof(NonZeroU64::new(height).unwrap())
+                .await
+                .unwrap();
+            proofs.insert(height, proof.decode_checked().unwrap());
+        }
+        ledger.source = Arc::new(super::proof_tests::FixtureSource {
+            proofs,
+            location: Some(Location::Observed(Some(u64::MAX))),
+        });
+        ledger.test_lease.lock().unwrap().take();
+        ledger.custody = ledger.custody.reopen_for_test();
+        ledger.begin_test_observation(digest, None).unwrap();
+        assert!(
+            ledger
+                .custody
+                .carrier_deadline(expired_id)
+                .unwrap()
+                .is_none()
+        );
+        let current = Arc::new(ledger.clone());
+        let signer = Arc::new(RelayAccount {
+            account: account.clone(),
+            ledger: current.clone(),
+        });
+        let storage =
+            Arc::new(FileWorkflowStorage::open_or_create(directory.path().join("relay")).unwrap());
+        let engine = WorkflowEngine::new(
+            storage.clone(),
+            signer.clone(),
+            current,
+            Arc::new(Clock::default()),
+        );
+        let handle = engine.workflow(plan.clone()).unwrap();
+        let driver = |index: usize| ReauthenticatedDriver {
+            payload: Mutex::new(Some(
+                norito::encode_canonical(account.transactions[index].payload()).unwrap(),
+            )),
+            ordinal: u8::try_from(index + 1).unwrap(),
+        };
+        match turn {
+            0 => {
+                assert!(handle.run(&driver(0), &options).await.is_err());
+                if backpressure {
+                    // Reopen Signed without an ordinal. Read-only inspection
+                    // can retain H1 but cannot jump across the missing H2.
+                    let result = handle.recover(None, &options).await;
+                    let key = ledger.carrier_key().unwrap();
+                    let saved = ledger.custody.load(&Slot::Pending(key)).unwrap().unwrap();
+                    assert_eq!(
+                        saved.tip.map(|tip| tip.height()),
+                        Some(1),
+                        "an undispatched carrier must resume its certified exclusion walk"
+                    );
+                    assert!(
+                        result.is_err(),
+                        "a gap cannot establish the disposition of an undispatched carrier"
+                    );
+                    assert_eq!(refused.calls.load(Ordering::Relaxed), 1);
+                }
+                assert!(ledger.authorize_new_identity().await.is_err());
+            }
+            1 | 2 => {
+                if turn == 2 && observe_before_reload {
+                    // A handoff search can lend the carrier its final read
+                    // without loading the workflow wire. This is still open.
+                    ledger.reads.store(1, Ordering::Relaxed);
+                    assert!(matches!(
+                        ledger.committed_outcome(&expired_id).await,
+                        CommittedOutcome::ReadFailed { .. }
+                    ));
+                    assert!(ledger.authorize_new_identity().await.is_err());
+                    assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+                }
+                assert_eq!(
+                    signer
+                        .identify(&account.transactions[0].encode_wire_v1().unwrap())
+                        .unwrap(),
+                    expired_id
+                );
+                assert_eq!(
+                    ledger
+                        .custody
+                        .carrier_deadline(account.identities[1])
+                        .unwrap(),
+                    None
+                );
+                let outcome = ledger.committed_outcome(&expired_id).await;
+                if turn == 1 {
+                    assert!(matches!(outcome, CommittedOutcome::ReadFailed { .. }));
+                    assert!(ledger.authorize_new_identity().await.is_err());
+                } else {
+                    assert_eq!(outcome, CommittedOutcome::Expired);
+                    assert!(
+                        ledger
+                            .prepare_dispatch(
+                                &account.transactions[0].encode_wire_v1().unwrap(),
+                                &expired_id
+                            )
+                            .await
+                            .is_err()
+                    );
+                    let slot = ledger.carrier_key().unwrap();
+                    let saved = ledger
+                        .custody
+                        .load(&Slot::Pending(slot.clone()))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(saved.tip.unwrap().height(), 3);
+                    assert!(
+                        ledger
+                            .custody
+                            .rebind_after_durable_expiry(&slot, &saved.digest, expired_id)
+                            .is_err()
+                    );
+                    assert!(
+                        ledger
+                            .custody
+                            .rebind_after_durable_expiry(&slot, &[0; 32], account.identities[1])
+                            .is_err()
+                    );
+                }
+                assert!(
+                    handle.progress().unwrap().unwrap().steps[0].identities[0]
+                        .evidence
+                        .is_none()
+                );
+            }
+            3 => {
+                // Exercise the read-only carrier check used after a separate
+                // business Decision. It must not mark this transfer successful.
+                super::super::expiry::recover_carrier(
+                    &engine,
+                    &ledger,
+                    plan.clone(),
+                    Duration::from_millis(1),
+                )
+                .await
+                .unwrap();
+                let progress = handle.progress().unwrap().unwrap();
+                let record = storage.load(&handle.id()).unwrap().unwrap();
+                let journal = WorkflowJournalV1::decode_record(&record).unwrap();
+                let operation = journal.steps[0].transaction.as_ref().unwrap();
+                assert_eq!(operation.state, TransactionStateV1::Rejected);
+                let attempt = &operation.attempts[0];
+                assert_eq!(
+                    (attempt.dispatch_ordinal, attempt.possible_admissions),
+                    if backpressure { (0, 0) } else { (1, 1) },
+                    "certified expiry must not invent an admission"
+                );
+                assert_eq!(
+                    progress.steps[0].identities[0]
+                        .evidence
+                        .as_ref()
+                        .unwrap()
+                        .kind,
+                    AttemptEvidenceKindV1::LedgerExpired
+                );
+                assert!(progress.partial_completion.confirmed_steps.is_empty());
+                assert_eq!(ledger.reads.load(Ordering::Relaxed), ledger.max_reads);
+                if backpressure {
+                    assert_eq!(account.signs.load(Ordering::Relaxed), 1);
+                    assert_eq!(refused.calls.load(Ordering::Relaxed), 1);
+                    assert_eq!(account.sent.load(Ordering::Relaxed), 0);
+                    return;
+                }
+            }
+            4 => {
+                let progress = handle.run(&driver(1), &options).await.unwrap();
+                assert_eq!(progress.partial_completion.confirmed_steps, vec![0]);
+                let attempts = &progress.steps[0].identities;
+                assert_eq!(attempts.len(), 2);
+                assert_eq!(attempts[0].identity, Some(expired_id));
+                assert_eq!(
+                    attempts[0].evidence.as_ref().unwrap().kind,
+                    AttemptEvidenceKindV1::LedgerExpired
+                );
+                assert_eq!(attempts[1].identity, Some(account.identities[1]));
+                assert_eq!(attempts[1].evidence.as_ref().unwrap().block_height, Some(4));
+            }
+            _ => unreachable!(),
+        }
+        let count = if turn == 4 { 2 } else { 1 };
+        assert_eq!(account.signs.load(Ordering::Relaxed), count);
+        assert_eq!(
+            account.sent.load(Ordering::Relaxed),
+            if backpressure { 0 } else { count }
+        );
+    }
 }

@@ -1,9 +1,9 @@
-//! Experimental public verification of affine RAM-LFE execution and opening.
+//! Experimental public verification of affine RAM-LFE claims.
 //!
-//! A single receipt binds the committed program, encrypted evaluation,
+//! A single request binds client encryption, the committed program, evaluation,
 //! single-key decryption, packed output and identifier derivation.
 //! TODO(R.3, R.8, R.11): reduce proof volume, qualify the backend, and
-//! require client input, key and circuit privacy proofs before admission.
+//! require key generation and circuit privacy proofs before admission.
 //! No consensus dispatch accepts these experimental streams.
 
 use iroha_crypto::{
@@ -20,25 +20,28 @@ use zeroize::Zeroizing;
 
 #[cfg(test)]
 mod affine_test;
+mod arithmetic;
 mod backend;
 mod batch;
 pub use backend::{ProofWorkload, proof_workload};
 mod circuit;
 pub mod decryption;
 pub mod execution;
+pub mod input;
+mod transition;
 mod packing {
     pub(super) mod transform;
 }
 
 const KEY_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.identifier_key";
 
-/// Identity of the experimental affine execution and opening relations.
+/// Identity of the experimental affine input, execution and opening relations.
 ///
 /// # Errors
 /// Propagates canonical descriptor encoding failures.
 pub fn relation_id() -> Result<RamLfeRelationIdV1, RamLfeError> {
     RamLfeRelationIdV1::from_descriptor(
-        b"iroha.ram_lfe.v1.experimental.affine_execution_decryption_and_identifier/f257/n32768-q6-level1/256-rows/65-columns/64-broadcasts/shake256-6-rounds/4-products/256-blocks-of-128/6-key-2-phase/64-le16/128-packed-le16/sha3-384/hmac-sha3-384/vole-faest-256f-extended",
+        b"iroha.ram_lfe.v1.experimental.affine_input_execution_decryption_and_identifier/f257/n32768-q6-level1/input-128-blocks-of-256/length-63-bytes/256-rows/65-columns/64-broadcasts/shake256-6-rounds/4-products/256-blocks-of-128/6-key-2-phase/64-le16/128-packed-le16/sha3-384/hmac-sha3-384/vole-faest-256s-extended",
     )
 }
 
@@ -54,8 +57,8 @@ pub enum Error {
     /// Local decryption or canonical output validation failed.
     #[error("invalid RAM-LFE opening")]
     Opening,
-    /// The canonical padded frame cannot be represented.
-    #[error("inconsistent padded output encoding")]
+    /// A frame or relation has an inconsistent layout.
+    #[error("inconsistent RAM-LFE layout")]
     Layout,
     /// Construction of a checked proof failed.
     #[error("RAM-LFE proof construction failed")]
@@ -163,17 +166,18 @@ impl OpeningContext<'_> {
         Ok(*self.policy.function.id()?.as_hash())
     }
 
-    /// Verify both streams against the same policy, request, public key,
+    /// Verify all three streams against the same policy, request, public key,
     /// ring and exact output frame. Verify the opening header first, then
-    /// consume the execution stream and the remaining decryption blocks.
-    /// Phone ownership, replay consumption and client provenance are separate.
+    /// consume client encryption, execution and the remaining decryption blocks.
+    /// Phone ownership, replay consumption and key provenance are separate.
     ///
     /// # Errors
     /// Rejects an unauthorized requester, expired or mismatched statements,
     /// invalid proofs, and any missing, reordered or surplus stream element.
-    pub fn verify_execution_and_opening(
+    pub fn verify_claim(
         &self,
         material: execution::ExecutionMaterial<'_>,
+        input: impl IntoIterator<Item = input::InputPart>,
         execution: impl IntoIterator<Item = execution::ExecutionPart>,
         opening: impl IntoIterator<Item = decryption::OpeningPart>,
     ) -> Result<[u8; 48], Error> {
@@ -185,6 +189,12 @@ impl OpeningContext<'_> {
             },
             opening,
         )?;
+        input::InputMaterial {
+            policy: self.policy,
+            profile: material.profile,
+            public: material.public,
+        }
+        .verify(self.request, self.now_ms, material.input, input)?;
         execution::ExecutionContext {
             policy: self.policy,
             receipt: self.receipt,

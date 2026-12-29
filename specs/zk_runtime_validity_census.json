@@ -886,7 +886,7 @@
    "gates": "Reads and writes of `config.zk` outside the configuration crate: the daemon installing local resources into State (install_node_zk), starting the local diagnostic ZK lane from the node's own verifier settings, FASTPQ prover selection, device labels and the offline replay check, which restores a snapshot with the node's ZK resources as Strict startup does; the staged-genesis builder and the test network installing the same local resources; and the localnet builder passing the settings value to the execution-policy digest.",
    "decided_by": "Stays node-local: the settings value a configuration produces holds this node's local resources and the protocol-default validity values, because the node schema has no validity field (cfg.zk.node_schema).",
    "attribution": "read",
-   "note": "Negative test: installs_actual_zk_and_settlement_config_before_kura_replay (irohad) asserts that an SCCP limit placed in a settings value by hand does not reach State. The writes are `config.zk.fastpq.*` assignments of the daemon's FASTPQ command-line overrides. The two startup_preparation reads moved from main: one configures local FASTPQ sidecar limits, and one supplies node ZK resources to snapshot recovery before the same install/replay boundary; neither introduces an independent validity-policy owner. iroha_test_network retained_genesis.rs passes the runtime ZK configuration to config::validate_genesis_with_runtime_config, which installs it through install_node_zk (local resources only); the committed policy of the genesis under validation supplies validity.",
+   "note": "Negative test: installs_actual_zk_and_settlement_config_before_kura_replay (irohad) asserts that an SCCP limit placed in a settings value by hand does not reach State. The writes are `config.zk.fastpq.*` assignments of the daemon's FASTPQ command-line overrides. The two startup_preparation reads moved from main: one configures local FASTPQ sidecar limits, and one supplies node ZK resources to snapshot recovery before the same install/replay boundary; neither introduces an independent validity-policy owner. iroha_test_network retained_genesis.rs passes the runtime ZK configuration to config::validate_genesis_with_runtime_config, which installs it through install_node_zk (local resources only); the committed policy of the genesis under validation supplies validity. The one-time Taira source loader copies config.zk for install_node_zk. This restores local resources while the converted State supplies the committed validity policy.",
    "tests": [
     {
      "path": "crates/irohad/src/main.rs",
@@ -894,6 +894,7 @@
     }
    ],
    "sites": [
+    ["crates/iroha_core/src/state/taira_successor/source.rs", "node_config_read", "zk", 1],
     ["crates/iroha_deploy/src/genesis/staging.rs", "node_config_read", "zk", 1],
     ["crates/iroha_deploy/src/localnet/service_authorities.rs", "node_config_read", "zk", 1],
     ["crates/iroha_test_network/src/config.rs", "node_config_read", "zk", 1],
@@ -2738,6 +2739,29 @@
    "gates": "`privacy-release-evidence` and `privacy-exact12-conformance` compile the release evidence and Exact12 conformance surfaces used to produce qualification records.",
    "decided_by": "Evidence tooling only: it may stay as a development feature once no admission path consumes its output (gate.privacy.exact12_qualification).",
    "attribution": "read",
+   "sites": []
+  },
+  {
+   "id": "feature.taira_cut",
+   "kind": "cargo_feature",
+   "status": "open",
+   "owner": "F.4",
+   "path": "crates/iroha_core/Cargo.toml",
+   "symbol": "taira-cut = []",
+   "gates": "The separate taira-cut-run program can open the original Taira archive at its final block A and prepare the first two successor blocks on a private store.",
+   "decided_by": "The audited source archive, signed migration receipt and governed checkpoint bind the transition. Ordinary node startup requires a commissioned boundary and a restored State above A.",
+   "attribution": "read",
+   "open_reason": "The adoption importer still needs this temporary source. Keep it out of node packages and remove it with the cut tooling after adoption.",
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/sumeragi/node/taira_cut_refusal_tests.rs",
+     "name": "a_node_start_on_a_state_at_a_is_refused"
+    },
+    {
+     "path": "crates/iroha_core/src/sumeragi/node/taira_cut_refusal_tests.rs",
+     "name": "no_node_package_enables_the_source_at_a"
+    }
+   ],
    "sites": []
   },
   {
@@ -7142,7 +7166,7 @@
     ["crates/iroha_core/src/query/native_receipts.rs", "activation", "lifecycle", 3],
     ["crates/iroha_core/src/query/native_receipts/lifecycle.rs", "activation", "lifecycle", 3],
     ["crates/iroha_core/src/runtime/lifecycle_preflight.rs", "activation", "lifecycle", 4],
-    ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs", "activation", "lifecycle", 18],
+    ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs", "activation", "lifecycle", 19],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/runtime_upgrade.rs", "activation", "lifecycle", 1],
     ["crates/iroha_data_model/src/sumeragi_finality/lifecycle_runtime.rs", "activation", "lifecycle", 17]
    ]
@@ -7688,7 +7712,7 @@
    "quic": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "runtime": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "simd": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
-   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 5},
+   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 6},
    "sm-ffi-openssl": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 4},
    "state-commitment-prototypes": {"class": "development_or_test", "reason": "Development-only prototypes (task G.2); compiled for tests and benchmarks, never on the consensus path."},
    "telemetry": {"class": "observability", "reason": "Metrics, tracing, profiling or operator alerts; no validation result depends on it."},
@@ -7698,7 +7722,8 @@
    "zk-preverify": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 18},
    "zk-proof-tags": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 0},
    "zk-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
-   "kagemusha-simulator": {"class": "development_or_test", "reason": "Explicit nonshipping software-key wallet simulator for genuine-proof merchant acceptance; not a node release feature."}
+   "kagemusha-simulator": {"class": "development_or_test", "reason": "Explicit nonshipping software-key wallet simulator for genuine-proof merchant acceptance; not a node release feature."},
+   "taira-cut": {"class": "availability_gate", "entry": "feature.taira_cut", "cfg_sites": 46}
   },
   "iroha_core_privacy": {
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
@@ -7877,9 +7902,9 @@
   }
  },
  "summary": {
-  "entries": 253,
-  "sites": 1694,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 132, "open": 39, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 153, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 254,
+  "sites": 1695,
+  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 132, "open": 40, "out_of_plan": 21, "unsupported": 18},
+  "by_owner": {"-": 153, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 31, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
 }

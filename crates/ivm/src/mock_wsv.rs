@@ -2994,6 +2994,9 @@ impl IVMHost for WsvHost {
         ) {
             return crate::core_host::CoreHost::new().prepare_syscall(number, vm);
         }
+        if number == syscalls::SYSCALL_VERIFY_SIGNATURE {
+            return crate::host::DefaultHost::new().prepare_syscall(number, vm);
+        }
         let state_quote = match number {
             crate::syscalls::SYSCALL_STATE_GET => {
                 let path_len = vm.quote_state_path_payload_len_at(vm.public_register(10)?)?;
@@ -3646,7 +3649,8 @@ impl IVMHost for WsvHost {
             | crate::syscalls::SYSCALL_JSON_BUILD => {
                 crate::core_host::CoreHost::new().syscall(number, vm)
             }
-            crate::syscalls::SYSCALL_SHA256_HASH
+            crate::syscalls::SYSCALL_VERIFY_SIGNATURE
+            | crate::syscalls::SYSCALL_SHA256_HASH
             | crate::syscalls::SYSCALL_SHA3_HASH
             | crate::syscalls::SYSCALL_BLAKE2B256_HASH
             | crate::syscalls::SYSCALL_KECCAK256_HASH
@@ -8270,5 +8274,44 @@ mod tests_asset_registration_and_scope {
         vm.set_register(14, 0);
         host.syscall(syscalls::SYSCALL_TRANSFER_ASSET_SCOPED, &mut vm)
             .expect("a global transfer needs no dataspace");
+    }
+}
+
+#[cfg(test)]
+mod tests_signature_verification {
+    use super::*;
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    #[test]
+    fn contracts_under_test_verify_signatures_as_nodes_do() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let signature = key.sign(b"sheet").to_bytes();
+        let public_key = key.verifying_key().to_bytes();
+        let mut host = WsvHost::new_with_subject(
+            MockWorldStateView::new(),
+            AccountId::new(
+                "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774"
+                    .parse()
+                    .expect("public key"),
+            ),
+        );
+        for (message, expected) in [(&b"sheet"[..], 1), (&b"other"[..], 0)] {
+            let mut vm = IVM::new(u64::MAX);
+            for (register, payload) in [(10, message), (11, &signature[..]), (12, &public_key[..])]
+            {
+                let pointer = WsvHost::alloc_tlv_payload(&mut vm, PointerType::Blob, payload)
+                    .expect("input pointer");
+                vm.set_register(register, pointer);
+            }
+            vm.set_register(13, 1);
+            let quote = host
+                .prepare_syscall(syscalls::SYSCALL_VERIFY_SIGNATURE, vm.syscall_quote())
+                .expect("signature quote");
+            let charged = host
+                .syscall(syscalls::SYSCALL_VERIFY_SIGNATURE, &mut vm)
+                .expect("signature check");
+            assert!(charged <= quote);
+            assert_eq!(vm.register(10), expected);
+        }
     }
 }

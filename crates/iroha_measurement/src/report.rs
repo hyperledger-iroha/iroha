@@ -14,7 +14,7 @@ use norito::json::Value;
 use crate::{
     schema::{
         AllocationSourceKind, Classification, MeasurementRecord, PeakRssSource, PhaseNode,
-        ProvenanceKind, RECORD_SCHEMA_V1, RunOutcome, STRUCTURAL_NUMBER_KEYS,
+        RECORD_SCHEMA_V1, RunOutcome, STRUCTURAL_NUMBER_KEYS,
     },
     text,
 };
@@ -455,46 +455,24 @@ impl MeasurementRecord {
     }
 
     fn section_findings(&self, findings: &mut Vec<Finding>) {
+        use Classification::{LocalScheduling, Measured};
+
         for (section, actual, expected) in [
-            (
-                "failures",
-                self.failures.classification,
-                Classification::Measured,
-            ),
-            (
-                "phase_tree",
-                self.phase_tree.classification,
-                Classification::Measured,
-            ),
-            (
-                "byte_counters",
-                self.byte_counters.classification,
-                Classification::Measured,
-            ),
-            (
-                "work_counters",
-                self.work_counters.classification,
-                Classification::Measured,
-            ),
-            (
-                "allocations",
-                self.allocations.classification,
-                Classification::Measured,
-            ),
-            (
-                "process",
-                self.process.classification,
-                Classification::Measured,
-            ),
+            ("failures", self.failures.classification, Measured),
+            ("phase_tree", self.phase_tree.classification, Measured),
+            ("byte_counters", self.byte_counters.classification, Measured),
+            ("work_counters", self.work_counters.classification, Measured),
+            ("allocations", self.allocations.classification, Measured),
+            ("process", self.process.classification, Measured),
             (
                 "scheduling",
                 self.scheduling.classification,
-                Classification::LocalScheduling,
+                LocalScheduling,
             ),
             (
                 "address_space",
                 self.address_space.classification,
-                Classification::LocalScheduling,
+                LocalScheduling,
             ),
         ] {
             if actual != expected {
@@ -503,24 +481,7 @@ impl MeasurementRecord {
         }
         for (position, declared) in self.declared.iter().enumerate() {
             let index = narrow(position);
-            let admitted = match declared.classification {
-                Classification::Projection => {
-                    declared.provenance_kind == ProvenanceKind::ModelProjection
-                }
-                Classification::EngineeringTarget => {
-                    declared.provenance_kind == ProvenanceKind::PlanTarget
-                }
-                Classification::DeterministicConsensusBound => matches!(
-                    declared.provenance_kind,
-                    ProvenanceKind::ProtocolConstant | ProvenanceKind::CommittedState
-                ),
-                Classification::LocalScheduling => matches!(
-                    declared.provenance_kind,
-                    ProvenanceKind::LocalConfiguration | ProvenanceKind::OperatingSystem
-                ),
-                Classification::Measured => false,
-            };
-            if !admitted {
+            if declared.classification != declared.provenance_kind.classification() {
                 findings.push(Finding::DeclaredClassification { index });
             }
             if !text::is_public_label(&declared.label)
@@ -828,8 +789,8 @@ mod tests {
     use super::*;
     use crate::{
         schema::{
-            AllocationSource, ByteCounter, ByteKind, DeclaredQuantity, PhaseWorkers, RawFailure,
-            ThermalState, Unit, WorkCounter,
+            AllocationSource, ByteCounter, ByteKind, DeclaredQuantity, PhaseWorkers,
+            ProvenanceKind, RawFailure, ThermalState, Unit, WorkCounter,
         },
         test_support::sample_record,
     };

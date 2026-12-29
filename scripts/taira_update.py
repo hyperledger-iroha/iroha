@@ -28,7 +28,8 @@ from urllib.parse import urlsplit
 import taira_retry as retry
 from taira_update_guest import (COHORT_MAX_TIMEOUT_SECONDS, MAX_FAILED_START_ATTEMPTS,
                                 reject_retired_worker_plan, validate_update_plan_shape,
-                                OVH_TARGET, UPDATE_BINARIES, artifact_identity, require_ovh_elf)
+                                OVH_TARGET, UPDATE_BINARIES, artifact_identity, require_ovh_elf,
+                                kura_growth_allocations)
 import base64
 import hashlib
 import importlib.util
@@ -351,12 +352,29 @@ def successor_deployment(plan, raw, output):
     return successor
 
 
+def validate_kura_growth(plan, admission):
+    """Bind every migration allowance to its retained path and evaluated device."""
+    expected = kura_growth_allocations(plan)
+    if not expected:
+        return
+    allocations = admission['guest_plan']['allocations']
+    filesystems = admission['guest_capacity']['filesystems']
+    for row in expected:
+        charged = [device['device'] for device in filesystems
+                   for allocation in device['allocations'] if allocation == row]
+        observed = admission['guest_filesystems'].get(row['path'])
+        need(allocations.count(row) == 1 and observed is not None
+             and charged == [observed['device']],
+             'guest storage admission omitted or misplaced a Kura growth allocation')
+
+
 def transfer_code(name, create_release, plan, admission):
     need(name in UPDATE_NAMES, 'unexpected transfer artifact')
     source = capacity_source(plan)
     need(admission['operation'] == plan['operation'] and admission['commit'] == plan['commit']
          and admission['phase'] == 'prepare' and admission['capacity_sha256'] == plan['capacity_sha256'],
          'artifact storage admission differs')
+    validate_kura_growth(plan, admission)
     # Earlier successful transfers already consume their allocation. Keep every
     # remaining artifact and all evidence/reserve charges until its own write.
     earlier = UPDATE_NAMES[:UPDATE_NAMES.index(name)]
@@ -391,6 +409,8 @@ exec(compile(capacity_source,'<maintained-taira-capacity>','exec'),capacity)
 for path,expected in {admission['guest_filesystems']!r}.items():
  observed=capacity['inspect_filesystem'](Path(path))
  assert observed['device']==expected['device'] and observed['fragment_bytes']==expected['fragment_bytes'],'guest storage filesystem changed'
+ if path in {tuple(row['path'] for row in kura_growth_allocations(plan))!r}:
+  assert observed['anchor']==path,'retained canonical Kura directory unavailable before transfer'
 observed=capacity['evaluate']({guest_plan!r})
 assert observed['passed'],'insufficient guest capacity before artifact transfer: '+'; '.join(observed['errors'])
 os.set_inheritable(lock,True)
@@ -487,8 +507,10 @@ def admit_storage(plan, phase, output):
          'guest storage admission differs from the exact update')
     # The checker owns grouping by actual filesystem, including one reserve per
     # device. Existing files are already charged; only new allocation is added.
+    validate_kura_growth(plan, admission)
     required = sum(row['bytes'] for row in admission['guest_plan']['allocations'])
-    need(type(required) is int and required >= sizes + 64 * 1024**2 + 2 * 1024**3,
+    growth = sum(row['bytes'] for row in kura_growth_allocations(plan))
+    need(type(required) is int and required >= sizes + growth + 64 * 1024**2 + 2 * 1024**3,
          'guest storage admission omitted required allocation')
     return admission
 

@@ -12,11 +12,25 @@ use iroha_data_model::{account::AccountId, isi::InstructionBox};
 use iroha_executor_data_model::isi::multisig::MultisigProposalId;
 use iroha_torii_shared::multisig_execution_evidence::{
     MULTISIG_EXECUTION_EVIDENCE_MAX_BYTES_V1, MultisigExecutionEvidenceRefV1,
+    dictionary::{Dictionary, MEDIA_TYPE, REQUEST_HEADER},
 };
 use norito::json::{BoundedJsonError, JsonSerialize as _, JsonWriteSink};
 use std::str::FromStr;
 const ROUTE: &str =
     iroha_torii_shared::multisig_execution_evidence::MULTISIG_EXECUTION_EVIDENCE_PATH_V1;
+
+// A client must opt into one particular reference for a Norito response.
+fn accepts_dictionary(
+    headers: &HeaderMap,
+    format: ResponseFormat,
+    dictionary: &Dictionary,
+) -> bool {
+    let values = headers.get_all(REQUEST_HEADER);
+    let mut offered = values.iter();
+    matches!(format, ResponseFormat::Norito)
+        && offered.next().and_then(|value| value.to_str().ok()) == Some(dictionary.digest())
+        && offered.next().is_none()
+}
 
 pub async fn handler(
     State(app): State<SharedAppState>,
@@ -29,6 +43,7 @@ pub async fn handler(
     Extension(finality_interval::RouteExecutionDeadline(deadline)): Extension<
         finality_interval::RouteExecutionDeadline,
     >,
+    installed: Option<Extension<std::sync::Arc<Dictionary>>>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> Result<AxResponse, Error> {
@@ -39,6 +54,9 @@ pub async fn handler(
         Ok(format) => format,
         Err(response) => return Ok(response),
     };
+    let dictionary = installed
+        .map(|Extension(value)| value)
+        .filter(|dictionary| accepts_dictionary(&headers, format, dictionary));
     let key = rate_limit_key(&headers, Some(remote.ip()), ROUTE, principal);
     rate_limit_requests_with_cost(&app, &key, FINALITY_HEAVY_QUERY_RATE_COST).await?;
     let mut admission = acquire_query_admission(app.as_ref(), true).await?;
@@ -64,6 +82,7 @@ pub async fn handler(
     let state = app.state.clone();
     let response = finality_interval::run_with_stop(admission, owner, move |owner, cancelled| {
         let memory = memory;
+        let dictionary = dictionary.as_deref();
         let retained_tip = certified_tip(&state, &owner, deadline, &cancelled)?;
         let tip = retained_tip.as_ref();
         let height = tip.height();
@@ -74,10 +93,11 @@ pub async fn handler(
         ];
         check_request_stop(deadline, &cancelled)?;
         let mut body = state
-            .with_native_multisig_execution_snapshot_v1(
+            .with_native_multisig_execution_snapshot_with_reference_v1(
                 tip,
                 &keys,
                 &budget,
+                dictionary.and_then(Dictionary::world_root_reference),
                 |snapshot, outcome, terminal, target| {
                     // Snapshot capture is complete; do not encode after the request stops.
                     check_request_stop(deadline, &cancelled)
@@ -104,6 +124,11 @@ pub async fn handler(
             )
             .map_err(snapshot_error)?;
         check_request_stop(deadline, &cancelled)?;
+        let encoded_dictionary = dictionary.and_then(|dictionary| {
+            let compressed = compress_evidence(&body, dictionary, &budget)?;
+            body.bytes = compressed;
+            Some(dictionary.digest())
+        });
         body.memory = Some(memory);
         let mut response = AxResponse::new(Body::from(Bytes::from_owner(body)));
         response.headers_mut().insert(
@@ -113,6 +138,16 @@ pub async fn handler(
                 ResponseFormat::Json => "application/json",
             }),
         );
+        if let Some(digest) = encoded_dictionary {
+            response.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static(MEDIA_TYPE),
+            );
+            response.headers_mut().insert(
+                REQUEST_HEADER,
+                HeaderValue::from_str(digest).map_err(|_| unavailable())?,
+            );
+        }
         response.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
@@ -134,8 +169,8 @@ pub async fn handler(
 /// The current tip's committed receipt, certified through the State's finality ladder.
 ///
 /// The same native certificate checks as a walk from signed genesis, resumed from a
-/// strictly lower retained checkpoint when available. Same-height requests may repeat
-/// the final gap; optional retention failure can require a longer direct proof walk.
+/// retained checkpoint when available. An exact tip is rejoined to its original
+/// certified frame; optional retention failure can require a longer direct proof walk.
 fn certified_tip(
     state: &CoreState,
     owner: &history_producer::HistoryProducerOwner,
@@ -248,15 +283,46 @@ impl AsRef<[u8]> for EncodedBody {
         self.bytes.as_slice()
     }
 }
+/// Keep the full canonical response if compression cannot fit in this query's resource
+/// envelope. Only one optional compressor may run in this process at a time.
+fn compress_evidence(
+    source: &EncodedBody,
+    dictionary: &Dictionary,
+    budget: &AllocationBudget,
+) -> Option<iroha_allocation::ChargedBuffer<u8>> {
+    use iroha_torii_shared::multisig_execution_evidence::dictionary::{MAX_ENCODED, MAX_ORIGINAL};
+    static COMPRESSOR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let original = source.as_ref();
+    if !(64 * 1024..=MAX_ORIGINAL).contains(&original.len()) {
+        return None;
+    }
+    let _one = COMPRESSOR.try_lock().ok()?;
+    let _workspace = budget.try_reserve_bytes(128 * 1024 * 1024).ok()?;
+    let limit = MAX_ENCODED.min(original.len() / 2);
+    let mut result = iroha_allocation::ChargedBuffer::new(limit, budget).ok()?;
+    initialize_destination(&mut result).ok()?;
+    let length = dictionary
+        .compress_into(original, result.as_mut_slice())
+        .ok()?;
+    result.truncate(length);
+    Some(result)
+}
+
+// A seekable slice and the dictionary compressor both require initialized byte slots.
+// Keep the exact allocation attached to the original request budget throughout.
+fn initialize_destination(buffer: &mut iroha_allocation::ChargedBuffer<u8>) -> std::io::Result<()> {
+    const ZEROS: [u8; 4096] = [0; 4096];
+    while buffer.as_slice().len() < buffer.capacity() {
+        let remaining = buffer.capacity() - buffer.as_slice().len();
+        buffer.append(&ZEROS[..remaining.min(ZEROS.len())])?;
+    }
+    Ok(())
+}
+
 struct ChargedWriter(iroha_allocation::ChargedBuffer<u8>);
 impl std::io::Write for ChargedWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > self.0.capacity().saturating_sub(self.0.as_slice().len()) {
-            return Err(std::io::Error::other("native response length changed"));
-        }
-        for byte in bytes {
-            self.0.push_reserved(*byte);
-        }
+        self.0.append(bytes)?;
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -337,8 +403,18 @@ fn encode(
     let bytes = iroha_allocation::ChargedBuffer::new(length, budget).map_err(|_| capacity())?;
     let mut writer = ChargedWriter(bytes);
     match format {
-        ResponseFormat::Norito => norito::core::write_canonical_to_writer(payload, &mut writer)
-            .map_err(|_| unavailable())?,
+        ResponseFormat::Norito => {
+            // The measured destination is already retained in memory. Backfill its
+            // header after encoding the payload once and computing its checksum.
+            initialize_destination(&mut writer.0).map_err(|_| capacity())?;
+            let mut cursor = std::io::Cursor::new(writer.0.as_mut_slice());
+            let _canonical =
+                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            norito::core::to_writer_seek(&mut cursor, payload).map_err(|_| unavailable())?;
+            if cursor.position() != length as u64 {
+                return Err(unavailable());
+            }
+        }
         ResponseFormat::Json => payload
             .json_serialize_to(&mut writer)
             .map_err(|_| unavailable())?,
@@ -416,6 +492,78 @@ mod tests {
         );
         assert!(selectors(&account, &entrypoint, &occurrence, "1").is_err());
     }
+    #[test]
+    fn compressed_response_requires_one_matching_norito_dictionary_and_workspace() {
+        use sha2::{Digest as _, Sha256};
+        let bytes: Vec<u8> = (0..32_768_u32).flat_map(u32::to_le_bytes).collect();
+        let digest = hex::encode(Sha256::digest(&bytes));
+        let dictionary = Dictionary::new(bytes.clone(), &digest).unwrap();
+        let mut headers = HeaderMap::new();
+        let accepts =
+            |headers: &HeaderMap| accepts_dictionary(headers, ResponseFormat::Norito, &dictionary);
+        assert!(!accepts(&headers));
+        headers.insert(REQUEST_HEADER, HeaderValue::from_static("wrong"));
+        assert!(!accepts(&headers));
+        let correct = HeaderValue::from_str(&digest).unwrap();
+        headers.insert(REQUEST_HEADER, correct.clone());
+        assert!(accepts(&headers));
+        assert!(!accepts_dictionary(
+            &headers,
+            ResponseFormat::Json,
+            &dictionary
+        ));
+        headers.append(REQUEST_HEADER, correct);
+        assert!(!accepts(&headers));
+
+        let budget = AllocationBudget::new(130 * 1024 * 1024);
+        let mut data = iroha_allocation::ChargedBuffer::new(bytes.len(), &budget).unwrap();
+        data.append(&bytes).unwrap();
+        let body = EncodedBody {
+            bytes: data,
+            memory: None,
+        };
+        assert!(compress_evidence(&body, &dictionary, &AllocationBudget::new(1)).is_none());
+        let encoded = compress_evidence(&body, &dictionary, &budget).unwrap();
+        assert_eq!(dictionary.restore(encoded.as_slice()).unwrap(), bytes);
+        drop(encoded);
+        drop(body);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn seekable_evidence_matches_the_canonical_frame_at_the_exact_budget() {
+        let context = Hash::new(b"evidence-test-context");
+        let entrypoint = Hash::new(b"evidence-test-transaction");
+        let proposal = "11".repeat(32).parse().unwrap();
+        let instructions = HashOf::new(&Vec::<InstructionBox>::new());
+        let snapshot = iroha_data_model::sumeragi_finality::WorldStateSnapshotV1 {
+            schema_hash: Hash::new(b"evidence-test-schema"),
+            entries: Vec::new(),
+        };
+        let terminal = vec![0, 1, 255];
+        let report = MultisigExecutionEvidenceRefV1::new(
+            &2,
+            &context,
+            &iroha_test_samples::ALICE_ID,
+            entrypoint.as_ref(),
+            &proposal,
+            &instructions,
+            &snapshot,
+            None,
+            &terminal,
+            None,
+        );
+        let original = norito::encode_canonical(&report).unwrap();
+        let len = original.len();
+        let budget = AllocationBudget::new(len);
+        assert!(encode(&report, ResponseFormat::Norito, len - 1, &budget).is_err());
+        let body = encode(&report, ResponseFormat::Norito, len, &budget).unwrap();
+        assert_eq!(body.as_ref(), original);
+        assert_eq!(budget.reserved_bytes(), len);
+        drop(body);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
     #[test]
     fn bounded_native_body_never_allocates_a_replacement_pool_on_growth() {
         use std::io::Write as _;

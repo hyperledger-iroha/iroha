@@ -61,32 +61,21 @@ export function buildPrometheusMetrics(summary) {
   const baseLabels = { matrix_name: matrixName, git_rev: gitRev };
   const lines = [];
 
-  appendMetric(
-    lines,
-    "js_release_matrix_targets_total",
-    "Total JS SDK release matrix targets executed.",
-    baseLabels,
-    targets.length,
-  );
-  appendMetric(
-    lines,
-    "js_release_matrix_targets_passed_total",
-    "JS SDK release matrix targets that passed.",
-    baseLabels,
-    passed,
-  );
-  appendMetric(
-    lines,
-    "js_release_matrix_targets_failed_total",
-    "JS SDK release matrix targets that failed.",
-    baseLabels,
-    failed,
-  );
-  appendMetric(
-    lines,
+  function gauge(metric, help, value, labels = baseLabels) {
+    const formattedValue = Number.isFinite(value) ? value : 0;
+    lines.push(
+      `# HELP ${metric} ${help}`,
+      `# TYPE ${metric} gauge`,
+      `${metric}${formatLabels(labels)} ${formattedValue}`,
+    );
+  }
+
+  gauge("js_release_matrix_targets_total", "Total JS SDK release matrix targets executed.", targets.length);
+  gauge("js_release_matrix_targets_passed_total", "JS SDK release matrix targets that passed.", passed);
+  gauge("js_release_matrix_targets_failed_total", "JS SDK release matrix targets that failed.", failed);
+  gauge(
     "js_release_matrix_last_run_timestamp_seconds",
     "Unix timestamp for the latest release matrix run.",
-    baseLabels,
     runTimestamp,
   );
 
@@ -104,19 +93,17 @@ export function buildPrometheusMetrics(summary) {
     }
     const durationSeconds =
       typeof target.duration_ms === "number" ? target.duration_ms / 1000 : 0;
-    appendMetric(
-      lines,
+    gauge(
       "js_release_matrix_target_duration_seconds",
       "Duration of individual JS SDK release matrix targets.",
-      targetLabels,
       durationSeconds,
+      targetLabels,
     );
-    appendMetric(
-      lines,
+    gauge(
       "js_release_matrix_target_exit_code",
       "Exit code emitted by each release matrix target (or -1 when unavailable).",
-      targetLabels,
       typeof target.exit_code === "number" ? target.exit_code : -1,
+      targetLabels,
     );
   }
 
@@ -124,17 +111,7 @@ export function buildPrometheusMetrics(summary) {
   return lines.join("\n");
 }
 
-function appendMetric(lines, metric, help, labels, value) {
-  lines.push(`# HELP ${metric} ${help}`);
-  lines.push(`# TYPE ${metric} gauge`);
-  const formattedValue = Number.isFinite(value) ? value : 0;
-  lines.push(`${metric}${formatLabels(labels)} ${formattedValue}`);
-}
-
 function formatLabels(labels) {
-  if (!labels || Object.keys(labels).length === 0) {
-    return "";
-  }
   const parts = Object.entries(labels).map(
     ([key, rawValue]) => `${key}="${escapeLabelValue(String(rawValue ?? ""))}"`,
   );
@@ -179,55 +156,35 @@ function parseArgs(argv) {
     metricsOutPath: null,
     textfileDir: null,
   };
+  const pathOptions = new Map([
+    ["--config", "configPath"],
+    ["--out-dir", "outDir"],
+    ["--metrics-out", "metricsOutPath"],
+    ["--textfile-dir", "textfileDir"],
+  ]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--config") {
-      if (!argv[i + 1]) {
-        throw new Error("--config requires a path");
-      }
-      options.configPath = path.resolve(argv[i + 1]);
-      i += 1;
-    } else if (arg.startsWith("--config=")) {
-      options.configPath = path.resolve(arg.split("=", 2)[1]);
-    } else if (arg === "--out-dir") {
-      if (!argv[i + 1]) {
-        throw new Error("--out-dir requires a path");
-      }
-      options.outDir = path.resolve(argv[i + 1]);
-      i += 1;
-    } else if (arg.startsWith("--out-dir=")) {
-      options.outDir = path.resolve(arg.split("=", 2)[1]);
-    } else if (arg === "--matrix-name") {
-      if (!argv[i + 1]) {
-        throw new Error("--matrix-name requires a value");
-      }
-      options.matrixName = argv[i + 1];
-      options.matrixNameFromCli = true;
-      i += 1;
-    } else if (arg.startsWith("--matrix-name=")) {
-      options.matrixName = arg.split("=", 2)[1];
-      options.matrixNameFromCli = true;
-    } else if (arg === "--metrics-out") {
-      if (!argv[i + 1]) {
-        throw new Error("--metrics-out requires a path");
-      }
-      options.metricsOutPath = path.resolve(argv[i + 1]);
-      i += 1;
-    } else if (arg.startsWith("--metrics-out=")) {
-      options.metricsOutPath = path.resolve(arg.split("=", 2)[1]);
-    } else if (arg === "--textfile-dir") {
-      if (!argv[i + 1]) {
-        throw new Error("--textfile-dir requires a path");
-      }
-      options.textfileDir = path.resolve(argv[i + 1]);
-      i += 1;
-    } else if (arg.startsWith("--textfile-dir=")) {
-      options.textfileDir = path.resolve(arg.split("=", 2)[1]);
-    } else if (arg === "--help" || arg === "-h") {
+    if (arg === "--help" || arg === "-h") {
       printUsage();
       process.exit(0);
-    } else {
+    }
+    let [flag, value] = arg.split("=", 2);
+    const pathField = pathOptions.get(flag);
+    if (!pathField && flag !== "--matrix-name") {
       throw new Error(`Unknown argument: ${arg}`);
+    }
+    if (value === undefined) {
+      i += 1;
+      value = argv[i];
+      if (!value) {
+        throw new Error(`${flag} requires a ${pathField ? "path" : "value"}`);
+      }
+    }
+    if (pathField) {
+      options[pathField] = path.resolve(value);
+    } else {
+      options.matrixName = value;
+      options.matrixNameFromCli = true;
     }
   }
   return options;

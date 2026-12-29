@@ -92,9 +92,9 @@ const KEY: usize = backend::PAD_BYTES * 8;
 const BLIND: usize = KEY + 256;
 const TAPE: usize = BLIND + 256;
 const AUX: usize = TAPE + machine::ROW * ROWS;
-pub(super) const PROJECTION_WITNESS_BITS: usize = 3_226_448;
-pub(super) const PROJECTION_EMITTED: usize = 3_237_204;
-pub(super) const PROJECTION_PROOF_BYTES: usize = 13_321_406;
+pub(super) const PROJECTION_WITNESS_BITS: usize = 3_127_440;
+pub(super) const PROJECTION_EMITTED: usize = 3_138_196;
+pub(super) const PROJECTION_PROOF_BYTES: usize = 8_611_398;
 
 /// A hiding commitment and proof for one specific column of the affine map.
 /// The verifier supplies the column index and receipt independently.
@@ -371,8 +371,8 @@ impl Relation<Gf256> for Projection {
 
     fn witness_bits(&self) -> usize {
         // 512 nonzero checks, the BLAKE3 compression and reduction, fixed
-        // transition wires, 12 pairs of Keccak rounds per block, and one
-        // degree reset per bit of the variable-length padded tape message.
+        // transition wires, 12 pairs of Keccak rounds per block, and the
+        // displaced tape bits and checksum selected by the private length.
         let tape_blocks = self.tape.blocks();
         let blocks = tape_blocks
             + [&self.initializer, &self.blinding, &self.memory]
@@ -384,7 +384,7 @@ impl Relation<Gf256> for Projection {
             + machine::BINDINGS
             + (blocks + (COLUMN_DOMAIN.len() + 288) / circuit::RATE + 1) * 12 * 1600
             + transform::BINDINGS
-            + tape_blocks * 8 * circuit::RATE
+            + self.tape.bindings()
     }
     fn constraints(&self) -> usize {
         self.witness_bits() - AUX + machine::CONSTRAINTS + 2 + 4 * 384

@@ -966,9 +966,11 @@ TODO: review the screened proposals against current MATZOV estimates and finish
 the missing attack and construction-specific analyses. Derive and measure the physical noise and work of the normalizing lowering
 under one fixed public schedule for each class profile padded to the class
 maximum (C.3 with R.3, R.7 and R.9);
-build the circuit-private evaluation and client well-formedness proofs (R.11),
-the verifiable opening (R.8), the threshold protocol (C.4) and a genuine
-refresh (C.8); bind the execution relation (milestone 7) and measure the final
+complete circuit privacy, key provenance and qualification of the
+[affine client proof](ram_lfe_execution_proof.md#private-affine-input) (R.11)
+and [single-key opening](ram_lfe_execution_proof.md#experimental-affine-identifier-derivation)
+(R.8). Finish the threshold protocol (C.4) and a genuine refresh (C.8).
+Bind the execution relation (milestone 7) and measure the final
 profile (milestone 8). The genuine relation replaces
 the production refusal in the change that delivers it, as milestone 8 states.
 The current arithmetic, unused Poseidon candidates and this plan do not

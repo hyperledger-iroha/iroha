@@ -311,19 +311,23 @@ def test_core_recovery_seals_transitive_root_scope_and_asset_lock_sources(
     scope_tests = parent / "executor/root_scope/tests.rs"
     scope_tests.parent.mkdir()
     asset_tests = parent / "executor_asset_lock_admission_tests.rs"
+    swap_output = parent / "executor/swap_output.rs"
     (parent / "executor.rs").write_text(
         'pub(crate) mod root_scope;\n'
+        'mod swap_output;\n'
         '#[cfg(test)] mod tests { include!("executor_asset_lock_admission_tests.rs"); }\n',
         encoding="utf-8",
     )
     root_scope.write_text("#[cfg(test)] mod tests;\n", encoding="utf-8")
     scope_tests.write_text("fn immutable_scope_control() {}\n", encoding="utf-8")
     asset_tests.write_text("fn asset_custody_control() {}\n", encoding="utf-8")
+    swap_output.write_text("fn eligible() { check_fee_source(); }\n", encoding="utf-8")
     sources, failures = module.torii_rust_source_closure(tmp_path)
     assert failures == []
-    assert {root_scope.resolve(), scope_tests.resolve(), asset_tests.resolve()} <= set(sources)
+    owners = (root_scope, scope_tests, asset_tests, swap_output)
+    assert {path.resolve() for path in owners} <= set(sources)
     records, _, counts = module.torii_boundary_inventory(tmp_path)
-    for path in (root_scope, scope_tests, asset_tests):
+    for path in owners:
         relative = path.relative_to(tmp_path).as_posix()
         assert relative in {str(p) for p in module.CORE_RECOVERY_SUPPORT_PATHS}
         assert any(record.startswith(relative + "\t") for record in records)
@@ -343,6 +347,7 @@ def test_core_recovery_seals_transitive_root_scope_and_asset_lock_sources(
     (
         ("executor.rs", "executor/unreviewed.rs"),
         ("executor/root_scope.rs", "executor/root_scope/unreviewed.rs"),
+        ("executor/swap_output.rs", "executor/swap_output/unreviewed.rs"),
     ),
 )
 def test_core_recovery_root_scope_does_not_admit_unreviewed_module_neighbors(
@@ -2023,6 +2028,7 @@ def test_token_issuance_policy_reads_cannot_be_reordered_or_move_outside_worker(
     "crates/iroha_core/src/executor/attachment_direct.rs",
     "crates/iroha_core/src/executor/executable_source.rs",
     "crates/iroha_core/src/executor/signed_source_observation.rs",
+    "crates/iroha_core/src/executor/swap_output.rs",
     "crates/iroha_core/src/executor/root_scope/tests/decode_refusal.rs",
     "crates/iroha_core/src/executor/root_scope/tests/multisig_calls.rs",
     "crates/iroha_core/src/executor_stream_token_gateway_direct_source_tests.rs",
@@ -2031,7 +2037,6 @@ def test_token_issuance_policy_reads_cannot_be_reordered_or_move_outside_worker(
     "crates/iroha_core/src/executor/root_fees.rs",
     "crates/iroha_core/src/executor/kotodama_settlement.rs",
     "crates/iroha_core/src/executor/private_sponsor_tests.rs",
-    "crates/iroha_core/src/executor/swap_output.rs",
 ])
 def test_current_core_recovery_children_are_explicit_finite_support_paths(tmp_path: Path, relative: str) -> None:
     module = load_guard_module()
@@ -2321,7 +2326,7 @@ def test_nested_amx_support_refuses_missing_original_even_with_guessed_sibling(
     assert failures == ["crates/iroha_core/src/executor/root_scope/tests.rs:1: mod must name one static local source file"]
 
 
-@pytest.mark.parametrize("name", ("asset_lock_admission", "sns_attempt"))
+@pytest.mark.parametrize("name", ("asset_lock_admission", "sns_attempt", "stock_race_fee"))
 def test_support_include_seals_full_original_caller(tmp_path: Path, name: str) -> None:
     module = load_guard_module()
     parent = tmp_path / "crates/iroha_core/src"

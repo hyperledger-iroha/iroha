@@ -85,6 +85,12 @@ before touching the native configuration.
 Before remote I/O, the command verifies the signed controller sources, the exact
 preparation request/result/capture and its actual typed check evidence, the
 frozen source snapshot and every captured ELF hash and header.
+`result.json` names the SHA-256 of `resolved-features.txt`, the feature list of the nine
+programs, in its field `resolved_features_sha256`. The command compares this value with the
+file in the preparation directory. The list itself does not travel. So the receiver
+requires the field and checks only that its value is a SHA-256. A release for an in-place
+upgrade holds five more programs, and the command refuses it and names them. Such a package
+travels [as one folder](sumeragi_pq_archive.md#certify-the-native-transition).
 The only OVH target is `x86_64-unknown-linux-gnu`. Every capacity, import and native
 operation checks the receiver platform and effective UID. The receiver checks all
 nine ELF files and the bound preparation target before publishing or reusing an

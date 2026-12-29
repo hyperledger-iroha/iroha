@@ -240,6 +240,7 @@ impl ReleaseCatalog {
                 contract.map(|c| &c.addition),
                 false,
             )
+            && self.supports_signing_key_binding(selection)
     }
 
     /// Rebind a single frozen inventory of native owners to one additional service.
@@ -266,6 +267,7 @@ impl ReleaseCatalog {
             }
         }
         let mut projections = BTreeMap::new();
+        let mut restricted_reads = BTreeMap::new();
         for (profile, owners) in native {
             let Some(DefinitionDescriptorV1::ServicesProfile(services)) =
                 self.definitions.get(&profile)
@@ -313,6 +315,24 @@ impl ReleaseCatalog {
                     self.publish(DefinitionDescriptorV1::Implementation(implementation))?,
                 );
             }
+            // Keep each permission bundle paired with its exact restricted-read
+            // successor through either service order. Delegation still requires
+            // a separate governed rebind of all four permission and role wires.
+            if module == additions::NATIVE_AMX_CAPTURE.module
+                || module == iroha_data_model::runtime::axt_source_receipts::MODULE
+            {
+                for (before, addition) in &self.restricted_read_compositions {
+                    let Some(&after) = replacements.get(before) else {
+                        continue;
+                    };
+                    let mut successor = addition.clone();
+                    successor.implementation =
+                        *replacements.get(&addition.implementation).ok_or_else(|| {
+                            failure("missing service-bound restricted-read successor")
+                        })?;
+                    restricted_reads.insert(after, successor);
+                }
+            }
             // Index the same lifecycle owner a root would select if it installed the
             // lifecycle tables first. This publishes no extra descriptor and installs
             // neither the registry nor its independently governed contract bridge.
@@ -348,6 +368,7 @@ impl ReleaseCatalog {
                 },
             );
         }
+        self.restricted_read_compositions.extend(restricted_reads);
         Ok(projections)
     }
 

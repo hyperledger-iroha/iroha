@@ -700,6 +700,7 @@ and full disabling follows once completion has drained or been transferred.
 | Migrations | Committed cursor, write barrier and resumption; suspension and certified repair (5.4) |
 | AMX participations | Completion capabilities until decision and settlement |
 | Atomic private settlement bundles | Finalize and Abort complete a registered bundle and run under completion-only; a successor keeps both executable until Finalize, Abort or expiry releases its Prepare locks (`runtime/obligations.rs`) |
+| Stock races | Opening and joining are new work. Start, checkpoint, challenge, forced inputs, deadline, settlement and expiry complete a race with stakes in custody. The claim completes a closed race that still owes an award or refund. All of them run under completion-only and stay executable until the liability is zero (`runtime/obligations.rs`) |
 | KAGEMUSHA ledger reserves | For `KagemushaWalletLedgerV1`, reserve registration, verifier installation, activation and Load are new work. Unload, its suffix stages, fee claims, load closing, abandonment and the retained certificate, credential and Request complete issued exposure. Ordinary issuance pins the completion dependencies until a selected, authenticated liability index proves a full drain. See [KR2 accounting](kagemusha_first_release_goals.md#ordinary-redemption-accounting). |
 
 Re-enabling never resurrects cancelled transactions or runs skipped triggers.

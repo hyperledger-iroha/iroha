@@ -651,6 +651,11 @@ impl WorldTransaction<'_, '_> {
     ) -> Result<(), Error> {
         let (spec, _) = super::asset_quantity_fields(self, id.definition())?;
         self.account(id.account())?;
+        // With no scale limit both quantities satisfy the spec unconditionally.
+        // Leave the live balance lookup to the write port in that case.
+        if spec == NumericSpec::unconstrained() {
+            return Ok(());
+        }
         ensure_asset_quantity_value(value, spec)?;
         if let Some(existing) = self.assets.get(id) {
             ensure_asset_quantity_value(existing.as_ref(), spec)?;

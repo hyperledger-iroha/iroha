@@ -4,10 +4,10 @@ use super::*;
 use keyed::RowSource;
 
 const WINDOW: Window = Window {
-    epoch: 12,
-    ready_first: 16,
+    epoch: 20,
+    ready_first: 32,
 };
-const ACTIVATIONS: [u64; 2] = [10, 15];
+const ACTIVATIONS: [u64; keyed::STEPS] = [10, 15, 20, 25, 31];
 const OPEN: u64 = WINDOW.ready_first + 4;
 const CHECKPOINT: u64 = WINDOW.boundary();
 const REVIEW: u64 = WINDOW.first();

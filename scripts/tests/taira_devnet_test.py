@@ -7203,6 +7203,7 @@ class TairaDevnetTests(unittest.TestCase):
                 "taira_native_validator_routes_test.py",
                 "taira_parliament_campaign_daemons.py",
                 "taira_public_identity_defaults_test.py",
+                "taira_release_features_test.py",
                 "taira_release_priority_partition_test.py",
                 "taira_retry_live_reference_test.py",
                 "taira_retry_test.py",
@@ -7239,7 +7240,7 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertEqual(names(REPO_ROOT / "ci"), set())
         self.assertEqual(
             names(REPO_ROOT / "crates" / "iroha_cli" / "bins" / "src" / "bin"),
-            {"taira_fee_sponsor_program.rs"},
+            {"taira_fee_sponsor_program.rs", "taira_stock_race_fees.rs"},
         )
         self.assertEqual(
             names(REPO_ROOT / "crates" / "irohad" / "bins" / "src" / "bin"),

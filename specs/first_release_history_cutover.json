@@ -1505,11 +1505,12 @@
   "future_checkpoint_rule": {
     "section": "Snapshots and checkpoints",
     "statements": [
+      "Nonempty World-only snapshots require native certified replay.",
       "Authenticated complete-State checkpoint restoration remains unfinished.",
       "A future authenticated checkpoint must state its height, block hash and certified result, how they are authenticated against the genesis-bound committee schedule, and the suffix it verifies: the blocks after the checkpoint, replayed and compared with their certificates.",
       "It verifies nothing below its height and cannot retroactively validate discarded history."
     ],
-    "section_sha256": "da91056969659e0ab118594fac45fabe8ec6e3e68c4cd455a5258fa4796e447c",
+    "section_sha256": "d4e8d8a31245f95e7a79fef2fb8a04be175735b75391977b0ae3074303d50853",
     "anchors": [
       {
         "path": "crates/iroha_core/src/sumeragi/node.rs",
@@ -1517,7 +1518,19 @@
       },
       {
         "path": "crates/iroha_core/src/state/deserialize_core.rs",
-        "contains": "(false, Some(_)) => return Err(StateRestoreError::NativeExecutionReplayRequired),"
+        "contains": ".keyed_claim(keyed_state, certified_state_root)?"
+      },
+      {
+        "path": "crates/iroha_core/src/state/deserialize_core.rs",
+        "contains": "(false, Some(_)) => Err(StateRestoreError::NativeExecutionReplayRequired),"
+      },
+      {
+        "path": "crates/iroha_core/src/state/deserialize_core.rs",
+        "contains": "(true, None) => Err(StateRestoreError::NativeExecutionReplayRequired),"
+      },
+      {
+        "path": "crates/iroha_core/src/sumeragi/node.rs",
+        "contains": ".authenticate_restored_keyed_state()"
       },
       {
         "path": "crates/iroha_core/src/state/keyed_state/recovery.rs",

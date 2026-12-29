@@ -8,7 +8,10 @@ pub(crate) use fee_proposal::{
     read_settled_fee_proposal,
 };
 pub(crate) use reservations::validate_reservation_history;
-pub use reservations::{taira_reservation_rows, verify_taira_reservations};
+pub use reservations::{
+    TairaReservationCommitment, measure_taira_reservations, taira_reservation_rows,
+    verify_restored_reservations, verify_taira_reservations,
+};
 
 #[cfg(test)]
 pub(crate) use fee_proposal::install_executed_fee_proposal_fixture;
@@ -3558,6 +3561,7 @@ mod tests {
     }
     include!("multisig/core_execution_tests.rs");
     include!("multisig/tests/occurrence.rs");
+    include!("multisig/tests/reserved_occurrence.rs");
     include!("multisig/tests/deferred_consent.rs");
     fn runtime_state(
         world: World,
@@ -4748,14 +4752,13 @@ mod tests {
             trigger::Trigger,
         };
 
-        tx!(
+        // Registration at height two requires the root selected by the signed genesis.
+        runtime_tx!(
             state,
             block,
             tx,
             World::new(),
-            "multisig-global-trigger-rekey",
-            2_u64,
-            0
+            "multisig-global-trigger-rekey"
         );
         let domain_id = DomainId::try_new("trigger-rekey", "universal").unwrap();
         let owner_key = checked_keypair();
@@ -4848,14 +4851,12 @@ mod tests {
             trigger::Trigger,
         };
 
-        tx!(
+        runtime_tx!(
             state,
             block,
             tx,
             World::new(),
-            "multisig-revoked-global-trigger-rekey",
-            2_u64,
-            0
+            "multisig-revoked-global-trigger-rekey"
         );
         let domain_id = DomainId::try_new("trigger-rekey-revoked", "universal").unwrap();
         let owner_key = checked_keypair();

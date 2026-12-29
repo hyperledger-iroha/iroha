@@ -3,6 +3,7 @@ use iroha_adoption_import::retained_history::{RetainedReceiptV1, RetainedReplayE
 use iroha_core::kagemusha_wallet_v1::Phase;
 use iroha_crypto::{Algorithm, HashOf, MerkleTree, PublicKey};
 use iroha_data_model::{
+    account::protocol_domains,
     events::{
         EventBox,
         data::{DataEvent, kagemusha::KagemushaLoadCommittedV1},
@@ -155,7 +156,7 @@ impl Ledger {
     fn merge(&self) -> Checked<Wallet> {
         merge(
             &self.source,
-            &self.selected,
+            Some(&self.selected),
             &self.addresses,
             &self.history,
             [9; 32],
@@ -262,6 +263,53 @@ fn includes_unprojected_issue_and_original_payout() {
     assert!(ledger.selected.len() < actual.len());
 }
 
+/// The conversion of a seat's own State has no separate export of one issue. It must make the
+/// same ledger, and each check on the original rows must still refuse.
+#[test]
+fn a_ledger_without_a_projection_is_merged_and_checked_alike() {
+    let mut ledger = Ledger::new();
+    ledger.load();
+    let with = ledger.merge().unwrap();
+    let alone = |ledger: &Ledger, snapshot| {
+        merge(
+            &ledger.source,
+            None,
+            &ledger.addresses,
+            &ledger.history,
+            snapshot,
+        )
+    };
+    assert_eq!(alone(&ledger, [9; 32]), Ok(with));
+    assert_eq!(alone(&ledger, [0; 32]), Err(746));
+    let without_accounts = Ledger {
+        addresses: BTreeMap::new(),
+        ..ledger
+    };
+    assert!(alone(&without_accounts, [9; 32]).is_err());
+}
+
+/// The conversion compares the money of the finished ledger with the source once more.
+#[test]
+fn a_lost_or_changed_load_or_payout_changes_the_sums() {
+    let mut ledger = Ledger::new();
+    let (load, _, _) = ledger.load();
+    let payout = ledger.payout();
+    let merged = ledger.merge().unwrap();
+    assert_eq!(verify_sums(&ledger.source, &merged), Ok(()));
+    for lost in [load, payout] {
+        let mut changed = merged.clone();
+        changed.remove(&lost).unwrap();
+        assert_eq!(verify_sums(&ledger.source, &changed), Err(1756));
+    }
+    let mut current: Issuance = decode(&merged[&load], 748).unwrap();
+    current.body.amount += 1;
+    for (row, code) in [(encode(&current).unwrap(), 1756), (vec![0], 1755)] {
+        let mut changed = merged.clone();
+        changed.insert(load, row);
+        assert_eq!(verify_sums(&ledger.source, &changed), Err(code));
+    }
+}
+
 #[test]
 fn partial_or_changed_selection_and_missing_foreign_index_fail() {
     let mut ledger = Ledger::new();
@@ -280,12 +328,34 @@ fn partial_or_changed_selection_and_missing_foreign_index_fail() {
     assert_eq!(ledger.merge(), Err(716));
 }
 
+/// The payer is controller 2, the reserves are 0 and 1.
 #[test]
-fn missing_or_redirected_reserves_and_payers_fail() {
+fn a_load_outlives_its_payer() {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
     let mut ledger = Ledger::new();
     ledger.load();
-    for i in 0..3 {
+    let expected = ledger.merge().unwrap();
+    let (old, _) = identity(&controller(2));
+    // The payer removed its account.
+    ledger.addresses.remove(&old);
+    assert_eq!(ledger.merge(), Ok(expected.clone()));
+    // The payer has another key, and the history of its alias names the account of today.
+    ledger
+        .addresses
+        .insert(old.clone(), identity(&controller(0)).1);
+    assert_eq!(ledger.merge(), Ok(expected));
+    // No receipt can name an account without a key.
+    let protocol = AccountId::protocol(protocol_domains::SCCP_ROUTE_ESCROW, &[b"x"]);
+    ledger.addresses.insert(old, protocol.to_string());
+    assert_eq!(ledger.merge(), Err(709));
+}
+
+#[test]
+fn missing_or_redirected_reserves_fail() {
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let mut ledger = Ledger::new();
+    ledger.load();
+    for i in 0..2 {
         let (old, current) = identity(&controller(i));
         ledger.addresses.remove(&old);
         assert_eq!(ledger.merge(), Err(709));
@@ -332,7 +402,7 @@ fn refuse_preexisting_opening_empty_origin_or_redirected_native_identity() {
     assert_eq!(
         merge(
             &ledger.source,
-            &ledger.selected,
+            Some(&ledger.selected),
             &ledger.addresses,
             &ledger.history,
             [0; 32]

@@ -1306,6 +1306,59 @@ async fn grouped_controls_resume_across_partial_writes_and_authenticate_separate
 }
 
 #[tokio::test(start_paused = true)]
+async fn large_isolated_runs_spend_only_funded_grants_without_parking_buffers_or_tails() {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    let low = Class::Low.index();
+    // A 512 KiB payload exceeds the negotiated bound once framed. Smaller
+    // requests can still be downgraded by the available per-source window.
+    for (kib, count, kind) in [
+        (64, 4, Kind::RequestRun),
+        (256, 2, Kind::RequestRun),
+        (384, 1, Kind::RequestRun),
+        (512, 1, Kind::Request),
+    ] {
+        let mut value = LargeGossip(vec![3; kib * 1024]);
+        let length = norito::encode_canonical(&value).unwrap().len();
+        let mut link = GossipLink::with_bulk_limit(length);
+        for _ in 0..2 {
+            let ack = link.request(value.clone(), Kind::Request).await;
+            link.grant(1).await;
+            link.data(value.clone(), ack).await;
+        }
+        for n in 0..count {
+            // Include raw Data while a successor grant remains outstanding.
+            if n == 0 {
+                StdRng::from_seed([57; 32]).fill_bytes(&mut value.0);
+            } else {
+                value.0.fill(n as u8);
+            }
+            let ack = if n == 0 {
+                let ack = link.request(value.clone(), kind).await;
+                link.grant(count).await;
+                ack
+            } else {
+                link.enqueue(value.clone())
+            };
+            link.data(value.clone(), ack).await;
+            let remaining = count - n - 1;
+            let ledger = &link.receiver.ledger;
+            assert_eq!(ledger.granted[low], remaining);
+            assert_eq!(
+                ledger.unspent_bytes[low],
+                remaining * (length + ENVELOPE_BYTES)
+            );
+            assert_eq!(used(&link.sender.send_bytes[low]), 0);
+            assert!(link.sender.advance_storage.is_none());
+            assert!(link.sender.pending_tail.is_none());
+            assert!(link.receiver.expected_tail.is_none());
+        }
+        assert!(link.sender.advance.is_none());
+        link.assert_quiet().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn bulk_compression_keeps_both_buffers_for_a_successor_arriving_during_the_write() {
     let low = Class::Low.index();
     for kib in [64, 256] {
@@ -1346,7 +1399,7 @@ async fn bulk_compression_keeps_both_buffers_for_a_successor_arriving_during_the
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_the_promoted_successor_uses_fast_compression_on_an_unclassified_link() {
+async fn immediate_and_promoted_medium_posts_use_identical_fast_compression() {
     let low = Class::Low.index();
     let payload = LargeGossip(
         (0..65536u32)
@@ -1377,13 +1430,13 @@ async fn only_the_promoted_successor_uses_fast_compression_on_an_unclassified_li
         expected
     };
     let ack = link.request(payload.clone(), Kind::Request).await;
-    let first = inspect(&link, -3);
+    let first = inspect(&link, -7);
     link.grant(1).await;
     link.sender.schedule(false).unwrap();
     let second_ack = link.enqueue(payload.clone());
     link.data(payload.clone(), ack).await;
     let second = inspect(&link, -7);
-    assert_ne!(first, second);
+    assert_eq!(first, second);
     assert_eq!(step(&mut link.sender).await, None);
     assert_eq!(step(&mut link.receiver).await, None);
     link.grant(1).await;
@@ -2137,7 +2190,7 @@ async fn runs_continue_across_grant_delays_but_only_delayed_links_arm_a_tail() {
         assert!(link.sender.pending_tail.is_none());
         link.assert_quiet().await;
     }
-    assert_eq!(link.sender.path_delay.path(), record::GossipPath::Short);
+    assert_eq!(link.sender.path_delay.path(), record::GossipPath::Unknown);
     for n in 4..=6 {
         let ack = link.enqueue(large(n));
         link.data(large(n), ack).await;
@@ -2149,7 +2202,7 @@ async fn runs_continue_across_grant_delays_but_only_delayed_links_arm_a_tail() {
     assert!(link.sender.advance.is_none());
     assert_eq!(used(&link.receiver.ledger.source.pool.frames.low), 0);
 
-    // A contrary wait changes the path hint, but the isolated requests
+    // One delayed wait leaves the default hint. The isolated requests
     // still qualify for the next run after all advances have been spent.
     let ack = link.request(large(7), Kind::RequestRun).await;
     link.grant(4).await;
@@ -2269,7 +2322,7 @@ async fn ordinary_and_downgraded_grants_neither_send_nor_authorize_a_tail() {
         assert_eq!(step(&mut local.sender).await, None);
         local.data(large(n), ack).await;
     }
-    assert_eq!(local.sender.path_delay.path(), record::GossipPath::Short);
+    assert_eq!(local.sender.path_delay.path(), record::GossipPath::Unknown);
     for mut link in [local, GossipLink::pair(1).await] {
         link.assert_quiet().await;
         link.reject_tail(link.marker()).await;

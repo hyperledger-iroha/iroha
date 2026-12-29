@@ -9,6 +9,11 @@ compact decoder. The stock prover samples independent salts. The mobile prover
 uses one secret per opened index across the three private trees. The stock
 verifier can authenticate the result but cannot establish its hiding properties.
 
+The [monetary study](monetary/README.md) adds an opt-in routed transition,
+two private reductions and a separate balance commitment check. It verifies
+three transfers under a new experimental pin. The optional sizing build
+measures the two parent query computations. Both still require FRI.
+
 The optional [tensor build](tensor/README.md) changes the verifier,
 gate set, transcript and circuit pin in an isolated copy. It is mutually
 exclusive with the other studies. Its two parents can be verified again

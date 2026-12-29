@@ -1479,3 +1479,811 @@ open Fastpq.Security
 #print axioms Payment.pointwise
 #check Payment.completed_iff
 #print axioms Payment.completed_iff
+
+-- Inner verifier, vector backing storage and stateful fee admission.
+#check Link.TextLink.sparse_iff
+#print axioms Link.TextLink.sparse_iff
+#check Link.TextLink.valid_iff
+#print axioms Link.TextLink.valid_iff
+#check Link.TextLink.disjoint
+#print axioms Link.TextLink.disjoint
+#check Link.TextLink.link_ok
+#print axioms Link.TextLink.link_ok
+#check Link.TextLink.preserved
+#print axioms Link.TextLink.preserved
+#check Link.TextLink.patch_byte
+#print axioms Link.TextLink.patch_byte
+#check Link.TextLink.patch_correct
+#print axioms Link.TextLink.patch_correct
+#check Link.TextLink.materialized
+#print axioms Link.TextLink.materialized
+#check Link.TextLink.capture_unique
+#print axioms Link.TextLink.capture_unique
+#check Link.TextLink.owner_resolved
+#print axioms Link.TextLink.owner_resolved
+#check Link.TextLink.selected_valid
+#print axioms Link.TextLink.selected_valid
+#check Link.TextLink.output_words
+#print axioms Link.TextLink.output_words
+#check Link.TextLink.selected_words
+#print axioms Link.TextLink.selected_words
+#check Link.TextLink.selected_eq
+#print axioms Link.TextLink.selected_eq
+#check Link.TextLink.selected_complete
+#print axioms Link.TextLink.selected_complete
+#check Link.TextLink.coverage
+#print axioms Link.TextLink.coverage
+#check Link.TextLink.order_independent
+#print axioms Link.TextLink.order_independent
+#check Link.TextLink.same_window
+#print axioms Link.TextLink.same_window
+#check BodyDecoder.displacement
+#print axioms BodyDecoder.displacement
+#check BodyDecoder.shifted
+#print axioms BodyDecoder.shifted
+#check BodyImage.closure_scan
+#print axioms BodyImage.closure_scan
+#check BodyImage.decoded_scan
+#print axioms BodyImage.decoded_scan
+#check BodyImage.bound_scan
+#print axioms BodyImage.bound_scan
+#check BodyMachine.correct
+#print axioms BodyMachine.correct
+#check BodyMachine.closure_tree
+#print axioms BodyMachine.closure_tree
+#check BodyMachine.decoded_tree
+#print axioms BodyMachine.decoded_tree
+#check BodyMachine.bound_tree_checked
+#print axioms BodyMachine.bound_tree_checked
+#check BodyDecision.closure_match
+#print axioms BodyDecision.closure_match
+#check BodyDecision.decoded_match
+#print axioms BodyDecision.decoded_match
+#check BodyDecision.counters
+#print axioms BodyDecision.counters
+#check BodyDecision.bound_branch
+#print axioms BodyDecision.bound_branch
+#check BodyDecision.bound_match
+#print axioms BodyDecision.bound_match
+#check BodyDecision.bound_success
+#print axioms BodyDecision.bound_success
+#check BodyDecision.carry
+#print axioms BodyDecision.carry
+#check BodyDecision.fits_iff
+#print axioms BodyDecision.fits_iff
+#check BodyDecision.measured
+#print axioms BodyDecision.measured
+#check BodyRoute.route_eq
+#print axioms BodyRoute.route_eq
+#check BodyRoute.body_eq
+#print axioms BodyRoute.body_eq
+#check BodyRoute.safe
+#print axioms BodyRoute.safe
+#check BodyRoute.output
+#print axioms BodyRoute.output
+#check BodyRoute.returned
+#print axioms BodyRoute.returned
+#check BodyRoute.accepts_iff
+#print axioms BodyRoute.accepts_iff
+#check BodyRoute.mir_agreement
+#print axioms BodyRoute.mir_agreement
+#check BodyLink.extent
+#print axioms BodyLink.extent
+#check BodyLink.locate_pc
+#print axioms BodyLink.locate_pc
+#check BodyLink.fetch_word
+#print axioms BodyLink.fetch_word
+#check BodyLink.all_checked
+#print axioms BodyLink.all_checked
+#check BodyLink.every_call
+#print axioms BodyLink.every_call
+#check BodyLink.wrapper
+#print axioms BodyLink.wrapper
+#check BodyLink.closure_to_decoded
+#print axioms BodyLink.closure_to_decoded
+#check BodyLink.decoded_to_bound
+#print axioms BodyLink.decoded_to_bound
+#check BodyLink.forward_chain
+#print axioms BodyLink.forward_chain
+#check ChildStorage.next_iff
+#print axioms ChildStorage.next_iff
+#check ChildStorage.walk_append
+#print axioms ChildStorage.walk_append
+#check ChildStorage.scan_iff
+#print axioms ChildStorage.scan_iff
+#check ChildStorage.scan_success
+#print axioms ChildStorage.scan_success
+#check ChildStorage.scan_failure
+#print axioms ChildStorage.scan_failure
+#check ChildStorage.inputs_exact
+#print axioms ChildStorage.inputs_exact
+#check ChildStorage.vector_eq
+#print axioms ChildStorage.vector_eq
+#check ChildStorage.prepare_iff
+#print axioms ChildStorage.prepare_iff
+#check ChildStorage.planned
+#print axioms ChildStorage.planned
+#check ChildStorage.typed_eq
+#print axioms ChildStorage.typed_eq
+#check ChildStorage.run_iff
+#print axioms ChildStorage.run_iff
+#check ChildStorage.spans_freed
+#print axioms ChildStorage.spans_freed
+#check ChildStorage.closed
+#print axioms ChildStorage.closed
+#check ChildStorage.first_none
+#print axioms ChildStorage.first_none
+#check ChildStorage.visitor_failure
+#print axioms ChildStorage.visitor_failure
+#check ChildStorage.destination
+#print axioms ChildStorage.destination
+#check ChildStorage.series_iff
+#print axioms ChildStorage.series_iff
+#check ChildStorage.visit_iff
+#print axioms ChildStorage.visit_iff
+#check ChildStorage.rounds_iff
+#print axioms ChildStorage.rounds_iff
+#check ChildStorage.schedule
+#print axioms ChildStorage.schedule
+#check ChildStorage.decode_iff
+#print axioms ChildStorage.decode_iff
+#check ChildStorage.reserve_iff
+#print axioms ChildStorage.reserve_iff
+#check ChildStorage.first_failure
+#print axioms ChildStorage.first_failure
+#check ChildStorage.child_failure
+#print axioms ChildStorage.child_failure
+#check ChildStorage.refused_width
+#print axioms ChildStorage.refused_width
+#check ChildStorage.refused_extent
+#print axioms ChildStorage.refused_extent
+#check ChildStorage.refused_output
+#print axioms ChildStorage.refused_output
+#check ChildStorage.refused_value
+#print axioms ChildStorage.refused_value
+#check RuntimeLayout.geometry
+#print axioms RuntimeLayout.geometry
+#check RuntimeLayout.native_eq
+#print axioms RuntimeLayout.native_eq
+#check RuntimeLayout.level
+#print axioms RuntimeLayout.level
+#check RuntimeLayout.frontier
+#print axioms RuntimeLayout.frontier
+#check RuntimeLayout.slots
+#print axioms RuntimeLayout.slots
+#check RuntimeLayout.vector_amount
+#print axioms RuntimeLayout.vector_amount
+#check RuntimeLayout.traces
+#print axioms RuntimeLayout.traces
+#check RuntimeLayout.backing_digest
+#print axioms RuntimeLayout.backing_digest
+#check RuntimeLayout.backing_group
+#print axioms RuntimeLayout.backing_group
+#check RuntimeLayout.group_counts
+#print axioms RuntimeLayout.group_counts
+#check RuntimeLayout.round_bound
+#print axioms RuntimeLayout.round_bound
+#check RuntimeLayout.rounds_bound
+#print axioms RuntimeLayout.rounds_bound
+#check RuntimeLayout.requested_append
+#print axioms RuntimeLayout.requested_append
+#check RuntimeLayout.by_round
+#print axioms RuntimeLayout.by_round
+#check RuntimeLayout.requests_bound
+#print axioms RuntimeLayout.requests_bound
+#check RuntimeLayout.maximal
+#print axioms RuntimeLayout.maximal
+#check RuntimeLayout.available_eq
+#print axioms RuntimeLayout.available_eq
+#check RuntimeLayout.reserve_iff
+#print axioms RuntimeLayout.reserve_iff
+#check RuntimeLayout.plan_fits
+#print axioms RuntimeLayout.plan_fits
+#check RuntimeLayout.fits_bound
+#print axioms RuntimeLayout.fits_bound
+#check RuntimeLayout.layout_fits
+#print axioms RuntimeLayout.layout_fits
+#check RuntimeLayout.row_reaches_bound
+#print axioms RuntimeLayout.row_reaches_bound
+#check ValidationFee.observe_iff
+#print axioms ValidationFee.observe_iff
+#check ValidationFee.nextCheck_iff
+#print axioms ValidationFee.nextCheck_iff
+#check ValidationFee.require_iff
+#print axioms ValidationFee.require_iff
+#check ValidationFee.every_iff
+#print axioms ValidationFee.every_iff
+#check ValidationFee.fits_iff
+#print axioms ValidationFee.fits_iff
+#check ValidationFee.metered_wire
+#print axioms ValidationFee.metered_wire
+#check ValidationFee.guard_some
+#print axioms ValidationFee.guard_some
+#check ValidationFee.quote_iff
+#print axioms ValidationFee.quote_iff
+#check ValidationFee.fixed_schedule
+#print axioms ValidationFee.fixed_schedule
+#check ValidationFee.gas_cases
+#print axioms ValidationFee.gas_cases
+#check ValidationFee.active_iff
+#print axioms ValidationFee.active_iff
+#check ValidationFee.parliament_iff
+#print axioms ValidationFee.parliament_iff
+#check ValidationFee.assessment_iff
+#print axioms ValidationFee.assessment_iff
+#check ValidationFee.no_claim
+#print axioms ValidationFee.no_claim
+#check ValidationFee.currency_iff
+#print axioms ValidationFee.currency_iff
+#check ValidationFee.signedLimit_iff
+#print axioms ValidationFee.signedLimit_iff
+#check ValidationFee.pipeline_iff
+#print axioms ValidationFee.pipeline_iff
+#check ValidationFee.pipeline_none
+#print axioms ValidationFee.pipeline_none
+#check ValidationFee.reserve_iff
+#print axioms ValidationFee.reserve_iff
+#check ValidationFee.funded_iff
+#print axioms ValidationFee.funded_iff
+#check ValidationFee.shared
+#print axioms ValidationFee.shared
+#check ValidationFee.insufficient
+#print axioms ValidationFee.insufficient
+#check ValidationFee.withValue_iff
+#print axioms ValidationFee.withValue_iff
+#check ValidationFee.signedGas_iff
+#print axioms ValidationFee.signedGas_iff
+#check ValidationFee.checkFunds_iff
+#print axioms ValidationFee.checkFunds_iff
+#check ValidationFee.direct_component
+#print axioms ValidationFee.direct_component
+#check ValidationFee.reread_iff
+#print axioms ValidationFee.reread_iff
+#check ValidationFee.evaluate_iff
+#print axioms ValidationFee.evaluate_iff
+#check ValidationFee.admit_iff
+#print axioms ValidationFee.admit_iff
+#check ValidationFee.defer_registry
+#print axioms ValidationFee.defer_registry
+#check ValidationFee.record_iff
+#print axioms ValidationFee.record_iff
+#check FundedPayment.link_iff
+#print axioms FundedPayment.link_iff
+#check FundedPayment.captured
+#print axioms FundedPayment.captured
+#check FundedPayment.signed_terms
+#print axioms FundedPayment.signed_terms
+#check FundedPayment.custody
+#print axioms FundedPayment.custody
+#check FundedPayment.every_witness
+#print axioms FundedPayment.every_witness
+#check FundedPayment.pointwise
+#print axioms FundedPayment.pointwise
+#check NativePayment.completed_iff
+#print axioms NativePayment.completed_iff
+#check NativePayment.typed
+#print axioms NativePayment.typed
+#check NativePayment.capacity
+#print axioms NativePayment.capacity
+#check NativePayment.allocation
+#print axioms NativePayment.allocation
+#check NativePayment.debit
+#print axioms NativePayment.debit
+#check NativePayment.authorized
+#print axioms NativePayment.authorized
+
+-- Linked report execution, checked byte copies and signed block admission.
+#check PaymentOrigin.membership_iff
+#print axioms PaymentOrigin.membership_iff
+#check PaymentOrigin.earlier_iff
+#print axioms PaymentOrigin.earlier_iff
+#check PaymentOrigin.append_iff
+#print axioms PaymentOrigin.append_iff
+#check PaymentOrigin.replace_iff
+#print axioms PaymentOrigin.replace_iff
+#check PaymentOrigin.distinct_iff
+#print axioms PaymentOrigin.distinct_iff
+#check PaymentOrigin.batch_iff
+#print axioms PaymentOrigin.batch_iff
+#check PaymentOrigin.check_iff
+#print axioms PaymentOrigin.check_iff
+#check PaymentOrigin.insert_other
+#print axioms PaymentOrigin.insert_other
+#check PaymentOrigin.latest_eq
+#print axioms PaymentOrigin.latest_eq
+#check PaymentOrigin.latest_monotone
+#print axioms PaymentOrigin.latest_monotone
+#check PaymentOrigin.no_repeat
+#print axioms PaymentOrigin.no_repeat
+#check PaymentOrigin.stage_iff
+#print axioms PaymentOrigin.stage_iff
+#check PaymentOrigin.signed_row
+#print axioms PaymentOrigin.signed_row
+#check PaymentOrigin.committed_cut
+#print axioms PaymentOrigin.committed_cut
+#check PaymentOrigin.facts
+#print axioms PaymentOrigin.facts
+#check PaymentOrigin.every_witness
+#print axioms PaymentOrigin.every_witness
+#check PaymentOrigin.pointwise
+#print axioms PaymentOrigin.pointwise
+#check ReturnBytes.has_append
+#print axioms ReturnBytes.has_append
+#check ReturnBytes.copied
+#print axioms ReturnBytes.copied
+#check ReturnBytes.copy_frame
+#print axioms ReturnBytes.copy_frame
+#check ReturnBytes.frame
+#print axioms ReturnBytes.frame
+#check ReturnBytes.work_unchanged
+#print axioms ReturnBytes.work_unchanged
+#check ReturnBytes.width
+#print axioms ReturnBytes.width
+#check ReturnBytes.data_length
+#print axioms ReturnBytes.data_length
+#check ReturnBytes.assembled
+#print axioms ReturnBytes.assembled
+#check ReturnBytes.tagged
+#print axioms ReturnBytes.tagged
+#check ReturnBytes.result
+#print axioms ReturnBytes.result
+#check ReturnBytes.exact_bytes
+#print axioms ReturnBytes.exact_bytes
+#check ReturnBytes.initialized
+#print axioms ReturnBytes.initialized
+#check ReturnBytes.ready
+#print axioms ReturnBytes.ready
+#check ReturnBytes.checked_iff
+#print axioms ReturnBytes.checked_iff
+#check ReturnBytes.checked_run
+#print axioms ReturnBytes.checked_run
+#check ReturnBytes.load_has
+#print axioms ReturnBytes.load_has
+#check ReturnBytes.words_exact
+#print axioms ReturnBytes.words_exact
+#check ReturnBytes.packed_words
+#print axioms ReturnBytes.packed_words
+#check ReturnBytes.recover
+#print axioms ReturnBytes.recover
+#check ReturnBytes.stack_separated
+#print axioms ReturnBytes.stack_separated
+#check ReturnBytes.pointers
+#print axioms ReturnBytes.pointers
+#check ReturnWidth.scan_cons
+#print axioms ReturnWidth.scan_cons
+#check ReturnWidth.scan_count
+#print axioms ReturnWidth.scan_count
+#check ReturnWidth.tally_bound
+#print axioms ReturnWidth.tally_bound
+#check ReturnWidth.folds_bound
+#print axioms ReturnWidth.folds_bound
+#check ReturnWidth.bounded
+#print axioms ReturnWidth.bounded
+#check ReturnWidth.wire
+#print axioms ReturnWidth.wire
+#check ReturnWidth.frame
+#print axioms ReturnWidth.frame
+#check ReturnWidth.decision
+#print axioms ReturnWidth.decision
+#check ReturnWidth.returned
+#print axioms ReturnWidth.returned
+#check BodyArguments.block_word
+#print axioms BodyArguments.block_word
+#check BodyArguments.wrapper_args
+#print axioms BodyArguments.wrapper_args
+#check BodyArguments.preflight_args
+#print axioms BodyArguments.preflight_args
+#check BodyArguments.decoder_args
+#print axioms BodyArguments.decoder_args
+#check BodyArguments.decoded_args
+#print axioms BodyArguments.decoded_args
+#check BodyArguments.binding_args
+#print axioms BodyArguments.binding_args
+#check BodyArguments.bound_args
+#print axioms BodyArguments.bound_args
+#check BodyArguments.prelude_slots
+#print axioms BodyArguments.prelude_slots
+#check BodyArguments.limits_copy
+#print axioms BodyArguments.limits_copy
+#check BodyArguments.decoded_copy
+#print axioms BodyArguments.decoded_copy
+#check BodyArguments.result_pointers
+#print axioms BodyArguments.result_pointers
+#check BodyArguments.return_args
+#print axioms BodyArguments.return_args
+#check BodyArguments.forwarded
+#print axioms BodyArguments.forwarded
+#check ReportCode.proof_address
+#print axioms ReportCode.proof_address
+#check ReportCode.terminal_count
+#print axioms ReportCode.terminal_count
+#check ReportCode.callees
+#print axioms ReportCode.callees
+#check ReportCode.fetch
+#print axioms ReportCode.fetch
+#check ReportCode.code_at
+#print axioms ReportCode.code_at
+#check ReportCode.fetched
+#print axioms ReportCode.fetched
+#check ReportCode.overflows
+#print axioms ReportCode.overflows
+#check ReportMachine.trace_eq
+#print axioms ReportMachine.trace_eq
+#check ReportExecution.executed
+#print axioms ReportExecution.executed
+#check ReportExecution.guarded
+#print axioms ReportExecution.guarded
+#check ReportExecution.checked
+#print axioms ReportExecution.checked
+#check ReportExecution.unwrapped
+#print axioms ReportExecution.unwrapped
+#check ReportExecution.outcome
+#print axioms ReportExecution.outcome
+#check ReportExecution.returned
+#print axioms ReportExecution.returned
+#check ReportInputs.prelude_memory
+#print axioms ReportInputs.prelude_memory
+#check ReportInputs.Saved.keep
+#print axioms ReportInputs.Saved.keep
+#check ReportInputs.try_targets
+#print axioms ReportInputs.try_targets
+#check ReportInputs.producer_targets
+#print axioms ReportInputs.producer_targets
+#check ReportInputs.branches
+#print axioms ReportInputs.branches
+#check ReportInputs.OkTag.resume
+#print axioms ReportInputs.OkTag.resume
+#check ReportInputs.SuccessfulTry.word
+#print axioms ReportInputs.SuccessfulTry.word
+#check ReportInputs.spill_preserved
+#print axioms ReportInputs.spill_preserved
+#check ReportInputs.pair_words
+#print axioms ReportInputs.pair_words
+#check ReportInputs.first_counts
+#print axioms ReportInputs.first_counts
+#check ReportInputs.second_counts
+#print axioms ReportInputs.second_counts
+#check ReportInputs.pack_low
+#print axioms ReportInputs.pack_low
+#check ReportInputs.pack_high
+#print axioms ReportInputs.pack_high
+#check ReportInputs.valid_args
+#print axioms ReportInputs.valid_args
+#check ReportInputs.projected
+#print axioms ReportInputs.projected
+#check ReportInputs.initial_from_prelude
+#print axioms ReportInputs.initial_from_prelude
+#check ReportInputs.overlay_eq
+#print axioms ReportInputs.overlay_eq
+#check ReportInputs.overlay_trace
+#print axioms ReportInputs.overlay_trace
+#check ReportInputs.execute_live
+#print axioms ReportInputs.execute_live
+#check ReportInputs.execute_from_prelude
+#print axioms ReportInputs.execute_from_prelude
+#check ReportTry.fetched
+#print axioms ReportTry.fetched
+#check ReportTry.tag_ok
+#print axioms ReportTry.tag_ok
+#check ReportTry.tag_padding
+#print axioms ReportTry.tag_padding
+#check ReportTry.execute_ok
+#print axioms ReportTry.execute_ok
+#check ReportTry.unsuccessful
+#print axioms ReportTry.unsuccessful
+#check ReportTry.inject_eq
+#print axioms ReportTry.inject_eq
+#check ReportTry.pair_success
+#print axioms ReportTry.pair_success
+#check ReportTry.triple_success
+#print axioms ReportTry.triple_success
+#check ReportTry.path_from_leaves
+#print axioms ReportTry.path_from_leaves
+#check ReportTry.report_from_leaves
+#print axioms ReportTry.report_from_leaves
+#check ReportMemory.placed
+#print axioms ReportMemory.placed
+#check ReportMemory.retained
+#print axioms ReportMemory.retained
+#check ReportMemory.sources
+#print axioms ReportMemory.sources
+#check ReportMemory.first_copy
+#print axioms ReportMemory.first_copy
+#check ReportMemory.second_copy
+#print axioms ReportMemory.second_copy
+#check ReportMemory.tag_access
+#print axioms ReportMemory.tag_access
+#check ReportMemory.replay_run
+#print axioms ReportMemory.replay_run
+#check ReportMemory.replay_checked
+#print axioms ReportMemory.replay_checked
+#check ReportMemory.exact
+#print axioms ReportMemory.exact
+#check ReportMemory.unchanged
+#print axioms ReportMemory.unchanged
+#check ReportMemory.recover
+#print axioms ReportMemory.recover
+#check ReportMemory.granted
+#print axioms ReportMemory.granted
+#check ReportMemory.canonical_eq
+#print axioms ReportMemory.canonical_eq
+#check ReportMemory.trap
+#print axioms ReportMemory.trap
+#check ReportBounds.decoded
+#print axioms ReportBounds.decoded
+#check ReportBounds.path
+#print axioms ReportBounds.path
+#check ReportBounds.work
+#print axioms ReportBounds.work
+#check ReportBounds.exact_report
+#print axioms ReportBounds.exact_report
+#check ReportBounds.widths
+#print axioms ReportBounds.widths
+#check ReportVerifier.routed_eq
+#print axioms ReportVerifier.routed_eq
+#check ReportVerifier.continuation
+#print axioms ReportVerifier.continuation
+#check ReportVerifier.slots_eq
+#print axioms ReportVerifier.slots_eq
+#check ReportVerifier.limited
+#print axioms ReportVerifier.limited
+#check ReportVerifier.output
+#print axioms ReportVerifier.output
+#check ReportVerifier.accepts_eq
+#print axioms ReportVerifier.accepts_eq
+#check ReportVerifier.mir_agreement
+#print axioms ReportVerifier.mir_agreement
+#check ReportOperands.digest
+#print axioms ReportOperands.digest
+#check ReportOperands.narrow
+#print axioms ReportOperands.narrow
+#check ReportOperands.exact_args
+#print axioms ReportOperands.exact_args
+#check ReportOperands.decision
+#print axioms ReportOperands.decision
+#check ReportPayment.live
+#print axioms ReportPayment.live
+#check ReportPayment.from_leaves
+#print axioms ReportPayment.from_leaves
+#check ReportPayment.result_eq
+#print axioms ReportPayment.result_eq
+#check ReportPayment.accepts_eq
+#print axioms ReportPayment.accepts_eq
+#check ReportPayment.authorized
+#print axioms ReportPayment.authorized
+
+-- Work counters, cleanup, caller return and block positions.
+#check BlockReader.prepared
+#print axioms BlockReader.prepared
+#check BlockReader.exact_consumption
+#print axioms BlockReader.exact_consumption
+#check BlockReader.aligned
+#print axioms BlockReader.aligned
+#check BlockReader.clean_map
+#print axioms BlockReader.clean_map
+#check BlockReader.admission
+#print axioms BlockReader.admission
+#check BlockReader.unique
+#print axioms BlockReader.unique
+#check BlockReader.recovered
+#print axioms BlockReader.recovered
+#check BlockReader.payloadTime_iff
+#print axioms BlockReader.payloadTime_iff
+#check BlockReader.covered_iff
+#print axioms BlockReader.covered_iff
+#check BlockReader.decode_iff
+#print axioms BlockReader.decode_iff
+#check BlockReader.mapped_at
+#print axioms BlockReader.mapped_at
+#check BlockReader.filtered_at
+#print axioms BlockReader.filtered_at
+#check BlockReader.prepared_at
+#print axioms BlockReader.prepared_at
+#check BlockReader.independent
+#print axioms BlockReader.independent
+#check BlockReader.binding_iff
+#print axioms BlockReader.binding_iff
+#check BlockReader.ordinary_iff
+#print axioms BlockReader.ordinary_iff
+#check BlockReader.locate
+#print axioms BlockReader.locate
+#check BlockReader.position
+#print axioms BlockReader.position
+#check BlockReader.promote
+#print axioms BlockReader.promote
+#check BlockReader.every_witness
+#print axioms BlockReader.every_witness
+#check BlockReader.pointwise
+#print axioms BlockReader.pointwise
+#check CounterMachine.targets
+#print axioms CounterMachine.targets
+#check CounterMachine.overflow_edges
+#print axioms CounterMachine.overflow_edges
+#check CounterMachine.length_load
+#print axioms CounterMachine.length_load
+#check CounterMachine.trace_eq
+#print axioms CounterMachine.trace_eq
+#check CounterMachine.observed
+#print axioms CounterMachine.observed
+#check CounterExecution.parent_field
+#print axioms CounterExecution.parent_field
+#check CounterExecution.pair_spills
+#print axioms CounterExecution.pair_spills
+#check CounterExecution.middle_trace
+#print axioms CounterExecution.middle_trace
+#check CounterExecution.pair_trace
+#print axioms CounterExecution.pair_trace
+#check CounterExecution.zeroed
+#print axioms CounterExecution.zeroed
+#check CounterExecution.increment_trace
+#print axioms CounterExecution.increment_trace
+#check CounterExecution.layer_trace
+#print axioms CounterExecution.layer_trace
+#check CounterExecution.triple_trace
+#print axioms CounterExecution.triple_trace
+#check CounterWork.job_count
+#print axioms CounterWork.job_count
+#check CounterWork.planned_eq
+#print axioms CounterWork.planned_eq
+#check CounterWork.terminal_eq
+#print axioms CounterWork.terminal_eq
+#check CounterWork.addition
+#print axioms CounterWork.addition
+#check CounterWork.authenticated
+#print axioms CounterWork.authenticated
+#check CounterWork.edges_eq
+#print axioms CounterWork.edges_eq
+#check CounterWork.edge_overflow
+#print axioms CounterWork.edge_overflow
+#check CounterWork.round_eq
+#print axioms CounterWork.round_eq
+#check CounterWalk.forwarded
+#print axioms CounterWalk.forwarded
+#check CounterWalk.run_eq
+#print axioms CounterWalk.run_eq
+#check CounterWalk.counted
+#print axioms CounterWalk.counted
+#check CounterReturn.source
+#print axioms CounterReturn.source
+#check CounterReturn.plan_spill
+#print axioms CounterReturn.plan_spill
+#check CounterReturn.preserved
+#print axioms CounterReturn.preserved
+#check CounterReturn.carried
+#print axioms CounterReturn.carried
+#check CounterReturn.path
+#print axioms CounterReturn.path
+#check ReportDrop.recipes
+#print axioms ReportDrop.recipes
+#check ReportDrop.tape_iff
+#print axioms ReportDrop.tape_iff
+#check ReportDrop.shared
+#print axioms ReportDrop.shared
+#check ReportDrop.consumed
+#print axioms ReportDrop.consumed
+#check ReportDrop.free_iff
+#print axioms ReportDrop.free_iff
+#check ReportDrop.empty_iff
+#print axioms ReportDrop.empty_iff
+#check ReportDrop.checked_free
+#print axioms ReportDrop.checked_free
+#check ReportDrop.no_double_free
+#print axioms ReportDrop.no_double_free
+#check ReportDrop.unmapped
+#print axioms ReportDrop.unmapped
+#check ReportDrop.released
+#print axioms ReportDrop.released
+#check ReportDrop.execute_frame
+#print axioms ReportDrop.execute_frame
+#check ReportDrop.preserves
+#print axioms ReportDrop.preserves
+#check ReportDrop.unowned_next
+#print axioms ReportDrop.unowned_next
+#check ReportDrop.series_frame
+#print axioms ReportDrop.series_frame
+#check ReportDrop.bound_frame
+#print axioms ReportDrop.bound_frame
+#check ReportDrop.return_preserved
+#print axioms ReportDrop.return_preserved
+#check ReportDrop.concrete
+#print axioms ReportDrop.concrete
+#check ReportDrop.wrong_capacity
+#print axioms ReportDrop.wrong_capacity
+#check ReportExit.cleanup
+#print axioms ReportExit.cleanup
+#check ReportExit.preserved
+#print axioms ReportExit.preserved
+#check ReportExit.prepared
+#print axioms ReportExit.prepared
+#check ReportExit.protected_range
+#print axioms ReportExit.protected_range
+#check ReportExit.ready_keep
+#print axioms ReportExit.ready_keep
+#check ReportExit.restored
+#print axioms ReportExit.restored
+#check ReportExit.exit_ok
+#print axioms ReportExit.exit_ok
+#check ReportExit.wrapper_path
+#print axioms ReportExit.wrapper_path
+#check ReportExit.wrapper_events
+#print axioms ReportExit.wrapper_events
+#check ReportExit.loaded_args
+#print axioms ReportExit.loaded_args
+#check ReportExit.returned
+#print axioms ReportExit.returned
+#check ReportExit.after_return
+#print axioms ReportExit.after_return
+#check ReportExit.internal
+#print axioms ReportExit.internal
+#check ReportExit.replay_exit
+#print axioms ReportExit.replay_exit
+#check ReportExit.stack_saves
+#print axioms ReportExit.stack_saves
+#check ReportExit.wrapper_slots
+#print axioms ReportExit.wrapper_slots
+#check ReportExit.with_drops_eq
+#print axioms ReportExit.with_drops_eq
+#check ReportExit.canonical_eq
+#print axioms ReportExit.canonical_eq
+#check ReturnCleanup.load_eq
+#print axioms ReturnCleanup.load_eq
+#check ReturnCleanup.word_eq
+#print axioms ReturnCleanup.word_eq
+#check ReturnCleanup.same_call
+#print axioms ReturnCleanup.same_call
+#check ReturnCleanup.next_inputs
+#print axioms ReturnCleanup.next_inputs
+#check ReturnCleanup.mirror
+#print axioms ReturnCleanup.mirror
+#check ReturnCleanup.mirror_series
+#print axioms ReturnCleanup.mirror_series
+#check ReturnCleanup.series_eq
+#print axioms ReturnCleanup.series_eq
+#check ReturnCleanup.visible_range
+#print axioms ReturnCleanup.visible_range
+#check ReturnCleanup.overlay_agree
+#print axioms ReturnCleanup.overlay_agree
+#check ReturnCleanup.prepared_agree
+#print axioms ReturnCleanup.prepared_agree
+#check ReturnCleanup.report_agree
+#print axioms ReturnCleanup.report_agree
+#check ReturnCleanup.clean
+#print axioms ReturnCleanup.clean
+#check ReturnCleanup.stable
+#print axioms ReturnCleanup.stable
+#check ReturnCleanup.proceed_eq
+#print axioms ReturnCleanup.proceed_eq
+#check ReturnCleanup.replay_eq
+#print axioms ReturnCleanup.replay_eq
+#check ReturnCleanup.off_stack
+#print axioms ReturnCleanup.off_stack
+#check ReturnCleanup.clear
+#print axioms ReturnCleanup.clear
+#check ReturnCleanup.inputs
+#print axioms ReturnCleanup.inputs
+#check ReturnCleanup.initialized
+#print axioms ReturnCleanup.initialized
+#check ReturnCleanup.rejected
+#print axioms ReturnCleanup.rejected
+#check ReturnCleanup.run_eq
+#print axioms ReturnCleanup.run_eq
+#check ReturnCleanup.canonical_eq
+#print axioms ReturnCleanup.canonical_eq
+#check ReturnCleanup.wrong_capacity
+#print axioms ReturnCleanup.wrong_capacity
+#check ReturnedPayment.fields
+#print axioms ReturnedPayment.fields
+#check ReturnedPayment.records
+#print axioms ReturnedPayment.records
+#check ReturnedPayment.produced
+#print axioms ReturnedPayment.produced
+#check ReturnedPayment.finished
+#print axioms ReturnedPayment.finished
+#check ReturnedPayment.transferred
+#print axioms ReturnedPayment.transferred
+#check ReturnedPayment.result_eq
+#print axioms ReturnedPayment.result_eq
+#check ReturnedPayment.accepts_eq
+#print axioms ReturnedPayment.accepts_eq
+#check ReturnedPayment.authorized
+#print axioms ReturnedPayment.authorized

@@ -1632,10 +1632,17 @@ fn native_amx_global_source_requires_signed_parent_real_h2_and_exact_instance() 
     let frame_bytes =
         std::alloc::Layout::new::<crate::sumeragi::certified_chain::CommittedBlock>().size();
     let result_bytes = std::alloc::Layout::new::<CertifiedResultV1>().size();
+    let controls = norito::core::PreparedDecodeWorkspace::allocation_layouts()
+        .iter()
+        .map(std::alloc::Layout::size)
+        .sum::<usize>();
+    let slots = shared_bytes + prefix_bytes + frame_bytes + result_bytes;
     for (prior_slots, requested_slot_bytes) in [
         (shared_bytes, prefix_bytes),
         (shared_bytes + prefix_bytes, frame_bytes),
         (shared_bytes + prefix_bytes + frame_bytes, result_bytes),
+        (slots, genesis_wire.len()),
+        (slots + genesis_wire.len(), controls),
     ] {
         budget.set_limit_bytes(before + prior_slots);
         let refused_frame = authenticated_global_source(

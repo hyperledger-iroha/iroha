@@ -2208,6 +2208,10 @@ def test_construction_guard_requires_each_exact_paired_cfg(
     (CONSTRUCTION_HYDRATION_PATH, '.try_read()\n            .is_some_and(|ready|',
      '.read()\n            .is_some_and(|ready|'),
     (CONSTRUCTION_HYDRATION_PATH, 'authenticate_native_da_body(block.as_ref(), height_u64, *expected_hash)?;', ''),
+    (CONSTRUCTION_HYDRATION_PATH, 'self.kura.taira_heights_without_da()', 'Some(u64::MAX)'),
+    (CONSTRUCTION_HYDRATION_PATH, 'if actual != *expected {', 'if false {'),
+    (CONSTRUCTION_HYDRATION_PATH, 'self.archived_taira_heights_without_da(&committed_hash_prefix)?',
+     'committed_hash_prefix.len()'),
     (CONSTRUCTION_HYDRATION_PATH, 'if header.da_commitments_hash()',
      'if foreign.header().da_commitments_hash()'),
     (CONSTRUCTION_HYDRATION_PATH, '|| header.da_pin_intents_hash()',
@@ -3768,7 +3772,7 @@ def test_native_fee_boundary_rejects_changed_live_authority_or_assessment(
             _check_fee_boundary({**sources, path: changed})
 
 
-@pytest.mark.parametrize("method", ("fn apply(", "fn apply_after_batch_preflight("))
+@pytest.mark.parametrize("method", ("fn apply_in_place(", "fn apply_after_batch_preflight("))
 def test_native_fee_boundary_requires_each_common_asset_payment_hook(method: str) -> None:
     sources = _fee_boundary_sources()
     path = FEE_BOUNDARY_PATHS[3]
@@ -3780,6 +3784,55 @@ def test_native_fee_boundary_requires_each_common_asset_payment_hook(method: str
     sources[path] = sources[path].replace(outer, changed, 1) + "\n/* " + original + " */\n"
     with pytest.raises(RuntimeError):
         _check_fee_boundary(sources)
+
+
+@pytest.fixture(scope="module")
+def prepared_transfer_plan() -> str:
+    path = FEE_BOUNDARY_PATHS[3]
+    plan = guard.rust_item(guard.read(path), "impl PreparedNumericTransferPlan {", path)
+    guard.require_transfer_payment_order(plan, path)
+    return plan
+
+
+@pytest.mark.parametrize("replacement", (
+    "let _ = self.apply_in_place(state_transaction);",
+    "if false { self.apply_in_place(state_transaction)?; }",
+    "self.apply_in_place(state_transaction)?; self.apply_in_place(state_transaction)?;",
+))
+def test_native_fee_boundary_requires_checked_transfer_delegation(
+    prepared_transfer_plan: str, replacement: str,
+) -> None:
+    """A successful wrapper always consumes the result of exactly one application."""
+    original = "self.apply_in_place(state_transaction)?;"
+    assert prepared_transfer_plan.count(original) == 1
+    changed = prepared_transfer_plan.replace(original, replacement + " /* " + original + " */")
+    with pytest.raises(RuntimeError, match="propagate in-place apply"):
+        guard.require_transfer_payment_order(changed, FEE_BOUNDARY_PATHS[3])
+
+
+@pytest.mark.parametrize("method", ("fn apply_in_place(", "fn apply_after_batch_preflight("))
+@pytest.mark.parametrize("mutation", ("late", "bypass", "ignore", "double", "wrong_delta"))
+def test_native_fee_boundary_requires_one_checked_payment_before_each_write(
+    prepared_transfer_plan: str, method: str, mutation: str,
+) -> None:
+    """The live assessment and the exact transfer must remain in the same checked path."""
+    path = FEE_BOUNDARY_PATHS[3]
+    body = guard.rust_item(prepared_transfer_plan, method, path)
+    start = body.index("if self.retail_payment {")
+    middle = body.index("state_transaction", body.index(")?;", start))
+    end = body.index(")?;", middle) + 3
+    payment, write = body[start:middle], body[middle:end]
+    changed = {
+        "late": write + payment,
+        "bypass": "if false {" + payment + "}" + write,
+        "ignore": payment.replace(")?;", ").ok();") + write,
+        "double": payment + write + payment,
+        "wrong_delta": payment + write.replace("&self.amount,", "&other.amount,"),
+    }[mutation]
+    assert changed != body[start:end]
+    mutated = body[:start] + changed + body[end:]
+    with pytest.raises(RuntimeError, match="native assessment must precede"):
+        guard.require_transfer_payment_order(prepared_transfer_plan.replace(body, mutated, 1), path)
 
 
 CORE_MODULE_LINT = "#[cfg_attr(test, deny(clippy::large_stack_arrays))]\n"
@@ -4224,6 +4277,8 @@ def test_sumeragi_driver_reads_no_parliament_state_and_is_connected() -> None:
     for path in (
         SUMERAGI_ROOT, guard.EPOCH_BEACON_PATH, guard.BEACON_PRODUCER_PATH,
         guard.BEACON_READINESS_PATH, LANE_EXECUTOR_PATH, guard.SCHEDULE_EXECUTION_PATH,
+        guard.SUMERAGI_SCCP_SOURCE,
+        "crates/iroha_core/src/sumeragi/certified_chain/taira_cut/parent_service.rs",
     ):
         assert path in modules
     for path in (
@@ -4243,6 +4298,8 @@ def test_sumeragi_driver_reads_no_parliament_state_and_is_connected() -> None:
     LANE_EXECUTOR_PATH, guard.SCHEDULE_EXECUTION_PATH, guard.BEACON_PRODUCER_PATH,
     guard.BEACON_READINESS_PATH, guard.EPOCH_BEACON_PATH, SUMERAGI_ROOT,
     "crates/iroha_core/src/sumeragi/epoch_beacon/control.rs",
+    guard.SUMERAGI_SCCP_SOURCE,
+    "crates/iroha_core/src/sumeragi/certified_chain/taira_cut/parent_service.rs",
 ))
 def test_sumeragi_driver_rejects_a_parliament_read_in_any_production_module(path: str) -> None:
     """A governance accessor, field or type in live driver code is refused wherever it is."""
@@ -4302,6 +4359,22 @@ def test_sumeragi_driver_scan_follows_declarations_not_file_names(
             guard.require_sumeragi_parliament_isolation(sources)
     else:
         guard.require_sumeragi_parliament_isolation(sources)
+
+
+@pytest.mark.parametrize("attribute", (
+    '#[path = "../state/absent.rs"]',
+    '#[path = "/outside.rs"]',
+    '#[path = "other.rs"]\n#[path = "hidden.rs"]',
+    '#[cfg_attr(feature = "taira-cut", path = "hidden.rs")]',
+    '#[path = "hi dden.rs"]',
+))
+def test_sumeragi_driver_refuses_unresolved_or_ambiguous_paths(attribute: str) -> None:
+    """Unreviewed paths must not silently fall back to a sibling module."""
+    sources = {SUMERAGI_ROOT: f"{attribute}\nmod other;",
+               guard.SUMERAGI_SOURCE_DIR + "/other.rs": "",
+               guard.SUMERAGI_SOURCE_DIR + "/hidden.rs": ""}
+    with pytest.raises(RuntimeError, match="production module"):
+        guard.sumeragi_production_modules(sources)
 
 
 def test_sumeragi_driver_scan_refuses_unresolved_modules_and_textual_includes() -> None:

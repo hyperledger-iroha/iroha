@@ -148,6 +148,10 @@
           "role": "test"
         },
         {
+          "path": "crates/iroha_core/src/query/native_context_archive/fastpq_source/read/axt.rs",
+          "role": "source"
+        },
+        {
           "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
           "role": "source"
         },
@@ -4769,17 +4773,13 @@
       "id": "ram-lfe",
       "plan_role": "RAM-LFE program classes (affine, bounded, refresh), verifiable opening and threshold opening",
       "current_engine": null,
-      "finding": "No RAM-LFE path proves or verifies with a FASTPQ-style engine today. Core refuses proof mode: policy validation and receipt verification both return PROOF_RELATION_UNAVAILABLE and never reach a verifier; the Core file's only use of the generic verification facade is a negative-control test showing that a valid proof of another relation is still refused. iroha_crypto's RAM-LFE code has no STARK, FRI or AIR code; it uses the fastpq_isi Digest384 hash for commitments only. The three iroha_core_zk modules are test-only native PIPA-R capacity experiments for the unavailable relation; they do not authorize the production RAM-LFE relation. The checker fails when a listed path starts importing a proof engine.",
+      "finding": "Core refuses RAM-LFE proof mode during policy validation and receipt verification. The experimental affine verifier in iroha_core_zk checks client encryption, execution, decryption and identifier derivation through iroha_zkp_vole. It has no ledger admission path. The phone-control commitment uses the fastpq_isi Digest384 hash. None of these paths uses a FASTPQ proof engine.",
       "checked_paths": [
         "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
         "crates/iroha_crypto/src/ram_lfe.rs",
         "crates/iroha_crypto/src/ram_lfe/",
-        "crates/iroha_core_zk/src/ram_lfe_byte.rs",
-        "crates/iroha_core_zk/src/ram_lfe_byte_tests.rs",
-        "crates/iroha_core_zk/src/ram_lfe_poseidon.rs",
-        "crates/iroha_core_zk/src/ram_lfe_poseidon_tests.rs",
-        "crates/iroha_core_zk/src/ram_lfe_word.rs",
-        "crates/iroha_core_zk/src/ram_lfe_word_tests.rs",
+        "crates/iroha_core_zk/src/ram_lfe_proof.rs",
+        "crates/iroha_core_zk/src/ram_lfe_proof/",
         "crates/iroha_data_model/src/ram_lfe.rs",
         "crates/iroha_data_model/src/ram_lfe/",
         "crates/iroha_data_model/src/isi/ram_lfe.rs",
@@ -4795,8 +4795,12 @@
           "symbol": "Err(PROOF_RELATION_UNAVAILABLE.to_owned())"
         },
         {
-          "path": "crates/iroha_core_zk/src/ram_lfe_word.rs",
-          "symbol": "iroha_plonk"
+          "path": "crates/iroha_core_zk/src/ram_lfe_proof.rs",
+          "symbol": "pub fn verify_claim"
+        },
+        {
+          "path": "crates/iroha_core_zk/src/ram_lfe_proof/backend.rs",
+          "symbol": "iroha_zkp_vole"
         }
       ],
       "planned_tasks": [

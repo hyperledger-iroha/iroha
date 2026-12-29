@@ -1,5 +1,7 @@
 //! The hub over real TLS WebSockets, driven by a relay and members reduced to the wire contract.
-use super::{Issuer, NOW, hub_identity, private_directory, public, random_key, soon};
+use super::{
+    Issuer, NOW, PrivateTestDir, hub_identity, private_directory, public, random_key, soon,
+};
 use crate::{
     clock::Clock,
     hub::{Hub, HubError, HubIdentity, HubLimits, QueueLimit, SendRate, config::server_tls},
@@ -22,7 +24,6 @@ use rustls::{
     pki_types::{PrivateKeyDer, ServerName},
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tempfile::TempDir;
 use tokio::{
     io::AsyncReadExt as _,
     net::TcpStream,
@@ -41,7 +42,7 @@ pub(crate) struct TestHub {
     address: SocketAddr,
     server: Arc<ServerConfig>,
     client: Arc<ClientConfig>,
-    directory: TempDir,
+    directory: PrivateTestDir,
     limits: HubLimits,
     stop: oneshot::Sender<()>,
     serving: JoinHandle<()>,
@@ -57,7 +58,7 @@ struct Running {
 async fn run(
     identity: &HubIdentity,
     limits: HubLimits,
-    directory: &TempDir,
+    directory: &PrivateTestDir,
     server: &Arc<ServerConfig>,
     clock: watch::Receiver<u64>,
 ) -> Running {
@@ -129,7 +130,7 @@ impl TestHub {
     }
 
     /// Stop the hub and wait until it has ended every session.
-    pub(crate) async fn stop(self) -> (HubIdentity, TempDir) {
+    pub(crate) async fn stop(self) -> (HubIdentity, PrivateTestDir) {
         self.stop.send(()).expect("running hub");
         soon(self.serving).await.expect("hub task");
         (self.identity, self.directory)

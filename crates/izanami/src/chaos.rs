@@ -10028,6 +10028,24 @@ mod tests {
         let Some((network, user)) = start_test_network_with_user(&config).await? else {
             return Ok(());
         };
+        // Startup can observe genesis on disk before Torii and the peer links are
+        // ready. Establish the live baseline before timing the first paid block.
+        let expected_peers = u64::try_from(network.peers().len() - 1)?;
+        timeout(network.peer_startup_timeout(), async {
+            for peer in network.peers() {
+                loop {
+                    if let Ok(status) = peer.status().await
+                        && status.peers >= expected_peers
+                    {
+                        assert_eq!(status.blocks, 1, "expected only genesis before submission");
+                        break;
+                    }
+                    time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        })
+        .await
+        .wrap_err("waiting for connected validators at genesis")?;
         // The first block after genesis includes signing, submission and
         // confirmation across four real peers. Use the configured progress
         // budget for both the run and the strict all-peer wait.

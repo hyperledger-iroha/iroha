@@ -1,7 +1,9 @@
 import ParliamentUpgrade.Upgrade
 
 /-! One committed change-set row over arbitrarily many block starts. This projection starts once
-the schedule is stored. Other change sets can move the root's selection and definition table.
+the schedule is stored. Genesis may admit a plan against the selection it will meet, but
+the same absence check still precedes every insertion. Later change sets can move the
+root's selection and definition table.
 For the tracked row it admits any cancellation or replacement attestation while scheduled,
 a superset of what the authenticated handlers allow. A fresh schedule requires an absent row. -/
 

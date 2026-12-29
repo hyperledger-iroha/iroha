@@ -86,7 +86,7 @@ fn affine_projections_match_native_commitments_and_normalizer() {
         assert_eq!(*shape.get_or_insert(dimensions), dimensions);
         assert_eq!(dimensions, (PROJECTION_WITNESS_BITS, PROJECTION_EMITTED));
         assert_eq!(
-            12_308 + 33 * (relation.witness_bits() / 8),
+            10_938 + 22 * (relation.witness_bits() / 8),
             PROJECTION_PROOF_BYTES
         );
         relation

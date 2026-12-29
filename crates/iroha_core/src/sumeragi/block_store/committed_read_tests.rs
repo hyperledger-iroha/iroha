@@ -16,6 +16,9 @@ impl AvailabilitySchedule for FixedSchedule {
     fn instance(&self) -> Hash32 {
         self.instance
     }
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+        None
+    }
     fn height_config(
         &self,
         height: u64,
@@ -320,6 +323,9 @@ fn committed_certificate_allocator_refusal_retains_original_slot_and_retries() {
     impl AvailabilitySchedule for OriginalSchedule {
         fn instance(&self) -> Hash32 {
             self.instance
+        }
+        fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+            None
         }
         fn height_config(
             &self,

@@ -196,7 +196,7 @@ impl Read for DirectoryReader {
             return Ok(0);
         }
         self.payload
-            .read_exact(self.position, &mut bytes[..count])
+            .read_exact_in_pass(self.position, &mut bytes[..count])
             .map_err(io::Error::other)?;
         self.position += count as u64;
         Ok(count)

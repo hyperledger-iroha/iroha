@@ -75,6 +75,8 @@ export interface BrowserGameAuthorityInspection {
   readonly baseUrl?: string | URL;
   /** A second, fresh Torii inspection for the sole ClaimGamePayoutV1 destination. */
   readonly payoutIdentity?: NativeAccountIdentity;
+  /** Torii inspection of the sponsor account when `feePayment` names a sponsor program. */
+  readonly sponsorIdentity?: NativeAccountIdentity;
 }
 
 export interface BrowserInstructionTransactionInput extends BrowserGameAuthorityInspection {

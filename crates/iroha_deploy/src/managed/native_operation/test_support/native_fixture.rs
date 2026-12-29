@@ -23,7 +23,7 @@ use iroha_core::{
         ValidSingularQuery,
         isi::query::{QueryLimits, validate_fresh_query_for_client_world_parts},
     },
-    state::{State, StateReadOnly},
+    state::{State, StateReadOnly, WorldReadOnly},
     sumeragi::{
         finality::{FinalityProofReader, build_attestation, build_proof, with_proof_reader},
         lanes::merge::NoLanes,
@@ -120,12 +120,23 @@ impl NativeFixture {
         );
         assert_eq!(chain.network_id(), authority.config.network_id);
         assert_eq!(chain.state().chain_id_ref(), &authority.config.chain);
-        let signed_fees = iroha_genesis::signed_genesis_root_fee_policy(chain.genesis()).unwrap();
-        assert_eq!(chain.state().view().nexus().fees, signed_fees);
-        assert!(
-            !signed_fees.per_byte_fee.is_zero() && !signed_fees.per_gas_unit_fee.is_zero(),
-            "generated transactions must pay for both bytes and execution gas"
+        // Quotes read the committed root policy. Generated Global transactions
+        // pay for bytes and gas, including the work of native instructions.
+        let signed = iroha_genesis::signed_genesis_root_fee_policy(chain.genesis()).unwrap();
+        assert_eq!(
+            chain.state().view().world().parameters().root_fees(),
+            Some(&signed),
+            "execution must retain the entire signed genesis fee policy"
         );
+        assert_eq!(
+            signed.fee_asset_id,
+            AssetDefinitionId::parse_address_literal(
+                crate::genesis::profile::TAIRA_XOR_ASSET_DEFINITION_ID,
+            )
+            .unwrap()
+        );
+        assert!(signed.base_fee.is_zero() && signed.per_instruction_fee.is_zero());
+        assert!(!signed.per_byte_fee.is_zero() && !signed.per_gas_unit_fee.is_zero());
         Self {
             chain,
             validators: prepared.validators,

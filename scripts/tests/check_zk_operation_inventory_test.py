@@ -1816,9 +1816,11 @@ class EntryPoints(Base):
         self.assertIn("game::SettleStockSessionV1", profiles["race.stock_replay_profile"])
         self.assertNotIn("game::SettleGameSessionV1", profiles["race.stock_replay_profile"])
         self.assertNotIn("game::SettleStockSessionV1", profiles["race.source_hash_profile"])
+        replay = next(item for item in INVENTORY["relations"] if item["id"] == "race.stock_replay_v1")
+        self.assertEqual(replay["verifier"]["symbol"], "pub fn verify_stock_settlement_v1(")
         for name, relation, verifier, evidence in (
             ("SettleGameSessionV1", "race.race_v1", "verify_game_proof_for_history_v1", "none"),
-            ("SettleStockSessionV1", "race.stock_replay_v1", "verify_stock_settlement_v1", "default"),
+            ("SettleStockSessionV1", "race.stock_replay_v1", "settle_stock_v1", "default"),
         ):
             with self.subTest(name=name):
                 settlement = operation(INVENTORY, f"game::{name}")
@@ -1837,6 +1839,7 @@ class EntryPoints(Base):
         for token, path, route in (
             ("stock_settlement", "crates/iroha_core/src/smartcontracts/isi/game.rs", "direct_protocol_instructions"),
             ("stock_settlement", "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "definition"),
+            ("stock_full_replay", "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "definition"),
             ("validate_restored_game_history", "crates/iroha_core/src/state.rs", "restore"),
         ):
             with self.subTest(token=token, path=path):

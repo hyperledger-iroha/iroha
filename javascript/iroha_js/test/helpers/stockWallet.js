@@ -27,6 +27,18 @@ const sessionId = hash(3);
 const profile = gameHashLiteralV1(Buffer.from(STOCK_REPLAY_PROFILE_ID_V1, "hex"));
 const application = gameHashLiteralV1(Buffer.from(STOCK_APPLICATION_ID_V1, "hex"));
 
+// An independent account sponsors fees. The browser learns its canonical ID from Torii.
+const sponsorAccount = addresses[0];
+const sponsorIdentity = await inspectToriiAccountIdentityViaNativeTransport(
+  { accountId: sponsorAccount.encodings.i105.string, networkId, baseUrl }, async ({ body }) => ({
+    ...JSON.parse(body), account_id_hex: sponsorAccount.encodings.canonical_hex,
+    kind: "single_key", curve_id: 1, algorithm: "ed25519", controller: { status: "absent" },
+  }),
+);
+const sponsorProgram = Object.freeze({
+  sponsorIdentity, programId: sponsorAccount.encodings.i105.string + "/sora_cars",
+});
+
 // The browser test doubles only the two wallet-owned native services. The
 // transaction, commitments, account binding, signature and finalization are real.
 function fixture({ winners = [0, 2], amounts = ["0.02", "0", "0.01"], signer = identity } = {}) {
@@ -95,7 +107,7 @@ function fixture({ winners = [0, 2], amounts = ["0.02", "0", "0.01"], signer = i
   return { wallet, receipt, pins, record, settlement, payload, instruction, calls, feePayment, creationTimeMs };
 }
 
-export { accounts, addresses, fixture, hash, identity, publicKey, sessionId };
+export { accounts, addresses, fixture, hash, identity, publicKey, sessionId, sponsorProgram };
 
 /** An unrelated fee payer sends the whole unpaid balance to the original participant. */
 export async function claimFixture() {

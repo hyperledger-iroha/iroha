@@ -3473,11 +3473,11 @@
    }
   },
   "ram-lfe": {
-   "description": "RAM-LFE canonical records, policy secrets, owner PRF, experimental affine execution, decryption and identifier derivation.",
+   "description": "RAM-LFE canonical records, policy secrets, owner PRF, experimental client encryption, affine execution, decryption and identifier derivation.",
    "uses": {
     "blake2b": {
      "class": "ledger-identity",
-     "note": "Ledger identity hashes and test-only constrained framing references.",
+     "note": "Ledger identity hashes and the independent descriptor digest in the initialization tests.",
      "roles": ["ledger.identity-hash"]
     },
     "blake3": {
@@ -3506,11 +3506,7 @@
     },
     "keccak": {
      "class": "in-circuit",
-     "note": "The affine circuits use the shared two-round Keccak gadget for every SHA3-384 sponge block, including the tape, packed columns, partial sums, decryption witnesses, output commitments and both HMAC pads."
-    },
-    "poseidon": {
-     "class": "test-or-tooling",
-     "note": "Test-only Pasta Poseidon circuit candidate."
+     "note": "The affine circuits use the shared two-round Keccak gadget for every SHA3-384 sponge block, including the input frame, encryption coins, tape, packed columns, partial sums, decryption witnesses, output commitments and both HMAC pads."
     },
     "sha3": {
      "class": "role",
@@ -3519,7 +3515,7 @@
     },
     "shake": {
      "class": "proof-internal",
-     "note": "The VOLE backend computes H2Mu with SHAKE256 over the relation dimensions and length-bound statement in separate projection, product, decryption and derivation domains."
+     "note": "The VOLE backend computes H2Mu with SHAKE256 over the relation dimensions and length-bound statement in separate input, projection, product, decryption and derivation domains."
     }
    }
   },
@@ -5028,6 +5024,7 @@
    "crates/iroha_core/src/privacy_release_evidence/verange_and_rng.rs": ["digest384", "poseidon", "sha2-256"],
    "crates/iroha_core/src/privacy_release_evidence/zk_x509.rs": ["sha2-256"],
    "crates/iroha_core/src/query/native_context_archive/fastpq_source.rs": ["iroha-hash"],
+   "crates/iroha_core/src/query/native_context_archive/fastpq_source/read/axt.rs": ["iroha-hash"],
    "crates/iroha_core/src/query/native_context_archive/fastpq_source/read/decode.rs": ["iroha-hash"],
    "crates/iroha_core/src/query/native_context_archive/fastpq_source/tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/queue/privacy_governance_compliance_tests.rs": ["iroha-hash"],
@@ -5611,21 +5608,17 @@
    "crates/iroha_core_zk/src/kaigi_client_v1/statement_tests.rs": ["iroha-hash"],
    "crates/iroha_core_zk/src/lib.rs": ["blake2b", "digest384", "iroha-hash", "poseidon", "poseidon2", "sha2-256", "sha2-512"],
    "crates/iroha_core_zk/src/native_pipa_r_tests.rs": ["iroha-hash"],
-   "crates/iroha_core_zk/src/ram_lfe_poseidon.rs": ["poseidon"],
-   "crates/iroha_core_zk/src/ram_lfe_poseidon_tests.rs": ["poseidon"],
    "crates/iroha_core_zk/src/ram_lfe_proof.rs": ["hmac", "sha3", "shake"],
    "crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs": ["iroha-hash"],
    "crates/iroha_core_zk/src/ram_lfe_proof/backend.rs": ["sha3", "shake"],
    "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs": ["sha3", "shake"],
    "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs": ["hmac", "keccak", "sha3"],
-   "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs": ["sha3"],
-   "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs": ["sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs": ["blake3", "keccak", "sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs": ["keccak", "sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/execution/initialize.rs": ["blake3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/execution/link.rs": ["sha3"],
-   "crates/iroha_core_zk/src/ram_lfe_word.rs": ["blake2b", "blake3"],
-   "crates/iroha_core_zk/src/ram_lfe_word_tests.rs": ["blake3"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/input.rs": ["sha3"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs": ["sha3"],
    "crates/iroha_core_zk/src/stark.rs": ["digest384", "poseidon"],
    "crates/iroha_core_zk/src/stark/bfv_full_bootstrap_tests.rs": ["digest384", "iroha-hash", "poseidon"],
    "crates/iroha_core_zk/src/stark/frame_identity_tests.rs": ["digest384", "poseidon"],
@@ -6810,7 +6803,7 @@
    "contracts#other": ["blake2b", "hkdf", "hmac", "keccak", "sha2-256"],
    "crates/connect_norito_bridge#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "sha2-256", "sha3"],
    "crates/iroha#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "keccak", "sha2-256", "sha3"],
-   "crates/iroha_adoption_import#other": ["blake2b", "blake3", "iroha-hash", "sha2-256", "sha2-512"],
+   "crates/iroha_adoption_import#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "sha2-256", "sha2-512", "sha3"],
    "crates/iroha_aigis#other": ["sm3"],
    "crates/iroha_claim_issuer#other": ["iroha-hash", "sha2-256"],
    "crates/iroha_cli#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "keccak", "scrypt", "sha1", "sha2-256", "sha3", "shake", "sm3"],
@@ -6819,6 +6812,7 @@
    "crates/iroha_core#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "keccak", "lthash", "sha2-256", "sha2-512", "sha3", "sm3"],
    "crates/iroha_core_timed_ovn#other": ["iroha-hash", "sha2-256"],
    "crates/iroha_data_model#other": ["blake2b", "blake3", "hkdf", "hmac", "iroha-hash", "keccak", "lthash", "sha2-256", "sha3", "sm3"],
+   "crates/iroha_data_model_derive#other": ["iroha-hash"],
    "crates/iroha_deploy#other": ["blake3", "iroha-hash", "scrypt", "sha2-256"],
    "crates/iroha_executor_data_model#other": ["iroha-hash"],
    "crates/iroha_fold#other": ["sha2-256"],
@@ -6851,7 +6845,7 @@
    "crates/iroha_torii#other": ["blake2b", "blake3", "hkdf", "hmac", "iroha-hash", "lthash", "scrypt", "sha1", "sha2-256", "sha2-512", "sha3", "sm3"],
    "crates/iroha_torii_shared#other": ["argon2", "blake2b", "blake3", "hkdf", "hmac", "iroha-hash", "sha2-256", "sha3", "sm3"],
    "crates/iroha_wallet#other": ["iroha-hash", "scrypt", "sha2-256", "sha3"],
-   "crates/irohad#other": ["blake3", "iroha-hash", "sha2-256", "sha3"],
+   "crates/irohad#other": ["blake3", "iroha-hash", "scrypt", "sha2-256", "sha3", "sm3"],
    "crates/ivm_artifact_admission#other": ["iroha-hash"],
    "crates/izanami#other": ["iroha-hash", "sha3"],
    "crates/kotodama_lang#other": ["blake2b", "iroha-hash", "keccak", "sha2-256", "sha3", "sm3"],
@@ -6870,7 +6864,7 @@
    "docs#other": ["sha2-256"],
    "examples#other": ["blake2b", "hkdf", "sha2-256"],
    "fixtures#other": ["blake2b", "blake3", "iroha-hash", "poseidon", "sha2-256", "sha3"],
-   "formal#other": ["iroha-hash"],
+   "formal#other": ["iroha-hash", "sha2-512"],
    "fuzz#other": ["blake3", "iroha-hash"],
    "integration_tests#other": ["argon2", "blake3", "iroha-hash", "sha2-256", "sha3"],
    "java#other": ["argon2", "blake2b", "blake2s", "blake3", "hkdf", "hmac", "iroha-hash", "lthash", "pbkdf2", "sha2-256", "sha3", "sm3"],
@@ -6878,7 +6872,7 @@
    "kagemusha": ["blake2b", "blake3", "hmac", "iroha-hash", "pedersen", "poseidon", "poseidon2", "sha1", "sha2-256", "sha2-512", "shake"],
    "kotlin#other": ["argon2", "blake2b", "blake2s", "blake3", "hkdf", "hmac", "iroha-hash", "sha1", "sha2-256", "sha2-512", "sha3", "sm3"],
    "mochi#other": ["iroha-hash", "md5", "sha2-256"],
-   "pytests#other": ["blake2b", "blake3", "iroha-hash", "keccak", "poseidon", "scrypt", "sha1", "sha2-256", "sha2-512", "sha3", "sm3"],
+   "pytests#other": ["blake2b", "blake3", "iroha-hash", "keccak", "poseidon", "scrypt", "sha1", "sha2-256", "sha2-512", "sha3", "shake", "sm3"],
    "python#other": ["blake2b", "blake3", "hkdf", "hmac", "iroha-hash", "lthash", "scrypt", "sha2-256", "sha2-512", "sha3", "sm3"],
    "scripts#other": ["anemoi", "argon2", "blake2b", "blake2s", "blake3", "digest384", "hkdf", "hmac", "iroha-hash", "keccak", "md5", "monolith", "poseidon", "poseidon2", "rescue", "sha1", "sha2-256", "sha2-512", "sha3", "shake", "sm3", "streebog", "tip5"],
    "sdk#other": ["blake3"],
@@ -8629,7 +8623,7 @@
     }
    }
   ],
-  "call_sites": ["IrohaSwift/Sources/IrohaSwift/NativeBridge.swift", "IrohaSwift/Sources/NoritoBridgeRetention/NoritoBridgeRetention.c", "crates/iroha_cli/src/commands/sorafs.rs", "crates/iroha_cli/src/commands/sorafs/native_files_windows_tests.rs", "crates/iroha_cli/src/commands/sorafs/tests.rs", "crates/iroha_cli/src/commands/streaming.rs", "crates/iroha_config/src/parameters/actual.rs", "crates/iroha_config/src/parameters/user.rs", "crates/iroha_config/tests/fixtures.rs", "crates/iroha_core/src/beacon/session_owner/dkg.rs", "crates/iroha_core/src/beacon/session_owner/dkg/pending.rs", "crates/iroha_core/src/beacon/session_owner/prepared_input/rows.rs", "crates/iroha_core/src/beacon/session_owner/prepared_input/snapshot/tests.rs", "crates/iroha_core/src/beacon/session_owner/prepared_input/tests.rs", "crates/iroha_core/src/beacon/validation.rs", "crates/iroha_core/src/state/keyed_state/game_session_retention/tests/paid/deals.rs", "crates/iroha_core/src/streaming.rs", "crates/iroha_core/src/sumeragi/epoch_election/tests.rs", "crates/iroha_core/src/sumeragi/pq_beacon/ceremony.rs", "crates/iroha_core/src/sumeragi/pq_beacon/ceremony/storage.rs", "crates/iroha_core/src/sumeragi/pq_beacon/live/participant.rs", "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs", "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/hybrid_wallet.rs", "crates/iroha_core_privacy/src/privacy_engines/pq_masp/facade.rs", "crates/iroha_core_privacy/src/privacy_engines/pq_masp/fixture.rs", "crates/iroha_core_privacy/src/privacy_engines/pq_masp/stark.rs", "crates/iroha_core_privacy/src/privacy_engines/pq_masp/wire.rs", "crates/iroha_core_privacy/src/privacy_verifier.rs", "crates/iroha_crypto/benches/mldsa_cpu.rs", "crates/iroha_crypto/benches/signature_verification.rs", "crates/iroha_crypto/src/confidential_memo.rs", "crates/iroha_crypto/src/consensus_signatures.rs", "crates/iroha_crypto/src/hybrid.rs", "crates/iroha_crypto/src/hybrid/fixed_owner_tests.rs", "crates/iroha_crypto/src/lib.rs", "crates/iroha_crypto/src/lib_tests.rs", "crates/iroha_crypto/src/mldsa_batch.rs", "crates/iroha_crypto/src/mldsa_batch/metal.rs", "crates/iroha_crypto/src/mldsa_batch/verify.metal", "crates/iroha_crypto/src/mldsa_seed.rs", "crates/iroha_crypto/src/signature/allocation.rs", "crates/iroha_crypto/src/signature/allocation/prepaid_tests.rs", "crates/iroha_crypto/src/signature/mldsa.rs", "crates/iroha_crypto/src/signature/mldsa_consensus.rs", "crates/iroha_crypto/src/signature/mldsa_settlement.rs", "crates/iroha_crypto/src/signature/mod.rs", "crates/iroha_crypto/src/soranet/blinding.rs", "crates/iroha_crypto/src/soranet/certificate.rs", "crates/iroha_crypto/src/soranet/directory.rs", "crates/iroha_crypto/src/soranet/handshake.rs", "crates/iroha_crypto/src/soranet/pow.rs", "crates/iroha_crypto/src/soranet/puzzle.rs", "crates/iroha_crypto/src/soranet/token.rs", "crates/iroha_crypto/src/streaming.rs", "crates/iroha_crypto/tests/mldsa_borrowed_verification.rs", "crates/iroha_crypto/tests/pqc_batch.rs", "crates/iroha_crypto/tests/streaming_handshake.rs", "crates/iroha_p2p/src/peer.rs", "crates/iroha_torii/src/sorafs/discovery.rs", "crates/iroha_torii/tests/sorafs_discovery.rs", "crates/iroha_torii_shared/src/connect.rs", "crates/iroha_torii_shared/src/connect_sdk.rs", "crates/kotodama_surface/src/builtins.rs", "crates/sorafs_car/src/bin/sorafs_fetch.rs", "crates/sorafs_car/src/bin/sorafs_manifest_builder/capacity.rs", "crates/sorafs_car/src/bin/sorafs_manifest_builder/provider_admission.rs", "crates/sorafs_car/src/bin/sorafs_provider_advert.rs", "crates/sorafs_car/tests/sorafs_fetch_cli.rs", "crates/sorafs_manifest/src/bin/generate_por_fixtures.rs", "crates/sorafs_manifest/src/governance.rs", "crates/sorafs_manifest/src/manifest_capabilities.rs", "crates/sorafs_manifest/src/potr.rs", "crates/sorafs_manifest/src/provider_admission.rs", "crates/sorafs_manifest/src/provider_advert.rs", "crates/sorafs_orchestrator/src/lib.rs", "crates/sorafs_orchestrator/src/soranet.rs", "crates/sorafs_orchestrator/src/soranet/tests/private_fetch.rs", "crates/soranet_pq/benches/compare/compare.py", "crates/soranet_pq/benches/compare/driver.rs", "crates/soranet_pq/benches/compare/shim.rs", "crates/soranet_pq/benches/mldsa.rs", "crates/soranet_pq/benches/mldsa_verify.rs", "crates/soranet_pq/examples/dump_kat.rs", "crates/soranet_pq/include/soranet_pq.h", "crates/soranet_pq/src/ffi.rs", "crates/soranet_pq/src/mldsa/deterministic_parity.rs", "crates/soranet_pq/src/mldsa/verification_parity.rs", "crates/soranet_pq/src/mldsa_verify.rs", "crates/soranet_pq/src/mlkem.rs", "crates/soranet_pq/src/mlkem_backend.rs", "crates/soranet_pq/tests/kat_vectors.rs", "crates/soranet_pq/tests/pq_kat.rs", "experiments/kagemusha-pq/src/approvals.rs", "experiments/kagemusha-pq/src/auth.rs", "experiments/kagemusha-pq/src/disclosed/grant.rs", "integration_tests/tests/account_qr_proof.rs", "javascript/iroha_js/test/crypto.browser.test.js", "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/address/PublicKeyAlgorithmIdentityTest.kt", "pytests/scripts/account_id_commitment_vectors_test.py", "pytests/scripts/account_rekey_vectors_test.py", "pytests/scripts/check_cargo_feature_hygiene_test.py", "scripts/account_id_commitment_vectors.py", "scripts/check_cargo_feature_hygiene.py", "scripts/check_soranet_pq_acvp.py", "scripts/check_zk_primitive_workloads.py", "scripts/native_sdk_source_custody.py", "scripts/norito_bridge_local_unit.py", "scripts/norito_bridge_source_seal.py", "scripts/tests/check_generated_artifacts_test.py", "scripts/tests/check_soranet_pq_acvp_test.py", "scripts/tests/check_zk_primitive_workloads_test.py", "scripts/tests/integration_target_consolidation_source_test.py", "scripts/tests/norito_bridge_source_seal_test.py", "scripts/tests/swift_native_export_retention_test.py", "scripts/tests/validate_norito_bridge_xcframework_test.py", "scripts/zk_pq_kat_reference.py", "tools/soranet-handshake-harness/src/main.rs", "tools/soranet-puzzle-service/src/main.rs", "tools/soranet-relay/src/bin/soranet_admission_token.rs", "tools/soranet-relay/src/config.rs", "tools/soranet-relay/src/config_tests.rs", "tools/soranet-relay/src/directory.rs", "tools/soranet-relay/src/directory/input.rs", "tools/soranet-relay/src/directory/issue.rs", "tools/soranet-relay/src/dos.rs", "tools/soranet-relay/src/guard.rs", "tools/soranet-relay/src/runtime/tests.rs", "tools/soranet-relay/src/runtime/tests/circuit.rs", "tools/soranet-relay/src/token_tool.rs", "tools/soranet-relay/tests/vpn_end_to_end/network.rs", "xtask/src/main.rs", "xtask/src/nexus/connect_vectors.rs", "xtask/src/sorafs.rs", "xtask/src/soranet_gateway_pq.rs"],
+  "call_sites": ["IrohaSwift/Sources/IrohaSwift/NativeBridge.swift", "IrohaSwift/Sources/NoritoBridgeRetention/NoritoBridgeRetention.c", "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/release.rs", "crates/iroha_cli/src/commands/sorafs.rs", "crates/iroha_cli/src/commands/sorafs/native_files_windows_tests.rs", "crates/iroha_cli/src/commands/sorafs/tests.rs", "crates/iroha_cli/src/commands/streaming.rs", "crates/iroha_config/src/parameters/actual.rs", "crates/iroha_config/src/parameters/user.rs", "crates/iroha_config/tests/fixtures.rs", "crates/iroha_core/src/beacon/session_owner/dkg.rs", "crates/iroha_core/src/beacon/session_owner/dkg/pending.rs", "crates/iroha_core/src/beacon/session_owner/prepared_input/rows.rs", "crates/iroha_core/src/beacon/session_owner/prepared_input/snapshot/tests.rs", "crates/iroha_core/src/beacon/session_owner/prepared_input/tests.rs", "crates/iroha_core/src/beacon/validation.rs", "crates/iroha_core/src/state/keyed_state/game_session_retention/tests/paid/deals.rs", "crates/iroha_core/src/streaming.rs", "crates/iroha_core/src/sumeragi/epoch_election/tests.rs", "crates/iroha_core/src/sumeragi/pq_beacon/ceremony.rs", "crates/iroha_core/src/sumeragi/pq_beacon/ceremony/storage.rs", "crates/iroha_core/src/sumeragi/pq_beacon/live/participant.rs", "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs", "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/hybrid_wallet.rs", "crates/iroha_core_privacy/src/privacy_engines/pq_masp/facade.rs", "crates/iroha_core_privacy/src/privacy_engines/pq_masp/fixture.rs", "crates/iroha_core_privacy/src/privacy_engines/pq_masp/stark.rs", "crates/iroha_core_privacy/src/privacy_engines/pq_masp/wire.rs", "crates/iroha_core_privacy/src/privacy_verifier.rs", "crates/iroha_crypto/benches/mldsa_cpu.rs", "crates/iroha_crypto/benches/signature_verification.rs", "crates/iroha_crypto/src/confidential_memo.rs", "crates/iroha_crypto/src/consensus_signatures.rs", "crates/iroha_crypto/src/hybrid.rs", "crates/iroha_crypto/src/hybrid/fixed_owner_tests.rs", "crates/iroha_crypto/src/lib.rs", "crates/iroha_crypto/src/lib_tests.rs", "crates/iroha_crypto/src/mldsa_batch.rs", "crates/iroha_crypto/src/mldsa_batch/metal.rs", "crates/iroha_crypto/src/mldsa_batch/verify.metal", "crates/iroha_crypto/src/mldsa_seed.rs", "crates/iroha_crypto/src/signature/allocation.rs", "crates/iroha_crypto/src/signature/allocation/prepaid_tests.rs", "crates/iroha_crypto/src/signature/mldsa.rs", "crates/iroha_crypto/src/signature/mldsa_consensus.rs", "crates/iroha_crypto/src/signature/mldsa_settlement.rs", "crates/iroha_crypto/src/signature/mod.rs", "crates/iroha_crypto/src/soranet/blinding.rs", "crates/iroha_crypto/src/soranet/certificate.rs", "crates/iroha_crypto/src/soranet/directory.rs", "crates/iroha_crypto/src/soranet/handshake.rs", "crates/iroha_crypto/src/soranet/pow.rs", "crates/iroha_crypto/src/soranet/puzzle.rs", "crates/iroha_crypto/src/soranet/token.rs", "crates/iroha_crypto/src/streaming.rs", "crates/iroha_crypto/tests/mldsa_borrowed_verification.rs", "crates/iroha_crypto/tests/pqc_batch.rs", "crates/iroha_crypto/tests/streaming_handshake.rs", "crates/iroha_p2p/src/peer.rs", "crates/iroha_torii/src/sorafs/discovery.rs", "crates/iroha_torii/tests/sorafs_discovery.rs", "crates/iroha_torii_shared/src/connect.rs", "crates/iroha_torii_shared/src/connect_sdk.rs", "crates/kotodama_surface/src/builtins.rs", "crates/sorafs_car/src/bin/sorafs_fetch.rs", "crates/sorafs_car/src/bin/sorafs_manifest_builder/capacity.rs", "crates/sorafs_car/src/bin/sorafs_manifest_builder/provider_admission.rs", "crates/sorafs_car/src/bin/sorafs_provider_advert.rs", "crates/sorafs_car/tests/sorafs_fetch_cli.rs", "crates/sorafs_manifest/src/bin/generate_por_fixtures.rs", "crates/sorafs_manifest/src/governance.rs", "crates/sorafs_manifest/src/manifest_capabilities.rs", "crates/sorafs_manifest/src/potr.rs", "crates/sorafs_manifest/src/provider_admission.rs", "crates/sorafs_manifest/src/provider_advert.rs", "crates/sorafs_orchestrator/src/lib.rs", "crates/sorafs_orchestrator/src/soranet.rs", "crates/sorafs_orchestrator/src/soranet/tests/private_fetch.rs", "crates/soranet_pq/benches/compare/compare.py", "crates/soranet_pq/benches/compare/driver.rs", "crates/soranet_pq/benches/compare/shim.rs", "crates/soranet_pq/benches/mldsa.rs", "crates/soranet_pq/benches/mldsa_verify.rs", "crates/soranet_pq/examples/dump_kat.rs", "crates/soranet_pq/include/soranet_pq.h", "crates/soranet_pq/src/ffi.rs", "crates/soranet_pq/src/mldsa/deterministic_parity.rs", "crates/soranet_pq/src/mldsa/verification_parity.rs", "crates/soranet_pq/src/mldsa_verify.rs", "crates/soranet_pq/src/mlkem.rs", "crates/soranet_pq/src/mlkem_backend.rs", "crates/soranet_pq/tests/kat_vectors.rs", "crates/soranet_pq/tests/pq_kat.rs", "experiments/kagemusha-pq/src/approvals.rs", "experiments/kagemusha-pq/src/auth.rs", "experiments/kagemusha-pq/src/disclosed/grant.rs", "integration_tests/tests/account_qr_proof.rs", "javascript/iroha_js/test/crypto.browser.test.js", "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/address/PublicKeyAlgorithmIdentityTest.kt", "pytests/scripts/account_id_commitment_vectors_test.py", "pytests/scripts/account_rekey_vectors_test.py", "pytests/scripts/check_cargo_feature_hygiene_test.py", "scripts/account_id_commitment_vectors.py", "scripts/check_cargo_feature_hygiene.py", "scripts/check_soranet_pq_acvp.py", "scripts/check_zk_primitive_workloads.py", "scripts/native_sdk_source_custody.py", "scripts/norito_bridge_local_unit.py", "scripts/norito_bridge_source_seal.py", "scripts/tests/check_generated_artifacts_test.py", "scripts/tests/check_soranet_pq_acvp_test.py", "scripts/tests/check_zk_primitive_workloads_test.py", "scripts/tests/integration_target_consolidation_source_test.py", "scripts/tests/norito_bridge_source_seal_test.py", "scripts/tests/swift_native_export_retention_test.py", "scripts/tests/validate_norito_bridge_xcframework_test.py", "scripts/zk_pq_kat_reference.py", "tools/soranet-handshake-harness/src/main.rs", "tools/soranet-puzzle-service/src/main.rs", "tools/soranet-relay/src/bin/soranet_admission_token.rs", "tools/soranet-relay/src/config.rs", "tools/soranet-relay/src/config_tests.rs", "tools/soranet-relay/src/directory.rs", "tools/soranet-relay/src/directory/input.rs", "tools/soranet-relay/src/directory/issue.rs", "tools/soranet-relay/src/dos.rs", "tools/soranet-relay/src/guard.rs", "tools/soranet-relay/src/runtime/tests.rs", "tools/soranet-relay/src/runtime/tests/circuit.rs", "tools/soranet-relay/src/token_tool.rs", "tools/soranet-relay/tests/vpn_end_to_end/network.rs", "xtask/src/main.rs", "xtask/src/nexus/connect_vectors.rs", "xtask/src/sorafs.rs", "xtask/src/soranet_gateway_pq.rs"],
   "in_tree_implementations": [
    {
     "path": "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/falcon512/mod.rs",

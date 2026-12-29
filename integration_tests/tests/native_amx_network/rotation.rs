@@ -833,24 +833,24 @@ fn release_original_rotation_payment(
         .block_on(exchange.roots[0].restart_service())?;
     let tx = transaction.id()?;
     eprintln!(
-        "AMX bank 1 funding height={funding} fee={settle_fee} original Settle={} wire={} prior_dispatches={}",
+        "AMX bank 1 funding height={funding} fee={settle_fee} original Settle={} wire={} prior_dispatches={} possible_admissions={} state={:?} sequence={} signed_deadline_ms={}",
         original_pending.hash(),
         Hash::new(&original_pending.bytes),
-        original_pending.dispatches
+        original_pending.dispatches,
+        original_pending.possible_admissions,
+        original_pending.state,
+        original_pending.sequence,
+        original_pending.expires_at_ms
     );
     let recovered = exchange
         .observe(transaction, approvals, AmxOutcomeV1::Commit, [true; 2])
         .inspect_err(|_| {
             // A workflow slot cannot prove a debit or delivery. Report the local
             // dispatch counter separately from both banks' certified executions.
-            match evidence::pending_carrier(exchange, tx, PendingKind::Settle) {
-                Ok(Some(current)) => eprintln!(
-                    "AMX bank 1 pending Settle same_wire={} dispatches={}",
-                    current.bytes == original_pending.bytes,
-                    current.dispatches
-                ),
-                Ok(None) => eprintln!("AMX bank 1 has no pending Settle bytes"),
-                Err(_) => eprintln!("AMX bank 1 pending Settle journal unavailable"),
+            match evidence::settle_diagnostic(exchange, tx, original_pending) {
+                Ok(Some(report)) => eprintln!("AMX bank 1 Settle {report}"),
+                Ok(None) => eprintln!("AMX bank 1 original Settle absent from the journal"),
+                Err(_) => eprintln!("AMX bank 1 Settle journal unavailable or inconsistent"),
             }
             for bank in &exchange.roots[1..] {
                 if amx::progress::report_epoch_zero(

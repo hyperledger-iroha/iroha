@@ -254,6 +254,15 @@ pub fn authenticate_successor_context(
             })?;
         return compare_portable_successor_context(state, header, expected, &portable);
     }
+    #[cfg(feature = "taira-cut")]
+    if crate::sumeragi::certified_chain::taira_cut_tip(state)
+        .map_err(ScheduleError::from)?
+        .is_some()
+    {
+        let instance = crate::sumeragi::certified_chain::authenticated_instance(state)
+            .map_err(|error| error.map_rejection(ScheduleError::from))?;
+        return compare_cut_successor_context(state, header, expected, instance);
+    }
     // Canonical committed reads exclude differences in local QC signer subsets.
     let parent = crate::sumeragi::certified_chain::committed_block(state, height - 1)
         .map_err(|error| error.map_rejection(ScheduleError::from))?;
@@ -349,6 +358,39 @@ pub(crate) fn compare_portable_successor_context(
         parent.core_hash(),
         parent.result(),
         portable.successor_header().instance,
+    )
+}
+
+/// Compare the context of A+1 with the audited decision of A, whose body is archived.
+///
+/// Only the one-time run at the cut has such a parent. The decision comes from the archive of
+/// this State's own Kura, never from the caller.
+#[cfg(feature = "taira-cut")]
+pub(crate) fn compare_cut_successor_context(
+    state: &(impl StateReadOnly + ?Sized),
+    header: &iroha_data_model::block::BlockHeader,
+    expected: &GlobalThresholdBeaconPulseContextV1,
+    instance: iroha_sumeragi::types::Hash32,
+) -> Result<(), ExecutionAttemptError<ScheduleError>> {
+    let parent = crate::sumeragi::certified_chain::taira_cut_tip(state)
+        .map_err(ScheduleError::from)?
+        .filter(|parent| {
+            parent.height().checked_add(1) == Some(header.height().get())
+                && header.prev_block_hash() == Some(parent.block_hash())
+                && parent.core_header().instance == instance
+        })
+        .ok_or_else(|| {
+            ScheduleError::Epoch(
+                "the first current block differs from its archived predecessor".into(),
+            )
+        })?;
+    compare_successor_context_values(
+        state,
+        header,
+        expected,
+        iroha_sumeragi::types::Hash32(parent.core_hash()),
+        iroha_sumeragi::types::Hash32(parent.result()),
+        instance,
     )
 }
 

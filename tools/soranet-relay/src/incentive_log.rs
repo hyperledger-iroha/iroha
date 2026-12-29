@@ -10,6 +10,8 @@ use crate::{
     },
 };
 use iroha_data_model::{NetworkId, account::AccountId, soranet::incentives::RelayEpochMetricsV1};
+#[cfg(windows)]
+use iroha_fs::{OwnerDirectory, PublishMode, RetainedFile};
 use norito::{
     core::to_bytes_bounded,
     derive::{JsonDeserialize, JsonSerialize},
@@ -24,6 +26,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
+#[cfg(not(windows))]
 use tracing::warn;
 /// A snapshot has this name until it is complete.
 const UNFINISHED_PREFIX: &str = ".iroha-incentive-snapshot-";
@@ -195,7 +198,10 @@ impl WrittenSnapshot {
 /// Writes Norito-encoded incentive snapshots to disk.
 #[derive(Debug)]
 pub struct IncentiveLogger {
+    #[cfg(not(windows))]
     spool_dir: PathBuf,
+    #[cfg(windows)]
+    spool: WindowsSpool,
     network_id: NetworkId,
     relay_id_hex: String,
     max_seen_epochs: usize,
@@ -204,14 +210,125 @@ pub struct IncentiveLogger {
     /// Fully preallocated cache, sorted by epoch.
     seen: Mutex<Vec<(u32, WrittenSnapshot)>>,
     /// Holds the shared lock of [`join_spool`].
+    #[cfg(not(windows))]
     _spool: fs::File,
 }
+
+/// Windows byte-range locks require a file. All writers in this spool share
+/// the same private sidecar, including writers for different relay IDs.
+#[cfg(windows)]
+const SPOOL_LOCK: &str = ".iroha-incentives.lock";
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct WindowsSpool {
+    directory: OwnerDirectory,
+    lock: fs::File,
+    #[cfg(test)]
+    fail_next_sync: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(windows)]
+impl WindowsSpool {
+    fn join(path: &Path) -> io::Result<Self> {
+        let directory = OwnerDirectory::open_or_create(path)?;
+        let lock = directory.open_lock(SPOOL_LOCK)?;
+        match lock.try_lock() {
+            Ok(()) => {
+                directory.require_same_lock(SPOOL_LOCK, &lock)?;
+                // This lock excludes only incentive writers. Leave other producers'
+                // stages in the same directory alone, including iroha_fs temporaries.
+                directory.visit_entries(|name| {
+                    if let Some(id) = name
+                        .as_encoded_bytes()
+                        .strip_prefix(UNFINISHED_PREFIX.as_bytes())
+                        && id.len() == 32
+                        && id
+                            .iter()
+                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                    {
+                        directory.require_same_lock(SPOOL_LOCK, &lock)?;
+                        directory.remove_private(name)?;
+                    }
+                    Ok(())
+                })?;
+                lock.unlock()?;
+            }
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+        lock.lock_shared()?;
+        directory.require_same_lock(SPOOL_LOCK, &lock)?;
+        Ok(Self {
+            directory,
+            lock,
+            #[cfg(test)]
+            fail_next_sync: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn create_stage(&self) -> io::Result<(String, RetainedFile)> {
+        for _ in 0..128 {
+            let name = format!("{UNFINISHED_PREFIX}{:032x}", rand::random::<u128>());
+            match RetainedFile::create_new_private(self.directory.path().join(&name)) {
+                Ok(file) => return Ok((name, file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "incentive snapshot staging names exhausted",
+        ))
+    }
+
+    fn publish(&self, name: &str, payload: &[u8]) -> io::Result<()> {
+        let verify = || self.directory.require_same_lock(SPOOL_LOCK, &self.lock);
+        verify()?;
+        let (stage, mut file) = self.create_stage()?;
+        let publication = (|| {
+            self.directory
+                .require_same_regular_file(&stage, file.file())?;
+            file.file_mut().write_all(payload)?;
+            #[cfg(test)]
+            if self
+                .fail_next_sync
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            file.file().sync_all()?;
+            verify()?;
+            file.rename_custody_file(&stage, name, PublishMode::CreateNew)
+        })();
+        if let Err(error) = publication {
+            // The retained writer refuses disposal after a native rename, even
+            // if the rename's final validation failed. Never unlink by path.
+            let discarded = file.remove_custody_file(&stage);
+            self.directory.sync()?;
+            verify()?;
+            discarded.map_err(|cleanup| {
+                io::Error::other(format!(
+                    "snapshot publication failed ({error}), cannot discard stage: {cleanup}"
+                ))
+            })?;
+            return Err(error);
+        }
+        file.file().sync_all()?;
+        self.directory.sync()?;
+        file.revalidate()?;
+        verify()
+    }
+}
+
 /// Open the spool directory and hold a shared lock on it for as long as this relay writes there.
 ///
 /// A relay that was killed leaves an unfinished file. Such files are removed here, but only under
 /// an exclusive lock, which proves that no other relay writes to the directory. Unfinished files
 /// harm nobody, so a file system without locks does not stop the relay.
+#[cfg(not(windows))]
 fn join_spool(directory: &Path) -> io::Result<fs::File> {
+    fs::create_dir_all(directory)?;
     let spool = fs::File::open(directory)?;
     let cleaned = match spool.try_lock() {
         Ok(()) => remove_unfinished(directory).and(spool.unlock()),
@@ -224,6 +341,7 @@ fn join_spool(directory: &Path) -> io::Result<fs::File> {
     }
     Ok(spool)
 }
+#[cfg(not(windows))]
 fn remove_unfinished(directory: &Path) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -269,10 +387,13 @@ impl IncentiveLogger {
                 IncentiveLogError::Capacity("relay identifier allocation failed".into())
             })?;
         relay_id.push_str(relay_id_hex);
-        fs::create_dir_all(&spool_dir)?;
+        #[cfg(not(windows))]
         let spool = join_spool(&spool_dir)?;
         Ok(Self {
+            #[cfg(not(windows))]
             spool_dir,
+            #[cfg(windows)]
+            spool: WindowsSpool::join(&spool_dir)?,
             network_id,
             relay_id_hex: relay_id,
             max_seen_epochs,
@@ -280,8 +401,17 @@ impl IncentiveLogger {
                 .clamp(1, INCENTIVE_MAX_RETAINED_MEASUREMENTS_V1),
             trusted_verifier_ids,
             seen: Mutex::new(seen),
+            #[cfg(not(windows))]
             _spool: spool,
         })
+    }
+
+    /// Refuse one staging-file sync without displacing the retained spool.
+    #[cfg(all(windows, test))]
+    pub(crate) fn fail_next_snapshot_sync(&self) {
+        self.spool
+            .fail_next_sync
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
     /// Return whether the account belongs to the startup-validated verifier roster.
     #[must_use]
@@ -336,14 +466,17 @@ impl IncentiveLogger {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros();
-        let mut temporary = tempfile::Builder::new()
-            .prefix(UNFINISHED_PREFIX)
-            .tempfile_in(&self.spool_dir)?;
-        temporary.write_all(&payload)?;
-        temporary.as_file().sync_all()?;
+        #[cfg(not(windows))]
+        let mut temporary = {
+            let mut file = tempfile::Builder::new()
+                .prefix(UNFINISHED_PREFIX)
+                .tempfile_in(&self.spool_dir)?;
+            file.write_all(&payload)?;
+            file.as_file().sync_all()?;
+            file
+        };
         const MAX_CREATE_ATTEMPTS: u32 = 1_024;
         for attempt in 0..MAX_CREATE_ATTEMPTS {
-            let mut candidate = self.spool_dir.clone();
             let suffix = if attempt == 0 {
                 format!(
                     "relay-{}-epoch-{}-{}.to",
@@ -355,43 +488,59 @@ impl IncentiveLogger {
                     self.relay_id_hex, metrics.epoch, timestamp, attempt
                 )
             };
-            candidate.push(suffix);
-            match temporary.persist_noclobber(&candidate) {
-                Ok(_) => {
-                    #[cfg(unix)]
-                    fs::File::open(&self.spool_dir)?.sync_all()?;
-                    match cached_position {
-                        Ok(index) => guard[index].1 = snapshot,
-                        Err(mut index) => {
-                            if guard.len() == self.max_seen_epochs {
-                                guard.remove(0);
-                                index = guard
-                                    .binary_search_by_key(&metrics.epoch, |(epoch, _)| *epoch)
-                                    .unwrap_or_else(|index| index);
-                            }
-                            guard.insert(index, (metrics.epoch, snapshot));
-                        }
-                    }
-                    return Ok(());
-                }
-                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            #[cfg(not(windows))]
+            if let Err(error) = temporary.persist_noclobber(self.spool_dir.join(&suffix)) {
+                if error.error.kind() == io::ErrorKind::AlreadyExists {
                     temporary = error.file;
                     continue;
                 }
-                Err(error) => return Err(IncentiveLogError::Io(error.error)),
+                return Err(IncentiveLogError::Io(error.error));
             }
+            #[cfg(unix)]
+            fs::File::open(&self.spool_dir)?.sync_all()?;
+            #[cfg(windows)]
+            if let Err(error) = self.spool.publish(&suffix, &payload) {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(IncentiveLogError::Io(error));
+            }
+            match cached_position {
+                Ok(index) => guard[index].1 = snapshot,
+                Err(mut index) => {
+                    if guard.len() == self.max_seen_epochs {
+                        guard.remove(0);
+                        index = guard
+                            .binary_search_by_key(&metrics.epoch, |(epoch, _)| *epoch)
+                            .unwrap_or_else(|index| index);
+                    }
+                    guard.insert(index, (metrics.epoch, snapshot));
+                }
+            }
+            return Ok(());
         }
         Err(IncentiveLogError::Capacity(format!(
             "failed to allocate a unique incentive snapshot name after {MAX_CREATE_ATTEMPTS} attempts"
         )))
     }
 }
+/// Inventory every entry other than the Windows lock, including any leaked staging file.
+#[cfg(test)]
+pub(crate) fn test_spool_entries(directory: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(directory)
+        .expect("read spool")
+        .map(|entry| entry.expect("spool entry"));
+    #[cfg(windows)]
+    let entries = entries.filter(|entry| entry.file_name() != SPOOL_LOCK);
+    entries.map(|entry| entry.path()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{PrivateTestDir, private_test_tempdir_in};
     use iroha_data_model::soranet::incentives::{RelayComplianceStatusV1, RelayEpochMetricsV1};
     use iroha_model_base::metadata::Metadata;
-    use tempfile::TempDir;
     fn network(seed: u8) -> NetworkId {
         NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
             iroha_crypto::Hash::new([seed]),
@@ -399,7 +548,7 @@ mod tests {
     }
     #[test]
     fn enabled_ingestion_requires_the_network_of_the_relay() {
-        let dir = TempDir::new().expect("spool dir");
+        let dir = private_test_tempdir_in(std::env::temp_dir());
         let verifier =
             iroha_crypto::KeyPair::try_from_seed(vec![7; 32], iroha_crypto::Algorithm::Ed25519)
                 .expect("derive deterministic verifier");
@@ -443,7 +592,7 @@ mod tests {
         }
     }
     fn logger(
-        dir: &TempDir,
+        dir: &PrivateTestDir,
         max_seen_epochs: usize,
         max_measurements_per_epoch: usize,
     ) -> IncentiveLogger {
@@ -459,10 +608,25 @@ mod tests {
     }
     #[test]
     fn a_start_removes_unfinished_files_unless_another_relay_writes() {
-        let dir = TempDir::new().expect("spool dir");
-        let unfinished = dir.path().join(format!("{UNFINISHED_PREFIX}AbCdEf"));
+        let dir = private_test_tempdir_in(std::env::temp_dir());
+        let abandon_stage = || {
+            #[cfg(not(windows))]
+            {
+                let path = dir.path().join(format!("{UNFINISHED_PREFIX}AbCdEf"));
+                fs::write(&path, b"partial").expect("write spool file");
+                path
+            }
+            #[cfg(windows)]
+            {
+                let spool = WindowsSpool::join(dir.path()).expect("join spool");
+                let (name, mut file) = spool.create_stage().expect("exclusive stage");
+                file.file_mut().write_all(b"partial").expect("write stage");
+                dir.path().join(name)
+            }
+        };
+        let unfinished = abandon_stage();
         let kept = ["relay-ab-epoch-7-1.to", ".other"].map(|name| dir.path().join(name));
-        for file in kept.iter().chain([&unfinished]) {
+        for file in &kept {
             fs::write(file, b"content").expect("write spool file");
         }
         let running = logger(&dir, 2, 2);
@@ -470,7 +634,7 @@ mod tests {
         assert!(kept.iter().all(|file| file.exists()));
 
         // The file may belong to the relay that runs already.
-        fs::write(&unfinished, b"partial").expect("write spool file");
+        let unfinished = abandon_stage();
         let second = logger(&dir, 2, 2);
         assert!(unfinished.exists());
         drop((running, second));
@@ -478,26 +642,96 @@ mod tests {
             .write_snapshot(&sample_metrics(1))
             .expect("write after the start");
         assert!(!unfinished.exists());
-        assert_eq!(fs::read_dir(dir.path()).expect("read spool").count(), 3);
+        assert_eq!(test_spool_entries(dir.path()).len(), 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spool_reclaims_only_its_own_private_stages() -> io::Result<()> {
+        let dir = private_test_tempdir_in(std::env::temp_dir());
+        let unrelated = [
+            ".iroha-fs-42-7.tmp".to_owned(),
+            format!("{UNFINISHED_PREFIX}abc"),
+            format!("{UNFINISHED_PREFIX}{:032X}", u128::MAX),
+            format!("{UNFINISHED_PREFIX}{:032x}.other", 1),
+        ];
+        for name in &unrelated {
+            let mut file = RetainedFile::create_new_private(dir.path().join(name))?;
+            file.file_mut().write_all(b"unrelated")?;
+        }
+        let mut live = RetainedFile::create_new_private(dir.path().join(".iroha-fs-42-8.tmp"))?;
+        live.file_mut().write_all(b"in progress")?;
+        let spool = WindowsSpool::join(dir.path())?;
+        let (name, mut stage) = spool.create_stage()?;
+        stage.file_mut().write_all(b"pending")?;
+        let path = dir.path().join(name);
+        assert!(fs::rename(&path, dir.path().join("displaced")).is_err());
+        drop(stage);
+        drop(spool);
+        let reopened = WindowsSpool::join(dir.path())?;
+        assert!(!path.exists());
+        live.revalidate()?;
+        for name in &unrelated {
+            assert_eq!(fs::read(dir.path().join(name))?, b"unrelated");
+        }
+        assert_eq!(test_spool_entries(dir.path()).len(), unrelated.len() + 1);
+        drop(reopened);
+
+        // Even an exact incentive name cannot authorize removal of a shared file.
+        let original = dir.path().join(&unrelated[0]);
+        fs::hard_link(&original, &path)?;
+        assert!(WindowsSpool::join(dir.path()).is_err());
+        assert_eq!(fs::read(&original)?, b"unrelated");
+        assert_eq!(fs::read(&path)?, b"unrelated");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spool_pins_its_originals_and_never_replaces_a_snapshot() -> io::Result<()> {
+        let dir = private_test_tempdir_in(std::env::temp_dir());
+        let lock = dir.path().join(SPOOL_LOCK);
+        let unrelated = dir.path().join(".iroha-fs-42-other.tmp");
+        fs::write(&unrelated, b"unrelated")?;
+        let spool = WindowsSpool::join(dir.path())?;
+        let contender = spool.directory.open_existing_lock(SPOOL_LOCK)?;
+        assert!(matches!(
+            contender.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(contender);
+        assert!(fs::rename(&lock, dir.path().join("moved.lock")).is_err());
+        assert!(fs::rename(dir.path(), dir.path().with_file_name("moved")).is_err());
+        let name = "relay-ab-epoch-7-1.to";
+        spool.publish(name, b"first")?;
+        assert_eq!(
+            spool.publish(name, b"next").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(&*spool.directory.read_regular(name, 5)?, b"first");
+        assert_eq!(fs::read(&unrelated)?, b"unrelated");
+        assert_eq!(test_spool_entries(dir.path()).len(), 2);
+        drop(spool);
+
+        fs::hard_link(&lock, dir.path().join("alias.lock"))?;
+        assert!(WindowsSpool::join(dir.path()).is_err());
+        Ok(())
     }
     #[test]
     fn deduplicates_snapshots() {
-        let dir = TempDir::new().expect("spool dir");
+        let dir = private_test_tempdir_in(std::env::temp_dir());
         let logger = logger(&dir, 2, 2);
         let metrics = sample_metrics(1);
         logger.write_snapshot(&metrics).expect("first write");
         logger.write_snapshot(&metrics).expect("deduplicated write");
-        let files: Vec<_> = fs::read_dir(dir.path())
-            .expect("read dir")
-            .collect::<Result<_, _>>()
-            .expect("entries");
+        let files = test_spool_entries(dir.path());
         assert_eq!(files.len(), 1);
     }
     #[test]
     fn a_snapshot_written_late_does_not_replace_a_newer_one() {
-        let dir = TempDir::new().expect("spool dir");
+        let dir = private_test_tempdir_in(std::env::temp_dir());
         let logger = logger(&dir, 2, 3);
-        let files = || fs::read_dir(dir.path()).expect("read spool").count();
+        let files = || test_spool_entries(dir.path()).len();
         let mut newest = sample_metrics(1);
         newest.measurement_ids.push([0xBB; 32]);
         newest.verified_bandwidth_bytes = 2_048;
@@ -521,7 +755,7 @@ mod tests {
     }
     #[test]
     fn digest_cache_retains_the_newest_exact_epoch_window() {
-        let dir = TempDir::new().expect("spool dir");
+        let dir = private_test_tempdir_in(std::env::temp_dir());
         let logger = logger(&dir, 2, 2);
         for epoch in 1..=3 {
             logger
@@ -541,7 +775,7 @@ mod tests {
     }
     #[test]
     fn measurement_overflow_rejects_before_file_creation() {
-        let dir = TempDir::new().expect("spool dir");
+        let dir = private_test_tempdir_in(std::env::temp_dir());
         let logger = logger(&dir, 2, 1);
         let mut metrics = sample_metrics(1);
         metrics.measurement_ids.push([0xBB; 32]);
@@ -549,6 +783,6 @@ mod tests {
             logger.write_snapshot(&metrics),
             Err(IncentiveLogError::Capacity(message)) if message.contains("maximum is 1")
         ));
-        assert_eq!(fs::read_dir(dir.path()).expect("read spool").count(), 0);
+        assert!(test_spool_entries(dir.path()).is_empty());
     }
 }

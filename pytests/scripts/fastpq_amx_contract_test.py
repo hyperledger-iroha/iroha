@@ -29,9 +29,44 @@ def test_relay_checks_pin_recovery_and_debit_policy(contract):
     for item in ("fn recovery_writes(", "fn next_sequence(", "fn commit(", "fn cancel_stored(",
                  "async fn advance_transaction(", "async fn dispatch_persisted("):
         assert engine + item in pins["Amx.RelayDelivery"]
+    ledger = "crates/irohad/src/amx_relay/ledger.rs::"
+    for item in ("fn identify(", "fn certified_expiry(", "fn verified_expiry(", "fn carrier_index(",
+                 "fn certified_undispatched_expiry<'a>(", "fn check_signed("):
+        assert ledger + item in pins["Amx.RelayDelivery"]
+    custody = "crates/irohad/src/amx_relay/pending_custody.rs::"
+    for module in ("Amx.RelayRestart", "Amx.RelayHistory"):
+        assert custody + "pub(super) fn rebind_after_durable_expiry(" in pins[module]
     asset = "crates/iroha_core/src/smartcontracts/isi/asset.rs::"
     for item in ("fn ensure_user_numeric_asset_source_authority(", "fn ensure_not_private_fee_custody("):
         assert asset + item in pins["Fastpq.Security.TransferPolicy"]
+    swap = "crates/iroha_core/src/executor/swap_output.rs::"
+    for item in ("pub(super) fn eligible(", "fn qualify(", "fn resolve("):
+        assert swap + item in pins["Fastpq.Security.ValidationFee"]
+
+
+def test_relay_expiry_replay_covers_admissible_deadline(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
+    replay = importlib.import_module("amx_relay_replay")
+    maximum = 2**64 - 1
+    rows, ties = replay.expiry_vectors([0, 1, 2, maximum])
+    assert len(set(rows)) == 4**3 * 2
+    assert f"2 {maximum} 6 1 0 1" in rows
+    assert ties == [
+        (f"{height} {time} 6 {time} 0 0", "false", "true")
+        for height in (2, maximum)
+        for time in (0, 1, 2, maximum)
+    ]
+    assert "fn certified_expiry(" in replay.harness()
+
+
+def test_reservation_replay_keeps_expired_identity_in_custody(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
+    replay = importlib.import_module("amx_reservation_replay")
+    inputs = list(replay.cases())
+    assert len(inputs) == 17268
+    deferred = {case[-2] for case in inputs if case[0] == 2}
+    assert deferred == set(range(6))
+    assert "Progress::ExpiredCarrier" in replay.harness()
 
 
 def test_mutation_and_reachability_checks(contract, monkeypatch, tmp_path, capsys):

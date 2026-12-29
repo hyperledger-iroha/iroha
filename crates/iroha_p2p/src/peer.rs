@@ -58,7 +58,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -3592,6 +3592,17 @@ pub mod handles {
         /// Mandatory pre-grant semantic source ownership, retained through flush.
         pub(super) post_admission: post_admission::Admission,
     }
+    impl<T: Pload + crate::network::message::ClassifyTopic>
+        PeerHandle<crate::network::RelayMessage<T>>
+    {
+        /// Count the exact relay shape after hop signing, including on deferred retries.
+        pub(crate) fn post_relay_recover(
+            &self,
+            msg: crate::network::RelayMessage<T>,
+        ) -> Result<(), RecoverPostError<crate::network::RelayMessage<T>>> {
+            self.post_recover_inner(msg, None, None, run::checked_relay_message_lengths)
+        }
+    }
     impl<T: Pload> PeerHandle<T> {
         /// Bind a logical actor fixture to this exact handle's cancellation watch.
         #[cfg(test)]
@@ -3613,14 +3624,11 @@ pub mod handles {
             self.post_recover(msg).map_err(|error| error.kind())
         }
         /// Post a message, returning its ownership when bounded admission fails.
-        ///
-        /// Deferred-send retry paths use this entrypoint so a failed post never
-        /// needs to clone a potentially large relay payload.
         pub(crate) fn post_recover(&self, msg: T) -> Result<(), RecoverPostError<T>>
         where
             T: crate::network::message::ClassifyTopic,
         {
-            self.post_recover_inner(msg, None, None)
+            self.post_recover_inner(msg, None, None, run::checked_data_message_lengths)
         }
         /// Post a message and return a completion receiver that becomes ready
         /// only after the peer writer has written and flushed the complete
@@ -3645,7 +3653,12 @@ pub mod handles {
             T: crate::network::message::ClassifyTopic,
         {
             let (flush_ack, receiver) = oneshot::channel();
-            self.post_recover_inner(msg, Some(flush_ack), notice)?;
+            self.post_recover_inner(
+                msg,
+                Some(flush_ack),
+                notice,
+                run::checked_data_message_lengths,
+            )?;
             Ok(receiver)
         }
         fn post_recover_inner(
@@ -3653,6 +3666,7 @@ pub mod handles {
             msg: T,
             flush_ack: Option<oneshot::Sender<()>>,
             notice: Option<crate::network::WriterFlushNotice>,
+            measure: impl FnOnce(&T) -> Result<DataMessageLengths, ncore::Error>,
         ) -> Result<(), RecoverPostError<T>>
         where
             T: crate::network::message::ClassifyTopic,
@@ -3669,7 +3683,7 @@ pub mod handles {
                 crate::network::is_reliable_progress_route(topic, msg.subscriber_route());
             let class = crate::TransportAdmissionClass::ordinary_for_topic(topic);
             let sender = &self.senders.classes[class.index()];
-            let lengths = match run::checked_data_message_lengths(&msg) {
+            let lengths = match measure(&msg) {
                 Ok(lengths) => lengths,
                 Err(error) => {
                     iroha_logger::warn!(?topic, %error, "Failed to count outbound peer post");
@@ -4552,6 +4566,25 @@ mod run {
         Ok(DataMessageLengths {
             post,
             payload_frame: payload_frame_len,
+        })
+    }
+    pub(super) fn checked_relay_message_lengths<T: Pload>(
+        frame: &crate::network::RelayMessage<T>,
+    ) -> Result<DataMessageLengths, ncore::Error> {
+        use crate::network::RelayMessage;
+        // When a caller meters codec work, let the codec charge each field.
+        if !ncore::unmetered_encode_root() {
+            return checked_data_message_lengths(frame);
+        }
+        let len = frame.checked_post_payload_len()?;
+        let payload_frame = norito_frame_prefix_len::<RelayMessage<T>>()
+            .and_then(|prefix| prefix.checked_add(len))
+            .ok_or(ncore::Error::LengthMismatch)?;
+        let post = checked_data_message_wire_len_from_payload_len::<RelayMessage<T>>(len)
+            .ok_or(ncore::Error::LengthMismatch)?;
+        Ok(DataMessageLengths {
+            post,
+            payload_frame,
         })
     }
     /// Return the complete Norito frame length of one P2P data envelope.
@@ -5492,7 +5525,7 @@ mod run {
         }
         struct TestOutboundReceivers<T> {
             termination_receiver: watch::Receiver<bool>,
-            _classes:
+            classes:
                 [post_channel::Receiver<RetainedPost<T>>; crate::TransportAdmissionClass::COUNT],
         }
         impl<T> TestOutboundReceivers<T> {
@@ -5537,9 +5570,59 @@ mod run {
                 },
                 TestOutboundReceivers {
                     termination_receiver,
-                    _classes: classes,
+                    classes,
                 },
             )
+        }
+        #[test]
+        fn relay_posts_charge_the_actual_outer_and_inner_frames() {
+            use crate::network::{RelayMessage, link_record_for_test, signed_link_record_for_test};
+
+            let node = |algorithm| KeyPair::try_from_seed(vec![0x2a; 32], algorithm).unwrap();
+            let bls = node(Algorithm::BlsNormal);
+            let ml = node(Algorithm::MlDsa);
+            for (key, other) in [(&bls, &ml), (&ml, &bls)] {
+                let origin = PeerId::from(key.public_key().clone());
+                let peer = PeerId::from(other.public_key().clone());
+                for target in [None, Some(peer.clone())] {
+                    for (len, signed) in [0, 118, 119, 120, 4096, 16_373, 16_374, 16_375, 16_376]
+                        .into_iter()
+                        .map(|len| (len, false))
+                        .chain([(4096, true)])
+                    {
+                        let payload = Blob(vec![0x7e; len]);
+                        let wire = if signed {
+                            signed_link_record_for_test(key, target.clone(), payload)
+                        } else {
+                            link_record_for_test(origin.clone(), target.clone(), payload)
+                        }
+                        .unwrap();
+                        let frame = ncore::decode_from_bytes::<RelayMessage<Blob>>(&wire).unwrap();
+                        let post = materialized_data_message_wire_len(frame.clone()).unwrap();
+                        let charge = crate::frame_queue_charge(post).unwrap();
+                        let budgets = OutboundPostByteBudgets::new(1, charge, 1, 1).unwrap();
+                        let (handle, mut mailbox) =
+                            test_outbound_mailbox_for_peer(1, &budgets, &peer);
+                        // A surrounding fixed-width context must not change the posted layout.
+                        let _flags = ncore::DecodeFlagsGuard::enter(0);
+                        let generic = checked_data_message_lengths(&frame).unwrap();
+                        assert_eq!((generic.post, generic.payload_frame), (post, wire.len()));
+                        {
+                            let _parent = ncore::EncodeValueDepthGuard::enter().unwrap();
+                            let nested = checked_relay_message_lengths(&frame).unwrap();
+                            assert_eq!((nested.post, nested.payload_frame), (post, wire.len()));
+                        }
+                        assert!(handle.post_relay_recover(frame).is_ok());
+                        assert_eq!(budgets.retained_low_total(), charge);
+                        let retained = mailbox.classes[crate::TransportAdmissionClass::Low.index()]
+                            .try_recv()
+                            .unwrap();
+                        assert_eq!(retained.payload_frame_len, wire.len());
+                        drop(retained);
+                        assert_eq!(budgets.retained_low_total(), 0);
+                    }
+                }
+            }
         }
         fn routed_post_charge(message: &RoutedMsg) -> usize {
             crate::frame_queue_charge(
@@ -7712,19 +7795,22 @@ pub mod message {
     /// consumer releases them, including deliveries queued in an overflow worker.
     ///
     /// The peer task closes the producer only after every dispatch worker has
-    /// drained.  A network actor may therefore retire the connection's reply
-    /// tenure only after both `producer_closed` and `in_flight == 0` hold.
+    /// drained. The actor may retire the connection's reply tenure only when
+    /// the producer has closed and the last delivery has been released.
     #[derive(Debug)]
     pub(crate) struct InboundDeliveryDrain {
-        in_flight: AtomicUsize,
-        producer_closed: AtomicBool,
+        state: AtomicUsize,
         changed: Notify,
     }
     impl InboundDeliveryDrain {
+        // The high bit and count share a single modification order. Whichever
+        // of close and last release happens second signals completion exactly
+        // once. An idle but open producer needs no notification.
+        const CLOSED: usize = 1 << (usize::BITS - 1);
+
         pub(crate) fn new() -> Self {
             Self {
-                in_flight: AtomicUsize::new(0),
-                producer_closed: AtomicBool::new(false),
+                state: AtomicUsize::new(0),
                 changed: Notify::new(),
             }
         }
@@ -7735,41 +7821,23 @@ pub mod message {
             drain
         }
         fn register(self: &Arc<Self>) -> Option<InboundDeliveryDrainGuard> {
-            if self.producer_closed.load(Ordering::Acquire) {
-                return None;
-            }
-            let mut current = self.in_flight.load(Ordering::Acquire);
-            loop {
-                let next = current.checked_add(1)?;
-                match self.in_flight.compare_exchange_weak(
-                    current,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(observed) => current = observed,
-                }
-            }
-            if self.producer_closed.load(Ordering::Acquire) {
-                let prior = self.in_flight.fetch_sub(1, Ordering::AcqRel);
-                debug_assert!(prior > 0);
-                if prior == 1 {
-                    self.changed.notify_waiters();
-                }
-                return None;
-            }
+            // Reject a closed producer or a count that would carry into CLOSED.
+            self.state
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    (state < Self::CLOSED - 1).then(|| state + 1)
+                })
+                .ok()?;
             Some(InboundDeliveryDrainGuard {
                 owner: Arc::clone(self),
             })
         }
         pub(crate) fn close_producer(&self) {
-            self.producer_closed.store(true, Ordering::Release);
-            self.changed.notify_waiters();
+            if self.state.fetch_or(Self::CLOSED, Ordering::AcqRel) == 0 {
+                self.changed.notify_waiters();
+            }
         }
         pub(crate) fn is_complete(&self) -> bool {
-            self.producer_closed.load(Ordering::Acquire)
-                && self.in_flight.load(Ordering::Acquire) == 0
+            self.state.load(Ordering::Acquire) == Self::CLOSED
         }
         pub(crate) async fn wait_complete(&self) {
             loop {
@@ -7786,9 +7854,9 @@ pub mod message {
     }
     impl Drop for InboundDeliveryDrainGuard {
         fn drop(&mut self) {
-            let prior = self.owner.in_flight.fetch_sub(1, Ordering::AcqRel);
-            debug_assert!(prior > 0, "delivery-drain ownership cannot underflow");
-            if prior == 1 {
+            let prior = self.owner.state.fetch_sub(1, Ordering::AcqRel);
+            debug_assert_ne!(prior & !InboundDeliveryDrain::CLOSED, 0);
+            if prior == InboundDeliveryDrain::CLOSED + 1 {
                 self.owner.changed.notify_waiters();
             }
         }
@@ -7898,6 +7966,19 @@ pub mod message {
                 _permit: Arc::clone(owner).try_acquire_owned().ok()?,
                 _owner: Some(self.clone()),
             })
+        }
+        /// Take the three optional Low permits in one operation. Each split
+        /// retains the authenticated owner independently across reconnects.
+        pub(super) fn try_low_successors(&self) -> Option<[AuthenticatedSourceCreditGuard; 3]> {
+            let mut permits = Arc::clone(&self.owner.low).try_acquire_many_owned(3).ok()?;
+            let first = permits.split(1)?;
+            let second = permits.split(1)?;
+            Some(
+                [first, second, permits].map(|permit| AuthenticatedSourceCreditGuard {
+                    _permit: permit,
+                    _owner: Some(self.clone()),
+                }),
+            )
         }
         #[cfg(any(test, feature = "test-fixtures"))]
         pub(crate) fn new(per_lane_capacity: usize) -> Self {
@@ -8448,6 +8529,74 @@ pub mod message {
         /// Release a pre-authentication slot whose accepted transport failed or
         /// whose handoff future was cancelled before a peer actor took ownership.
         InboundCancelled(ConnectionId),
+    }
+
+    #[cfg(test)]
+    mod delivery_drain_tests {
+        use futures::FutureExt as _;
+
+        use super::*;
+
+        #[tokio::test]
+        async fn open_drain_stays_quiet_until_empty_producer_closes() {
+            let drain = Arc::new(InboundDeliveryDrain::new());
+            let changed = drain.changed.notified();
+            let complete = drain.wait_complete();
+            tokio::pin!(changed, complete);
+            assert!(complete.as_mut().now_or_never().is_none());
+            for _ in 0..2 {
+                drop(drain.register().unwrap());
+                assert!(changed.as_mut().now_or_never().is_none());
+                assert!(!drain.is_complete());
+            }
+            drain.close_producer();
+            assert!(changed.now_or_never().is_some());
+            assert!(complete.now_or_never().is_some());
+            assert!(drain.register().is_none());
+            let repeated = drain.changed.notified();
+            drain.close_producer();
+            assert!(repeated.now_or_never().is_none());
+            assert!(drain.wait_complete().now_or_never().is_some());
+        }
+
+        #[tokio::test]
+        async fn closing_with_live_deliveries_wakes_only_on_last_release() {
+            let drain = Arc::new(InboundDeliveryDrain::new());
+            let first = drain.register().unwrap();
+            let second = drain.register().unwrap();
+            let changed = drain.changed.notified();
+            let complete = drain.wait_complete();
+            tokio::pin!(changed, complete);
+            assert!(complete.as_mut().now_or_never().is_none());
+            drain.close_producer();
+            assert!(drain.register().is_none());
+            drop(second);
+            assert!(!drain.is_complete());
+            assert!(changed.as_mut().now_or_never().is_none());
+            // The last release may race a waiter between checking the state
+            // and first polling its already-created notification.
+            let unpolled = drain.changed.notified();
+            drop(first);
+            assert!(unpolled.now_or_never().is_some());
+            assert!(changed.now_or_never().is_some());
+            assert!(complete.now_or_never().is_some());
+            assert!(drain.is_complete());
+        }
+
+        #[test]
+        fn delivery_count_cannot_overflow_into_the_close_bit() {
+            let drain = Arc::new(InboundDeliveryDrain::new());
+            let max = InboundDeliveryDrain::CLOSED - 1;
+            drain.state.store(max - 1, Ordering::Relaxed);
+            let last = drain.register().unwrap();
+            assert!(drain.register().is_none());
+            assert_eq!(drain.state.load(Ordering::Relaxed), max);
+            drain.close_producer();
+            assert!(drain.register().is_none());
+            assert_eq!(drain.state.load(Ordering::Relaxed), usize::MAX);
+            drop(last);
+            assert_eq!(drain.state.load(Ordering::Relaxed), usize::MAX - 1);
+        }
     }
 }
 mod cryptographer {

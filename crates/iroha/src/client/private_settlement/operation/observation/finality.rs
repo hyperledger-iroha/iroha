@@ -43,10 +43,13 @@ fn import(
     checkpoint: &SumeragiFinalityCheckpoint,
     selected: &SumeragiFinalityVerifier,
 ) -> Result<(SumeragiFinalityVerifier, VerifiedSumeragiBlock), PrivateSettlementError> {
-    let (mut verifier, tip) = SumeragiFinalityVerifier::from_trusted_checkpoint_with_tip(
+    let (mut verifier, tip) = SumeragiFinalityVerifier::from_trusted_checkpoint_at_boundary(
         checkpoint,
         &selected.initial_epoch().network_id,
         selected.chain_id(),
+        // Every checkpoint of the original Taira network has the genesis of the selected one.
+        // Its encoding boundary is what tells one archive from another.
+        selected.taira_encoding_boundary(),
     )?;
     if verifier.initial_epoch() != selected.initial_epoch()
         || verifier.instance() != selected.instance()
@@ -285,6 +288,7 @@ impl Walk {
     }
 
     fn select_cursor(&mut self, height: u64) -> Result<(), PrivateSettlementError> {
+        self.cursor.check_readable_height(height)?;
         if self
             .cursor
             .authenticated_height()
@@ -292,7 +296,7 @@ impl Walk {
         {
             // A prior untrusted locator may name a height above the real carrier.
             // Reset only this pending walk under the exact original selected genesis.
-            self.cursor = self.cursor.clone().into_genesis_verifier();
+            self.cursor = self.cursor.clone().into_start_verifier();
         }
         for (pin, tip) in [
             (self.saved.record.register.as_ref(), self.register.as_ref()),

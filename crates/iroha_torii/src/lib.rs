@@ -54,6 +54,10 @@ mod private_dataspaces;
 mod private_root_export;
 #[doc(hidden)]
 pub mod profile_stats;
+// The HTTP benchmark uses a custom harness, so run its sampling tests here.
+#[cfg(all(test, feature = "telemetry"))]
+#[path = "../benches/torii_http_stack/attribution.rs"]
+mod http_latency_attribution_tests;
 #[cfg(feature = "app_api")]
 mod provider_discovery;
 #[cfg(feature = "push")]
@@ -894,20 +898,21 @@ async fn serve_torii_http_connection<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    // The transport peer is fixed for this socket. Forwarded addresses are
+    // still resolved independently for every request from a trusted proxy.
+    let peer = PreAuthAddress::from(remote.ip());
     let io = HyperTokioIo(WriteTimeoutIo::with_lease(
         stream,
         config.write_timeout,
         permit,
     ));
-    let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
-        let router = router.clone();
-        async move {
-            let mut request = request.map(Body::new);
-            request
-                .extensions_mut()
-                .insert(axum::extract::ConnectInfo(remote));
-            router.oneshot(request).await
-        }
+    let service = hyper::service::service_fn(move |mut request: Request<hyper::body::Incoming>| {
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(remote));
+        request.extensions_mut().insert(peer.clone());
+        // Axum's Router accepts Incoming directly and boxes the body once.
+        router.clone().oneshot(request)
     });
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(ToriiTokioTimer::default())
@@ -4115,18 +4120,12 @@ fn request_has_canonical_websocket_handshake<B>(req: &axum::http::Request<B>) ->
 }
 /// Held admission permit and telemetry accounting for one active request or upgraded connection.
 pub(crate) struct PreAuthRequestGuard {
+    // Release the same gauge we charged before returning admission capacity.
+    // No actor handle or second scheme lookup is needed when the body drops.
+    _active_connection: Option<iroha_core::telemetry::ToriiActiveConnection>,
     _permit: limits::PreAuthPermit,
     /// Present for a route that keeps its connection until the client or Torii ends the stream.
     _stream: Option<SocketPermit>,
-    telemetry: routing::MaybeTelemetry,
-    scheme: ConnScheme,
-}
-impl Drop for PreAuthRequestGuard {
-    fn drop(&mut self) {
-        let scheme = self.scheme;
-        self.telemetry
-            .with_metrics(|telemetry| telemetry.dec_torii_active_conn(scheme.label()));
-    }
 }
 /// Single-owner handoff for retaining a pre-authentication permit through WebSocket upgrade.
 /// The upgrade task takes it before `on_upgrade`. If the handler declines the
@@ -4170,11 +4169,15 @@ fn hold_preauth_guard_in_response_body(
 impl AppState {
     async fn acquire_preauth(
         &self,
-        ip: Option<IpAddr>,
+        client: Option<PreAuthAddress>,
         scheme: ConnScheme,
         opens_stream: bool,
     ) -> Result<PreAuthRequestGuard, limits::RejectReason> {
-        let permit = self.preauth_gate.acquire(ip, Some(scheme.label())).await?;
+        let ip = client.as_ref().map(|client| client.ip);
+        let permit = self
+            .preauth_gate
+            .acquire(client, Some(scheme.label()))
+            .await?;
         // The guard lives as long as the response body or the upgraded session, so the
         // stream counts against its client and the total for exactly that time.
         let stream = opens_stream
@@ -4185,13 +4188,14 @@ impl AppState {
                     .ok_or(limits::RejectReason::StreamCap)
             })
             .transpose()?;
-        let telemetry = self.telemetry.clone();
-        telemetry.with_metrics(|telemetry| telemetry.inc_torii_active_conn(scheme.label()));
+        let active_connection = self
+            .telemetry
+            .with_metrics(|telemetry| telemetry.track_torii_active_conn(scheme.label()))
+            .flatten();
         Ok(PreAuthRequestGuard {
+            _active_connection: active_connection,
             _permit: permit,
             _stream: stream,
-            telemetry,
-            scheme,
         })
     }
     fn record_preauth_reject(&self, reason: limits::RejectReason) {
@@ -4551,11 +4555,25 @@ fn norito_rpc_error(
         }
     }
 }
-async fn inject_remote_addr_header(
-    State(app): State<SharedAppState>,
-    mut req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
+/// The same canonical address supplies the IP counters, rate key and internal header.
+#[derive(Clone, Debug)]
+struct PreAuthAddress {
+    ip: IpAddr,
+    literal: HeaderValue,
+}
+impl From<IpAddr> for PreAuthAddress {
+    fn from(ip: IpAddr) -> Self {
+        Self {
+            ip,
+            literal: HeaderValue::try_from(ip.to_string()).expect("IP literals are valid headers"),
+        }
+    }
+}
+/// Resolve the trusted address once for admission and downstream policy.
+fn normalize_remote_addr(
+    app: &AppState,
+    req: &mut axum::http::Request<Body>,
+) -> Option<PreAuthAddress> {
     use axum::{extract::ConnectInfo, http::header::HeaderName};
     let header = HeaderName::from_static(limits::REMOTE_ADDR_HEADER);
     let remote_ip = req
@@ -4563,13 +4581,17 @@ async fn inject_remote_addr_header(
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .map(|connect| connect.0.ip());
     let resolved = limits::ingress_remote_ip(req.headers(), remote_ip, &app.trusted_proxy_nets);
-    req.headers_mut().remove(&header);
-    if let Some(ip) = resolved
-        && let Ok(value) = ip.to_string().parse()
-    {
-        req.headers_mut().insert(header, value);
-    }
-    Ok(next.run(req).await)
+    let peer = req.extensions_mut().remove::<PreAuthAddress>();
+    let Some(ip) = resolved else {
+        req.headers_mut().remove(header);
+        return None;
+    };
+    let client = peer
+        .filter(|peer| peer.ip == ip)
+        .unwrap_or_else(|| ip.into());
+    // Replace every caller-supplied value. Never derive a rate key from a request header.
+    req.headers_mut().insert(header, client.literal.clone());
+    Some(client)
 }
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const MAX_REQUEST_ID_LENGTH: usize = 128;
@@ -4605,20 +4627,13 @@ fn single_valid_incoming_request_id(headers: &HeaderMap) -> Option<&HeaderValue>
     }
     valid_incoming_request_id(value.to_str().ok()?).then_some(value)
 }
-async fn attach_request_id(
-    mut req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
+fn install_request_id(req: &mut axum::http::Request<Body>) -> HeaderValue {
     let request_id = single_valid_incoming_request_id(req.headers())
         .cloned()
         .unwrap_or_else(generate_request_id);
     req.extensions_mut()
         .insert(RequestCorrelationId(request_id.clone()));
-    let mut response = next.run(req).await;
-    response
-        .headers_mut()
-        .insert(HeaderName::from_static(REQUEST_ID_HEADER), request_id);
-    Ok(response)
+    request_id
 }
 async fn inject_loopback_connect_info_when_missing(
     mut req: axum::http::Request<Body>,
@@ -4642,7 +4657,9 @@ async fn enforce_preauth(
     mut req: axum::http::Request<Body>,
     next: Next,
 ) -> Result<axum::response::Response, Infallible> {
-    use axum::extract::ConnectInfo;
+    // Normalize even internal dispatches before any bypass. Reuse the typed
+    // address rather than parsing the header we just wrote.
+    let client = normalize_remote_addr(&app, &mut req);
     // MCP subrequests are in-process work admitted by the outer connection's
     // pre-auth guard. Counting them again lets one valid tool batch exhaust and
     // ban its own client/NAT address. This extension cannot cross an HTTP
@@ -4650,18 +4667,10 @@ async fn enforce_preauth(
     if req.extensions().get::<mcp::InternalMcpDispatch>().is_some() {
         return Ok(next.run(req).await);
     }
-    let transport_ip = req
-        .extensions()
-        .get::<ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| ci.0.ip());
-    // `inject_remote_addr_header` runs before this middleware and replaces any
-    // untrusted caller-supplied value with the accepted transport address.
-    // Use that normalized client address so trusted reverse-proxy traffic does
-    // not collapse into a single pre-auth bucket keyed by the proxy itself.
-    let remote_ip = limits::effective_remote_ip(req.headers(), transport_ip);
     let scheme = ConnScheme::from_request(&req);
     let opens_stream = request_opens_stream(&req);
-    match app.acquire_preauth(remote_ip, scheme, opens_stream).await {
+    let remote_ip = client.as_ref().map(|client| client.ip);
+    match app.acquire_preauth(client, scheme, opens_stream).await {
         Ok(guard) => {
             if matches!(scheme, ConnScheme::Ws) && !request_has_canonical_websocket_handshake(&req)
             {
@@ -4798,6 +4807,7 @@ fn evaluate_api_token(
             ApiTokenEvaluation::Authenticated,
         )
 }
+#[cfg(feature = "app_api")]
 fn api_token_rejection(app: &AppState, headers: &HeaderMap) -> Option<Response> {
     if app.state.authenticated_root_scope().is_none() {
         return Some(root_scope_unavailable_response(headers));
@@ -5071,10 +5081,16 @@ async fn enforce_api_token(
 ) -> Result<axum::response::Response, Infallible> {
     // Pre-genesis and incomplete recovery do not establish public listener authority.
     // P2P bootstrap is independent; even diagnostics wait for an authenticated scope.
-    if app.state.authenticated_root_scope().is_none() {
+    let Some(scope) = app.state.authenticated_root_scope() else {
         return Ok(root_scope_unavailable_response(req.headers()));
-    }
-    if !app.is_private_root() && is_public_sorafs_gateway_route(&req) {
+    };
+    // Successors preserve authenticated scope. A global listener with no
+    // token policy needs neither exemption checks nor another native-tip read.
+    if matches!(
+        scope,
+        iroha_data_model::block::consensus::SumeragiRootScope::Global
+    ) && (!app.require_api_token || is_public_sorafs_gateway_route(&req))
+    {
         return Ok(next.run(req).await);
     }
     // A signerless ballot is admitted by its own stamp and proof on a global root. The
@@ -5084,47 +5100,40 @@ async fn enforce_api_token(
     if !app.is_private_root() && is_anonymous_ballot_submission_route(&req) {
         return Ok(next.run(req).await);
     }
-    let api_token_required = app.requires_api_token();
-    if let Some(mut response) = api_token_rejection(&app, req.headers()) {
-        if api_token_required {
-            response.headers_mut().insert(
-                axum::http::header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-store"),
-            );
-        }
-        return Ok(response);
-    }
-    let mut response = next.run(req).await;
-    if api_token_required {
-        response.headers_mut().insert(
-            axum::http::header::CACHE_CONTROL,
-            HeaderValue::from_static("private, no-store"),
-        );
-    }
+    // Private roots and the remaining token-protected global routes always
+    // require a token. Apply the same cache boundary to rejection and success.
+    let mut response =
+        match api_token_rejection_with_policy(true, &app.api_token_digests, req.headers()) {
+            Some(rejection) => rejection,
+            None => next.run(req).await,
+        };
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     Ok(response)
 }
 /// Prevent a shared intermediary from replaying responses protected by the
 /// deployment API token. The exact public `SoraFS` local-gateway allowlist keeps
 /// its immutable content responses anonymously cacheable only on a global root.
-async fn enforce_required_api_token_private_no_store(
-    State(app): State<SharedAppState>,
-    req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
-    let public_sorafs_gateway_path = is_public_sorafs_gateway_path(&req);
-    let mut response = next.run(req).await;
-    let public_sorafs_gateway = public_sorafs_gateway_path
-        || response
+fn apply_listener_cache_policy(
+    app: &AppState,
+    public_sorafs_gateway_path: bool,
+    response: &mut AxResponse,
+) {
+    // Check scope here even on early responses that never reached token admission.
+    let token_protected = app.require_api_token
+        && !public_sorafs_gateway_path
+        && !response
             .extensions()
             .get::<MatchedRouteMetadata>()
             .is_some_and(is_public_sorafs_gateway_metadata);
-    if app.is_private_root() || (app.requires_api_token() && !public_sorafs_gateway) {
+    if token_protected || app.is_private_root() {
         response.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
         );
     }
-    Ok(response)
 }
 #[cfg(feature = "app_api")]
 const fn canonical_base64_max_len(decoded_len: usize) -> usize {
@@ -5457,14 +5466,18 @@ fn normalize_json_response_content_type(headers: &mut HeaderMap) {
         headers.insert(axum::http::header::CONTENT_TYPE, value);
     }
 }
+fn normalize_http_response_charset(response: &mut AxResponse) {
+    if !tenant_gateway::is_committed_tenant_response(response) {
+        normalize_json_response_content_type(response.headers_mut());
+    }
+}
+#[cfg(test)]
 async fn enforce_json_utf8_charset(
     req: axum::http::Request<Body>,
     next: Next,
 ) -> Result<axum::response::Response, Infallible> {
     let mut response = next.run(req).await;
-    if !tenant_gateway::is_committed_tenant_response(&response) {
-        normalize_json_response_content_type(response.headers_mut());
-    }
+    normalize_http_response_charset(&mut response);
     Ok(response)
 }
 fn coalesced_accept_header(headers: &HeaderMap) -> Result<Option<HeaderValue>, &'static str> {
@@ -5525,36 +5538,51 @@ fn emergency_fast_route_is_available(route: &MatchedRouteMetadata) -> bool {
         || route_id == "http.route_not_found"
         || route_id == "http.method_not_allowed"
 }
-async fn enforce_emergency_fast_surface(
-    State(app): State<SharedAppState>,
-    req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<AxResponse, Infallible> {
-    if !app.kura.emergency_fast_startup_enabled()
-        || req
-            .extensions()
-            .get::<MatchedRouteMetadata>()
-            .is_some_and(emergency_fast_route_is_available)
-    {
-        return Ok(next.run(req).await);
-    }
-    let format = early_rejection_response_format(req.headers());
-    Ok(utils::respond_with_status_and_format(
-        StatusCode::SERVICE_UNAVAILABLE,
-        &(ErrorEnvelope::new(
-            "emergency_fast_surface_unavailable",
-            "This API needs persisted block data, derived state, or a mutable runtime that emergency Fast mode deliberately leaves offline. Use health, liveness, readiness, peer, or configuration diagnostics, or restart in Strict mode.",
-        )),
-        format,
-    ))
-}
-async fn coalesce_accept_headers(
+/// Install the outer request context and finalize every response in one pass.
+/// Each Axum `from_fn` otherwise clones the remaining service and boxes a new
+/// continuation. Keep the early Fast-mode response inside the same boundary.
+async fn with_http_request_context(
+    State((app, index)): State<(SharedAppState, MountedRouteIndex)>,
     mut req: axum::http::Request<Body>,
     next: Next,
-) -> Result<axum::response::Response, Infallible> {
+) -> Result<AxResponse, Infallible> {
+    // Capture the path before attaching the host-selected fallback. The final
+    // cache decision also considers the trusted route selected below.
+    let public_path = app.require_api_token && is_public_sorafs_gateway_path(&req);
+    let request_id = install_request_id(&mut req);
+    mark_host_selected_sorafs_route(&app, &mut req);
+    let metadata = install_matched_route_metadata(&index, &mut req);
+    let mut response = if app.kura.emergency_fast_startup_enabled()
+        && !emergency_fast_route_is_available(&metadata)
+    {
+        // Fast has no mutable runtime. Refuse before tracing, authentication
+        // or body extraction as in the diagnostic-only route policy.
+        let format = early_rejection_response_format(req.headers());
+        utils::respond_with_status_and_format(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &(ErrorEnvelope::new(
+                "emergency_fast_surface_unavailable",
+                "This API needs persisted block data, derived state, or a mutable runtime that emergency Fast mode deliberately leaves offline. Use health, liveness, readiness, peer, or configuration diagnostics, or restart in Strict mode.",
+            )),
+            format,
+        )
+    } else {
+        next.run(req).await
+    };
+    response.extensions_mut().insert(metadata);
+    apply_catalog_cache_policy(&mut response);
+    response
+        .headers_mut()
+        .insert(HeaderName::from_static(REQUEST_ID_HEADER), request_id);
+    apply_listener_cache_policy(&app, public_path, &mut response);
+    Ok(response)
+}
+/// Combine repeated Accept fields before choosing a representation, including
+/// the representation of a Content-Type rejection.
+fn prepare_media_headers(req: &mut Request<Body>) -> Option<Response> {
     if tenant_gateway::is_gateway_route(req.extensions().get()) {
         // The application judges the media types of its own requests.
-        return Ok(next.run(req).await);
+        return None;
     }
     let combined = match coalesced_accept_header(req.headers()) {
         Ok(combined) => combined,
@@ -5565,7 +5593,7 @@ async fn coalesce_accept_headers(
                 ResponseFormat::Json,
             );
             append_vary_accept(response.headers_mut());
-            return Ok(response);
+            return Some(response);
         }
     };
     if let Some(combined) = combined {
@@ -5578,7 +5606,7 @@ async fn coalesce_accept_headers(
                 Ok(format) => format,
                 Err(mut response) => {
                     append_vary_accept(response.headers_mut());
-                    return Ok(response);
+                    return Some(response);
                 }
             };
         let mut response = utils::respond_with_status_and_format(
@@ -5587,7 +5615,28 @@ async fn coalesce_accept_headers(
             format,
         );
         append_vary_accept(response.headers_mut());
-        return Ok(response);
+        return Some(response);
+    }
+    None
+}
+/// Keep validation and negotiation in one service so every request, including
+/// liveness, avoids a second boxed middleware future and service clone.
+async fn negotiate_request_media(
+    mut req: Request<Body>,
+    next: Next,
+) -> Result<Response, Infallible> {
+    if let Some(rejection) = prepare_media_headers(&mut req) {
+        return Ok(rejection);
+    }
+    capture_response_format(req, next).await
+}
+#[cfg(test)]
+async fn coalesce_accept_headers(
+    mut req: Request<Body>,
+    next: Next,
+) -> Result<Response, Infallible> {
+    if let Some(rejection) = prepare_media_headers(&mut req) {
+        return Ok(rejection);
     }
     Ok(next.run(req).await)
 }
@@ -5658,10 +5707,7 @@ fn has_percent_encoded_governance_selector(path: &str) -> bool {
         })
     })
 }
-async fn enforce_strict_request_target(
-    req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
+fn strict_target_rejection(req: &Request<Body>) -> Option<Response> {
     let path = req.uri().path();
     // `/docs` and `/docs/` can be different resources of an application, and many applications
     // redirect the first to the second.
@@ -5692,21 +5738,29 @@ async fn enforce_strict_request_target(
     } else {
         None
     };
-    let Some((status, code, message)) = violation else {
-        return Ok(next.run(req).await);
-    };
+    let (status, code, message) = violation?;
     let format =
         match utils::negotiate_response_format(req.headers().get(axum::http::header::ACCEPT)) {
             Ok(format) => format,
             Err(mut response) => {
                 append_vary_accept(response.headers_mut());
-                return Ok(response);
+                return Some(response);
             }
         };
     let mut response =
         utils::respond_with_status_and_format(status, &(ErrorEnvelope::new(code, message)), format);
     append_vary_accept(response.headers_mut());
-    Ok(response)
+    Some(response)
+}
+#[cfg(test)]
+async fn enforce_strict_request_target(
+    req: Request<Body>,
+    next: Next,
+) -> Result<Response, Infallible> {
+    if let Some(response) = strict_target_rejection(&req) {
+        return Ok(response);
+    }
+    Ok(next.run(req).await)
 }
 fn is_cors_preflight(request: &axum::http::Request<Body>) -> bool {
     request.method() == axum::http::Method::OPTIONS
@@ -5715,18 +5769,15 @@ fn is_cors_preflight(request: &axum::http::Request<Body>) -> bool {
             .headers()
             .contains_key(axum::http::header::ACCESS_CONTROL_REQUEST_METHOD)
 }
-async fn enforce_cataloged_cors_preflight(
-    req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
-    if !is_cors_preflight(&req) {
-        return Ok(next.run(req).await);
+fn cors_preflight_rejection(req: &Request<Body>) -> Option<Response> {
+    if !is_cors_preflight(req) {
+        return None;
     }
     let route = req.extensions().get::<MatchedRouteMetadata>();
     if tenant_gateway::is_gateway_route(route)
         || route.is_some_and(|route| route.stable_route_id() == "http.cors_preflight")
     {
-        return Ok(next.run(req).await);
+        return None;
     }
     let (status, code, message) =
         if route.is_none_or(|route| route.stable_route_id() == "http.route_not_found") {
@@ -5747,13 +5798,23 @@ async fn enforce_cataloged_cors_preflight(
             Ok(format) => format,
             Err(mut response) => {
                 append_vary_accept(response.headers_mut());
-                return Ok(response);
+                return Some(response);
             }
         };
     let mut response =
         utils::respond_with_status_and_format(status, &(ErrorEnvelope::new(code, message)), format);
     append_vary_accept(response.headers_mut());
-    Ok(response)
+    Some(response)
+}
+#[cfg(test)]
+async fn enforce_cataloged_cors_preflight(
+    req: Request<Body>,
+    next: Next,
+) -> Result<Response, Infallible> {
+    if let Some(response) = cors_preflight_rejection(&req) {
+        return Ok(response);
+    }
+    Ok(next.run(req).await)
 }
 async fn capture_response_format(
     req: axum::http::Request<Body>,
@@ -6687,16 +6748,12 @@ impl HostSelectedSorafsRoute {
 /// The catalog layer only consumes this marker when Axum selected no ordinary
 /// path route, so a crafted Host header cannot change an API route's security
 /// classification.
-async fn mark_host_selected_sorafs_route(
-    State(app): State<SharedAppState>,
-    mut req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
+fn mark_host_selected_sorafs_route(app: &SharedAppState, req: &mut axum::http::Request<Body>) {
     if req
         .extensions()
         .get::<axum::extract::MatchedPath>()
         .is_none()
-        && sorafs::public_gateway::request_host_selects_site(&app, req.headers())
+        && sorafs::public_gateway::request_host_selects_site(app, req.headers())
     {
         let route = if req.uri().path() == "/" {
             HostSelectedSorafsRoute::Root
@@ -6705,7 +6762,6 @@ async fn mark_host_selected_sorafs_route(
         };
         req.extensions_mut().insert(route);
     }
-    Ok(next.run(req).await)
 }
 
 async fn handler_route_not_found_or_sorafs_site(
@@ -6793,12 +6849,31 @@ async fn enforce_route_timeout(
             .unwrap_or_else(|_| route_timeout_error_response(utils::current_response_format())),
     )
 }
-async fn catch_handler_panics(
-    req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
+/// Keep target validation outside the panic boundary and the catalog check
+/// inside it, without boxing a separate service for each synchronous check.
+async fn serve_validated_request(req: Request<Body>, next: Next) -> Result<Response, Infallible> {
+    if let Some(rejection) = strict_target_rejection(&req) {
+        return Ok(rejection);
+    }
     let accept = req.headers().get(axum::http::header::ACCEPT).cloned();
-    let handler = iroha_panic_hook::with_hook_suppressed_async(next.run(req));
+    protect_http_handler(accept, async move {
+        if let Some(rejection) = cors_preflight_rejection(&req) {
+            return rejection;
+        }
+        next.run(req).await
+    })
+    .await
+}
+#[cfg(test)]
+async fn catch_handler_panics(req: Request<Body>, next: Next) -> Result<Response, Infallible> {
+    let accept = req.headers().get(axum::http::header::ACCEPT).cloned();
+    protect_http_handler(accept, next.run(req)).await
+}
+async fn protect_http_handler(
+    accept: Option<HeaderValue>,
+    handler: impl Future<Output = Response>,
+) -> Result<Response, Infallible> {
+    let handler = iroha_panic_hook::with_hook_suppressed_async(handler);
     match std::panic::AssertUnwindSafe(handler).catch_unwind().await {
         Ok(response) => Ok(response),
         Err(payload) => {
@@ -6827,11 +6902,10 @@ async fn catch_handler_panics(
 /// `/v1/operator/auth/credentials/{credential_id}`), never the concrete request URI.
 /// The metadata is copied to the response so outer middleware can observe it
 /// without buffering or reconstructing the consumed request.
-async fn attach_matched_route_metadata(
-    State(index): State<MountedRouteIndex>,
-    mut req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
+fn install_matched_route_metadata(
+    index: &MountedRouteIndex,
+    req: &mut axum::http::Request<Body>,
+) -> MatchedRouteMetadata {
     let matched_path = req
         .extensions()
         .get::<axum::extract::MatchedPath>()
@@ -6848,17 +6922,11 @@ async fn attach_matched_route_metadata(
         };
     }
     req.extensions_mut().insert(metadata.clone());
-    let mut response = next.run(req).await;
-    response.extensions_mut().insert(metadata);
-    Ok(response)
+    metadata
 }
 /// Enforce catalog-derived private response caching after the trusted matched-route metadata has
 /// been copied onto the response.
-async fn enforce_catalog_private_no_store(
-    req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
-    let mut response = next.run(req).await;
+fn apply_catalog_cache_policy(response: &mut AxResponse) {
     if response
         .extensions()
         .get::<MatchedRouteMetadata>()
@@ -6869,7 +6937,6 @@ async fn enforce_catalog_private_no_store(
             HeaderValue::from_static("private, no-store"),
         );
     }
-    Ok(response)
 }
 fn route_surface_label(metadata: &MatchedRouteMetadata) -> &'static str {
     match metadata.surface() {
@@ -6983,7 +7050,9 @@ fn http_content_type_label(raw: &str) -> &'static str {
     }
     "other"
 }
-async fn record_http_metrics(
+/// Measure the final public response, including typed errors and charset
+/// normalization, without cloning the remaining service for each boundary.
+async fn serve_with_http_metrics(
     State(app): State<SharedAppState>,
     req: axum::http::Request<Body>,
     next: Next,
@@ -7019,7 +7088,9 @@ async fn record_http_metrics(
         telemetry.with_metrics(|tel| tel.start_sorafs_gateway_request(labels));
     }
     let start = Instant::now();
-    let response = next.run(req).await;
+    // Preserve the order for every early return, even with metrics disabled.
+    let mut response = enforce_typed_error_contract(req, next).await?;
+    normalize_http_response_charset(&mut response);
     let duration = start.elapsed();
     let status = response.status();
     let content_type_header = response
@@ -14479,25 +14550,26 @@ async fn handler_zk_vote_tally(
 }
 // -------------- Telemetry (AppState-based) --------------
 #[cfg(feature = "telemetry")]
-async fn check_status_access(
+async fn check_diagnostic_access(
     app: &AppState,
-    headers: &axum::http::HeaderMap,
+    request: Request<Body>,
     remote: std::net::IpAddr,
     route_hint: &'static str,
 ) -> Result<(), Error> {
-    if limits::is_allowed_by_cidr(headers, Some(remote), &app.api_rate_limit_bypass_nets) {
+    // Take the headers after ConnectInfo and Accept extraction. A HeaderMap
+    // extractor would clone the complete map for every poll and scrape.
+    let headers = request.into_parts().0.headers;
+    if !app.api_rate_limit_bypass_nets.is_empty()
+        && limits::is_allowed_by_cidr(&headers, Some(remote), &app.api_rate_limit_bypass_nets)
+    {
         return Ok(());
     }
-    validate_api_token(app, headers)?;
-    let key = rate_limit_key(
-        headers,
-        Some(remote),
-        route_hint,
-        app.authenticated_api_token_principal(headers),
-    );
-    let enforce =
-        app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
-    if enforce && !app.rate_limiter.allow(&key).await {
+    let principal = validate_api_token(app, &headers)?.authenticated_principal();
+    if !app.fee_policy.is_enabled() && app.queue.active_len() < app.high_load_tx_threshold {
+        return Ok(());
+    }
+    let key = rate_limit_key(&headers, Some(remote), route_hint, principal);
+    if !app.rate_limiter.allow(&key).await {
         return Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
             iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
         )));
@@ -14507,12 +14579,12 @@ async fn check_status_access(
 #[cfg(feature = "telemetry")]
 async fn handler_status_blocks(
     State(app): State<SharedAppState>,
-    headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    request: Request<Body>,
 ) -> Result<Response, Error> {
-    check_status_access(
+    check_diagnostic_access(
         app.as_ref(),
-        &headers,
+        request,
         remote.ip(),
         route_catalog::diagnostic::STATUS_BLOCKS.stable_route_id(),
     )
@@ -14524,12 +14596,12 @@ async fn handler_status_blocks(
 #[cfg(feature = "telemetry")]
 async fn handler_status_peers(
     State(app): State<SharedAppState>,
-    headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    request: Request<Body>,
 ) -> Result<Response, Error> {
-    check_status_access(
+    check_diagnostic_access(
         app.as_ref(),
-        &headers,
+        request,
         remote.ip(),
         route_catalog::diagnostic::STATUS_PEERS.stable_route_id(),
     )
@@ -14542,13 +14614,13 @@ async fn handler_status_peers(
 #[cfg(feature = "telemetry")]
 async fn handler_status_root(
     State(app): State<SharedAppState>,
-    headers: axum::http::HeaderMap,
     accept: Option<utils::extractors::ExtractAccept>,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    request: Request<Body>,
 ) -> Result<Response, Error> {
-    check_status_access(
+    check_diagnostic_access(
         app.as_ref(),
-        &headers,
+        request,
         remote.ip(),
         route_catalog::diagnostic::STATUS.stable_route_id(),
     )
@@ -14558,30 +14630,17 @@ async fn handler_status_root(
 #[cfg(feature = "telemetry")]
 async fn handler_metrics(
     State(app): State<SharedAppState>,
-    headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    request: Request<Body>,
 ) -> Result<AxResponse, Error> {
-    if !limits::is_allowed_by_cidr(&headers, Some(remote.ip()), &app.api_rate_limit_bypass_nets) {
-        validate_api_token(app.as_ref(), &headers)?;
-        let key = rate_limit_key(
-            &headers,
-            Some(remote.ip()),
-            "metrics",
-            app.authenticated_api_token_principal(&headers),
-        );
-        let enforce =
-            app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
-        if !limits::allow_conditionally(&app.rate_limiter, &key, enforce).await {
-            return Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
-            )));
-        }
-    }
+    check_diagnostic_access(app.as_ref(), request, remote.ip(), "metrics").await?;
     routing::ensure_metrics_visible(&app.telemetry)?;
-    let telemetry = app.telemetry.clone();
     let body = app
         .metrics_scrapes
-        .render(move || telemetry.metrics().try_to_string())
+        .render_with(|| {
+            let telemetry = app.telemetry.clone();
+            move || telemetry.metrics().try_to_string()
+        })
         .await?;
     Ok((
         [(
@@ -26339,10 +26398,33 @@ async fn finite_finality_response(
         grant
     };
     history_producer::HistoryProducerOwner::validate_finality_inheritance(&admission)?;
-    let admission = match acquire_finite_finality_memory(&app, admission, queue_deadline).await {
-        Ok(admission) => admission,
-        Err(response) => return Ok(response),
-    };
+    let (admission, foreground, notice_headers) =
+        if matches!(selection, finality_interval::Selection::Single(_))
+            && admission.fanout_memory.is_none()
+            && !app.query_queue_timeout.is_zero()
+        {
+            // An opt-in reader may wait for the next publication before booking
+            // the native working set. Waiting and admission share one deadline.
+            match finality_interval::admit_single(
+                &app,
+                selection,
+                &headers,
+                format,
+                deadline,
+                queue_deadline,
+                admission,
+            )
+            .await
+            {
+                Ok((admission, foreground)) => (admission, foreground, None),
+                Err(response) => return Ok(response),
+            }
+        } else {
+            match acquire_finite_finality_memory(&app, admission, queue_deadline).await {
+                Ok(admission) => (admission, None, Some(&headers)),
+                Err(response) => return Ok(response),
+            }
+        };
     // Tokio may poll an immediately ready acquisition after the timer fired.
     // Never hand a late admission to the physical producer.
     if tokio::time::Instant::now() >= route_deadline {
@@ -26357,7 +26439,8 @@ async fn finite_finality_response(
     }
     #[cfg(not(feature = "telemetry"))]
     let _ = principal;
-    let prepared = finality_interval::prepare(
+    let prepared = finality_interval::prepare_for_request(
+        notice_headers,
         Arc::clone(&app.state),
         selection,
         format,
@@ -26366,6 +26449,9 @@ async fn finite_finality_response(
         deadline,
     )
     .await?;
+    // Preparation has completed. The response continues to own its original
+    // egress reservation. A notice cannot free it or authorize another read.
+    drop(foreground);
     enforce_proof_egress(
         app.as_ref(),
         &headers,
@@ -35186,6 +35272,18 @@ async fn handler_ledger_headers(
         Some(from) => from.min(current_height),
         None => current_height,
     };
+    // The original Taira network has blocks that only its predecessor release can decode. A page
+    // that names only such heights is refused by name; a longer page ends above them and says so.
+    if let Some(height) = usize::try_from(start_height)
+        .ok()
+        .and_then(NonZeroUsize::new)
+    {
+        app.state
+            .kura()
+            .require_readable(height)
+            .map_err(|error| Error::Query(iroha_data_model::ValidationFail::QueryFailed(error)))?;
+    }
+    let first_height = routing::history_start_height(&app.state);
     let limit = window
         .limit
         .filter(|&lim| lim > 0)
@@ -35197,7 +35295,7 @@ async fn handler_ledger_headers(
         .with_frame_pool(app.endpoint_execution.budget());
     let mut headers: Vec<BlockHeader> = Vec::new();
     let mut height = start_height;
-    while height >= 1 && headers.len() < limit {
+    while height >= first_height && headers.len() < limit {
         if height > usize::MAX as u64 {
             return Err(conversion_error(
                 "block height exceeds host pointer width".to_owned(),
@@ -35216,8 +35314,8 @@ async fn handler_ledger_headers(
         height -= 1;
     }
     drop(state_view);
-    match format {
-        ResponseFormat::Norito => Ok(NoritoBody(headers).into_response()),
+    let response = match format {
+        ResponseFormat::Norito => NoritoBody(headers).into_response(),
         ResponseFormat::Json => {
             let body = norito::json::to_json_pretty(&headers).map_err(|err| {
                 Error::Query(iroha_data_model::ValidationFail::InternalError(
@@ -35229,9 +35327,10 @@ async fn handler_ledger_headers(
                 axum::http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
             );
-            Ok(resp)
+            resp
         }
-    }
+    };
+    Ok(routing::with_history_start(&app.state, response))
 }
 fn finalized_block_wire_internal_error(message: impl Into<String>) -> Error {
     Error::Query(iroha_data_model::ValidationFail::InternalError(
@@ -43635,42 +43734,11 @@ ingress,
             |cors| tower::util::Either::Left(tenant_gateway::OwnResponsesCorsLayer(cors)),
         );
         let global_layers = tower::ServiceBuilder::new()
-            // The deployment-wide API-token policy is runtime configuration rather
-            // than catalog metadata, so this outer boundary must overwrite cache
-            // directives on every protected response, including failures returned
-            // before the authentication middleware runs. The exact public SoraFS
-            // local-gateway allowlist remains anonymously cacheable.
+            // Metadata and correlation wrap all responses, including early
+            // failures. Apply both cache policies after handler headers.
             .layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                enforce_required_api_token_private_no_store,
-            ))
-            // Correlation IDs wrap every response, including CORS, pre-authentication,
-            // request-size, rate-limit, timeout, and panic failures.
-            .layer(axum::middleware::from_fn(attach_request_id))
-            // Catalog-derived cache enforcement wraps matched-route attachment so it can
-            // overwrite every inner response, including early middleware failures and
-            // every catalog-marked credential response.
-            .layer(axum::middleware::from_fn(enforce_catalog_private_no_store))
-            // Host-selected SoraFS sites are virtual routes rather than broad
-            // path-catalog wildcards. Install their bounded marker outside route
-            // metadata attachment so authentication and observability see the
-            // selected public operation before the fallback handler runs.
-            .layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                mark_host_selected_sorafs_route,
-            ))
-            // Matched-route metadata must wrap metrics and tracing so neither ever
-            // needs to use a raw URL as a fallback label.
-            .layer(axum::middleware::from_fn_with_state(
-                route_index,
-                attach_matched_route_metadata,
-            ))
-            // Fast restores no derived World indexes and has no mutable runtime.
-            // Keep its HTTP surface diagnostic-only before authentication, body
-            // extraction, query execution, or optional service code can run.
-            .layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                enforce_emergency_fast_surface,
+                (app_state.clone(), route_index),
+                with_http_request_context,
             ))
             // The trace span wraps every inner middleware and carries the request ID
             // and route metadata installed by the outer layers above.
@@ -43703,34 +43771,15 @@ ingress,
             // timeout, and panic paths.
             .layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),
-                record_http_metrics,
+                serve_with_http_metrics,
             ))
-            // Normalize every JSON response, including errors returned before
-            // handler selection, to the required UTF-8 media type.
-            .layer(axum::middleware::from_fn(enforce_json_utf8_charset))
-            // Enforce the finite ErrorEnvelope contract after every ordinary
-            // response-producing layer, including strict-target and Accept-header
-            // failures. A handler cannot leak a bare status or ad-hoc error body.
-            .layer(axum::middleware::from_fn(enforce_typed_error_contract))
             // Reject paths whose interpretation could change across proxies or
             // routers before any selected handler is invoked.
-            .layer(axum::middleware::from_fn(enforce_strict_request_target))
-            // This boundary catches failures from CORS, route-local command guards,
-            // authentication, rate/size limits, timeout, and handlers.
-            .layer(axum::middleware::from_fn(catch_handler_panics))
-            // A global CORS layer must not manufacture OPTIONS routes which the
-            // descriptor explicitly excluded from the mounted projection.
-            .layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight))
+            .layer(axum::middleware::from_fn(serve_validated_request))
             .layer_fn(LazyRouteService::new)
             .layer(cors_layer)
-            .layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                inject_remote_addr_header,
-            ))
-            // Inside the remote-address normalization and outside authentication,
-            // so Tower executes this gate first: unauthenticated handshakes must
-            // consume the same bounded admission capacity as authenticated
-            // connections.
+            // Normalize the address and charge admission before authentication,
+            // including for unauthenticated handshakes.
             .layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),
                 enforce_preauth,
@@ -43744,8 +43793,7 @@ ingress,
             // admission. An unauthenticated or over-capacity caller must receive
             // that primary rejection without first exercising header grammar or
             // representation parsing.
-            .layer(axum::middleware::from_fn(coalesce_accept_headers))
-            .layer(axum::middleware::from_fn(capture_response_format))
+            .layer(axum::middleware::from_fn(negotiate_request_media))
             // App admission stays inside authentication but outside body extractors.
             .layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),
@@ -46500,8 +46548,7 @@ mod global_layer_stack_tests {
             .layer(axum::middleware::from_fn(attach_request_id))
     }
 
-    /// The composition `compose_api_router` uses: the same middleware, outermost first,
-    /// in one `ServiceBuilder` applied by a single `Router::layer`.
+    /// Exercise this subset of the HTTP policies in one `ServiceBuilder`, outermost first.
     fn stacked(cors_layer: Option<CorsLayer>) -> Router {
         let cors_layer = cors_layer.map_or_else(
             || tower::util::Either::Right(tower::layer::util::Identity::new()),
@@ -46518,13 +46565,10 @@ mod global_layer_stack_tests {
                 )
                 .layer(axum::middleware::from_fn(enforce_json_utf8_charset))
                 .layer(axum::middleware::from_fn(enforce_typed_error_contract))
-                .layer(axum::middleware::from_fn(enforce_strict_request_target))
-                .layer(axum::middleware::from_fn(catch_handler_panics))
-                .layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight))
+                .layer(axum::middleware::from_fn(serve_validated_request))
                 .layer_fn(LazyRouteService::new)
                 .layer(cors_layer)
-                .layer(axum::middleware::from_fn(coalesce_accept_headers))
-                .layer(axum::middleware::from_fn(capture_response_format))
+                .layer(axum::middleware::from_fn(negotiate_request_media))
                 .layer(axum::middleware::from_fn(enforce_route_timeout))
                 .layer_fn(LazyRouteService::new),
         )
@@ -46596,6 +46640,16 @@ mod global_layer_stack_tests {
                 "GET",
                 "/v1/probe/json",
                 &[("content-type", "a/b"), ("content-type", "c/d")],
+            ),
+            (
+                "GET",
+                "/v1/probe/json",
+                &[
+                    ("accept", "text/csv"),
+                    ("accept", "application/x-norito"),
+                    ("content-type", "a/b"),
+                    ("content-type", "c/d"),
+                ],
             ),
             ("HEAD", "/v1/probe/json", &[]),
             ("HEAD", "/v1/probe/json", &[("accept", "text/csv")]),

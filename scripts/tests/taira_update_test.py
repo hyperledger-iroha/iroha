@@ -2477,6 +2477,7 @@ class ConfigRetirementReceiptTests(unittest.TestCase):
         plan = copy.deepcopy(self.plan)
         original = admission_for(plan, 'apply')['guest_plan']['allocations']
         self.assertFalse(any(row['label'] == 'native config retirement and rollback' for row in original))
+        self.assertFalse(any(row['label'].startswith('Kura growth ') for row in original))
         plan['schema'] = 'taira.daemon-update.plan.v2'
         plan['deployment'].update(schema='taira.runtime-deployment.v2', config_filename='config.toml',
                                   kura_hash_journal='storage/kura/blocks/canonical/blocks.hashes')
@@ -3560,12 +3561,80 @@ class StorageAdmissionTests(unittest.TestCase):
         self.assertFalse(any(row['label'].startswith('candidate artifact')
                              for row in shared['guest_plan']['allocations']))
         paths = (self.plan['deployment']['runtime_root'],
-                 '/etc/systemd/system', self.plan['deployment']['state_root'], self.plan['deployment']['config_root'])
+                 '/etc/systemd/system', self.plan['deployment']['state_root'], self.plan['deployment']['config_root'],
+                 *(row['path'] for row in runner.kura_growth_allocations(self.plan)))
         separate = admission_for(self.plan, 'apply', inspect=lambda path:
                                  self.filesystem(path, device=paths.index(str(path)) + 1))
         self.assertEqual(len(separate['guest_capacity']['filesystems']), len(paths))
         self.assertEqual(sum(row['label'] == 'guest filesystem headroom'
                              for row in separate['guest_plan']['allocations']), len(paths))
+
+    def test_kura_growth_once_per_seat_for_both_layouts_and_preparation_envelope(self):
+        for layout in ('storage/kura', 'storage'):
+            deployment = dict(self.plan['deployment'], kura_hash_journal=layout + '/blocks/canonical/blocks.hashes')
+            expected = [dict(path=f'/var/lib/taira/{role}/{layout}/blocks/canonical',
+                             label='Kura growth ' + role, bytes=1024**3, inodes=0)
+                        for role in deployment['roles']]
+            for phase, schema in (('prepare', 'taira.update-artifact-preparation.v1'),
+                                  ('prepare', self.plan['schema']), ('apply', self.plan['schema'])):
+                with self.subTest(layout=layout, phase=phase, schema=schema):
+                    plan = dict(self.plan, schema=schema, deployment=deployment)
+                    admission = admission_for(plan, phase)
+                    self.assertEqual([row for row in admission['guest_plan']['allocations']
+                                      if row['label'].startswith('Kura growth ')], expected)
+                    self.assertFalse(admission['guest_capacity']['reservation_created'])
+                    runner.validate_kura_growth(plan, admission)
+
+    def test_kura_growth_and_headroom_must_fit_each_real_filesystem(self):
+        devices = {row['path']: index for index, row in
+                   enumerate(runner.kura_growth_allocations(self.plan), start=2)}
+        for phase in ('prepare', 'apply'):
+            for shared, threshold in ((True, 6 * 1024**3), (False, 3 * 1024**3)):
+                def inspect(path):
+                    if str(path) in devices:
+                        return self.filesystem(path, device=2 if shared else devices[str(path)], free=free)
+                    return self.filesystem(path)
+
+                with self.subTest(phase=phase, shared=shared):
+                    free = threshold
+                    admission_for(self.plan, phase, inspect=inspect)
+                    free -= 1
+                    with self.assertRaisesRegex(RuntimeError, 'insufficient guest capacity before ' + phase):
+                        admission_for(self.plan, phase, inspect=inspect)
+            with self.assertRaisesRegex(RuntimeError, 'canonical Kura directory unavailable'):
+                admission_for(self.plan, phase, inspect=lambda path:
+                              dict(self.filesystem(path), anchor=str(path.parent)))
+
+    def test_kura_growth_refuses_misplaced_allowance_even_with_surplus_capacity(self):
+        for fault in ('missing', 'wrong_path', 'wrong_device', 'duplicate'):
+            admission = admission_for(self.plan)
+            rows = admission['guest_plan']['allocations']
+            row = next(row for row in rows if row['label'].startswith('Kura growth '))
+            if fault == 'missing':
+                rows.remove(row)
+                rows[0]['bytes'] += row['bytes']
+            elif fault == 'wrong_path':
+                row['path'] = self.plan['deployment']['state_root']
+            elif fault == 'wrong_device':
+                admission['guest_filesystems'][row['path']]['device'] += 1
+            else:
+                rows.append(row)
+            with self.subTest(fault=fault), patch.object(runner, 'storage_remote', return_value=admission):
+                with self.assertRaisesRegex(RuntimeError, 'Kura growth allocation'):
+                    runner.admit_storage(self.plan, 'prepare', Path('/unused'))
+                with self.assertRaisesRegex(RuntimeError, 'Kura growth allocation'):
+                    runner.transfer_code('iroha', False, self.plan, admission)
+
+    def test_kura_mount_swap_preserving_device_set_is_rejected(self):
+        first, second = (row['path'] for row in runner.kura_growth_allocations(self.plan)[:2])
+        probes = {first: iter((2, 3, 2)), second: iter((3, 2, 3))}
+
+        def inspect(path):
+            device = next(probes[str(path)]) if str(path) in probes else 1
+            return self.filesystem(path, device=device)
+
+        with self.assertRaisesRegex(RuntimeError, 'filesystems changed'):
+            admission_for(self.plan, 'apply', inspect=inspect)
 
     def test_full_state_filesystem_and_inode_exhaustion_refuse_despite_free_runtime(self):
         def inspect(path):
@@ -3765,6 +3834,9 @@ class StorageAdmissionTests(unittest.TestCase):
             local = Path(directory).resolve()
             local_plan = copy.deepcopy(self.plan)
             local_plan['deployment']['runtime_root'] = str(local)
+            local_plan['deployment']['state_root'] = str(local / 'state')
+            for row in runner.kura_growth_allocations(local_plan):
+                Path(row['path']).mkdir(parents=True)
             local_admission = admission_for(local_plan, inspect=lambda path:
                 dict(self.filesystem(path), device=local.stat().st_dev))
             local_tree = ast.parse(runner.transfer_code('iroha', False, local_plan, local_admission))

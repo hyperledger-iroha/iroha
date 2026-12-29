@@ -165,6 +165,60 @@ fn transport_lower_bound_only_rejects_provably_oversized_tapes() {
 }
 
 #[test]
+fn axt_archive_rejects_wrong_call_excess_work_and_pre_activation_payment() {
+    use crate::{
+        fastpq::FastpqSourceOpeningBuildLimits, state::FinalizedAxtSourceTransferErrorV1 as Error,
+    };
+
+    let (mut chain, asset) = fixture();
+    transfer(&mut chain, &asset, 2_000);
+    transfer(&mut chain, &asset, 3_000);
+    let committed = chain.committed(2);
+    let call = Hash::from(
+        committed
+            .block()
+            .network_entrypoint_at(0)
+            .unwrap()
+            .execution_call_hash(),
+    );
+    let limits = FastpqSourceOpeningBuildLimits {
+        max_ordinary_writes: 1_024,
+        max_ordinary_write_bytes: 1 << 20,
+        max_executed_entries: 16,
+        max_statements: 16,
+        manifest_decode: norito::DecodeLimits::new(1_024, 32_768, 65_536, 524_288, 32),
+    };
+    let open = |index, call, limits, blocks, bytes| {
+        chain
+            .state()
+            .axt_transfer_evidence_v1(2, index, call, limits, blocks, bytes)
+    };
+    let bytes = 4 * 1024 * 1024;
+    assert!(matches!(
+        open(1, call, limits, 2, bytes),
+        Err(Error::SourceExecution)
+    ));
+    assert!(matches!(
+        open(0, Hash::new(b"other"), limits, 2, bytes),
+        Err(Error::SourceExecution)
+    ));
+    assert!(open(0, call, limits, 1, bytes).is_err());
+    assert!(open(0, call, limits, 2, 1).is_err());
+    let mut tiny = limits;
+    tiny.max_ordinary_write_bytes = 1;
+    assert!(matches!(
+        open(0, call, tiny, 2, bytes),
+        Err(Error::OrdinaryEffects)
+    ));
+    // The authentic transfer and complete D7 tape predate receipt service selection.
+    // No current State value or local certificate can create the missing write.
+    assert!(matches!(
+        open(0, call, limits, 2, bytes),
+        Err(Error::SourceReceipt)
+    ));
+}
+
+#[test]
 fn actual_worker_persists_complete_tape_and_recovers_historical_source_after_next_payment() {
     let (mut chain, asset) = fixture();
     transfer(&mut chain, &asset, 2_000);

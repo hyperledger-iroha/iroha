@@ -127,6 +127,24 @@ def test_guard_uses_fail_closed_grep_fallback_without_ripgrep(tmp_path: Path) ->
     assert "command not found" not in result.stderr
 
 
+@pytest.mark.parametrize("missing", ["git", "find", "rg or grep"])
+def test_guard_rejects_missing_tools(tmp_path: Path, missing: str) -> None:
+    repo = _init_repo(tmp_path)
+    tool_bin = tmp_path / "tool-bin"
+    tool_bin.mkdir()
+    for tool in ("bash", "git", "find"):
+        if tool != missing:
+            executable = shutil.which(tool)
+            assert executable is not None
+            (tool_bin / tool).symlink_to(executable)
+
+    result = _run_guard(repo, env={"PATH": str(tool_bin)})
+
+    assert result.returncode == 2
+    assert f"required legacy-codec guard tool is unavailable: {missing}" in result.stderr
+    assert "No retired codec dependencies found." not in result.stdout
+
+
 def test_guard_rejects_root_manifest_dependency(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     (repo / "Cargo.toml").write_text(

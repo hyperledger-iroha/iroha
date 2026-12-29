@@ -16,7 +16,8 @@ pub(super) enum Use {
     BlockContent,
     /// Identifier, content hash, statement or signing preimage of one record or message.
     Record,
-    /// Expected-value hash of one State value named by a transaction or a State record.
+    /// Expected-value hash of State values, named by a transaction or a State record or fixed in
+    /// the source.
     Precondition,
     /// Sampling seed or derived identifier.
     Seed,

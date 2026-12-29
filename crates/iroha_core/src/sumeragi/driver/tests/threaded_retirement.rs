@@ -1808,6 +1808,9 @@ fn native_driver_binds_original_publication_before_its_first_append() {
         {
             Ok(Some(self.0.config().clone().into()))
         }
+        fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+            None
+        }
     }
     let dir = tempfile::tempdir().unwrap();
     let (body, certificate, source, budget, crypto) =

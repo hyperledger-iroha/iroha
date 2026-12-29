@@ -5,7 +5,8 @@ use super::{
     HISTORY_LIMIT, Path, PrivateDirectory, Result, check_complete, destination, directory,
 };
 use iroha_adoption_import::retained_history::{
-    MAX_ENTRIES, RetainedHistory, RetainedReceiptV1, RetainedReplayEntryV1, restored_receipts,
+    MAX_ENTRIES, RetainedHistory, RetainedReceiptV1, RetainedReplayEntryV1, exact_record,
+    restored_receipts,
 };
 use iroha_data_model::sumeragi_finality::{MAX_FINALITY_BLOCK_BYTES, SumeragiFinalityProof};
 use iroha_fs::PublishMode;
@@ -52,17 +53,10 @@ impl Scan {
         let dir = PrivateDirectory::open(path)?;
         inventory(&dir, last)?;
         let bytes = dir.read(MEMBERSHIP, HISTORY_LIMIT)?;
-        let bounds = norito::canonical_decode_limits(bytes.len());
-        let limits = norito::core::DecodeLimits::new(
-            MAX_ENTRIES,
-            bounds.max_field_bytes(),
-            bounds.max_total_elements(),
-            bounds.max_total_allocated_bytes(),
-            bounds.max_nesting_depth(),
-        );
-        let pairs: Vec<([u8; 32], u64)> = norito::decode_canonical_with_limits(&bytes, limits)?;
-        if pairs.len() > MAX_ENTRIES || norito::encode_canonical(&pairs)? != bytes.as_slice() {
-            return Err("invalid restored membership encoding".into());
+        // Core writes this table as one record, and it can be longer than one codec frame.
+        let pairs: Vec<([u8; 32], u64)> = exact_record(&bytes)?;
+        if pairs.len() > MAX_ENTRIES {
+            return Err("restored membership count exceeds import bound".into());
         }
         // Keep physical order and all duplicates. from_target must check the
         // original index, never a version sorted or rebuilt from receipts.

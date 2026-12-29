@@ -95,6 +95,10 @@ impl LintWarning {
             recipe: None,
         }
     }
+    fn custom(code: &'static str, range: Option<SourceRange>, message: String) -> Self {
+        Self::new(code, LintMessage::Custom { message }).at_source(range)
+    }
+
     fn at_source(mut self, range: Option<SourceRange>) -> Self {
         self.range = range;
         self
@@ -777,15 +781,13 @@ pub fn lint_program(program: &Program) -> Vec<LintWarning> {
 }
 fn lint_program_inline(program: &Program) -> Vec<LintWarning> {
     let mut warnings = Vec::new();
+    let facts = ProgramFacts::new(program);
     lint_unused_state(program, &mut warnings);
-    lint_state_shadowing(program, &mut warnings);
+    lint_state_shadowing(program, &facts, &mut warnings);
     lint_unused_parameters(program, &mut warnings);
     lint_unreachable_after_return(program, &mut warnings);
     lint_pointer_constructor_usage(program, &mut warnings);
-    lint_nonliteral_trigger_specs(program, &mut warnings);
-    lint_nonliteral_state_paths(program, &mut warnings);
-    lint_opaque_access_hints(program, &mut warnings);
-    let facts = ProgramFacts::new(program);
+    lint_runtime_calls(program, &mut warnings);
     let lost_writes = lint_unpersisted_state_copies(program, &facts, &mut warnings);
     lint_kotoage_without_effects(program, &facts, &lost_writes, &mut warnings);
     lint_exact_division(program, &facts, &mut warnings);
@@ -1007,425 +1009,76 @@ fn is_account_access_hint_expr(expr: &Expr) -> bool {
 fn transfer_domain_call_is_hintable(args: &[Expr]) -> bool {
     args.len() == 3 && is_literal_domain_expr(&args[1]) && is_account_access_hint_expr(&args[2])
 }
-fn lint_nonliteral_state_paths(program: &Program, warnings: &mut Vec<LintWarning>) {
+
+fn has_opaque_access(name: &str, args: &[Expr]) -> bool {
+    if name == EXECUTE_INSTRUCTION_CALL {
+        !decode_instruction_box_literal(args).is_some_and(|isi| instruction_box_is_hintable(&isi))
+    } else if name == EXECUTE_QUERY_CALL {
+        !decode_query_request_literal(args).is_some_and(|query| query_request_is_hintable(&query))
+    } else if name == Builtin::TransferDomain.source_name() {
+        !transfer_domain_call_is_hintable(args)
+    } else if let Some(hintable) = escrow_call_is_hintable(name, args) {
+        !hintable
+    } else {
+        OPAQUE_ACCESS_HINT_CALLS.contains(&name)
+    }
+}
+
+fn lint_runtime_calls(program: &Program, warnings: &mut Vec<LintWarning>) {
+    // Keep diagnostics grouped by rule even when calls from different rules interleave.
+    let mut state_paths = Vec::new();
+    let mut opaque = Vec::new();
     for item in &program.items {
-        if let Item::Function(func) = item {
-            lint_state_path_block(&func.body, warnings);
-        }
-    }
-}
-fn lint_state_path_block(block: &Block, warnings: &mut Vec<LintWarning>) {
-    for stmt in &block.statements {
-        lint_state_path_stmt(stmt, warnings);
-    }
-    if let Some(tail) = &block.tail {
-        lint_state_path_expr(tail, warnings);
-    }
-}
-fn lint_state_path_stmt(stmt: &Statement, warnings: &mut Vec<LintWarning>) {
-    match stmt.kind() {
-        Statement::Source { .. } | Statement::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Statement::Let { value, .. } => lint_state_path_expr(value, warnings),
-        Statement::Assign { value, .. } => lint_state_path_expr(value, warnings),
-        Statement::AssignExpr { target, value, .. } => {
-            lint_state_path_expr(target, warnings);
-            lint_state_path_expr(value, warnings);
-        }
-        Statement::Expr(expr) | Statement::Emit(expr) => lint_state_path_expr(expr, warnings),
-        Statement::Return(Some(expr)) => lint_state_path_expr(expr, warnings),
-        // Specifications perform no access.
-        Statement::Return(None)
-        | Statement::Break
-        | Statement::Continue
-        | Statement::Prove(_)
-        | Statement::Ghost { .. } => {}
-        Statement::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            lint_state_path_expr(cond, warnings);
-            lint_state_path_block(then_branch, warnings);
-            if let Some(b) = else_branch {
-                lint_state_path_block(b, warnings);
+        let Item::Function(func) = item else { continue };
+        Visit::Block(&func.body).walk_scoped(WalkScope::Runtime, &mut |node| {
+            let Visit::Expr(expr) = node else { return };
+            let Expr::Call { name, args, .. } = expr.kind() else {
+                return;
+            };
+            if name == Builtin::RegisterTrigger.source_name()
+                && !args.first().is_some_and(is_literal_trigger_spec)
+            {
+                let func_name = &func.name;
+                warnings.push(LintWarning::custom(
+                    "nonliteral-trigger-spec",
+                    expr.source(),
+                    format!(
+                        "trigger spec in `{func_name}` is non-literal; production access \
+                        metadata requires a canonical Json::parse(\"...\") literal"
+                    ),
+                ));
             }
-        }
-        Statement::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            lint_state_path_expr(value, warnings);
-            lint_state_path_block(then_branch, warnings);
-            if let Some(block) = else_branch {
-                lint_state_path_block(block, warnings);
-            }
-        }
-        Statement::While { cond, body } => {
-            lint_state_path_expr(cond, warnings);
-            lint_state_path_block(body, warnings);
-        }
-        Statement::For {
-            init,
-            cond,
-            step,
-            body,
-            ..
-        } => {
-            if let Some(init_stmt) = init {
-                lint_state_path_stmt(init_stmt, warnings);
-            }
-            if let Some(cond_expr) = cond {
-                lint_state_path_expr(cond_expr, warnings);
-            }
-            if let Some(step_stmt) = step {
-                lint_state_path_stmt(step_stmt, warnings);
-            }
-            lint_state_path_block(body, warnings);
-        }
-        Statement::ForEachMap { map, body, .. } => {
-            lint_state_path_expr(map, warnings);
-            lint_state_path_block(body, warnings);
-        }
-    }
-}
-fn lint_state_path_expr(expr: &Expr, warnings: &mut Vec<LintWarning>) {
-    match expr.kind() {
-        Expr::Source { .. } | Expr::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Expr::Call { name, args, .. } => {
             if matches!(
                 Builtin::from_source_name(name),
                 Some(Builtin::StateGet | Builtin::StateSet | Builtin::StateDel)
             ) && let Some(path) = args.first()
                 && !is_literal_state_path(path)
             {
-                warnings.push(LintWarning::new(
+                state_paths.push(LintWarning::custom(
                     "nonliteral-state-path",
-                    LintMessage::Custom {
-                        message: format!(
-                            "{name} uses a non-literal path; production compilation requires compiler-derived bounded state access"
-                        ),
-                    },
-                ).at_source(expr.source()));
+                    expr.source(),
+                    format!(
+                        "{name} uses a non-literal path; production compilation requires \
+                        compiler-derived bounded state access"
+                    ),
+                ));
             }
-            for arg in args {
-                lint_state_path_expr(arg, warnings);
-            }
-        }
-        Expr::Binary { left, right, .. } => {
-            lint_state_path_expr(left, warnings);
-            lint_state_path_expr(right, warnings);
-        }
-        Expr::Unary { expr, .. }
-        | Expr::OptionSome(expr)
-        | Expr::ResultOk(expr)
-        | Expr::ResultErr(expr)
-        | Expr::Propagate(expr) => lint_state_path_expr(expr, warnings),
-        Expr::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            lint_state_path_expr(cond, warnings);
-            lint_state_path_expr(then_expr, warnings);
-            lint_state_path_expr(else_expr, warnings);
-        }
-        Expr::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            lint_state_path_expr(condition, warnings);
-            lint_state_path_block(then_branch, warnings);
-            if let Some(block) = else_branch {
-                lint_state_path_block(block, warnings);
-            }
-        }
-        Expr::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            lint_state_path_expr(value, warnings);
-            lint_state_path_block(then_branch, warnings);
-            if let Some(block) = else_branch {
-                lint_state_path_block(block, warnings);
-            }
-        }
-        Expr::Match { value, arms } => {
-            lint_state_path_expr(value, warnings);
-            for arm in arms {
-                lint_state_path_block(&arm.body, warnings);
-            }
-        }
-        Expr::Tuple(items) | Expr::List(items) => {
-            for item in items {
-                lint_state_path_expr(item, warnings);
-            }
-        }
-        Expr::ListComprehension {
-            expression,
-            source,
-            condition,
-            ..
-        } => {
-            lint_state_path_expr(source, warnings);
-            lint_state_path_expr(expression, warnings);
-            if let Some(condition) = condition {
-                lint_state_path_expr(condition, warnings);
-            }
-        }
-        Expr::StructLiteral { fields, .. } | Expr::ArgumentRecord { fields } => {
-            for field in fields {
-                lint_state_path_expr(&field.value, warnings);
-            }
-        }
-        Expr::JsonObject(entries) => {
-            for entry in entries {
-                lint_state_path_expr(&entry.value, warnings);
-            }
-        }
-        Expr::JsonArray(items) => {
-            for item in items {
-                lint_state_path_expr(item, warnings);
-            }
-        }
-        Expr::Member { object, .. } => lint_state_path_expr(object, warnings),
-        Expr::Index { target, index } => {
-            lint_state_path_expr(target, warnings);
-            lint_state_path_expr(index, warnings);
-        }
-        // Specifications are not executed.
-        Expr::Old(_) | Expr::SpecResult | Expr::Quantified { .. } | Expr::SpecCall { .. } => {}
-        Expr::IntLiteral(_)
-        | Expr::DecimalLiteral(_)
-        | Expr::OptionNone
-        | Expr::Bool(_)
-        | Expr::String(_)
-        | Expr::Bytes(_)
-        | Expr::Ident(_) => {}
-    }
-}
-fn lint_opaque_access_hints(program: &Program, warnings: &mut Vec<LintWarning>) {
-    for item in &program.items {
-        if let Item::Function(func) = item {
-            lint_opaque_access_block(&func.body, warnings);
-        }
-    }
-}
-fn lint_opaque_access_block(block: &Block, warnings: &mut Vec<LintWarning>) {
-    for stmt in &block.statements {
-        lint_opaque_access_stmt(stmt, warnings);
-    }
-    if let Some(tail) = &block.tail {
-        lint_opaque_access_expr(tail, warnings);
-    }
-}
-fn lint_opaque_access_stmt(stmt: &Statement, warnings: &mut Vec<LintWarning>) {
-    match stmt.kind() {
-        Statement::Source { .. } | Statement::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Statement::Let { value, .. } => lint_opaque_access_expr(value, warnings),
-        Statement::Assign { value, .. } => lint_opaque_access_expr(value, warnings),
-        Statement::AssignExpr { target, value, .. } => {
-            lint_opaque_access_expr(target, warnings);
-            lint_opaque_access_expr(value, warnings);
-        }
-        Statement::Expr(expr) | Statement::Emit(expr) => lint_opaque_access_expr(expr, warnings),
-        Statement::Return(Some(expr)) => lint_opaque_access_expr(expr, warnings),
-        Statement::Return(None)
-        | Statement::Break
-        | Statement::Continue
-        | Statement::Prove(_)
-        | Statement::Ghost { .. } => {}
-        Statement::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            lint_opaque_access_expr(cond, warnings);
-            lint_opaque_access_block(then_branch, warnings);
-            if let Some(b) = else_branch {
-                lint_opaque_access_block(b, warnings);
-            }
-        }
-        Statement::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            lint_opaque_access_expr(value, warnings);
-            lint_opaque_access_block(then_branch, warnings);
-            if let Some(block) = else_branch {
-                lint_opaque_access_block(block, warnings);
-            }
-        }
-        Statement::While { cond, body } => {
-            lint_opaque_access_expr(cond, warnings);
-            lint_opaque_access_block(body, warnings);
-        }
-        Statement::For {
-            init,
-            cond,
-            step,
-            body,
-            ..
-        } => {
-            if let Some(init_stmt) = init {
-                lint_opaque_access_stmt(init_stmt, warnings);
-            }
-            if let Some(cond_expr) = cond {
-                lint_opaque_access_expr(cond_expr, warnings);
-            }
-            if let Some(step_stmt) = step {
-                lint_opaque_access_stmt(step_stmt, warnings);
-            }
-            lint_opaque_access_block(body, warnings);
-        }
-        Statement::ForEachMap { map, body, .. } => {
-            lint_opaque_access_expr(map, warnings);
-            lint_opaque_access_block(body, warnings);
-        }
-    }
-}
-fn lint_opaque_access_expr(expr: &Expr, warnings: &mut Vec<LintWarning>) {
-    match expr.kind() {
-        Expr::Source { .. } | Expr::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Expr::Call { name, args, .. } => {
-            let warn = if name == EXECUTE_INSTRUCTION_CALL {
-                !decode_instruction_box_literal(args)
-                    .map(|isi| instruction_box_is_hintable(&isi))
-                    .unwrap_or(false)
-            } else if name == EXECUTE_QUERY_CALL {
-                !decode_query_request_literal(args)
-                    .map(|query| query_request_is_hintable(&query))
-                    .unwrap_or(false)
-            } else if name == Builtin::TransferDomain.source_name() {
-                !transfer_domain_call_is_hintable(args)
-            } else if let Some(hintable) = escrow_call_is_hintable(name, args) {
-                !hintable
-            } else {
-                OPAQUE_ACCESS_HINT_CALLS.contains(&name.as_str())
-            };
-            if warn {
-                warnings.push(LintWarning::new(
+            if has_opaque_access(name, args) {
+                opaque.push(LintWarning::custom(
                     "opaque-access-hints",
-                    LintMessage::Custom {
-                        message: format!(
-                            "call to `{name}` uses host access the compiler cannot describe precisely, so transactions calling it are scheduled conservatively"
-                        ),
-                    },
-                ).at_source(expr.source()));
+                    expr.source(),
+                    format!(
+                        "call to `{name}` uses host access the compiler cannot describe \
+                        precisely, so transactions calling it are scheduled conservatively"
+                    ),
+                ));
             }
-            for arg in args {
-                lint_opaque_access_expr(arg, warnings);
-            }
-        }
-        Expr::Binary { left, right, .. } => {
-            lint_opaque_access_expr(left, warnings);
-            lint_opaque_access_expr(right, warnings);
-        }
-        Expr::Unary { expr, .. }
-        | Expr::OptionSome(expr)
-        | Expr::ResultOk(expr)
-        | Expr::ResultErr(expr)
-        | Expr::Propagate(expr) => lint_opaque_access_expr(expr, warnings),
-        Expr::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            lint_opaque_access_expr(cond, warnings);
-            lint_opaque_access_expr(then_expr, warnings);
-            lint_opaque_access_expr(else_expr, warnings);
-        }
-        Expr::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            lint_opaque_access_expr(condition, warnings);
-            lint_opaque_access_block(then_branch, warnings);
-            if let Some(block) = else_branch {
-                lint_opaque_access_block(block, warnings);
-            }
-        }
-        Expr::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            lint_opaque_access_expr(value, warnings);
-            lint_opaque_access_block(then_branch, warnings);
-            if let Some(block) = else_branch {
-                lint_opaque_access_block(block, warnings);
-            }
-        }
-        Expr::Match { value, arms } => {
-            lint_opaque_access_expr(value, warnings);
-            for arm in arms {
-                lint_opaque_access_block(&arm.body, warnings);
-            }
-        }
-        Expr::Tuple(items) | Expr::List(items) => {
-            for item in items {
-                lint_opaque_access_expr(item, warnings);
-            }
-        }
-        Expr::ListComprehension {
-            expression,
-            source,
-            condition,
-            ..
-        } => {
-            lint_opaque_access_expr(source, warnings);
-            lint_opaque_access_expr(expression, warnings);
-            if let Some(condition) = condition {
-                lint_opaque_access_expr(condition, warnings);
-            }
-        }
-        Expr::StructLiteral { fields, .. } | Expr::ArgumentRecord { fields } => {
-            for field in fields {
-                lint_opaque_access_expr(&field.value, warnings);
-            }
-        }
-        Expr::JsonObject(entries) => {
-            for entry in entries {
-                lint_opaque_access_expr(&entry.value, warnings);
-            }
-        }
-        Expr::JsonArray(items) => {
-            for item in items {
-                lint_opaque_access_expr(item, warnings);
-            }
-        }
-        Expr::Member { object, .. } => lint_opaque_access_expr(object, warnings),
-        Expr::Index { target, index } => {
-            lint_opaque_access_expr(target, warnings);
-            lint_opaque_access_expr(index, warnings);
-        }
-        // Specifications are not executed.
-        Expr::Old(_) | Expr::SpecResult | Expr::Quantified { .. } | Expr::SpecCall { .. } => {}
-        Expr::IntLiteral(_)
-        | Expr::DecimalLiteral(_)
-        | Expr::OptionNone
-        | Expr::Bool(_)
-        | Expr::String(_)
-        | Expr::Bytes(_)
-        | Expr::Ident(_) => {}
+        });
     }
+    warnings.extend(state_paths);
+    warnings.extend(opaque);
 }
+
 fn is_literal_state_key(expr: &Expr) -> bool {
     match expr.kind() {
         Expr::Source { .. } | Expr::Resolved { .. } => {
@@ -1513,8 +1166,47 @@ fn is_literal_state_path(expr: &Expr) -> bool {
         _ => false,
     }
 }
-fn lint_unused_state(program: &Program, warnings: &mut Vec<LintWarning>) {
-    let state_names: Vec<String> = program
+
+/// This also runs on the caller's stack when checking an assembled source unit.
+/// Track only names that still need a use, with an explicit stack for deep inputs.
+fn mark_uses(root: Visit<'_>, unused: &mut HashSet<String>) {
+    let mut pending = vec![(root, false)];
+    while let Some((node, in_expression)) = pending.pop() {
+        if unused.is_empty() {
+            break;
+        }
+        // A plain assignment counts as a use in the statement tree. Within
+        // an expression (including its branch blocks), count identifiers only.
+        match node {
+            Visit::Expr(expr) => {
+                if let Expr::Ident(name) = expr.kind() {
+                    unused.remove(name);
+                }
+            }
+            Visit::Statement(stmt) if !in_expression => {
+                if let Statement::Assign { name, .. } = stmt.kind() {
+                    unused.remove(name);
+                }
+            }
+            _ => {}
+        }
+        let in_expression = in_expression || matches!(node, Visit::Expr(_));
+        node.children(WalkScope::All, &mut |child| {
+            pending.push((child, in_expression))
+        });
+    }
+}
+
+fn mark_function_uses(func: &crate::ast::Function, unused: &mut HashSet<String>) {
+    for expr in func.spec.expressions() {
+        mark_uses(Visit::Expr(expr), unused);
+    }
+    mark_uses(Visit::Block(&func.body), unused);
+}
+
+/// States unused across every native file assembled into one source unit.
+pub(crate) fn unused_state_names(program: &Program) -> HashSet<String> {
+    let mut unused: HashSet<_> = program
         .items
         .iter()
         .filter_map(|item| match item {
@@ -1522,327 +1214,35 @@ fn lint_unused_state(program: &Program, warnings: &mut Vec<LintWarning>) {
             _ => None,
         })
         .collect();
-    if state_names.is_empty() {
-        return;
-    }
-    let state_lookup: HashSet<String> = state_names.iter().cloned().collect();
-    let mut used: HashSet<String> = HashSet::new();
-    let mut stmt_stack: Vec<&Statement> = Vec::new();
     for item in &program.items {
-        if let Item::Invariant(invariant) = item {
-            record_expr_idents(&invariant.condition, &state_lookup, &mut used);
+        if unused.is_empty() {
+            break;
         }
-        if let Item::Function(func) = item {
-            for expression in func.spec.expressions() {
-                record_expr_idents(expression, &state_lookup, &mut used);
-            }
-            if let Some(tail) = &func.body.tail {
-                record_expr_idents(tail, &state_lookup, &mut used);
-            }
-            for stmt in func.body.statements.iter().rev() {
-                stmt_stack.push(stmt);
-            }
+        match item {
+            Item::Function(func) => mark_function_uses(func, &mut unused),
+            Item::Invariant(invariant) => mark_uses(Visit::Expr(&invariant.condition), &mut unused),
+            _ => {}
         }
     }
-    while let Some(stmt) = stmt_stack.pop() {
-        match stmt.kind() {
-            Statement::Source { .. } | Statement::Resolved { .. } => {
-                unreachable!("kind() strips provenance wrappers")
-            }
-            Statement::Let { value, .. } => {
-                record_expr_idents(value, &state_lookup, &mut used);
-            }
-            Statement::Assign { name, value } => {
-                if state_lookup.contains(name) {
-                    used.insert(name.clone());
-                }
-                record_expr_idents(value, &state_lookup, &mut used);
-            }
-            Statement::AssignExpr { target, value, .. } => {
-                record_expr_idents(target, &state_lookup, &mut used);
-                record_expr_idents(value, &state_lookup, &mut used);
-            }
-            Statement::Expr(expr)
-            | Statement::Emit(expr)
-            | Statement::Prove(expr)
-            | Statement::Ghost { value: expr, .. } => {
-                record_expr_idents(expr, &state_lookup, &mut used);
-            }
-            Statement::Return(Some(expr)) => {
-                record_expr_idents(expr, &state_lookup, &mut used);
-            }
-            Statement::Return(None) | Statement::Break | Statement::Continue => {}
-            Statement::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                record_expr_idents(cond, &state_lookup, &mut used);
-                for stmt in then_branch.statements.iter().rev() {
-                    stmt_stack.push(stmt);
-                }
-                if let Some(else_block) = else_branch {
-                    if let Some(tail) = &else_block.tail {
-                        record_expr_idents(tail, &state_lookup, &mut used);
-                    }
-                    for stmt in else_block.statements.iter().rev() {
-                        stmt_stack.push(stmt);
-                    }
-                }
-                if let Some(tail) = &then_branch.tail {
-                    record_expr_idents(tail, &state_lookup, &mut used);
-                }
-            }
-            Statement::IfLet {
-                value,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                record_expr_idents(value, &state_lookup, &mut used);
-                if let Some(tail) = &then_branch.tail {
-                    record_expr_idents(tail, &state_lookup, &mut used);
-                }
-                for stmt in then_branch.statements.iter().rev() {
-                    stmt_stack.push(stmt);
-                }
-                if let Some(else_block) = else_branch {
-                    if let Some(tail) = &else_block.tail {
-                        record_expr_idents(tail, &state_lookup, &mut used);
-                    }
-                    for stmt in else_block.statements.iter().rev() {
-                        stmt_stack.push(stmt);
-                    }
-                }
-            }
-            Statement::While { cond, body } => {
-                record_expr_idents(cond, &state_lookup, &mut used);
-                if let Some(tail) = &body.tail {
-                    record_expr_idents(tail, &state_lookup, &mut used);
-                }
-                for stmt in body.statements.iter().rev() {
-                    stmt_stack.push(stmt);
-                }
-            }
-            Statement::For {
-                line: _,
-                init,
-                cond,
-                step,
-                invariants,
-                body,
-            } => {
-                for invariant in invariants {
-                    record_expr_idents(invariant, &state_lookup, &mut used);
-                }
-                if let Some(init_stmt) = init {
-                    stmt_stack.push(&**init_stmt);
-                }
-                if let Some(cond_expr) = cond {
-                    record_expr_idents(cond_expr, &state_lookup, &mut used);
-                }
-                if let Some(step_stmt) = step {
-                    stmt_stack.push(&**step_stmt);
-                }
-                if let Some(tail) = &body.tail {
-                    record_expr_idents(tail, &state_lookup, &mut used);
-                }
-                for stmt in body.statements.iter().rev() {
-                    stmt_stack.push(stmt);
-                }
-            }
-            Statement::ForEachMap {
-                map,
-                invariants,
-                body,
-                ..
-            } => {
-                for invariant in invariants {
-                    record_expr_idents(invariant, &state_lookup, &mut used);
-                }
-                record_expr_idents(map, &state_lookup, &mut used);
-                if let Some(tail) = &body.tail {
-                    record_expr_idents(tail, &state_lookup, &mut used);
-                }
-                for stmt in body.statements.iter().rev() {
-                    stmt_stack.push(stmt);
-                }
-            }
-        }
-    }
-    for name in state_names {
-        if !used.contains(&name) {
+    unused
+}
+
+fn lint_unused_state(program: &Program, warnings: &mut Vec<LintWarning>) {
+    let unused = unused_state_names(program);
+    for item in &program.items {
+        if let Item::State(state) = item
+            && unused.contains(&state.name)
+        {
             warnings.push(LintWarning::new(
                 "unused-state",
-                LintMessage::UnusedState { name },
+                LintMessage::UnusedState {
+                    name: state.name.clone(),
+                },
             ));
         }
     }
 }
-/// States unused across every native file assembled into one source unit.
-pub(crate) fn unused_state_names(program: &Program) -> HashSet<String> {
-    let mut warnings = Vec::new();
-    lint_unused_state(program, &mut warnings);
-    warnings
-        .into_iter()
-        .filter_map(|warning| match warning.message {
-            LintMessage::UnusedState { name } => Some(name),
-            _ => None,
-        })
-        .collect()
-}
-fn lint_state_shadowing(program: &Program, warnings: &mut Vec<LintWarning>) {
-    let state_names: HashSet<String> = program
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::State(state) => Some(state.name.clone()),
-            _ => None,
-        })
-        .collect();
-    if state_names.is_empty() {
-        return;
-    }
-    for item in &program.items {
-        if let Item::Function(func) = item {
-            for param in &func.params {
-                let name = &param.name;
-                if state_names.contains(name) && !name.starts_with('_') {
-                    warnings.push(LintWarning::new(
-                        "state-shadowed",
-                        LintMessage::StateShadowed {
-                            func: func.name.clone(),
-                            name: name.clone(),
-                            context: StateShadowContext::Parameter,
-                        },
-                    ));
-                }
-            }
-            lint_statement_shadowing_block(&func.body, &state_names, warnings, &func.name);
-        }
-    }
-}
-fn lint_statement_shadowing_block(
-    block: &Block,
-    state_names: &HashSet<String>,
-    warnings: &mut Vec<LintWarning>,
-    func_name: &str,
-) {
-    for stmt in &block.statements {
-        lint_statement_state_shadowing(stmt, state_names, warnings, func_name);
-    }
-}
-fn lint_statement_state_shadowing(
-    stmt: &Statement,
-    state_names: &HashSet<String>,
-    warnings: &mut Vec<LintWarning>,
-    func_name: &str,
-) {
-    match stmt.kind() {
-        Statement::Source { .. } | Statement::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Statement::Let { pat, .. } => {
-            let mut bound_names = Vec::new();
-            collect_pattern_names(pat, &mut bound_names);
-            for name in bound_names {
-                if state_names.contains(name) && !name.starts_with('_') {
-                    warnings.push(
-                        LintWarning::new(
-                            "state-shadowed",
-                            LintMessage::StateShadowed {
-                                func: func_name.to_owned(),
-                                name: name.to_owned(),
-                                context: StateShadowContext::Binding,
-                            },
-                        )
-                        .at_source(stmt.source()),
-                    );
-                }
-            }
-        }
-        Statement::Assign { .. }
-        | Statement::AssignExpr { .. }
-        | Statement::Expr(_)
-        | Statement::Emit(_)
-        | Statement::Return(_)
-        | Statement::Break
-        | Statement::Continue
-        | Statement::Prove(_)
-        | Statement::Ghost { .. } => {}
-        Statement::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            lint_statement_shadowing_block(then_branch, state_names, warnings, func_name);
-            if let Some(else_block) = else_branch {
-                lint_statement_shadowing_block(else_block, state_names, warnings, func_name);
-            }
-        }
-        Statement::IfLet {
-            pattern,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            if let Some(PatternBinding::Name(name)) = &pattern.binding
-                && state_names.contains(name)
-                && !name.starts_with('_')
-            {
-                warnings.push(
-                    LintWarning::new(
-                        "state-shadowed",
-                        LintMessage::StateShadowed {
-                            func: func_name.to_owned(),
-                            name: name.clone(),
-                            context: StateShadowContext::Binding,
-                        },
-                    )
-                    .at_source(stmt.source()),
-                );
-            }
-            lint_statement_shadowing_block(then_branch, state_names, warnings, func_name);
-            if let Some(else_block) = else_branch {
-                lint_statement_shadowing_block(else_block, state_names, warnings, func_name);
-            }
-        }
-        Statement::While { body, .. } => {
-            lint_statement_shadowing_block(body, state_names, warnings, func_name);
-        }
-        Statement::For {
-            init, step, body, ..
-        } => {
-            if let Some(init_stmt) = init.as_deref() {
-                lint_statement_state_shadowing(init_stmt, state_names, warnings, func_name);
-            }
-            if let Some(step_stmt) = step.as_deref() {
-                lint_statement_state_shadowing(step_stmt, state_names, warnings, func_name);
-            }
-            lint_statement_shadowing_block(body, state_names, warnings, func_name);
-        }
-        Statement::ForEachMap { pat, body, .. } => {
-            let mut names = Vec::new();
-            collect_pattern_names(pat, &mut names);
-            for name in names {
-                if state_names.contains(name) && !name.starts_with('_') {
-                    warnings.push(
-                        LintWarning::new(
-                            "state-shadowed",
-                            LintMessage::StateShadowed {
-                                func: func_name.to_owned(),
-                                name: name.to_owned(),
-                                context: StateShadowContext::MapBinding,
-                            },
-                        )
-                        .at_source(stmt.source()),
-                    );
-                }
-            }
-            lint_statement_shadowing_block(body, state_names, warnings, func_name);
-        }
-    }
-}
+
 /// Report unused parameters of private functions.
 ///
 /// Parameters of kotoage, view, and lifecycle declarations are argument keys of
@@ -1850,170 +1250,86 @@ fn lint_statement_state_shadowing(
 /// so they are never reported (see `underscore-public-parameter`).
 fn lint_unused_parameters(program: &Program, warnings: &mut Vec<LintWarning>) {
     for item in &program.items {
-        if let Item::Function(func) = item
-            && func.modifiers.kind == crate::ast::FunctionKind::Private
-        {
-            let param_names: Vec<String> = func
-                .params
-                .iter()
-                .map(|param| param.name.clone())
-                .filter(|name| !name.starts_with('_'))
-                .collect();
-            if param_names.is_empty() {
-                continue;
-            }
-            let lookup: HashSet<String> = param_names.iter().cloned().collect();
-            let mut used: HashSet<String> = HashSet::new();
-            let mut stmt_stack: Vec<&Statement> = Vec::new();
-            for expression in func.spec.expressions() {
-                record_expr_idents(expression, &lookup, &mut used);
-            }
-            if let Some(tail) = &func.body.tail {
-                record_expr_idents(tail, &lookup, &mut used);
-            }
-            for stmt in func.body.statements.iter().rev() {
-                stmt_stack.push(stmt);
-            }
-            while let Some(stmt) = stmt_stack.pop() {
-                match stmt.kind() {
-                    Statement::Source { .. } | Statement::Resolved { .. } => {
-                        unreachable!("kind() strips provenance wrappers")
-                    }
-                    Statement::Let { value, .. } => {
-                        record_expr_idents(value, &lookup, &mut used);
-                    }
-                    Statement::Assign { name, value } => {
-                        if lookup.contains(name) {
-                            used.insert(name.clone());
-                        }
-                        record_expr_idents(value, &lookup, &mut used);
-                    }
-                    Statement::AssignExpr { target, value, .. } => {
-                        record_expr_idents(target, &lookup, &mut used);
-                        record_expr_idents(value, &lookup, &mut used);
-                    }
-                    Statement::Expr(expr)
-                    | Statement::Emit(expr)
-                    | Statement::Prove(expr)
-                    | Statement::Ghost { value: expr, .. } => {
-                        record_expr_idents(expr, &lookup, &mut used);
-                    }
-                    Statement::Return(Some(expr)) => {
-                        record_expr_idents(expr, &lookup, &mut used);
-                    }
-                    Statement::Return(None) | Statement::Break | Statement::Continue => {}
-                    Statement::If {
-                        cond,
-                        then_branch,
-                        else_branch,
-                    } => {
-                        record_expr_idents(cond, &lookup, &mut used);
-                        for stmt in then_branch.statements.iter().rev() {
-                            stmt_stack.push(stmt);
-                        }
-                        if let Some(else_block) = else_branch {
-                            if let Some(tail) = &else_block.tail {
-                                record_expr_idents(tail, &lookup, &mut used);
-                            }
-                            for stmt in else_block.statements.iter().rev() {
-                                stmt_stack.push(stmt);
-                            }
-                        }
-                        if let Some(tail) = &then_branch.tail {
-                            record_expr_idents(tail, &lookup, &mut used);
-                        }
-                    }
-                    Statement::IfLet {
-                        value,
-                        then_branch,
-                        else_branch,
-                        ..
-                    } => {
-                        record_expr_idents(value, &lookup, &mut used);
-                        if let Some(tail) = &then_branch.tail {
-                            record_expr_idents(tail, &lookup, &mut used);
-                        }
-                        for stmt in then_branch.statements.iter().rev() {
-                            stmt_stack.push(stmt);
-                        }
-                        if let Some(else_block) = else_branch {
-                            if let Some(tail) = &else_block.tail {
-                                record_expr_idents(tail, &lookup, &mut used);
-                            }
-                            for stmt in else_block.statements.iter().rev() {
-                                stmt_stack.push(stmt);
-                            }
-                        }
-                    }
-                    Statement::While { cond, body } => {
-                        record_expr_idents(cond, &lookup, &mut used);
-                        if let Some(tail) = &body.tail {
-                            record_expr_idents(tail, &lookup, &mut used);
-                        }
-                        for stmt in body.statements.iter().rev() {
-                            stmt_stack.push(stmt);
-                        }
-                    }
-                    Statement::For {
-                        init,
-                        cond,
-                        step,
-                        invariants,
-                        body,
-                        ..
-                    } => {
-                        for invariant in invariants {
-                            record_expr_idents(invariant, &lookup, &mut used);
-                        }
-                        if let Some(init_stmt) = init {
-                            stmt_stack.push(&**init_stmt);
-                        }
-                        if let Some(cond_expr) = cond {
-                            record_expr_idents(cond_expr, &lookup, &mut used);
-                        }
-                        if let Some(step_stmt) = step {
-                            stmt_stack.push(&**step_stmt);
-                        }
-                        if let Some(tail) = &body.tail {
-                            record_expr_idents(tail, &lookup, &mut used);
-                        }
-                        for stmt in body.statements.iter().rev() {
-                            stmt_stack.push(stmt);
-                        }
-                    }
-                    Statement::ForEachMap {
-                        map,
-                        invariants,
-                        body,
-                        ..
-                    } => {
-                        for invariant in invariants {
-                            record_expr_idents(invariant, &lookup, &mut used);
-                        }
-                        record_expr_idents(map, &lookup, &mut used);
-                        if let Some(tail) = &body.tail {
-                            record_expr_idents(tail, &lookup, &mut used);
-                        }
-                        for stmt in body.statements.iter().rev() {
-                            stmt_stack.push(stmt);
-                        }
-                    }
-                }
-            }
-            for name in param_names {
-                if !used.contains(&name) {
-                    warnings.push(LintWarning::new(
-                        "unused-parameter",
-                        LintMessage::UnusedParameter {
-                            func: func.name.clone(),
-                            name,
-                        },
-                    ));
-                }
+        let Item::Function(func) = item else { continue };
+        if func.modifiers.kind != crate::ast::FunctionKind::Private {
+            continue;
+        }
+        let mut unused: HashSet<_> = func
+            .params
+            .iter()
+            .filter(|param| !param.name.starts_with('_'))
+            .map(|param| param.name.clone())
+            .collect();
+        if unused.is_empty() {
+            continue;
+        }
+        mark_function_uses(func, &mut unused);
+        for param in &func.params {
+            if unused.contains(&param.name) {
+                warnings.push(LintWarning::new(
+                    "unused-parameter",
+                    LintMessage::UnusedParameter {
+                        func: func.name.clone(),
+                        name: param.name.clone(),
+                    },
+                ));
             }
         }
     }
 }
+
+fn lint_state_shadowing(
+    program: &Program,
+    facts: &ProgramFacts<'_>,
+    warnings: &mut Vec<LintWarning>,
+) {
+    if facts.states.is_empty() {
+        return;
+    }
+    for item in &program.items {
+        let Item::Function(func) = item else { continue };
+        let mut check = |name: &str, context, source| {
+            if !name.starts_with('_') && facts.states.contains_key(name) {
+                warnings.push(
+                    LintWarning::new(
+                        "state-shadowed",
+                        LintMessage::StateShadowed {
+                            func: func.name.clone(),
+                            name: name.to_owned(),
+                            context,
+                        },
+                    )
+                    .at_source(source),
+                );
+            }
+        };
+        for param in &func.params {
+            check(&param.name, StateShadowContext::Parameter, None);
+        }
+        Visit::Block(&func.body).walk_statements(
+            StatementScope::All,
+            &mut |stmt| match stmt.kind() {
+                Statement::Let { pat, .. } => {
+                    for name in pattern_names(pat) {
+                        check(name, StateShadowContext::Binding, stmt.source());
+                    }
+                }
+                Statement::IfLet { pattern, .. } => {
+                    if let Some(PatternBinding::Name(name)) = &pattern.binding {
+                        check(name, StateShadowContext::Binding, stmt.source());
+                    }
+                }
+                Statement::ForEachMap { pat, .. } => {
+                    for name in pattern_names(pat) {
+                        check(name, StateShadowContext::MapBinding, stmt.source());
+                    }
+                }
+                _ => {}
+            },
+        );
+    }
+}
+
 fn lint_unreachable_after_return(program: &Program, warnings: &mut Vec<LintWarning>) {
     for item in &program.items {
         if let Item::Function(func) = item {
@@ -2085,227 +1401,6 @@ fn lint_unreachable_after_return(program: &Program, warnings: &mut Vec<LintWarni
         }
     }
 }
-fn collect_pattern_names<'a>(pattern: &'a Pattern, out: &mut Vec<&'a str>) {
-    match pattern {
-        Pattern::Name(name) => out.push(name.as_str()),
-        Pattern::Struct { fields, .. } => {
-            out.extend(fields.iter().map(|field| field.binding.as_str()));
-        }
-        Pattern::Tuple(names) => {
-            for name in names {
-                out.push(name.as_str());
-            }
-        }
-    }
-}
-fn record_expr_idents(expr: &Expr, state_lookup: &HashSet<String>, hits: &mut HashSet<String>) {
-    let mut stack = vec![expr];
-    while let Some(e) = stack.pop() {
-        match e.kind() {
-            Expr::Source { .. } | Expr::Resolved { .. } => {
-                unreachable!("kind() strips provenance wrappers")
-            }
-            Expr::Ident(name) => {
-                if state_lookup.contains(name) {
-                    hits.insert(name.clone());
-                }
-            }
-            Expr::Binary { left, right, .. } => {
-                stack.push(left);
-                stack.push(right);
-            }
-            Expr::Unary { expr, .. }
-            | Expr::OptionSome(expr)
-            | Expr::ResultOk(expr)
-            | Expr::ResultErr(expr)
-            | Expr::Propagate(expr) => {
-                stack.push(expr);
-            }
-            Expr::Conditional {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                stack.push(cond);
-                stack.push(then_expr);
-                stack.push(else_expr);
-            }
-            Expr::If {
-                condition,
-                then_branch,
-                else_branch,
-            } => {
-                stack.push(condition);
-                record_block_idents(then_branch, state_lookup, hits);
-                if let Some(block) = else_branch {
-                    record_block_idents(block, state_lookup, hits);
-                }
-            }
-            Expr::IfLet {
-                value,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                stack.push(value);
-                record_block_idents(then_branch, state_lookup, hits);
-                if let Some(block) = else_branch {
-                    record_block_idents(block, state_lookup, hits);
-                }
-            }
-            Expr::Match { value, arms } => {
-                stack.push(value);
-                for arm in arms {
-                    record_block_idents(&arm.body, state_lookup, hits);
-                }
-            }
-            Expr::Old(value) | Expr::Quantified { body: value, .. } => stack.push(value),
-            Expr::Call { args, .. } | Expr::SpecCall { args, .. } => {
-                for arg in args {
-                    stack.push(arg);
-                }
-            }
-            Expr::Tuple(values) | Expr::List(values) => {
-                for elem in values {
-                    stack.push(elem);
-                }
-            }
-            Expr::ListComprehension {
-                expression,
-                source,
-                condition,
-                ..
-            } => {
-                stack.push(source);
-                stack.push(expression);
-                if let Some(condition) = condition {
-                    stack.push(condition);
-                }
-            }
-            Expr::StructLiteral { fields, .. } | Expr::ArgumentRecord { fields } => {
-                for field in fields {
-                    stack.push(&field.value);
-                }
-            }
-            Expr::JsonObject(entries) => {
-                for entry in entries {
-                    stack.push(&entry.value);
-                }
-            }
-            Expr::JsonArray(items) => {
-                for item in items {
-                    stack.push(item);
-                }
-            }
-            Expr::Member { object, .. } => {
-                stack.push(object);
-            }
-            Expr::Index { target, index } => {
-                stack.push(target);
-                stack.push(index);
-            }
-            Expr::Bool(_)
-            | Expr::IntLiteral(_)
-            | Expr::DecimalLiteral(_)
-            | Expr::OptionNone
-            | Expr::String(_)
-            | Expr::SpecResult
-            | Expr::Bytes(_) => {}
-        }
-    }
-}
-fn record_block_idents(block: &Block, lookup: &HashSet<String>, hits: &mut HashSet<String>) {
-    for statement in &block.statements {
-        record_statement_idents(statement, lookup, hits);
-    }
-    if let Some(tail) = &block.tail {
-        record_expr_idents(tail, lookup, hits);
-    }
-}
-fn record_statement_idents(
-    statement: &Statement,
-    lookup: &HashSet<String>,
-    hits: &mut HashSet<String>,
-) {
-    match statement.kind() {
-        Statement::Source { .. } | Statement::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Statement::Let { value, .. }
-        | Statement::Assign { value, .. }
-        | Statement::Expr(value)
-        | Statement::Emit(value)
-        | Statement::Prove(value)
-        | Statement::Ghost { value, .. }
-        | Statement::Return(Some(value)) => record_expr_idents(value, lookup, hits),
-        Statement::AssignExpr { target, value, .. } => {
-            record_expr_idents(target, lookup, hits);
-            record_expr_idents(value, lookup, hits);
-        }
-        Statement::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            record_expr_idents(cond, lookup, hits);
-            record_block_idents(then_branch, lookup, hits);
-            if let Some(block) = else_branch {
-                record_block_idents(block, lookup, hits);
-            }
-        }
-        Statement::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            record_expr_idents(value, lookup, hits);
-            record_block_idents(then_branch, lookup, hits);
-            if let Some(block) = else_branch {
-                record_block_idents(block, lookup, hits);
-            }
-        }
-        Statement::While { cond, body } => {
-            record_expr_idents(cond, lookup, hits);
-            record_block_idents(body, lookup, hits);
-        }
-        Statement::For {
-            init,
-            cond,
-            step,
-            invariants,
-            body,
-            ..
-        } => {
-            for invariant in invariants {
-                record_expr_idents(invariant, lookup, hits);
-            }
-            if let Some(statement) = init {
-                record_statement_idents(statement, lookup, hits);
-            }
-            if let Some(cond) = cond {
-                record_expr_idents(cond, lookup, hits);
-            }
-            if let Some(statement) = step {
-                record_statement_idents(statement, lookup, hits);
-            }
-            record_block_idents(body, lookup, hits);
-        }
-        Statement::ForEachMap {
-            map,
-            invariants,
-            body,
-            ..
-        } => {
-            for invariant in invariants {
-                record_expr_idents(invariant, lookup, hits);
-            }
-            record_expr_idents(map, lookup, hits);
-            record_block_idents(body, lookup, hits);
-        }
-        Statement::Return(None) | Statement::Break | Statement::Continue => {}
-    }
-}
 const POINTER_CONSTRUCTORS: &[PointerConstructor] = &[
     PointerConstructor::AccountId,
     PointerConstructor::AssetDefinition,
@@ -2316,9 +1411,24 @@ const POINTER_CONSTRUCTORS: &[PointerConstructor] = &[
     PointerConstructor::Json,
     PointerConstructor::DataSpaceId,
 ];
-/// Literals are reusable only within the same constructor and result type.
-/// Each entry lists the source range of every occurrence in source order.
-type PointerLiteralOccurrences = BTreeMap<(String, String), Vec<Option<SourceRange>>>;
+
+/// A literal and its constructor. Different result types cannot share a binding.
+type PointerLiteral<'a> = (&'a str, &'a str);
+
+fn pointer_literal(expr: &Expr) -> Option<(&str, &str, Option<SourceRange>)> {
+    let Expr::Call { name, args, .. } = expr.kind() else {
+        return None;
+    };
+    let first = args.first()?;
+    let Expr::String(literal) = first.kind() else {
+        return None;
+    };
+    POINTER_CONSTRUCTORS
+        .iter()
+        .any(|ctor| Builtin::PointerConstructor(*ctor).source_name() == name)
+        .then(|| (literal.as_str(), name.as_str(), first.source()))
+}
+
 /// Render a string literal in Kotodama source syntax.
 fn kotodama_string_literal(value: &str) -> String {
     let mut rendered = String::with_capacity(value.len() + 2);
@@ -2335,31 +1445,29 @@ fn kotodama_string_literal(value: &str) -> String {
     rendered.push('"');
     rendered
 }
+
 fn lint_pointer_constructor_usage(program: &Program, warnings: &mut Vec<LintWarning>) {
-    let constructors: HashSet<&str> = POINTER_CONSTRUCTORS
-        .iter()
-        .map(|constructor| Builtin::PointerConstructor(*constructor).source_name())
-        .collect();
-    let mut literal_counts = PointerLiteralOccurrences::new();
-    let mut named = BTreeMap::<(String, String), &str>::new();
+    let mut literal_counts = BTreeMap::<PointerLiteral<'_>, Vec<Option<SourceRange>>>::new();
+    let mut named = BTreeMap::new();
     for item in &program.items {
         match item {
             Item::Function(func) => {
-                collect_pointer_literals_from_block(&func.body, &constructors, &mut literal_counts);
-                lint_unused_pointer_constructor_block(
-                    &func.body,
-                    &constructors,
-                    &func.name,
-                    warnings,
-                );
+                Visit::Block(&func.body).walk_scoped(WalkScope::PointerLiterals, &mut |node| {
+                    if let Visit::Expr(expr) = node
+                        && let Some((literal, constructor, source)) = pointer_literal(expr)
+                    {
+                        literal_counts
+                            .entry((literal, constructor))
+                            .or_default()
+                            .push(source);
+                    }
+                });
+                lint_unused_pointer_constructors(&func.body, &func.name, warnings);
             }
             Item::Const(constant) => {
-                if let Expr::Call { name, args, .. } = constant.value.kind()
-                    && constructors.contains(name.as_str())
-                    && let Some(Expr::String(literal)) = args.first().map(Expr::kind)
-                {
+                if let Some((literal, constructor, _)) = pointer_literal(&constant.value) {
                     named
-                        .entry((literal.clone(), name.clone()))
+                        .entry((literal, constructor))
                         .or_insert(constant.name.as_str());
                 }
             }
@@ -2370,12 +1478,9 @@ fn lint_pointer_constructor_usage(program: &Program, warnings: &mut Vec<LintWarn
         if occurrences.len() < 2 {
             continue;
         }
-        let type_name = constructor
-            .split("::")
-            .next()
-            .unwrap_or(constructor.as_str());
-        let call = format!("{constructor}({})", kotodama_string_literal(&literal));
-        let help = if let Some(existing) = named.get(&(literal.clone(), constructor.clone())) {
+        let type_name = constructor.split("::").next().unwrap_or(constructor);
+        let call = format!("{constructor}({})", kotodama_string_literal(literal));
+        let help = if let Some(existing) = named.get(&(literal, constructor)) {
             format!(
                 "The constant `{existing}` already holds this value; use `{existing}` instead of repeating the literal."
             )
@@ -2387,16 +1492,14 @@ fn lint_pointer_constructor_usage(program: &Program, warnings: &mut Vec<LintWarn
                  lets reviewers see what it stands for: `const {type_name} NAME = {call};`."
             )
         };
-        let mut warning = LintWarning::new(
+        let mut warning = LintWarning::custom(
             "duplicate-pointer-literal",
-            LintMessage::Custom {
-                message: format!(
-                    "the same `{constructor}` literal appears {} times in this seiyaku",
-                    occurrences.len()
-                ),
-            },
+            occurrences[0],
+            format!(
+                "the same `{constructor}` literal appears {} times in this seiyaku",
+                occurrences.len()
+            ),
         )
-        .at_source(occurrences[0])
         .with_help(help);
         for occurrence in &occurrences[1..] {
             warning = warning.with_related(*occurrence, "repeated here");
@@ -2404,213 +1507,28 @@ fn lint_pointer_constructor_usage(program: &Program, warnings: &mut Vec<LintWarn
         warnings.push(warning);
     }
 }
-fn lint_nonliteral_trigger_specs(program: &Program, warnings: &mut Vec<LintWarning>) {
-    for item in &program.items {
-        if let Item::Function(func) = item {
-            lint_trigger_specs_in_block(&func.body, &func.name, warnings);
+
+fn lint_unused_pointer_constructors(
+    block: &Block,
+    func_name: &str,
+    warnings: &mut Vec<LintWarning>,
+) {
+    Visit::Block(block).walk_statements(StatementScope::Standalone, &mut |stmt| {
+        if let Statement::Expr(expr) | Statement::Emit(expr) = stmt.kind()
+            && let Some((_, name, _)) = pointer_literal(expr)
+        {
+            warnings.push(LintWarning::custom(
+                "unused-pointer-constructor",
+                expr.source(),
+                format!(
+                    "result of `{name}` is unused in function `{func_name}`; assign it to \
+                    a `let` binding or pass it to a syscall"
+                ),
+            ));
         }
-    }
+    });
 }
-fn lint_trigger_specs_in_block(block: &Block, func_name: &str, warnings: &mut Vec<LintWarning>) {
-    for stmt in &block.statements {
-        lint_trigger_specs_in_stmt(stmt, func_name, warnings);
-    }
-    if let Some(tail) = &block.tail {
-        lint_trigger_specs_in_expr(tail, func_name, warnings);
-    }
-}
-fn lint_trigger_specs_in_stmt(stmt: &Statement, func_name: &str, warnings: &mut Vec<LintWarning>) {
-    match stmt.kind() {
-        Statement::Source { .. } | Statement::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Statement::Let { value, .. }
-        | Statement::Assign { value, .. }
-        | Statement::Expr(value)
-        | Statement::Emit(value)
-        | Statement::Return(Some(value)) => {
-            lint_trigger_specs_in_expr(value, func_name, warnings);
-        }
-        Statement::AssignExpr { target, value, .. } => {
-            lint_trigger_specs_in_expr(target, func_name, warnings);
-            lint_trigger_specs_in_expr(value, func_name, warnings);
-        }
-        Statement::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            lint_trigger_specs_in_expr(cond, func_name, warnings);
-            lint_trigger_specs_in_block(then_branch, func_name, warnings);
-            if let Some(else_block) = else_branch {
-                lint_trigger_specs_in_block(else_block, func_name, warnings);
-            }
-        }
-        Statement::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            lint_trigger_specs_in_expr(value, func_name, warnings);
-            lint_trigger_specs_in_block(then_branch, func_name, warnings);
-            if let Some(else_block) = else_branch {
-                lint_trigger_specs_in_block(else_block, func_name, warnings);
-            }
-        }
-        Statement::While { cond, body } => {
-            lint_trigger_specs_in_expr(cond, func_name, warnings);
-            lint_trigger_specs_in_block(body, func_name, warnings);
-        }
-        Statement::For {
-            init,
-            cond,
-            step,
-            body,
-            ..
-        } => {
-            if let Some(init_stmt) = init {
-                lint_trigger_specs_in_stmt(init_stmt, func_name, warnings);
-            }
-            if let Some(cond_expr) = cond {
-                lint_trigger_specs_in_expr(cond_expr, func_name, warnings);
-            }
-            if let Some(step_stmt) = step {
-                lint_trigger_specs_in_stmt(step_stmt, func_name, warnings);
-            }
-            lint_trigger_specs_in_block(body, func_name, warnings);
-        }
-        Statement::ForEachMap { map, body, .. } => {
-            lint_trigger_specs_in_expr(map, func_name, warnings);
-            lint_trigger_specs_in_block(body, func_name, warnings);
-        }
-        Statement::Return(None)
-        | Statement::Break
-        | Statement::Continue
-        | Statement::Prove(_)
-        | Statement::Ghost { .. } => {}
-    }
-}
-fn lint_trigger_specs_in_expr(expr: &Expr, func_name: &str, warnings: &mut Vec<LintWarning>) {
-    match expr.kind() {
-        Expr::Source { .. } | Expr::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Expr::Call { name, args, .. } => {
-            if name == Builtin::RegisterTrigger.source_name()
-                || name == Builtin::RegisterTrigger.source_name()
-            {
-                let literal = args.first().is_some_and(is_literal_trigger_spec);
-                if !literal {
-                    warnings.push(LintWarning::new(
-                        "nonliteral-trigger-spec",
-                        LintMessage::Custom {
-                            message: format!(
-                                "trigger spec in `{func_name}` is non-literal; production access metadata requires a canonical Json::parse(\"...\") literal"
-                            ),
-                        },
-                    ).at_source(expr.source()));
-                }
-            }
-            for arg in args {
-                lint_trigger_specs_in_expr(arg, func_name, warnings);
-            }
-        }
-        Expr::Binary { left, right, .. } => {
-            lint_trigger_specs_in_expr(left, func_name, warnings);
-            lint_trigger_specs_in_expr(right, func_name, warnings);
-        }
-        Expr::Unary { expr, .. }
-        | Expr::OptionSome(expr)
-        | Expr::ResultOk(expr)
-        | Expr::ResultErr(expr)
-        | Expr::Propagate(expr) => lint_trigger_specs_in_expr(expr, func_name, warnings),
-        Expr::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            lint_trigger_specs_in_expr(cond, func_name, warnings);
-            lint_trigger_specs_in_expr(then_expr, func_name, warnings);
-            lint_trigger_specs_in_expr(else_expr, func_name, warnings);
-        }
-        Expr::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            lint_trigger_specs_in_expr(condition, func_name, warnings);
-            lint_trigger_specs_in_block(then_branch, func_name, warnings);
-            if let Some(block) = else_branch {
-                lint_trigger_specs_in_block(block, func_name, warnings);
-            }
-        }
-        Expr::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            lint_trigger_specs_in_expr(value, func_name, warnings);
-            lint_trigger_specs_in_block(then_branch, func_name, warnings);
-            if let Some(block) = else_branch {
-                lint_trigger_specs_in_block(block, func_name, warnings);
-            }
-        }
-        Expr::Match { value, arms } => {
-            lint_trigger_specs_in_expr(value, func_name, warnings);
-            for arm in arms {
-                lint_trigger_specs_in_block(&arm.body, func_name, warnings);
-            }
-        }
-        Expr::Tuple(values) | Expr::List(values) => {
-            for value in values {
-                lint_trigger_specs_in_expr(value, func_name, warnings);
-            }
-        }
-        Expr::ListComprehension {
-            expression,
-            source,
-            condition,
-            ..
-        } => {
-            lint_trigger_specs_in_expr(source, func_name, warnings);
-            lint_trigger_specs_in_expr(expression, func_name, warnings);
-            if let Some(condition) = condition {
-                lint_trigger_specs_in_expr(condition, func_name, warnings);
-            }
-        }
-        Expr::StructLiteral { fields, .. } | Expr::ArgumentRecord { fields } => {
-            for field in fields {
-                lint_trigger_specs_in_expr(&field.value, func_name, warnings);
-            }
-        }
-        Expr::JsonObject(entries) => {
-            for entry in entries {
-                lint_trigger_specs_in_expr(&entry.value, func_name, warnings);
-            }
-        }
-        Expr::JsonArray(items) => {
-            for item in items {
-                lint_trigger_specs_in_expr(item, func_name, warnings);
-            }
-        }
-        Expr::Member { object, .. } => lint_trigger_specs_in_expr(object, func_name, warnings),
-        Expr::Index { target, index } => {
-            lint_trigger_specs_in_expr(target, func_name, warnings);
-            lint_trigger_specs_in_expr(index, func_name, warnings);
-        }
-        // Specifications are not executed.
-        Expr::Old(_) | Expr::SpecResult | Expr::Quantified { .. } | Expr::SpecCall { .. } => {}
-        Expr::Bool(_)
-        | Expr::IntLiteral(_)
-        | Expr::DecimalLiteral(_)
-        | Expr::OptionNone
-        | Expr::String(_)
-        | Expr::Bytes(_)
-        | Expr::Ident(_) => {}
-    }
-}
+
 fn is_literal_trigger_spec(expr: &Expr) -> bool {
     match expr.kind() {
         Expr::Source { .. } | Expr::Resolved { .. } => {
@@ -2625,523 +1543,263 @@ fn is_literal_trigger_spec(expr: &Expr) -> bool {
         _ => false,
     }
 }
-fn collect_pointer_literals_from_stmt(
-    stmt: &Statement,
-    constructors: &HashSet<&str>,
-    counts: &mut PointerLiteralOccurrences,
-) {
-    match stmt.kind() {
-        Statement::Source { .. } | Statement::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Statement::Let { value, .. } => {
-            collect_pointer_literals_from_expr(value, constructors, counts);
-        }
-        Statement::Assign { value, .. } => {
-            collect_pointer_literals_from_expr(value, constructors, counts);
-        }
-        Statement::AssignExpr { target, value, .. } => {
-            collect_pointer_literals_from_expr(target, constructors, counts);
-            collect_pointer_literals_from_expr(value, constructors, counts);
-        }
-        Statement::Expr(expr) | Statement::Emit(expr) => {
-            collect_pointer_literals_from_expr(expr, constructors, counts);
-        }
-        Statement::Return(Some(expr)) => {
-            collect_pointer_literals_from_expr(expr, constructors, counts);
-        }
-        Statement::Return(None)
-        | Statement::Break
-        | Statement::Continue
-        | Statement::Prove(_)
-        | Statement::Ghost { .. } => {}
-        Statement::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            collect_pointer_literals_from_expr(cond, constructors, counts);
-            collect_pointer_literals_from_block(then_branch, constructors, counts);
-            if let Some(else_block) = else_branch {
-                collect_pointer_literals_from_block(else_block, constructors, counts);
-            }
-        }
-        Statement::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_pointer_literals_from_expr(value, constructors, counts);
-            collect_pointer_literals_from_block(then_branch, constructors, counts);
-            if let Some(else_block) = else_branch {
-                collect_pointer_literals_from_block(else_block, constructors, counts);
-            }
-        }
-        Statement::While { cond, body } => {
-            collect_pointer_literals_from_expr(cond, constructors, counts);
-            collect_pointer_literals_from_block(body, constructors, counts);
-        }
-        Statement::For {
-            init,
-            cond,
-            step,
-            body,
-            ..
-        } => {
-            if let Some(init_stmt) = init {
-                collect_pointer_literals_from_stmt(init_stmt, constructors, counts);
-            }
-            if let Some(cond_expr) = cond {
-                collect_pointer_literals_from_expr(cond_expr, constructors, counts);
-            }
-            if let Some(step_stmt) = step {
-                collect_pointer_literals_from_stmt(step_stmt, constructors, counts);
-            }
-            collect_pointer_literals_from_block(body, constructors, counts);
-        }
-        Statement::ForEachMap { map, body, .. } => {
-            collect_pointer_literals_from_expr(map, constructors, counts);
-            collect_pointer_literals_from_block(body, constructors, counts);
-        }
-    }
-}
-fn collect_pointer_literals_from_block(
-    block: &Block,
-    constructors: &HashSet<&str>,
-    counts: &mut PointerLiteralOccurrences,
-) {
-    for stmt in &block.statements {
-        collect_pointer_literals_from_stmt(stmt, constructors, counts);
-    }
-    if let Some(tail) = &block.tail {
-        collect_pointer_literals_from_expr(tail, constructors, counts);
-    }
-}
-fn collect_pointer_literals_from_expr(
-    expr: &Expr,
-    constructors: &HashSet<&str>,
-    counts: &mut PointerLiteralOccurrences,
-) {
-    match expr.kind() {
-        Expr::Source { .. } | Expr::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Expr::Call { name, args, .. } => {
-            if constructors.contains(name.as_str())
-                && let Some(lit) = args.first().and_then(|argument| match argument.kind() {
-                    Expr::String(literal) => Some(literal),
-                    Expr::Source { .. } | Expr::Resolved { .. } => {
-                        unreachable!("kind() strips provenance wrappers")
-                    }
-                    _ => None,
-                })
-            {
-                counts
-                    .entry((lit.clone(), name.clone()))
-                    .or_default()
-                    .push(args.first().and_then(Expr::source));
-            }
-            for (index, arg) in args.iter().enumerate() {
-                if index == 1
-                    && (name == Builtin::JsonSetInt.source_name()
-                        || name == Builtin::JsonSetAccountId.source_name())
-                {
-                    continue;
-                }
-                collect_pointer_literals_from_expr(arg, constructors, counts);
-            }
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_pointer_literals_from_expr(left, constructors, counts);
-            collect_pointer_literals_from_expr(right, constructors, counts);
-        }
-        Expr::Unary { expr, .. }
-        | Expr::OptionSome(expr)
-        | Expr::ResultOk(expr)
-        | Expr::ResultErr(expr)
-        | Expr::Propagate(expr) => collect_pointer_literals_from_expr(expr, constructors, counts),
-        Expr::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            collect_pointer_literals_from_expr(cond, constructors, counts);
-            collect_pointer_literals_from_expr(then_expr, constructors, counts);
-            collect_pointer_literals_from_expr(else_expr, constructors, counts);
-        }
-        Expr::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            collect_pointer_literals_from_expr(condition, constructors, counts);
-            collect_pointer_literals_from_block(then_branch, constructors, counts);
-            if let Some(block) = else_branch {
-                collect_pointer_literals_from_block(block, constructors, counts);
-            }
-        }
-        Expr::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_pointer_literals_from_expr(value, constructors, counts);
-            collect_pointer_literals_from_block(then_branch, constructors, counts);
-            if let Some(block) = else_branch {
-                collect_pointer_literals_from_block(block, constructors, counts);
-            }
-        }
-        Expr::Match { value, arms } => {
-            collect_pointer_literals_from_expr(value, constructors, counts);
-            for arm in arms {
-                collect_pointer_literals_from_block(&arm.body, constructors, counts);
-            }
-        }
-        Expr::Member { object, .. } => {
-            collect_pointer_literals_from_expr(object, constructors, counts);
-        }
-        Expr::Index { target, index } => {
-            collect_pointer_literals_from_expr(target, constructors, counts);
-            collect_pointer_literals_from_expr(index, constructors, counts);
-        }
-        Expr::Tuple(values) | Expr::List(values) => {
-            for value in values {
-                collect_pointer_literals_from_expr(value, constructors, counts);
-            }
-        }
-        Expr::ListComprehension {
-            expression,
-            source,
-            condition,
-            ..
-        } => {
-            collect_pointer_literals_from_expr(source, constructors, counts);
-            collect_pointer_literals_from_expr(expression, constructors, counts);
-            if let Some(condition) = condition {
-                collect_pointer_literals_from_expr(condition, constructors, counts);
-            }
-        }
-        Expr::StructLiteral { fields, .. } | Expr::ArgumentRecord { fields } => {
-            for field in fields {
-                collect_pointer_literals_from_expr(&field.value, constructors, counts);
-            }
-        }
-        Expr::JsonObject(entries) => {
-            for entry in entries {
-                collect_pointer_literals_from_expr(&entry.value, constructors, counts);
-            }
-        }
-        Expr::JsonArray(items) => {
-            for item in items {
-                collect_pointer_literals_from_expr(item, constructors, counts);
-            }
-        }
-        // Specifications are not executed.
-        Expr::Old(_) | Expr::SpecResult | Expr::Quantified { .. } | Expr::SpecCall { .. } => {}
-        Expr::Bool(_)
-        | Expr::IntLiteral(_)
-        | Expr::DecimalLiteral(_)
-        | Expr::OptionNone
-        | Expr::String(_)
-        | Expr::Bytes(_)
-        | Expr::Ident(_) => {}
-    }
-}
-fn lint_unused_pointer_constructor(
-    stmt: &Statement,
-    constructors: &HashSet<&str>,
-    func_name: &str,
-    warnings: &mut Vec<LintWarning>,
-) {
-    match stmt.kind() {
-        Statement::Source { .. } | Statement::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Statement::Expr(expr) | Statement::Emit(expr) => {
-            warn_if_unused_pointer_call(expr, constructors, func_name, warnings)
-        }
-        // A returned constructor value is consumed by the caller. Only a
-        // standalone expression statement discards the pointer value.
-        Statement::Return(Some(_)) => {}
-        Statement::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            lint_unused_pointer_constructor_block(then_branch, constructors, func_name, warnings);
-            if let Some(else_block) = else_branch {
-                lint_unused_pointer_constructor_block(
-                    else_block,
-                    constructors,
-                    func_name,
-                    warnings,
-                );
-            }
-        }
-        Statement::IfLet {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            lint_unused_pointer_constructor_block(then_branch, constructors, func_name, warnings);
-            if let Some(else_block) = else_branch {
-                lint_unused_pointer_constructor_block(
-                    else_block,
-                    constructors,
-                    func_name,
-                    warnings,
-                );
-            }
-        }
-        Statement::While { body, .. }
-        | Statement::For { body, .. }
-        | Statement::ForEachMap { body, .. } => {
-            lint_unused_pointer_constructor_block(body, constructors, func_name, warnings);
-        }
-        Statement::Return(None)
-        | Statement::Let { .. }
-        | Statement::Assign { .. }
-        | Statement::AssignExpr { .. }
-        | Statement::Break
-        | Statement::Continue
-        | Statement::Prove(_)
-        | Statement::Ghost { .. } => {}
-    }
-}
-fn lint_unused_pointer_constructor_block(
-    block: &Block,
-    constructors: &HashSet<&str>,
-    func_name: &str,
-    warnings: &mut Vec<LintWarning>,
-) {
-    for stmt in &block.statements {
-        lint_unused_pointer_constructor(stmt, constructors, func_name, warnings);
-    }
-}
-fn warn_if_unused_pointer_call(
-    expr: &Expr,
-    constructors: &HashSet<&str>,
-    func_name: &str,
-    warnings: &mut Vec<LintWarning>,
-) {
-    if let Expr::Call { name, args, .. } = expr.kind()
-        && constructors.contains(name.as_str())
-        && args
-            .first()
-            .is_some_and(|argument| matches!(argument.kind(), Expr::String(_)))
-    {
-        warnings.push(LintWarning::new(
-            "unused-pointer-constructor",
-            LintMessage::Custom {
-                message: format!(
-                    "result of `{name}` is unused in function `{func_name}`; assign it to a `let` binding or pass it to a syscall"
-                ),
-            },
-        ).at_source(expr.source()));
-    }
-}
-/// One node visited by [`walk_block`].
+
+/// A syntax node, retaining the source wrappers needed for diagnostics.
 #[derive(Clone, Copy)]
 enum Visit<'a> {
     Block(&'a Block),
     Statement(&'a Statement),
     Expr(&'a Expr),
 }
-/// Visit a block, its statements, and every nested expression in source order.
-fn walk_block<'a>(block: &'a Block, visit: &mut dyn FnMut(Visit<'a>)) {
-    visit(Visit::Block(block));
-    for statement in &block.statements {
-        walk_statement(statement, visit);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkScope {
+    /// Includes verification clauses and specification-only statements.
+    All,
+    /// Calls in function bodies, excluding specifications.
+    Runtime,
+    /// Runtime calls except the key argument of JSON setters.
+    PointerLiterals,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatementScope {
+    All,
+    Standalone,
+}
+
+impl<'a> Visit<'a> {
+    /// Preorder preserves the order of diagnostics and related source ranges.
+    fn walk(self, visit: &mut dyn FnMut(Self)) {
+        self.walk_scoped(WalkScope::All, visit);
     }
-    if let Some(tail) = &block.tail {
-        walk_expr(tail, visit);
+
+    fn walk_scoped(self, scope: WalkScope, visit: &mut dyn FnMut(Self)) {
+        visit(self);
+        self.children(scope, &mut |child| child.walk_scoped(scope, visit));
+    }
+
+    /// Stop at expression boundaries. Blocks own standalone statements,
+    /// whereas a for loop owns its initializer and step directly.
+    fn walk_statements(self, scope: StatementScope, visit: &mut dyn FnMut(&'a Statement)) {
+        self.children(WalkScope::Runtime, &mut |child| {
+            match child {
+                Self::Statement(stmt)
+                    if scope == StatementScope::All || matches!(self, Self::Block(_)) =>
+                {
+                    visit(stmt)
+                }
+                Self::Block(_) => {}
+                _ => return,
+            }
+            child.walk_statements(scope, visit);
+        });
+    }
+
+    /// Enumerate immediate children in source order. Name collection also
+    /// uses this without recursion when linting a multi-file source unit.
+    fn children(self, scope: WalkScope, emit: &mut dyn FnMut(Self)) {
+        let specs = scope == WalkScope::All;
+        match self {
+            Self::Block(block) => {
+                for stmt in &block.statements {
+                    emit(Self::Statement(stmt));
+                }
+                if let Some(tail) = &block.tail {
+                    emit(Self::Expr(tail));
+                }
+            }
+            Self::Statement(statement) => match statement.kind() {
+                Statement::Source { .. } | Statement::Resolved { .. } => {
+                    unreachable!("kind() strips provenance wrappers")
+                }
+                Statement::Let { value, .. }
+                | Statement::Assign { value, .. }
+                | Statement::Expr(value)
+                | Statement::Emit(value)
+                | Statement::Return(Some(value)) => emit(Self::Expr(value)),
+                Statement::Prove(value) | Statement::Ghost { value, .. } => {
+                    if specs {
+                        emit(Self::Expr(value));
+                    }
+                }
+                Statement::AssignExpr { target, value, .. } => {
+                    emit(Self::Expr(target));
+                    emit(Self::Expr(value));
+                }
+                Statement::Return(None) | Statement::Break | Statement::Continue => {}
+                Statement::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                }
+                | Statement::IfLet {
+                    value: cond,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    emit(Self::Expr(cond));
+                    emit(Self::Block(then_branch));
+                    if let Some(block) = else_branch {
+                        emit(Self::Block(block));
+                    }
+                }
+                Statement::While { cond, body } => {
+                    emit(Self::Expr(cond));
+                    emit(Self::Block(body));
+                }
+                Statement::For {
+                    init,
+                    cond,
+                    step,
+                    invariants,
+                    body,
+                    ..
+                } => {
+                    if let Some(init) = init {
+                        emit(Self::Statement(init));
+                    }
+                    if let Some(cond) = cond {
+                        emit(Self::Expr(cond));
+                    }
+                    if specs {
+                        for invariant in invariants {
+                            emit(Self::Expr(invariant));
+                        }
+                    }
+                    if let Some(step) = step {
+                        emit(Self::Statement(step));
+                    }
+                    emit(Self::Block(body));
+                }
+                Statement::ForEachMap {
+                    map,
+                    invariants,
+                    body,
+                    ..
+                } => {
+                    emit(Self::Expr(map));
+                    if specs {
+                        for invariant in invariants {
+                            emit(Self::Expr(invariant));
+                        }
+                    }
+                    emit(Self::Block(body));
+                }
+            },
+            Self::Expr(expr) => match expr.kind() {
+                Expr::Source { .. } | Expr::Resolved { .. } => {
+                    unreachable!("kind() strips provenance wrappers")
+                }
+                Expr::Binary { left, right, .. } => {
+                    emit(Self::Expr(left));
+                    emit(Self::Expr(right));
+                }
+                Expr::Unary { expr, .. }
+                | Expr::OptionSome(expr)
+                | Expr::ResultOk(expr)
+                | Expr::ResultErr(expr)
+                | Expr::Propagate(expr) => emit(Self::Expr(expr)),
+                Expr::Old(expr) | Expr::Quantified { body: expr, .. } => {
+                    if specs {
+                        emit(Self::Expr(expr));
+                    }
+                }
+                Expr::Conditional {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } => {
+                    emit(Self::Expr(cond));
+                    emit(Self::Expr(then_expr));
+                    emit(Self::Expr(else_expr));
+                }
+                Expr::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                }
+                | Expr::IfLet {
+                    value: condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    emit(Self::Expr(condition));
+                    emit(Self::Block(then_branch));
+                    if let Some(block) = else_branch {
+                        emit(Self::Block(block));
+                    }
+                }
+                Expr::Match { value, arms } => {
+                    emit(Self::Expr(value));
+                    for arm in arms {
+                        emit(Self::Block(&arm.body));
+                    }
+                }
+                Expr::Call { name, args, .. } => {
+                    let skip_key = scope == WalkScope::PointerLiterals
+                        && (name == Builtin::JsonSetInt.source_name()
+                            || name == Builtin::JsonSetAccountId.source_name());
+                    for (index, arg) in args.iter().enumerate() {
+                        if index != 1 || !skip_key {
+                            emit(Self::Expr(arg));
+                        }
+                    }
+                }
+                Expr::SpecCall { args, .. } => {
+                    if specs {
+                        for arg in args {
+                            emit(Self::Expr(arg));
+                        }
+                    }
+                }
+                Expr::StructLiteral { fields, .. } | Expr::ArgumentRecord { fields } => {
+                    for field in fields {
+                        emit(Self::Expr(&field.value));
+                    }
+                }
+                Expr::Member { object, .. } => emit(Self::Expr(object)),
+                Expr::Index { target, index } => {
+                    emit(Self::Expr(target));
+                    emit(Self::Expr(index));
+                }
+                Expr::Tuple(items) | Expr::List(items) | Expr::JsonArray(items) => {
+                    for item in items {
+                        emit(Self::Expr(item));
+                    }
+                }
+                Expr::ListComprehension {
+                    expression,
+                    source,
+                    condition,
+                    ..
+                } => {
+                    emit(Self::Expr(source));
+                    emit(Self::Expr(expression));
+                    if let Some(condition) = condition {
+                        emit(Self::Expr(condition));
+                    }
+                }
+                Expr::JsonObject(entries) => {
+                    for entry in entries {
+                        emit(Self::Expr(&entry.value));
+                    }
+                }
+                Expr::Bool(_)
+                | Expr::IntLiteral(_)
+                | Expr::DecimalLiteral(_)
+                | Expr::OptionNone
+                | Expr::String(_)
+                | Expr::Bytes(_)
+                | Expr::SpecResult
+                | Expr::Ident(_) => {}
+            },
+        }
     }
 }
-fn walk_statement<'a>(statement: &'a Statement, visit: &mut dyn FnMut(Visit<'a>)) {
-    visit(Visit::Statement(statement));
-    match statement.kind() {
-        Statement::Source { .. } | Statement::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Statement::Let { value, .. }
-        | Statement::Assign { value, .. }
-        | Statement::Expr(value)
-        | Statement::Emit(value)
-        | Statement::Prove(value)
-        | Statement::Ghost { value, .. }
-        | Statement::Return(Some(value)) => walk_expr(value, visit),
-        Statement::AssignExpr { target, value, .. } => {
-            walk_expr(target, visit);
-            walk_expr(value, visit);
-        }
-        Statement::Return(None) | Statement::Break | Statement::Continue => {}
-        Statement::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            walk_expr(cond, visit);
-            walk_block(then_branch, visit);
-            if let Some(block) = else_branch {
-                walk_block(block, visit);
-            }
-        }
-        Statement::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            walk_expr(value, visit);
-            walk_block(then_branch, visit);
-            if let Some(block) = else_branch {
-                walk_block(block, visit);
-            }
-        }
-        Statement::While { cond, body } => {
-            walk_expr(cond, visit);
-            walk_block(body, visit);
-        }
-        Statement::For {
-            init,
-            cond,
-            step,
-            invariants,
-            body,
-            ..
-        } => {
-            if let Some(init) = init {
-                walk_statement(init, visit);
-            }
-            if let Some(cond) = cond {
-                walk_expr(cond, visit);
-            }
-            for invariant in invariants {
-                walk_expr(invariant, visit);
-            }
-            if let Some(step) = step {
-                walk_statement(step, visit);
-            }
-            walk_block(body, visit);
-        }
-        Statement::ForEachMap {
-            map,
-            invariants,
-            body,
-            ..
-        } => {
-            walk_expr(map, visit);
-            for invariant in invariants {
-                walk_expr(invariant, visit);
-            }
-            walk_block(body, visit);
-        }
-    }
-}
-fn walk_expr<'a>(expr: &'a Expr, visit: &mut dyn FnMut(Visit<'a>)) {
-    visit(Visit::Expr(expr));
-    match expr.kind() {
-        Expr::Source { .. } | Expr::Resolved { .. } => {
-            unreachable!("kind() strips provenance wrappers")
-        }
-        Expr::Binary { left, right, .. } => {
-            walk_expr(left, visit);
-            walk_expr(right, visit);
-        }
-        Expr::Unary { expr, .. }
-        | Expr::OptionSome(expr)
-        | Expr::ResultOk(expr)
-        | Expr::ResultErr(expr)
-        | Expr::Old(expr)
-        | Expr::Quantified { body: expr, .. }
-        | Expr::Propagate(expr) => walk_expr(expr, visit),
-        Expr::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            walk_expr(cond, visit);
-            walk_expr(then_expr, visit);
-            walk_expr(else_expr, visit);
-        }
-        Expr::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            walk_expr(condition, visit);
-            walk_block(then_branch, visit);
-            if let Some(block) = else_branch {
-                walk_block(block, visit);
-            }
-        }
-        Expr::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            walk_expr(value, visit);
-            walk_block(then_branch, visit);
-            if let Some(block) = else_branch {
-                walk_block(block, visit);
-            }
-        }
-        Expr::Match { value, arms } => {
-            walk_expr(value, visit);
-            for arm in arms {
-                walk_block(&arm.body, visit);
-            }
-        }
-        Expr::Call { args, .. } | Expr::SpecCall { args, .. } => {
-            for arg in args {
-                walk_expr(arg, visit);
-            }
-        }
-        Expr::StructLiteral { fields, .. } | Expr::ArgumentRecord { fields } => {
-            for field in fields {
-                walk_expr(&field.value, visit);
-            }
-        }
-        Expr::Member { object, .. } => walk_expr(object, visit),
-        Expr::Index { target, index } => {
-            walk_expr(target, visit);
-            walk_expr(index, visit);
-        }
-        Expr::Tuple(items) | Expr::List(items) | Expr::JsonArray(items) => {
-            for item in items {
-                walk_expr(item, visit);
-            }
-        }
-        Expr::ListComprehension {
-            expression,
-            source,
-            condition,
-            ..
-        } => {
-            walk_expr(source, visit);
-            walk_expr(expression, visit);
-            if let Some(condition) = condition {
-                walk_expr(condition, visit);
-            }
-        }
-        Expr::JsonObject(entries) => {
-            for entry in entries {
-                walk_expr(&entry.value, visit);
-            }
-        }
-        Expr::Bool(_)
-        | Expr::IntLiteral(_)
-        | Expr::DecimalLiteral(_)
-        | Expr::OptionNone
-        | Expr::String(_)
-        | Expr::Bytes(_)
-        | Expr::SpecResult
-        | Expr::Ident(_) => {}
-    }
-}
+
 /// `(name, value)` of a plain `name = value;` assignment.
 fn plain_assignment(statement: &Statement) -> Option<(&str, &Expr)> {
     match statement.kind() {
@@ -3223,10 +1881,10 @@ impl<'a> BlockUses<'a> {
             }
         };
         for (index, statement) in block.statements.iter().enumerate() {
-            walk_statement(statement, &mut |node| visit(index, node));
+            Visit::Statement(statement).walk(&mut |node| visit(index, node));
         }
         if let Some(tail) = &block.tail {
-            walk_expr(tail, &mut |node| visit(block.statements.len(), node));
+            Visit::Expr(tail).walk(&mut |node| visit(block.statements.len(), node));
         }
         uses
     }
@@ -3250,7 +1908,7 @@ impl<'a> BlockUses<'a> {
 }
 fn expr_reads(expr: &Expr, name: &str) -> bool {
     let mut found = false;
-    walk_expr(expr, &mut |node| {
+    Visit::Expr(expr).walk(&mut |node| {
         if let Visit::Expr(expr) = node
             && matches!(expr.kind(), Expr::Ident(ident) if ident == name)
         {
@@ -3272,9 +1930,13 @@ fn assignment_root(target: &Expr) -> Option<&str> {
     }
 }
 fn pattern_names(pattern: &Pattern) -> Vec<&str> {
-    let mut names = Vec::new();
-    collect_pattern_names(pattern, &mut names);
-    names
+    match pattern {
+        Pattern::Name(name) => vec![name.as_str()],
+        Pattern::Struct { fields, .. } => {
+            fields.iter().map(|field| field.binding.as_str()).collect()
+        }
+        Pattern::Tuple(names) => names.iter().map(String::as_str).collect(),
+    }
 }
 
 /// Seiyaku-level declarations consulted by the extended lints.
@@ -3415,7 +2077,7 @@ fn assignment_root_node(target: &Expr) -> Option<&Expr> {
 fn binding_escapes(statement: &Statement, binding: &str) -> bool {
     let mut partial: Vec<&Expr> = Vec::new();
     let mut escapes = false;
-    walk_statement(statement, &mut |node| match node {
+    Visit::Statement(statement).walk(&mut |node| match node {
         Visit::Statement(statement) => {
             if let Statement::AssignExpr { target, .. } = statement.kind()
                 && let Some(root) = assignment_root_node(target)
@@ -3439,7 +2101,7 @@ fn binding_escapes(statement: &Statement, binding: &str) -> bool {
 /// Whether `statement` changes `binding` (a field write or whole reassignment).
 fn statement_mutates(statement: &Statement, binding: &str) -> bool {
     let mut mutates = false;
-    walk_statement(statement, &mut |node| {
+    Visit::Statement(statement).walk(&mut |node| {
         if let Visit::Statement(statement) = node {
             match statement.kind() {
                 Statement::AssignExpr { target, .. }
@@ -3469,7 +2131,7 @@ fn lint_unpersisted_state_copies<'a>(
         if function.modifiers.kind == crate::ast::FunctionKind::View {
             continue;
         }
-        walk_block(&function.body, &mut |node| {
+        Visit::Block(&function.body).walk(&mut |node| {
             let Visit::Block(block) = node else {
                 return;
             };
@@ -3589,7 +2251,7 @@ fn function_may_have_effects(
     }
     let mut effects = function.params.iter().any(|param| param.is_state);
     let mut callees = Vec::new();
-    walk_block(&function.body, &mut |node| match node {
+    Visit::Block(&function.body).walk(&mut |node| match node {
         Visit::Statement(statement) => match statement.kind() {
             Statement::Assign { name, .. } if facts.states.contains_key(name.as_str()) => {
                 effects = true;
@@ -3875,15 +2537,11 @@ fn exact_division_warning(
         (NumericKind::Quantity, _) => ("quantity", "div_round"),
         _ => ("decimal", "div_round"),
     };
-    LintWarning::new(
+    LintWarning::custom(
         "exact-division",
-        LintMessage::Custom {
-            message: format!(
-                "exact `/` on `{domain}` reverts the call when the quotient does not terminate"
-            ),
-        },
+        at,
+        format!("exact `/` on `{domain}` reverts the call when the quotient does not terminate"),
     )
-    .at_source(at)
     .with_help(format!(
         "Exact division fails with RepeatingDecimal for divisors such as 3 and with \
          ExactDivisionScaleOverflow beyond 28 fractional digits. Divide with an explicit rounding \
@@ -3907,7 +2565,7 @@ fn lint_exact_division(
             }
         }
         // Locals cannot shadow one another, so one pass collects every binding type.
-        walk_block(&function.body, &mut |node| {
+        Visit::Block(&function.body).walk(&mut |node| {
             if let Visit::Statement(statement) = node
                 && let Statement::Let {
                     pat: Pattern::Name(name),
@@ -3926,7 +2584,7 @@ fn lint_exact_division(
                 locals.insert(name.clone(), kind);
             }
         });
-        walk_block(&function.body, &mut |node| match node {
+        Visit::Block(&function.body).walk(&mut |node| match node {
             Visit::Expr(expr) => {
                 if let Expr::Binary {
                     op: crate::ast::BinaryOp::Div,
@@ -3979,7 +2637,7 @@ fn lint_unused_locals_and_dead_stores(
         let Item::Function(function) = item else {
             continue;
         };
-        walk_block(&function.body, &mut |node| {
+        Visit::Block(&function.body).walk(&mut |node| {
             let Visit::Block(block) = node else {
                 return;
             };
@@ -4049,15 +2707,13 @@ fn lint_unused_locals_and_dead_stores(
                     && !uses.exits_between(index, next_index)
                 {
                     warnings.push(
-                        LintWarning::new(
+                        LintWarning::custom(
                             "dead-store",
-                            LintMessage::Custom {
-                                message: format!(
-                                    "value stored in `{name}` is overwritten before it is read"
-                                ),
-                            },
+                            statement.source(),
+                            format!(
+                                "value stored in `{name}` is overwritten before it is read"
+                            ),
                         )
-                        .at_source(statement.source())
                         .with_related(next.source(), format!("`{name}` is overwritten here"))
                         .with_help(format!(
                             "Remove this store, or read `{name}` before assigning it again."
@@ -4123,7 +2779,7 @@ fn lint_never_mutated_vars(program: &Program, warnings: &mut Vec<LintWarning>) {
         let Item::Function(function) = item else {
             continue;
         };
-        walk_block(&function.body, &mut |node| {
+        Visit::Block(&function.body).walk(&mut |node| {
             let Visit::Block(block) = node else {
                 return;
             };
@@ -4228,16 +2884,16 @@ fn lint_unused_private_functions(
         match item {
             Item::Function(function) => {
                 let mut recorder = call_recorder(&mut called, Some(function.name.as_str()));
-                walk_block(&function.body, &mut recorder);
+                Visit::Block(&function.body).walk(&mut recorder);
                 for expression in function.spec.expressions() {
-                    walk_expr(expression, &mut recorder);
+                    Visit::Expr(expression).walk(&mut recorder);
                 }
             }
             Item::Invariant(invariant) => {
-                walk_expr(&invariant.condition, &mut call_recorder(&mut called, None));
+                Visit::Expr(&invariant.condition).walk(&mut call_recorder(&mut called, None));
             }
             Item::Const(constant) => {
-                walk_expr(&constant.value, &mut call_recorder(&mut called, None));
+                Visit::Expr(&constant.value).walk(&mut call_recorder(&mut called, None));
             }
             _ => {}
         }
@@ -4245,7 +2901,7 @@ fn lint_unused_private_functions(
     for fixture in &program.fixtures {
         for action in &fixture.actions {
             for argument in &action.args {
-                walk_expr(argument, &mut call_recorder(&mut called, None));
+                Visit::Expr(argument).walk(&mut call_recorder(&mut called, None));
             }
         }
     }
@@ -4777,19 +3433,164 @@ mod tests {
     }
 
     #[test]
-    fn record_expr_idents_collects_only_states() {
+    fn mark_uses_removes_only_referenced_candidates() {
         let expr = Expr::Binary {
             op: crate::ast::BinaryOp::Add,
             left: Box::new(Expr::Ident("counter".into())),
             right: Box::new(Expr::Ident("temp".into())),
         };
-        let state_lookup: HashSet<String> = [String::from("counter"), String::from("balance")]
-            .into_iter()
+        let mut unused = HashSet::from(["counter".to_owned(), "balance".to_owned()]);
+        mark_uses(Visit::Expr(&expr), &mut unused);
+        assert_eq!(unused, HashSet::from(["balance".to_owned()]));
+    }
+
+    #[test]
+    fn runtime_lints_keep_rule_order_across_functions() {
+        let program = parse(
+            "fn first(bytes p) { execute_query(p); state::get(p); }
+             fn second(bytes p) { state::delete(p); ledger::trigger::register(p); }",
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        lint_runtime_calls(&program, &mut warnings);
+        assert_eq!(
+            warnings.iter().map(|w| w.code).collect::<Vec<_>>(),
+            [
+                "nonliteral-trigger-spec",
+                "nonliteral-state-path",
+                "nonliteral-state-path",
+                "opaque-access-hints"
+            ]
+        );
+        assert!(
+            matches!(&warnings[1].message, LintMessage::Custom { message } if message.contains("state::get"))
+        );
+        assert!(
+            matches!(&warnings[2].message, LintMessage::Custom { message } if message.contains("state::delete"))
+        );
+    }
+
+    #[test]
+    fn verification_uses_count_without_emitting_runtime_lints() {
+        let program = parse(
+            "state int limit;
+             invariant positive(limit > 0);
+             fn check(int n, bytes path) requires(n > 0) {
+                 prove(state::get(path) == state::get(path));
+             }",
+        )
+        .unwrap();
+        assert!(unused_state_names(&program).is_empty());
+        let warnings = lint_program(&program);
+        for code in ["unused-parameter", "nonliteral-state-path"] {
+            assert!(found(&warnings, code).is_empty(), "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn statement_lints_visit_loop_bindings_but_stop_at_expression_blocks() {
+        let program = parse(
+            r#"state int i;
+            state int count;
+            fn demo() {
+                for i in range(3) { let count = i; Name::parse("discarded"); }
+                let value = if true { let count = 2; Name::parse("nested"); count } else { 0 };
+            }"#,
+        )
+        .unwrap();
+        let warnings = lint_program(&program);
+        let shadowed: Vec<_> = warnings
+            .iter()
+            .filter_map(|warning| match &warning.message {
+                LintMessage::StateShadowed { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
             .collect();
-        let mut hits = HashSet::new();
-        record_expr_idents(&expr, &state_lookup, &mut hits);
-        assert!(hits.contains("counter"));
-        assert!(!hits.contains("temp"));
+        assert_eq!(shadowed, ["i", "count"]);
+        assert_eq!(found(&warnings, "unused-pointer-constructor").len(), 1);
+    }
+
+    #[test]
+    fn standalone_statements_skip_entire_loop_headers() {
+        let body = Block {
+            statements: vec![Statement::Expr(Expr::Bool(true))],
+            tail: None,
+        };
+        let nested = Statement::While {
+            cond: Expr::Bool(true),
+            body: body.clone(),
+        };
+        let stmt = Statement::For {
+            line: 1,
+            init: Some(Box::new(nested.clone())),
+            cond: None,
+            step: Some(Box::new(nested)),
+            invariants: Vec::new(),
+            body,
+        };
+        for (scope, expected) in [(StatementScope::All, 3), (StatementScope::Standalone, 1)] {
+            let mut count = 0;
+            Visit::Statement(&stmt).walk_statements(scope, &mut |child| {
+                if matches!(child, Statement::Expr(_)) {
+                    count += 1;
+                }
+            });
+            assert_eq!(count, expected);
+        }
+    }
+
+    #[test]
+    fn name_uses_distinguish_statement_and_expression_assignments() {
+        let assign = |name: &str| Statement::Assign {
+            name: name.into(),
+            value: Expr::Bool(true),
+        };
+        let block = Block {
+            statements: vec![assign("outer")],
+            tail: Some(Box::new(Expr::If {
+                condition: Box::new(Expr::Ident("condition".into())),
+                then_branch: Block {
+                    statements: vec![assign("inner")],
+                    tail: None,
+                },
+                else_branch: None,
+            })),
+        };
+        let mut unused = HashSet::from([
+            "outer".to_owned(),
+            "inner".to_owned(),
+            "condition".to_owned(),
+        ]);
+        mark_uses(Visit::Block(&block), &mut unused);
+        assert_eq!(unused, HashSet::from(["inner".to_owned()]));
+    }
+
+    #[test]
+    fn pointer_literals_skip_only_json_setter_key_subtrees() {
+        let call = |name: &str, args| Expr::Call {
+            name: name.into(),
+            args,
+            argument_names: None,
+            implicit_receiver: false,
+        };
+        let literal = call("Name::parse", vec![Expr::String("key".into())]);
+        let key = call("wrap", vec![literal.clone()]);
+        for (name, expected) in [
+            (Builtin::JsonSetInt.source_name(), 2),
+            (Builtin::JsonSetAccountId.source_name(), 2),
+            ("ordinary", 3),
+        ] {
+            let expr = call(name, vec![literal.clone(), key.clone(), literal.clone()]);
+            let mut count = 0;
+            Visit::Expr(&expr).walk_scoped(WalkScope::PointerLiterals, &mut |node| {
+                if let Visit::Expr(child) = node
+                    && pointer_literal(child).is_some()
+                {
+                    count += 1;
+                }
+            });
+            assert_eq!(count, expected, "{name}");
+        }
     }
     #[test]
     fn lint_unused_state_flags_state() {

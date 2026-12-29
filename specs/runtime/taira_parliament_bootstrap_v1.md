@@ -21,6 +21,26 @@ This owner decision is distinct from the signatures, support attestations and th
 activation receipt. Its digest cannot activate `iroha.npos.election.v1`. That addition
 requires a separate anonymous runtime-upgrade proposal and a binding Parliament result.
 
+### Committed public Taira receipt
+
+The [instruction in block 2,282](https://taira.sora.org/v1/explorer/blocks/2282)
+is a historical receipt. Its four validator signatures cover authorization digest
+`1905168a84688aab19aabdc64edc9bb965674cfbf9e5c3e3cec20e30636b8840` and
+plan ID `4b517b5da45f210ceaef63cba0b16e0f97bdc9740957714bf65c9f253392d25b`.
+The exact plan commits to the same proposer and predecessor and its original notice of
+one block and 1,800,000 ms with zero cushion. It activated at 2,291. The original
+authorization document for this digest has not been recovered. The published decision
+above stays unchanged.
+
+The queue refuses this consumed authorization. During replay the exact height, parent,
+block, signed intent and [canonical instruction](../../crates/iroha_data_model/src/runtime/taira_parliament_bootstrap/taira-2536-block-2282.nrt)
+must all match. The instruction SHA-256 is
+`6e9dae8b5d709e24165d93b28b386157be99585508545c20995a9e1e96519c18`.
+The full certificate, roster, original scope, expiry and release-catalog checks
+still apply. Later proposals use the original authorization and plan together only
+while the authenticated State retains that exact activated schedule. The receipt
+cannot authorize another bootstrap, a Time or Ironwood activation, or a pool.
+
 ## Original Taira 4978
 
 The network owner authorized one four-seat Taira certificate on 2026-12-02. Its only use is to

@@ -43,7 +43,12 @@ pub(in super::super) fn validate_records(
     fields(
         result,
         BASE.split_whitespace()
-            .chain(["artifacts", "timings_seconds", "attempt"])
+            .chain([
+                "artifacts",
+                "timings_seconds",
+                "attempt",
+                "resolved_features_sha256",
+            ])
             .map(str::to_owned),
     )?;
     fields(
@@ -319,7 +324,11 @@ pub(in super::super) fn validate_records(
                 .sum::<u64>(),
         "transfer allocation omits payload bytes",
     )?;
-    Ok(())
+    // The producer compares the list itself. The import carries only its digest.
+    require_lower_sha256(
+        text(result, "resolved_features_sha256")?,
+        "compiled feature list digest",
+    )
 }
 
 // Signature verification belongs to source import. Qualification also requires

@@ -93,6 +93,58 @@ def test_adoption_tools_only_link_core_for_the_native_successor() -> None:
         assert f"dep:{package}" in manifest["features"]["native-successor"]
 
 
+def test_taira_cut_is_exclusive_to_the_opt_in_offline_runner() -> None:
+    core = _guarded_document("iroha_core")
+    adoption = _guarded_document("iroha_adoption_import")
+    assert "taira-cut" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
+    assert "cut-run" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_adoption_import"]
+    assert core["features"]["taira-cut"] == []
+    assert all("taira-cut" not in members for members in core["features"].values())
+    assert "iroha_core/taira-cut" in adoption["features"]["cut-run"]
+    runner = next(target for target in adoption["bin"] if target["name"] == "taira-cut-run")
+    assert runner["required-features"] == ["cut-run"]
+    forwards = FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS
+    assert [row for row in forwards if row[2] == "iroha_core/taira-cut"] == [
+        ("iroha_adoption_import", "cut-run", "iroha_core/taira-cut")
+    ]
+    core["features"]["taira-cut"].append("iroha-core-tests")
+    assert any("feature `taira-cut` must be" in error for error in _guarded_errors("iroha_core", core))
+    adoption["features"]["seat-sign"].append("cut-run")
+    assert any(
+        "feature `seat-sign` must be" in error
+        for error in _guarded_errors("iroha_adoption_import", adoption)
+    )
+
+
+def test_adopted_history_readers_select_model_fixtures_only_for_core_tests() -> None:
+    """Torii compiles Core as a dependency without its dev-dependency features."""
+    core = _guarded_document("iroha_core")
+    model = core["dependencies"]["iroha_data_model"]["features"]
+    assert "transparent_api" in model and "test-fixtures" not in model
+    assert "iroha_core/iroha-core-tests" in _guarded_document("iroha_torii")["features"]["test-fixtures"]
+    assert [
+        feature for feature, members in core["features"].items()
+        if "iroha_data_model/test-fixtures" in members
+    ] == ["iroha-core-tests"]
+    assert ("iroha_core", "iroha-core-tests", "iroha_data_model/test-fixtures") in (
+        FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS
+    )
+
+
+@pytest.mark.parametrize(("package", "feature"), [
+    ("iroha_core", "taira-cut"),
+    ("iroha_core", "iroha-core-tests"),
+    ("iroha_adoption_import", "cut-run"),
+])
+def test_taira_tooling_and_fixture_features_cannot_be_defaults(package: str, feature: str) -> None:
+    document = _guarded_document(package)
+    document["features"].setdefault("default", []).append(feature)
+    assert any(
+        f"explicit opt-in feature `{feature}` is reachable from `default`" in error
+        for error in _guarded_errors(package, document)
+    )
+
+
 def _guarded_errors(package: str, document: dict) -> list[str]:
     return FEATURE_HYGIENE._check_expected_features(document, _manifest_path(package))
 

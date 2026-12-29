@@ -16,11 +16,14 @@ use crate::{
     types::{Committee, EpochConfig, EpochId, Hash32, PublicKey, Signature, ValidatorIndex},
 };
 
+pub mod predecessor;
+
 /// Largest accepted record encoding (a record at `n = 1024` stays far below this).
 pub const MAX_RECORD_BYTES: usize = 1 << 20;
 
 // Current protocol identities, not negotiated versions. A changed suite or certified-result
-// contract must change its identity here; records from another identity are never migrated.
+// contract must change its identity here. A start never reads a record of another identity.
+// Only the explicit offline hand-over in `predecessor` does.
 const BLS_SIGNATURE_SUITE: &[u8] = b"sumeragi/safety/signature-suite/v2\0SHA-256(preimage)\0BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_\0consensus-and-rs16-allowlist/v1";
 const ML_DSA_SIGNATURE_SUITE: &[u8] = b"sumeragi/safety/signature-suite/v2\0ML-DSA-65\0iroha.sumeragi.consensus.v1\0detached-roster-order\0consensus-and-rs16-allowlist/v1";
 

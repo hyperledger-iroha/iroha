@@ -5,7 +5,7 @@ use iroha_zkp_vole::{field::Gf256, quicksilver::ConstraintSystem};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    super::decryption::arithmetic::{nibble, remainder, window},
+    super::arithmetic::{nibble, reduction_bindings, remainder, window},
     machine::add,
 };
 
@@ -16,7 +16,7 @@ const ACCUMULATOR: usize = 63;
 /// Check the previous residue, bind two sign intermediates and four pair
 /// products, then add three residues per coefficient and reduce the sum.
 pub(super) const BINDINGS: usize =
-    WIDTH + COEFFICIENTS * (6 + 3 * ACCUMULATOR) + ACCUMULATOR * (2 * WIDTH + 1);
+    WIDTH + COEFFICIENTS * (6 + 3 * ACCUMULATOR) + reduction_bindings(ACCUMULATOR);
 /// Direct checks for the previous residue and each canonical u16 coefficient.
 pub(super) const CONSTRAINTS: usize = 1 + COEFFICIENTS * (7 + 8);
 
@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn all_centered_lifts_match_signed_integer_accumulation() {
-        assert_eq!(BINDINGS, 430_733);
+        assert_eq!(BINDINGS, 425_784);
         assert_eq!(CONSTRAINTS, 32_641);
         let profile = BgvCandidate::AffineF257.review_parameters().unwrap();
         let packed: Vec<_> = (0..COEFFICIENTS).map(|i| (i % 257) as u16).collect();

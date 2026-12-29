@@ -950,6 +950,20 @@ fn merge_buffer_refusal(error: ChargedBufferError) -> MergeError {
     })
 }
 
+/// The lanes whose own stores a proposer of global `height` asks for certified blocks. The
+/// start-up check of the node uses this selection, so it covers every store a proposal can
+/// depend on. [`propose`] has the same condition in its own text, which the reviewed
+/// `Sumeragi.LaneLiveness` model pins: change both together.
+pub(in crate::sumeragi) fn mergeable(
+    lanes: &SumeragiLaneState,
+    height: u64,
+) -> impl Iterator<Item = &SumeragiLaneRecord> {
+    lanes
+        .lanes
+        .iter()
+        .filter(move |record| height > record.active_from && !merge_window_closed(record, height))
+}
+
 /// The original retirement carrier may still merge a prefix. A settlement hold
 /// keeps the record visible beyond that carrier without extending the window.
 fn merge_window_closed(record: &SumeragiLaneRecord, height: u64) -> bool {
@@ -968,6 +982,8 @@ pub(super) fn in_merge_rotation(record: &SumeragiLaneRecord, height: u64) -> boo
 /// reserve. Lanes take turns filling the slots (rotating by height) so none starves; the
 /// merges themselves are listed in ascending lane order. A fresh block too large for any
 /// global block takes no slot: it is merged without effect.
+///
+/// `mergeable` names the same lanes to the start-up check: change both conditions together.
 ///
 /// # Errors
 /// Local storage, unavailable authenticated authority or resource refusal. Scheduler callers

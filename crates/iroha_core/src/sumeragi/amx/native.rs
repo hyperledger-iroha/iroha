@@ -1,7 +1,8 @@
 //! Signed-root native participant transitions and exclusively authenticated monetary custody.
 
 mod retained;
-pub use retained::{GraphError as NativeAmxAdmissionError, RetainedNativeAmx};
+pub(super) use retained::Edit;
+pub use retained::{GraphError as NativeAmxAdmissionError, RetainedGlobalAmx, RetainedNativeAmx};
 
 use crate::{
     smartcontracts::Execute,
@@ -97,7 +98,7 @@ pub fn ensure_retained_definitions(
     Ok(())
 }
 
-fn graph_error(error: &GraphError, state: &mut StateTransaction<'_, '_>) -> Error {
+pub(super) fn graph_error(error: &GraphError, state: &mut StateTransaction<'_, '_>) -> Error {
     if matches!(
         error,
         GraphError::Admission(_) | GraphError::Allocator { .. } | GraphError::Codec(_)
@@ -114,6 +115,15 @@ pub fn admit_world_state(
     world: &mut crate::state::World,
     budget: &AllocationBudget,
 ) -> Result<(), StateStorageAdmissionError> {
+    // Reuse only already funded nested generations from this State's pool.
+    // Re-admit both Cell shells even for an empty cut with no graph to identify
+    // its source. Publish neither Cell until both pairs can be installed.
+    let global = world.sumeragi_amx.view().get().clone();
+    let undo = world.sumeragi_amx.predecessor_view().get().clone();
+    if !global.belongs_to(budget) || undo.as_ref().is_some_and(|cut| !cut.belongs_to(budget)) {
+        return Err(mv::storage::AdmittedStorageError::ScopeIdentity.into());
+    }
+    let global_initial = CellInitialization::try_reserve(budget).map_err(cell_admission_error)?;
     let current = world.sumeragi_amx_participant.view();
     let previous = world.sumeragi_amx_participant.predecessor_view();
     let admit = |source: &RetainedNativeAmx| {
@@ -128,6 +138,7 @@ pub fn admit_world_state(
     let previous_value = previous.as_ref().map(admit).transpose()?;
     let initial = CellInitialization::try_reserve(budget).map_err(cell_admission_error)?;
     drop((current, previous));
+    world.sumeragi_amx = global_initial.initialize(global, undo);
     world.sumeragi_amx_participant = initial.initialize(current_value, previous_value);
     Ok(())
 }
@@ -197,77 +208,6 @@ fn original(
     Ok(owner)
 }
 
-/// Decode exactly one bounded canonical source without changing inherited caller limits.
-fn decode_global_source(
-    wire: &[u8],
-    budget: &AllocationBudget,
-) -> Result<
-    iroha_data_model::block::SharedSignedBlock,
-    crate::execution_attempt::ExecutionAttemptError<Error>,
-> {
-    use crate::execution_attempt::{canonical_decode_attempt_error, norito_decode_attempt_error};
-    if wire.is_empty()
-        || !u64::try_from(wire.len()).is_ok_and(|length| {
-            length <= iroha_data_model::block::consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES
-        })
-    {
-        return Err(
-            invalid("native AMX global source exceeds the canonical block format bound").into(),
-        );
-    }
-    let shell = iroha_data_model::block::SharedSignedBlock::reserve(budget)
-        .map_err(|error| crate::execution_attempt::ExecutionAttemptError::Deferred(error.into()))?;
-    let block =
-        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(wire.len()), || {
-            iroha_data_model::block::decode_framed_signed_block(wire)
-        })
-        .map_err(|error| {
-            canonical_decode_attempt_error(error, |error| invalid(error.to_string()))
-        })?;
-    let identity = block
-        .canonical_wire_identity()
-        .map_err(|error| norito_decode_attempt_error(error, |error| invalid(error.to_string())))?;
-    if identity != (wire.len() as u64, iroha_crypto::Hash::new(wire)) {
-        return Err(
-            invalid("native AMX global source is not the exact canonical SignedBlockWire").into(),
-        );
-    }
-    Ok(shell.initialize(block))
-}
-
-/// Admit only the physical prefix slot before calling the sole signed-source verifier.
-/// TODO(S6): the shared verifier's nested decoded/crypto graphs need their own original-pool
-/// custody; this exact slot charge does not claim to fund those separate allocations.
-fn global_source_prefix(
-    chain_id: &iroha_model_base::chain::ChainId,
-    parent: iroha_data_model::NetworkId,
-    wire: &[u8],
-    budget: &AllocationBudget,
-) -> Result<
-    iroha_allocation::ChargedBuffer<crate::sumeragi::certified_chain::CertifiedPrefix>,
-    crate::execution_attempt::ExecutionAttemptError<Error>,
-> {
-    let genesis = decode_global_source(wire, budget)?;
-    if iroha_data_model::NetworkId::from_genesis_hash(genesis.hash()) != parent {
-        return Err(
-            invalid("native AMX global genesis differs from the signed private parent").into(),
-        );
-    }
-    let metadata = iroha_data_model::sumeragi_finality::signed_genesis_consensus_metadata(&genesis)
-        .map_err(|error| {
-            crate::execution_attempt::genesis_read_attempt_error(error, |error| {
-                invalid(error.to_string())
-            })
-        })?;
-    if metadata.sumeragi_context.root_scope != SumeragiRootScope::Global {
-        return Err(invalid("native AMX parent genesis does not own the Global root").into());
-    }
-    crate::sumeragi::certified_chain::CertifiedPrefix::new_admitted(
-        chain_id, parent, genesis, budget,
-    )
-    .map_err(|error| error.map_rejection(|error| invalid(error.to_string())))
-}
-
 // Same local graph refusal owner as native World admission, without mutating State
 // during the side-effect-free source verifier. Completed shape errors remain rejected.
 fn global_source_graph_error(
@@ -319,22 +259,6 @@ mod graph_refusal_tests {
     }
 }
 
-/// Consume the complete H2 verification receipt in its own bounded stack stage.
-fn authenticate_global_successor(
-    prefix: &mut crate::sumeragi::certified_chain::CertifiedPrefix,
-    wire: &[u8],
-    budget: &AllocationBudget,
-) -> Result<(), crate::execution_attempt::ExecutionAttemptError<Error>> {
-    let successor = decode_global_source(wire, budget)?;
-    let has_original_genesis_anchor = prefix
-        .push_admitted_with_finish(successor, budget, |step| step.has_genesis_anchor())
-        .map_err(|error| error.map_rejection(|error| invalid(error.to_string())))?;
-    if !has_original_genesis_anchor {
-        return Err(invalid("native AMX global genesis has no genuine H2 execution anchor").into());
-    }
-    Ok(())
-}
-
 /// Authenticate complete canonical sources through the sole native prefix verifier.
 /// The real H2 quorum binds the otherwise unsigned genesis execution result.
 fn authenticated_global_source(
@@ -344,12 +268,19 @@ fn authenticated_global_source(
     successor_wire: &[u8],
     budget: &AllocationBudget,
 ) -> Result<RetainedGlobalSource, crate::execution_attempt::ExecutionAttemptError<Error>> {
-    let mut original = global_source_prefix(chain_id, parent, genesis_wire, budget)?;
-    let prefix = &mut original.as_mut_slice()[0];
-    let instance = prefix.instance();
-    let global = RetainedGlobalSource::admit(instance.0, prefix.current_epoch_context(), budget)
-        .map_err(global_source_graph_error)?;
-    authenticate_global_successor(prefix, successor_wire, budget)?;
+    let original = crate::sumeragi::certified_chain::AmxParentPrefix::start(
+        chain_id,
+        parent,
+        genesis_wire,
+        budget,
+    )
+    .map_err(|error| error.map_rejection(|error| invalid(error.to_string())))?;
+    let (instance, epoch) = original.instance_and_epoch();
+    let global =
+        RetainedGlobalSource::admit(instance, epoch, budget).map_err(global_source_graph_error)?;
+    original
+        .authenticate_successor(successor_wire, budget)
+        .map_err(|error| error.map_rejection(|error| invalid(error.to_string())))?;
     // Preserve the original tracker validation after the genuine H2 has authenticated
     // genesis execution. Admission/copying alone never publishes authority.
     global
@@ -787,7 +718,7 @@ fn execute_prepare_with_transfer(
         None
     };
     // Witness encoding precedes monetary movement, so a resource refusal never follows a debit.
-    super::write(&prepared).map_err(|error| super::amx_error(&error, state))?;
+    super::write(&prepared, budget).map_err(|error| error.into_instruction(state))?;
     if record.is_some() {
         if !intent.invoked {
             return Err(invalid(

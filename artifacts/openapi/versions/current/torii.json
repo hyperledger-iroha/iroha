@@ -1,6 +1,15 @@
 {
   "components": {
     "headers": {
+      "HistoryStartsAt": {
+        "description": "First block height whose transactions this node can read. Sent only by a network that changed its block encoding through a governed cut: history starts at the first block after the cut, and a list that reaches this height ends normally.",
+        "required": false,
+        "schema": {
+          "format": "uint64",
+          "minimum": 2,
+          "type": "integer"
+        }
+      },
       "IsoOutboundSignatureDomainV2": {
         "description": "Domain separator used for the detached signature over the exact ISO XML response body.",
         "required": true,
@@ -13997,6 +14006,19 @@
       "GameCapabilitiesV1": {
         "additionalProperties": false,
         "properties": {
+          "checkpoint_window_blocks": {
+            "const": 30,
+            "description": "Blocks for which checkpoint selection stays open in a dispute.",
+            "type": "integer"
+          },
+          "checkpoint_window_ms": {
+            "description": "Minimum block time in milliseconds for checkpoint selection, or 0 before the Stock replay cutover. A wallet uses the rule of the pinned profile and treats this value as a hint.",
+            "enum": [
+              0,
+              180000
+            ],
+            "type": "integer"
+          },
           "connect_transport": {
             "additionalProperties": false,
             "description": "Public Connect transport capacity at this endpoint. These limits convey no ledger or proof authentication.",
@@ -14044,6 +14066,19 @@
           },
           "fee_asset_id": {
             "type": "string"
+          },
+          "input_window_blocks": {
+            "const": 15,
+            "description": "Blocks for which each forced commit or reveal stays open.",
+            "type": "integer"
+          },
+          "input_window_ms": {
+            "description": "Minimum block time in milliseconds for each forced commit or reveal, or 0 before the Stock replay cutover. A wallet uses the rule of the pinned profile and treats this value as a hint.",
+            "enum": [
+              0,
+              90000
+            ],
+            "type": "integer"
           },
           "item_tie_policy": {
             "const": "return_to_original_owners",
@@ -14138,6 +14173,10 @@
           "native_game_sessions",
           "profiles",
           "execution_transport_ready",
+          "input_window_blocks",
+          "input_window_ms",
+          "checkpoint_window_blocks",
+          "checkpoint_window_ms",
           "max_participants",
           "max_input_bytes",
           "max_participant_data_bytes",
@@ -41908,6 +41947,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "deadline_ms": {
+            "description": "Block creation time in Unix milliseconds that must also pass before a dispute phase ends. Zero means no minimum time.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
           "dispute_root": {
             "$ref": "#/components/schemas/Hash",
             "description": "Commitment to exact checkpoint, epoch, immutable anchors and all forced batches."
@@ -42063,6 +42109,16 @@
             "$ref": "#/components/schemas/Hash",
             "description": "Exact immutable session identifier."
           },
+          "simulation_state": {
+            "description": "Canonical race state after every accepted tick, computed by the ledger. Empty outside a started Stock race.",
+            "items": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
           "stake": {
             "$ref": "#/components/schemas/Quantity",
             "description": "Exact equal stake per wallet; zero enables a session without custody transfers."
@@ -42128,6 +42184,8 @@
           "revision",
           "epoch",
           "deadline_height",
+          "deadline_ms",
+          "simulation_state",
           "checkpoint",
           "pending_certificate",
           "next_tick",
@@ -69530,6 +69588,29 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid collection query, or `transaction_before_history_start`: the filter asks, alone or inside another condition, for the exact hash of a transaction in a committed block below the first height this node can read (`details.actual` is its height); the transaction exists, but the page cannot show it.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
               }
             }
           }
@@ -69594,6 +69675,29 @@
               }
             },
             "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid collection query, or `transaction_before_history_start`: the filter asks, alone or inside another condition, for the exact hash of a transaction in a committed block below the first height this node can read (`details.actual` is its height); the transaction exists, but the page cannot show it.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",
@@ -70541,6 +70645,29 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid collection query, or `transaction_before_history_start`: the filter asks, alone or inside another condition, for the exact hash of a transaction in a committed block below the first height this node can read (`details.actual` is its height); the transaction exists, but the page cannot show it.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
               }
             }
           }
@@ -70605,6 +70732,29 @@
               }
             },
             "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid collection query, or `transaction_before_history_start`: the filter asks, alone or inside another condition, for the exact hash of a transaction in a committed block below the first height this node can read (`details.actual` is its height); the transaction exists, but the page cannot show it.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",
@@ -73300,6 +73450,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           },
@@ -73311,7 +73464,7 @@
                 }
               }
             },
-            "description": "Invalid query, or `asset_movements_not_retained`: the node dropped the movements below block `details.expected` to bound its index; add `block_height >= details.expected` to read the retained movements.",
+            "description": "Invalid query, or `asset_movements_not_retained`: the node dropped the movements below block `details.expected` to bound its index; add `block_height >= details.expected` to read the retained movements. Or `transaction_before_history_start`: the filter asks, alone or inside another condition, for the exact hash of a transaction in a committed block below the first height this node can read (`details.actual` is its height); the transaction exists, but the page cannot show it.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",
@@ -73439,6 +73592,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           },
@@ -73450,7 +73606,7 @@
                 }
               }
             },
-            "description": "Invalid query, or `asset_movements_not_retained`: the node dropped the movements below block `details.expected` to bound its index; add `block_height >= details.expected` to read the retained movements.",
+            "description": "Invalid query, or `asset_movements_not_retained`: the node dropped the movements below block `details.expected` to bound its index; add `block_height >= details.expected` to read the retained movements. Or `transaction_before_history_start`: the filter asks, alone or inside another condition, for the exact hash of a transaction in a committed block below the first height this node can read (`details.actual` is its height); the transaction exists, but the page cannot show it.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",
@@ -74790,6 +74946,16 @@
               "minimum": 1,
               "type": "integer"
             }
+          },
+          {
+            "description": "Send once to allow a short wait if the requested height is exactly one above the committed tip. At most one request per process may wait, for up to 400 ms and at most half its remaining budget. The server still verifies the proof before returning it.",
+            "in": "header",
+            "name": "X-Iroha-Finality-Wait",
+            "required": false,
+            "schema": {
+              "const": "next",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -75668,6 +75834,29 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid collection query, or `transaction_before_history_start`: the filter asks, alone or inside another condition, for the exact hash of a transaction in a committed block below the first height this node can read (`details.actual` is its height); the transaction exists, but the page cannot show it.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
               }
             }
           }
@@ -75722,6 +75911,29 @@
               }
             },
             "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid collection query, or `transaction_before_history_start`: the filter asks, alone or inside another condition, for the exact hash of a transaction in a committed block below the first height this node can read (`details.actual` is its height); the transaction exists, but the page cannot show it.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",
@@ -77504,6 +77716,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -77566,6 +77781,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -77770,6 +77988,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -77889,6 +78110,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -77961,6 +78185,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -78144,6 +78371,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -78273,6 +78503,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -83044,6 +83277,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -83902,6 +84138,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -83996,6 +84235,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -84057,6 +84299,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -84118,6 +84363,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -84819,6 +85067,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -84913,6 +85164,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -84974,6 +85228,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -85035,6 +85292,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           }
@@ -96285,6 +96545,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           },
@@ -97643,7 +97906,7 @@
     },
     "/v1/ledger/headers": {
       "get": {
-        "description": "Returns a newest-first window of block headers with optional `from`/`limit` query parameters and Norito/JSON negotiation via `Accept`.",
+        "description": "Returns a newest-first window of block headers with optional `from`/`limit` query parameters and Norito/JSON negotiation via `Accept`. The window ends early at the first block that this node can read; the header `x-iroha-history-starts-at` then names that height.",
         "operationId": "ledgerHeaders",
         "parameters": [
           {
@@ -97674,7 +97937,22 @@
                 }
               }
             },
-            "description": "Successful response"
+            "description": "Successful response",
+            "headers": {
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "`from` is 0, or it names a block that was committed before the network's governed cut. Such a block is archived and this node cannot decode it; the message names its height and the first readable height."
           }
         },
         "security": [
@@ -145510,6 +145788,29 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid collection query, or `transaction_before_history_start`: the filter asks, alone or inside another condition, for the exact hash of a transaction in a committed block below the first height this node can read (`details.actual` is its height); the transaction exists, but the page cannot show it.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
               }
             }
           }
@@ -145602,6 +145903,9 @@
                   "const": "private, no-store",
                   "type": "string"
                 }
+              },
+              "x-iroha-history-starts-at": {
+                "$ref": "#/components/headers/HistoryStartsAt"
               }
             }
           },

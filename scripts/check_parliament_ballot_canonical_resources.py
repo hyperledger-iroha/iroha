@@ -216,6 +216,7 @@ def validate(case: Case, result) -> dict:
     if (type(report.get('workspace_reserved_bytes')) is not int
             or report['workspace_reserved_bytes'] != sum(partition.values())):
         raise ValueError('workspace reservation sum differs')
+    native_allowance(report)
     names = ('arena_max_block_end', 'heap_limit_bytes', 'arena_peak_block_bytes', 'arena_peak_requested_bytes',
              'arena_live_exit_block_bytes', 'arena_live_exit_requested_bytes', 'arena_allocations')
     if any(type(report.get(key)) is not int or report[key] < 0 for key in names):
@@ -292,6 +293,16 @@ def read_journal(raw: bytes) -> list[tuple[int, int]]:
     return replay_journal(raw)[0]
 
 
+def native_allowance(report: dict) -> int:
+    """Check the exact unreserved extent for both cold and instrumented reports."""
+    reserved = report.get("workspace_reserved_bytes")
+    allowance = report.get("native_allowance_bytes")
+    if (type(reserved) is not int or type(allowance) is not int or min(reserved, allowance) < 0
+            or reserved + allowance != 64 << 20 or report.get("native_storage_enforced") is not False):
+        raise ValueError("invalid native allowance or claim of pre-admission")
+    return allowance
+
+
 def validate_journal(report: dict, raw: bytes | None) -> None:
     """Bind allocation and high-water counters to a complete, replayable trace."""
     if raw is None or "cold_verification_ns" in report:
@@ -300,9 +311,7 @@ def validate_journal(report: dict, raw: bytes | None) -> None:
     for key, value in counters.items():
         if type(report.get(key)) is not int or report[key] != value:
             raise ValueError("journal counter differs: " + key)
-    allowance = (64 << 20) - report["workspace_reserved_bytes"]
-    if (report.get("native_allowance_bytes") != allowance or report.get("native_storage_enforced") is not False):
-        raise ValueError("invalid native allowance or claim of pre-admission")
+    allowance = native_allowance(report)
     native = [report.get(key) for key in ("native_malloc_bytes", "native_mapping_bytes")]
     if native != [None, None] and (any(type(n) is not int or n < 0 for n in native) or sum(native) > allowance):
         raise ValueError("invalid or excessive native charge")

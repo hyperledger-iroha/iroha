@@ -1455,9 +1455,22 @@ def test_stock_replay_and_settlement_share_the_game_product_limits() -> None:
     assert limits["crates/iroha_data_model/src/game.rs"]["GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1"] == (
         "512 * 1024"
     )
-    assert limits["crates/iroha_core/src/gas.rs"]["STOCK_MAX_SLOT_TICKS"] == (
-        "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64 * 8"
+    gas = limits["crates/iroha_core/src/gas.rs"]
+    assert gas["STOCK_MAX_DRIVERS"] == (
+        "iroha_data_model::execution_proofs::RACE_MAX_PLAYERS_V1 as u64"
     )
+    assert gas["STOCK_MAX_TICKS"] == (
+        "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64"
+    )
+    fees, = (
+        file["exprs"]
+        for group in groups
+        for file in group.get("files", [group])
+        if file["path"] == "crates/iroha_data_model/src/nexus/stock_race_fees.rs"
+    )
+    assert fees["STOCK_RACE_REPLAY_MAX_GAS"] == "1_500_000"
+    assert fees["STOCK_RACE_MAX_BYTES"] == "524_288"
+    assert fees["STOCK_RACE_MAX_FORCED_STEPS"] == "2 * 1_350"
 
 
 def test_pq_archive_quorum_tracks_the_same_fault_bound_as_the_committee() -> None:
@@ -5323,11 +5336,28 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     assert holder["exprs"] == {"HEADER": "CRC + 9", "CRC": "31"}
     assert excluded_terms[crc] == [f"{frames}: HEADER"]
     assert classification.startswith("Offsets in the canonical RAM-LFE frame header")
+    payload = ("crates/sorafs_manifest/src/da.rs", "MAX_PAYLOAD_BYTES")
+    assert excluded_terms[payload] == ["crates/iroha_torii_shared/src/da/upload.rs: DA_UPLOAD_MAX_BYTES"]
+    assert holders[payload][0]["exprs"]["MAX_PAYLOAD_BYTES"] == "64 * 1024 * 1024"
+    assert holders[payload][1].startswith("Torii's data-availability ingest")
+    # The lane record imports Sumeragi's SIGNATURE_LEN. The scan also follows
+    # the identically named public constants of the other signature suites.
+    signatures = {
+        (bls, "SIGNATURE_LEN"): "96",
+        (mldsa, "SIGNATURE_LEN"): "ML_DSA_65_SIGNATURE_BYTES",
+        ("crates/iroha_crypto/src/signature/mldsa_settlement.rs", "SIGNATURE_LEN"): "ML_DSA_65_SIGNATURE_BYTES",
+        ("crates/iroha_sccp/src/v1/committee.rs", "SIGNATURE_LEN"): "96",
+    }
+    for key, width in signatures.items():
+        assert excluded_terms[key] == ["crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"]
+        assert holders[key][0]["exprs"] == {"SIGNATURE_LEN": width}
+        assert holders[key][1].startswith("These constants specify the exact signature widths")
     # Every other term retains the general term classification.
+    dedicated = {geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc, payload, *por_terms, *signatures}
     for key in excluded_terms:
         if key[0] == keys:
             assert holders[key] == (key_width, key_reason)
-        elif key not in (geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc) and key not in por_terms:
+        elif key not in dedicated:
             assert holders[key][1].startswith("Terms of excluded limits"), key
     # The cases a reviewer would try: a term of a product limit, of a limit function, of a
     # limit of another crate and of another term.

@@ -172,6 +172,22 @@ pub trait WorkflowLedger: Send + Sync {
         &'a self,
         identity: &'a TransactionIdentityV1,
     ) -> WorkflowFuture<'a, CommittedOutcome>;
+
+    /// Check a reopened, never-admitted AMX carrier without dispatching.
+    ///
+    /// Only a durable, authenticated walk excluding this exact signed identity
+    /// through a certified block strictly past its signed lifetime authorizes
+    /// `true`. A local clock, transport refusal or status lookup cannot do so.
+    /// Ledgers without such a proof leave the original bytes eligible for dispatch.
+    ///
+    /// # Errors
+    /// A refused check preserves the original bytes and prevents this call from sending.
+    fn certified_undispatched_expiry<'a>(
+        &'a self,
+        _identity: &'a TransactionIdentityV1,
+    ) -> WorkflowFuture<'a, Result<bool, StepFailure>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// Clock used for polling and for the caller's local observation bound only.
@@ -874,7 +890,7 @@ impl WorkflowEngine {
     /// returns the progress it could establish.
     ///
     /// # Errors
-    /// Storage, corruption and binding errors.
+    /// Storage, corruption, binding and AMX expiry observation errors.
     pub async fn recover_by_id(
         &self,
         id: WorkflowId,
@@ -1034,6 +1050,37 @@ impl WorkflowEngine {
     ) -> Result<bool, WorkflowError> {
         use TransactionStateV1 as S;
         let state = session.transaction_state(index);
+        if state == S::Signed
+            && session.journal.identity.kind == WorkflowKindV1::AmxRelay
+            && effects.newly_signed_step != Some(index)
+        {
+            // A preflight refusal or validated backpressure leaves zero counted
+            // dispatches. Inspect the reopened carrier before today's fee or
+            // debit checks, including during recovery without dispatch authority.
+            let identity = session
+                .identity(index)
+                .ok_or_else(|| inconsistent_journal(index))?;
+            next_sequence(&session.journal, 1)?;
+            let expired = self
+                .ledger
+                .certified_undispatched_expiry(&identity)
+                .await
+                .map_err(|failure| {
+                    failure
+                        .into_error(WorkflowStage::Reconcile, index)
+                        .with_transaction(Some(identity))
+                })?;
+            if expired {
+                // No dispatch is in flight. A concurrent cancellation can close
+                // this step outright. Never replay the fact onto a reloaded identity.
+                session.commit(|journal| {
+                    journal
+                        .apply_transaction(index, TransactionInputV1::ReconciledExpired)
+                        .map(drop)
+                })?;
+                return Ok(true);
+            }
+        }
         match state {
             // A persisted dispatch ordinal without a result is an unknown outcome.
             S::Submitting => {
@@ -1827,7 +1874,7 @@ impl WorkflowHandle {
     /// Read-only recovery; see [`WorkflowEngine::recover_by_id`].
     ///
     /// # Errors
-    /// Storage, corruption and binding errors.
+    /// Storage, corruption, binding and AMX expiry observation errors.
     pub async fn recover(
         &self,
         driver: Option<&dyn WorkflowDriver>,

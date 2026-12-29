@@ -279,6 +279,8 @@ pub struct PortablePrefixVerifierV1 {
     instance: Hash32,
     scope: crate::block::consensus::SumeragiRootScope,
     genesis_hash: HashOf<BlockHeader>,
+    // Set only on the original Taira network, where this prefix starts after an archive.
+    cut: Option<super::taira_history::TairaEncodingBoundaryV1>,
     schedule: ConsensusSchedule,
     tip: Arc<Tip>,
     // Retain the exact certified result, without copying the committee or
@@ -333,6 +335,7 @@ impl PortablePrefixVerifierV1 {
             instance: selected.instance(),
             scope,
             genesis_hash: genesis.hash(),
+            cut: None,
             schedule,
             tip: Arc::new(Tip {
                 core_header: None,
@@ -345,10 +348,90 @@ impl PortablePrefixVerifierV1 {
         })
     }
 
+    /// Start after the last archived block of the original Taira network.
+    ///
+    /// `selected` must come from an independently selected checkpoint above the archive, or
+    /// from the node's own audited archive. Its later decisions are not used. The archived
+    /// block is only the parent of this prefix and never a checkpoint. Pass the frame of the
+    /// first current block to [`Self::verify_first_current`], then use [`Self::verify`].
+    /// The first checkpoint is that first current block, once its successor certifies it.
+    ///
+    /// # Errors
+    /// Refuses every other network, an unfinished archive walk and a local decoder refusal.
+    pub fn above_taira_archive(
+        selected: &SumeragiFinalityVerifier,
+    ) -> Result<Self, FinalityReadError> {
+        let root = selected.taira_current_root().ok_or_else(|| {
+            FinalityError("portable start requires a checkpoint above the Taira archive".into())
+        })?;
+        let archived = root.archived();
+        let outcome = &archived.decision.schedule;
+        // A window keeps its applied height. No reader uses the parameters of that slot.
+        let schedule = ConsensusSchedule::from_owned_entries(vec![
+            ScheduledSlot::Ready(ScheduledConfig {
+                height: archived.height(),
+                epoch: outcome.current.clone(),
+                params: *outcome.next.params(),
+            }),
+            outcome.next.clone(),
+            outcome.after_next.clone(),
+        ])
+        .map_err(malformed)?;
+        norito::core::classify_decode_attempt(|| {
+            norito::core::reserve_decode_arc_allocation::<Tip>()?;
+            norito::core::reserve_decode_arc_allocation::<Tip>()?;
+            norito::core::reserve_decode_allocation(selected.chain_id().len())
+        })
+        .map_err(FinalityReadError::from)?;
+        let tip = |slot: &super::taira_history::checkpoint_root::ArchivedSlotV1| {
+            Arc::new(Tip {
+                core_header: Some(slot.core_header.clone()),
+                core_hash: slot.decision.core_hash,
+                result: slot.decision.result,
+                certified_result: slot.certified_result.clone(),
+            })
+        };
+        let last = tip(archived);
+        let selecting_tip = match &outcome.boundary {
+            Some(boundary) => boundary.preparation.as_ref().map(|_| Arc::clone(&last)),
+            None => root.selection().map(tip),
+        };
+        Ok(Self {
+            network: NetworkId::from_genesis_hash(root.genesis_hash()),
+            chain: Arc::from(selected.chain_id()),
+            instance: selected.instance(),
+            scope: selected.root_scope(),
+            genesis_hash: root.genesis_hash(),
+            cut: Some(*root.boundary()),
+            schedule,
+            tip: last,
+            selecting_tip,
+            last_parent: None,
+        })
+    }
+
     /// Highest original certificate accepted; height one alone is not an execution anchor.
     #[must_use]
     pub fn height(&self) -> u64 {
         self.tip.certified_result.commitment().height
+    }
+
+    // Executed header that the selected root fixes without a successor's proposal.
+    fn selected_header_hash(&self, height: u64) -> Option<HashOf<BlockHeader>> {
+        let Some(cut) = &self.cut else {
+            return (height == 1).then_some(self.genesis_hash);
+        };
+        if height == cut.last_archived {
+            Some(cut.archived_block)
+        } else {
+            (height.checked_sub(1) == Some(cut.last_archived)).then_some(cut.current_block)
+        }
+    }
+
+    fn at_archive(&self) -> bool {
+        self.cut
+            .as_ref()
+            .is_some_and(|cut| cut.last_archived == self.height())
     }
 
     fn prepare(&self, frame: &PortablePrefixFrameV1) -> Result<Prepared, FinalityReadError> {
@@ -471,7 +554,42 @@ impl PortablePrefixVerifierV1 {
     /// # Errors
     /// Missing/extra/corrupt/source-substituted rows, invalid certificates, changed historical
     /// authority or any broken parent/schedule/boundary binding; decoder refusals stay typed.
+    /// A prefix that still stands at the last archived Taira block is refused: that block is no
+    /// checkpoint. Use [`Self::verify_first_current`] there.
     pub fn verify(
+        &mut self,
+        frame: &PortablePrefixFrameV1,
+    ) -> Result<VerifiedPortableCheckpointV1, FinalityReadError> {
+        need(
+            !self.at_archive(),
+            "the last archived Taira block is not a portable checkpoint",
+        )?;
+        self.verify_next(frame)
+    }
+
+    /// Verify the first current block after the archive of the original Taira network.
+    ///
+    /// This publishes no checkpoint, because its parent is an archived block.
+    ///
+    /// # Errors
+    /// Any other position or network, another first current result than the pinned one, and
+    /// every refusal of [`Self::verify`]. A refusal leaves the prefix unchanged.
+    pub fn verify_first_current(
+        &mut self,
+        frame: &PortablePrefixFrameV1,
+    ) -> Result<(), FinalityReadError> {
+        need(
+            self.at_archive()
+                && self.cut.as_ref().is_some_and(|cut| {
+                    result_of_preimage(&frame.certificate.result_preimage)
+                        == Some(Hash32(cut.current_result))
+                }),
+            "portable frame is not the pinned first current Taira block",
+        )?;
+        self.verify_next(frame).map(drop)
+    }
+
+    fn verify_next(
         &mut self,
         frame: &PortablePrefixFrameV1,
     ) -> Result<VerifiedPortableCheckpointV1, FinalityReadError> {
@@ -482,7 +600,9 @@ impl PortablePrefixVerifierV1 {
             proposal.height().get() == prepared.header.height
                 && proposal.prev_block_hash() == Some(parent.hash())
                 && parent.height().get() == self.height()
-                && (self.height() != 1 || parent.hash() == self.genesis_hash),
+                && self
+                    .selected_header_hash(self.height())
+                    .is_none_or(|selected| parent.hash() == selected),
             "portable successor does not bind the exact executed parent header",
         )?;
         self.tip

@@ -25,16 +25,17 @@ def parser():
     p = argparse.ArgumentParser(prog="taira_update.py handoff", description=__doc__, allow_abbrev=False)
     actions = p.add_subparsers(dest="phase", required=True)
     for name, purpose in [
-        ("stage", "verify the original history and write a source inventory"),
-        ("consensus", "reconstruct the source NPoS schedule and obligations"),
-        ("prepare", "reproduce the unsigned local statement on one validator"),
-        ("assemble", "authenticate four committee signatures and emit a certificate"),
-        ("verify", "verify the certificate against the local state and two decisions"),
+        ("stage", "before the choices are signed: verify the original history and write a source inventory"),
+        ("consensus", "before the choices are signed: reconstruct the source NPoS schedule and obligations"),
+        ("prepare", "after the run: reproduce the unsigned local statement on one validator"),
+        ("assemble", "after the run: authenticate four committee signatures and emit a certificate"),
+        ("verify", "after the run: verify the certificate against the local state and two decisions"),
     ]:
         sub = actions.add_parser(name, help=purpose, description=purpose, allow_abbrev=False)
         sub.add_argument("--verifier", type=Path, required=True)
         sub.add_argument("--verifier-sha256", type=digest, required=True,
-                         help="independently pinned SHA-256 of the native offline verifier")
+                         help="independently pinned SHA-256 of taira-verify-history from the release package. "
+                              "prepare, assemble and verify refuse a build without native-successor")
         sub.add_argument("--archive", required=True, type=Path)
         sub.add_argument("--height", required=True, type=int, help="last archived height A")
         sub.add_argument("--block", required=True, type=digest)
@@ -45,10 +46,12 @@ def parser():
                              help="separate original A+1 and A+2 proof directory")
             sub.add_argument("--first", type=digest, nargs=2, metavar=("BLOCK", "RESULT"), required=True)
             sub.add_argument("--second", type=digest, nargs=2, metavar=("BLOCK", "RESULT"), required=True)
-            sub.add_argument("--evidence", type=Path, required=True)
+            sub.add_argument("--evidence", type=Path, required=True,
+                             help="taira-migration-evidence.norito from commission-facts")
             sub.add_argument("--evidence-sha256", type=digest, required=True)
             sub.add_argument("--target-history", type=Path, required=True,
-                             help="absolute LOCAL/target-history.norito beside independent restored state exports")
+                             help="absolute LOCAL/target-history.norito. Its folder must also hold the signed "
+                                  "choices, the facts of the run, both States at A and the State at A+1")
         if name == "assemble":
             sub.add_argument("--signatures", type=Path, nargs=4, required=True,
                              help="original 96-byte signatures in A's finalizing committee order")

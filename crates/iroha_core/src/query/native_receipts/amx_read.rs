@@ -4,8 +4,10 @@
 //! A final namespace refusal retains that complete graph; delivery still requires every
 //! original source guard. The actual certified reader retains completed terminal target/gap
 //! work across local refusal. Constructor genesis bytes/body survive initial refusal and
-//! prefix retries; partial genesis-result/authority, certificate/schedule work and full
-//! native-prefix graph funding remain distinct custody boundaries.
+//! prefix retries. Original proof metadata, signed row table, proposal and schedule
+//! stay funded through verification. The delivered target keeps its own QC, header
+//! and schedule owners when detached. Other decoded block and result children
+//! remain separate custody boundaries.
 //! TODO(S8): connect this owned acquisition to the durable validator-relay owner; detachment
 //! supplies no transaction-signing, fee, permission or restart-publication authority.
 
@@ -28,7 +30,7 @@ use crate::{
     },
     state::StateReadOnly,
     sumeragi::certified_chain::{
-        AmxChainInitialization, CertifiedBlock, CertifiedChain, ChainReadError,
+        AmxChainInitialization, AmxTerminalReceipt, CertifiedBlock, CertifiedChain, ChainReadError,
     },
 };
 
@@ -140,7 +142,7 @@ struct OriginalAmxSource {
     kind: AmxRecordKind,
     transaction: [u8; 32],
     budget: AllocationBudget,
-    certified: Option<CertifiedBlock>,
+    certified: Option<AmxTerminalReceipt>,
     read: Option<NativeContextRead>,
     bytes: Option<ChargedBuffer<u8>>,
     projection: Option<Projection>,
@@ -218,6 +220,11 @@ impl NativeAmxRecordProofOwnedV1 {
             .certified
             .as_ref()
             .ok_or(Error::Source("original detached certified carrier missing"))?;
+        if !source.belongs_to(&self.source.budget) {
+            return Err(Error::Source(
+                "detached carrier lost its original proof pool",
+            ));
+        }
         if source.commitment().schedule.current.network_id != self.source.network_id {
             return Err(Error::Source(
                 "detached carrier differs from original network",
@@ -545,7 +552,8 @@ impl<'v, V: StateReadOnly> NativeAmxRecordProofReadV1<'v, V> {
             source.completed
                 && source.authenticated
                 && source.certified.as_ref().is_some_and(|certified| {
-                    certified.block_hash() == carrier
+                    certified.belongs_to(&source.budget)
+                        && certified.block_hash() == carrier
                         && certified.commitment().execution.ordinary_writes_root == root
                 })
         })
@@ -579,6 +587,9 @@ impl<'v, V: StateReadOnly> NativeAmxRecordProofReadV1<'v, V> {
             .checked_sub(1)
             .and_then(|height| usize::try_from(height).ok())
             .ok_or(Error::Source("original carrier height is invalid"))?;
+        if !certified.belongs_to(&source.budget) {
+            return Err(Error::Source("AMX carrier lost its original proof pool"));
+        }
         if self.view.block_hashes().get(index).copied() != Some(certified.block_hash())
             || *self.view.network_id() != source.network_id
             || certified.commitment().schedule.current.network_id != source.network_id
@@ -707,6 +718,9 @@ impl OriginalAmxSource {
             return Ok(NativeAmxRecordProofPollV1::Pending);
         }
         let certified = self.certified.as_ref().expect("verified original carrier");
+        if !certified.belongs_to(&self.budget) {
+            return Err(Error::Source("AMX carrier lost its original proof pool"));
+        }
         let read = self
             .read
             .as_mut()

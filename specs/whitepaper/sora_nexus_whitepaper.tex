@@ -5508,63 +5508,64 @@ $<2^{-157}$ and $\le 2^{-114}$, respectively.
 \label{sec:fastpq-compiled}
 
 \textbf{Compiler output.}
-Rust 1.99.1 emits a mid-level intermediate representation (MIR).
-The source check selects 17 functions and closures from FASTPQ and
-Norito and records their 336 normal control-flow blocks. Lean reads
-the block labels, registers, call sites, branch targets and return
-writes. It checks which operation Rust calls at each of 48 transfers.
-Borrowing a result, mapping an error and returning the original result
-can all preserve the same success bit.
+Lean checks 336 normal blocks and 48 transfers in Rust 1.99.1's
+intermediate representation (MIR) of 17 functions and closures.
+The challenge loop yields slots 0 through 4, then \texttt{None}.
 
-The challenge loop pairs five mutable slots with successive indices.
-The first five calls to \texttt{next} yield slots 0 through 4.
-The sixth returns \texttt{None}. For every assignment of modeled call
-results, \texttt{MirChecked.projected} proves that erasing the values
-preserves the decision.
+Four Core methods and three key predicates add 58 MIR blocks.
+Dropping an unused write permit invalidates the plan.
 
-\textbf{Linking.}
-Lean follows 16 arm64 routines from the development object to a
-\mbox{Mach-O} test bundle. It reads the captured relocation records,
-matches 24 symbol names across the two files and reconstructs all
-460 instruction words. Each of the 37 relocated calls from address
-$b$ to $t$ stores the signed 26-bit displacement $(t-b)/4$.
-For the 15 imported calls, Lean follows the stubs to the pointer
-slots that the dynamic linker must fill.
+\textbf{Linking and loading.}
+Lean checks 460 arm64 words, 16 routines, 24 symbols and 37 relocated
+calls in a development \mbox{Mach-O} file. Both wrappers return through X30.
+The model maps 317 executable pages of 16~KiB each. No permitted
+eight-byte store can alter a fetched instruction.
 
-For example, the transfer wrapper begins at byte 151,508. Its call at
-word index 25 lies at byte 151,608. The target is the committed verifier
-at byte 843,664. The linker encodes
-\[
-  (843{,}664-151{,}608)/4=173{,}014
-\]
-in the low 26 bits of \texttt{0x9402a3d6}. Adding four times this
-displacement to the call address recovers the target.
+For the permit routines in the Core test binary, Lean checks eight
+relocations, 53 arm64 instructions and 12 words in branch islands.
 
-\textbf{Calling convention.}
+The iterator reads descriptor $i$ at byte~$24i$. Lean checks two exports,
+the fixups and 72 instructions. With the image reserved and inputs stored
+separately, \texttt{PlanBounds.retained} follows each segment from the
+iterator to the verifier wrapper in one process. Both binding orders
+preserve the segment roots and total work.
+
+The transfer wrapper starts at byte 151,508. The call at word 25
+targets byte 843,664. Its displacement in words,
+$(843{,}664-151{,}608)/4=173{,}014$, occupies the low 26 bits of
+\texttt{0x9402a3d6} and survives relocation of both addresses together.
+
+\textbf{Inside the verifier.}
+The six bodies contain 3,100 arm64 words and 376 calls. Lean counts
+one parent per Merkle job and one fold check per incoming value.
+The limits of 5,983 hashes and 385 fold checks prevent overflow.
+
 For a frame of $n$ bytes and an allocation budget $a$, the payload
 routine computes
 \[
   \min\bigl(2^{64}-1,\;n+\min(a,8{,}388{,}608)\bigr).
 \]
-The model follows the limit arguments, stack frames and all fourteen
-64-bit result words through the reporting call. For both entry points,
-\texttt{Link.LoadedImage.mir\_agreement} equates the wrapper decision
-with the captured MIR verdict. It uses the typed verifier body,
-the arm64 calling convention, disjoint live buffers and normal returns.
-The reporting callback is separate from the circuit in Theorem~4.
+The caller supplies nine limits and an allocation ceiling. The verifier
+copies 72~bytes for counts and 104~bytes for the root and counts.
+The tag adds eight bytes. The observer sees the same counts as the caller.
 
-\textbf{Allocation.}
-The serial decoder charges a shared counter once per request.
-For two 32-byte elements it charges 64 bytes and reserves four
-slots, or 128 bytes, in an empty vector. If the second read fails,
-Rust drops the first element and frees the buffer. The charge stands.
-Lean follows the same rule through the groups and siblings of
-each FRI round. Both vectors must finish before the decoder appends
-the round. A failure skips the terminal vector.
+\textbf{Allocation and release.}
+Lean tracks 39 vectors, 20 in the proof and 19 in the opening plans.
+It follows 29 headers through 41 copies and ten more through five rounds.
+On error the collector drops completed rounds in order, then frees
+its 384-byte buffer if present.
 
-Two workers can each exhaust one counter and then fail on the other.
-For every finite schedule in the model, each counter increases by
-exactly its successful debits. A retry never counts twice.
+The verifier releases composition pairs, selectors, query indices and
+coefficients in order. The 77 indices occupy $77\cdot4=308$ bytes.
+The transcript and binding share a prefix. Dropping the last reference
+frees the encoded bytes and the 448-byte allocation.
+
+The largest proof vector needs $77\cdot2{,}416=186{,}032$ bytes. All 20
+vectors and their temporary span tables use at most 664,664 bytes.
+Opening plans allocate separately.
+
+Each row owns a key and two value buffers. Cleanup returns the same
+credit whether refunds precede or follow the closing swap.
 
 \newpage
 \subsection{From Ledger Updates to Witness Rows}
@@ -5580,18 +5581,25 @@ the credit. For a transfer of $q$ units from key $x$ to key $y$,
 The second write reads $S_1$. If $x=y$, the credit restores the
 original balance. Using $S_0(y)$ would create $q$ units.
 
-At a common decimal scale, each quantity has 19 little-endian
-32-bit limbs. Lean proves that the carry, borrow and comparison
-operations agree with integer arithmetic. For every batch that passes
-the modeled checks for transfers, minting, burning and retirement,
-the net change in balances equals the change in supply for each asset.
+Each asset incarnation has its own scale. Quantities use 19 little-endian
+32-bit limbs. Lean proves that successful conversion preserves the amount
+and that carry, borrow and comparison agree with integer arithmetic.
+In a valid batch each asset's net balance change equals its supply change.
+
+\textbf{Assigning paths.}
+The preparer indexes distinct keys in byte order. Sorting rows by key,
+operation, ordinal and leg preserves each row's key index. An AVL tree
+stores occupied intervals in a prepaid array. Starting at the low
+32 bits of the key hash, the allocator takes the first free path modulo
+$2^{32}$. Each assignment costs three lookups or four on wraparound,
+so $4n$ suffice for $n\le 2^{32}$ keys. A refusal counts the failed
+lookup and preserves earlier assignments.
 
 \textbf{Witness rows.}
-The Rust constraint compiler emits 3,682 instructions for the hash
-program. The loader checks the equations selected for 680 slots in
-each of 512 phases. The replay compared every register and hash slot
-with Rust on three field inputs. Lean derives all 243 sparse-tree
-equations on each of the 65,536 rows from the pointwise AIR predicate.
+Rust emits 3,682 hash instructions. The loader checks the equations
+for 680 slots in each of 512 phases. On three field inputs, every
+register and hash slot matched Rust. Lean derives all 243 sparse-tree
+equations on each of 65,536 rows from the pointwise AIR predicate.
 
 Each write spans 32 tree levels. At each level, two 512-row hashes
 share a sibling. Counting from zero within the pair, the old digest
@@ -5621,25 +5629,17 @@ pair of leaves and takes the first path's new root as its starting root.
 \end{tabular*}
 \end{center}
 
-\texttt{LedgerRows.all\_runs} fixes the witness columns before
-constructing the trace. Every row comes from those columns at the
-corresponding power of the domain generator. For a prepared pair,
-the four leaf digests therefore commit to the values in the table
-and both paths share the intermediate root.
-
-\textbf{What the rows establish.}
-The equations relate the public roots to an ordered pair of writes.
-To decide whether those writes belong to a particular payment, the
-ledger must also identify the caller, the asset and the accounts.
+\texttt{LedgerRows.all\_runs} reads each row from the witness columns
+at the corresponding power of the domain generator. The two paths
+share the intermediate root. The ledger identifies the parties and
+establishes who may authorize these writes.
 
 \newpage
 \subsection{Who May Authorize a Transfer?}
 \label{sec:fastpq-authority}
 
-Consider the payment of 7 in Figure~\ref{fig:balance-roots}. The
-sender's balance falls from 100 to 93. The same two numbers appear
-whether the sender requests the payment or someone else does.
-The difference lies in the caller's authority over the source account.
+Figure~\ref{fig:balance-roots} shows a debit of 7. The balance falls
+from 100 to 93. Those numbers alone cannot tell us who may spend the funds.
 
 \textbf{A separation result.}
 Let $P(s)$ mean that the AIR statement $s$ has a satisfying witness.
@@ -5649,123 +5649,123 @@ state $W$ as caller $a$. For fixed $s$ and $k$,
   \bigl(\forall W,a,\; P(s)\Rightarrow A(W,a,k)\bigr)
   \quad\Longleftrightarrow\quad \neg P(s).
 \]
-Take a state with no private fee custody and no transfer grants.
-The owner passes the check and a different caller fails it, with
-no change to the witness. Hence a satisfiable statement cannot
-authorize every caller. If the statement has no witness, the implication
-holds vacuously. Lean proves both decisions in \texttt{TransferPolicy.separate}.
+Without private fee custody or grants, the owner passes and another
+caller fails with the same witness. If $s$ has no witness, the implication
+holds vacuously. Lean proves the two decisions in \texttt{TransferPolicy.separate}.
 
 \textbf{Binding the source.}
-The finalized block supplies the network, height, block hash,
-execution result and ordered transcripts. Lean checks the comparisons
-against the captured record. It also checks that the effect count,
-entry, data space, slot and public commitments match the independent
-source leaf.
+Lean checks the network, height, hash, result and ordered transcripts
+against the finalized block. The entry, data space, slot, effect count
+and public commitments must match the source leaf. The authority digest
+covers a 26-byte tag, an eight-byte length and the signer's 50-byte account ID.
 
-\textbf{Checking a request.}
-Start with the authenticated instruction and its ledger state. The
-source rule excludes private fee custody, then checks ownership or a
-transfer grant. A grant can cover one holding or an asset definition,
-and the caller can hold it directly or through a role.
+\textbf{Which holding may the signer debit?}
+For an ordinary signed transfer, the Initial executor checks the
+submitted source. The handler excludes private fee custody and checks
+ownership or a direct or role grant on the current holding.
+A grant for one holding covers only its scope. A definition grant
+covers all scopes of that asset.
 
-Let $G(x,s)$ denote the Lean check for a resolved transfer $x$.
-It checks the source rule, statement bytes and caller context, both
-allocated paths, the positive amount and the two successive balance
-reads. For every witness $r$, \texttt{TransferAdmission.every\_witness}
-proves that $G(x,s)$ and the AIR equations together are equivalent
-to a matching authorized debit and credit with those witness rows.
-The check takes the account mapping and leaf function as inputs.
+If routing changes the holding, the handler checks it before admitting
+the recipient. A fresh lookup requires another check before settlement.
+\texttt{RoutedPayment} follows the signer through these checks.
+\texttt{PaymentAuthorization} identifies both paths in the statement.
 
-\textbf{Replaying the instruction.}
-A separate check runs the ordinary transfer handler in the Lean
-ledger model. It retains the plan and compares the amount and four
-balances in units of $10^{-28}$. For every matching witness,
-\texttt{TransferBridge.witness} relates its four leaf values to the
-principal transfer. This step preserves supply and leaves other
-holdings unchanged. The full instruction accounts for fees separately.
-Given the custody check, 64-bit data space identifiers and matching
-public inputs, \texttt{TransferBridge.admitted\_witness} connects the
-replayed plan to $G$ for the same witness.
+The gate $G(x,s)$ checks permission, statement bytes, caller context,
+both paths, a positive amount and two successive balance reads.
+Fix the account mapping and leaf function. If $G$ passes,
+\texttt{TransferAdmission.every\_witness} shows that every AIR witness
+matches the authorized debit and credit.
+
+\textbf{From the instruction to the leaves.}
+For each asset definition and incarnation, Lean finds the largest
+decimal scale on the tape. It rescales the amount and four balances
+from units of $10^{-28}$. Each value occupies 141 bytes with its header.
+Repeated keys start at their last balance, even on a self-transfer.
+
+The producer sorts rows by key, operation rank, effect number and leg
+before hashing them. The tree follows execution order. Each path starts
+at the first balance read for its key. Each pair of updates yields the next root.
+
+For a direct transfer the signed and archived amount bytes agree.
+The authorization digest binds signer, policy, routed assets and amount.
+With successful preparation, charged admission and 64-bit scopes, every
+AIR witness uses the plan's two paths and four leaf digests. Supply is conserved.
 
 \textbf{Soundness with authorization.}
-At $2^{40}$ queries, the probability of passing $G$ and the modeled
-linked verifier without a matching witness is $<2^{-157}$ classically
-and $\le 2^{-114}$ in the quantum experiment. Such an outcome would
-also accept a false AIR statement. The reduction in
-\texttt{Authorized.classical} and \texttt{Authorized.quantum} uses the
-independent ledger check. The next step connects $x$ to the signed
-instruction and its position in the finalized block.
+The adverse event requires both $G$ and the verifier to accept a
+statement for which no corresponding witness exists. With $2^{40}$
+queries, the probability of this event is below $2^{-157}$ by
+\texttt{Authorized.classical} and at most $2^{-114}$ by
+\texttt{Authorized.quantum}.
 
 \newpage
 \subsection{Authenticating a Signed Transfer}
 \label{sec:fastpq-signed-transfer}
 
 \textbf{What the signer approves.}
-Consider an external transaction with one transfer, one Ed25519
-signature and fees paid by the signer. Let $P$ be the canonical
-payload bytes and $H$ the marked 32-byte Iroha hash. The signature
-and the ledger refer to the same payment through two different hashes.
+The signer pays the fees and signs $m$ for payload $P$.
+Iroha's $H$ sets the low bit of the last byte of a 32-byte BLAKE2b digest.
 \[
   m=H(P),\qquad
   e=H(\underbrace{00\,00\,00\,00}_{\text{external tag}}
        \parallel\mathrm{len}(|P|)\parallel P).
 \]
-Here $\mathrm{len}$ writes the compact Norito length. The node
-checks the signature on $m$ and looks up $e$ in the replay index.
-Neither hash includes the signature bytes.
+The node verifies $(R,S)$ on $m$ and checks $e$ for replay. $\mathrm{len}$ is a Norito length.
+Lean checks six arm64 returns and both square roots. Graviola decodes key $A$.
+Three load/store pairs copy both coordinates and $A$ into a 96-byte key object.
 
-In the 607-byte transfer example, Lean reads a 64-byte signature,
-a 411-byte payload and a 32-byte public key. Replacing the version
-byte with the 40-byte header gives a 646-byte frame. The input to
-$H$ for $e$ starts with \texttt{00 00 00 00 9b 03}. The length is
-$27+3\cdot128=411$. The signature verifies on $m$ and fails on $e$.
+Six copies and one clear build the 128-byte block in the caller's address space.
+Lean checks all 80 rounds on three arm64 paths. Reading the stored digest
+$\mathrm{SHA512}(R\parallel A\parallel m)$ little-endian and reducing modulo the order $\ell$ of $B$
+gives $k$. For $S<\ell$, the release test compares
+$[S]B+[k](-A)$ with $R$ using the top digit, 63 signed windows and 590 inversion steps.
 
-Lean reads all nine payload fields. For this transfer, the decoded
-values uniquely determine $P$, including the amount, fee limits and
-replay metadata. The signer's account identifier starts with bytes
-4 and 1, followed by a 48-byte commitment to the controller encoding.
-The key used to verify $m$ must reproduce that identifier.
+In the 607-byte example, a version byte precedes four fields of 140, 413, 2 and
+51 bytes. They frame the 64-byte signature, 411-byte payload, absent multisig
+option and 32-byte key. Lean recovers $P$ from nine fields. The prefix
+\texttt{00 00 00 00 9b 03} encodes the external tag and \mbox{$27+3\cdot128=411$}.
+The signature verifies on $m$ and fails on $e$.
 
-Admission checks the network, time limits and account status.
-It rejects a previously committed $e$. A required sequence number
-must exceed any recorded value. A signer acting under a grant must
-also pass the source rule in Section~\ref{sec:fastpq-authority}.
+\textbf{What the node counts.}
+A 40-byte header replaces the version byte in the \mbox{646-byte} frame.
+Fees cover payload, header and witness body, \mbox{$411+40+50=501$ bytes}.
+For the 606-byte body, Rust and \texttt{ComputedPayment} count 462 elements
+and 2,714 bytes. The instruction uses 316 elements and 1,535 bytes.
+
+The node checks time, network, account, sequence and fees. A hash from block~4
+cannot recur in block~5. A replacement for block~4 checks heights~1 through~3.
 
 \textbf{Which effect reaches the verifier?}
-The manifest numbers leaves from zero, skipping calls without
-quantity effects. If only calls 2 and 5 produce effects, leaf 1
-belongs to call 5.
+The manifest numbers calls with quantity effects from zero. In the 164-byte example,
+only calls 2 and 5 change balances, so leaf 1 belongs to call~5.
+\texttt{BundleSelection} gives caller and ledger the same leaf and effect number.
+Each effect adds its ordinal and framed digest to the hash chain.
+The transfer and journal share $e$ and the signer digest. Concurrent cache hits agree on $e$.
 
-Lean locates the leaf in the ordered inventory, checks its entry
-hash against $e$ and retrieves the original effects from the archive.
-The selected effect must agree with the signer, resolved asset keys,
-amount and both writes. For a batch of $n$ effects with boundary
-roots $R_0,\ldots,R_n$, segment $i$ uses $(R_i,R_{i+1})$.
-Equality of the framed caller contexts fixes the batch bytes and $i$.
-The proof recovers each field from its length prefix.
+\textbf{From storage to the proof.}
+A self-transfer writes once. A balance uses eight \mbox{64-bit} words and a scale.
+\texttt{BudgetPayment} checks the signed bytes.
+\texttt{BundlePayment} reads the proof and limits.
+\texttt{ManifestPayment.witness} binds the payment to the manifest.
+\texttt{CheckedPayment.witness} checks the debit and credit.
 
-\textbf{The joint result.}
-\texttt{Payment.every\_witness} binds the signed bytes to the same
-debit and credit for every satisfying witness that passes these checks
-and $G$. At $2^{40}$ queries, the probability that the
-checks and modeled verifier accept without such a witness is below
-$2^{-157}$ classically and at most $2^{-114}$ in the quantum
-experiment. The event requires all nested decoder visits to finish.
-These bounds concern false acceptance by FASTPQ and exclude
-signature forgery.
+For an admitted, prepared transfer, \texttt{PlanBounds.captured\_witness}
+ties the signed call, batch and journal to both AIR updates in the submitted statement.
 
-The proof uses the finalized state, cryptographic primitives,
-general text validation, inner ledger codecs and path assignments
-as inputs. The machine proofs cover the captured routines. General
-compiler and linker correctness, native loading and the full Rust
-runtime remain open.
+For a loaded AIR, the same event bounds hold at $2^{40}$ queries. The classical bound
+is $<2^{-157}$ and the quantum bound $\le 2^{-114}$. Both exclude signature forgery.
+
+The proof assumes finalized state, accurate indexes, capture inputs and valid frames.
+It covers selected routines. Verification of the full node build and runtime remains open.
 
 \clearpage
 \section{Guide to the Sources}
 The source links point to Iroha revision \texttt{c8466f0406e3}.
-Appendix~C checks the Rust sources at \texttt{0da3277da8d7} and the
-compiler output captured at \texttt{808e759c1895}. The project documentation
-covers client integration and operation~\cite{iroha3docs}.
+Appendix~C uses the archived source changes over \texttt{1d2221496371}
+and verifier output from \texttt{808e759c1895}. The verification report identifies
+the Core and signature test builds separately. For client integration and
+operation, see the project documentation~\cite{iroha3docs}.
 
 \begin{center}
 \small

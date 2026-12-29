@@ -15,6 +15,7 @@ use crate::sumeragi::{
     block_store::certificate_read::CertificateReadError,
     certified_chain::{PrefixArtifactsError, PrefixArtifactsRead},
     driver::payload_build::PayloadBuildError,
+    lanes::original::LaneCutTip,
 };
 
 use super::{invalid, pending, selection::LaneSelection};
@@ -191,6 +192,7 @@ pub(in crate::sumeragi) struct HistoryScan {
     taira: Option<taira::LaneHistory>,
     archived_proof: Option<iroha_data_model::sumeragi_finality::SumeragiFinalityProof>,
     selected: LaneSelection,
+    lane_cut_tip: Option<LaneCutTip>,
     next: u64,
     current: Option<SharedSignedBlock>,
     current_bytes: Option<ChargedBuffer<u8>>,
@@ -326,6 +328,7 @@ impl HistoryScan {
             taira,
             archived_proof: None,
             selected: LaneSelection::new(lane, incarnation),
+            lane_cut_tip: None,
             next: 1,
             current: None,
             current_bytes: None,
@@ -685,6 +688,15 @@ impl HistoryScan {
         Ok(())
     }
 
+    /// The selected incarnation's last merged block in the original Taira encoding, known once
+    /// this scan has completed. Every other network keeps none.
+    ///
+    /// An unfinished scan answers `None` as well, which reads like a lane without original
+    /// blocks. So a caller has to require the completion first, as the three callers do.
+    pub(super) fn lane_cut_tip(&self) -> Option<LaneCutTip> {
+        self.lane_cut_tip.filter(|_| self.completed)
+    }
+
     pub(super) fn finish(self) -> Option<LaneAuthority> {
         if !self.completed {
             return None;
@@ -708,6 +720,7 @@ pub(in crate::sumeragi) struct LaneEvidenceContext {
     pub(in crate::sumeragi) network: iroha_data_model::NetworkId,
     pub(in crate::sumeragi) budget: AllocationBudget,
     pub(in crate::sumeragi) kura: Arc<Kura>,
+    pub(in crate::sumeragi) lane_cut_tip: Option<LaneCutTip>,
 }
 impl HistoryScan {
     /// Validate the complete borrowed handoff before moving any original funded owner.
@@ -768,6 +781,7 @@ impl HistoryScan {
             return Err((self, original_history_attempt(error)));
         }
         let scope = self.evidence_cut.expect("validated original evidence cut");
+        let lane_cut_tip = self.lane_cut_tip();
         let Some(AuthorityRead::Ready(authority)) = self.authority else {
             unreachable!("validated original authority")
         };
@@ -784,6 +798,7 @@ impl HistoryScan {
             network: self.network,
             budget: self.budget,
             kura: self.kura,
+            lane_cut_tip,
         })
     }
 }

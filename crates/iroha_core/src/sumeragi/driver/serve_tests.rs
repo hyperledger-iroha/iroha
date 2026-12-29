@@ -375,6 +375,9 @@ impl BlockStore for RepeatedEntries {
     fn height(&self) -> u64 {
         self.height
     }
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+        None
+    }
     fn committed_body(
         &self,
         _: u64,

@@ -38,9 +38,9 @@ theorem Sound.safe_source {w : World (State A)} (h : Sound c net w) {i : Nat} {s
     ne_eq, not_true_eq_false] at this
 
 /-- Entry funding adds exactly the stake to the session's custody and touches no other custody. -/
-theorem Funded.sound {h : Nat} {s : Session} {who : AccountId} {w m : World (State A)}
+theorem Funded.sound {h time : Nat} {s : Session} {who : AccountId} {w m : World (State A)}
     (hk : k.Clean c net) (hS : Sound c net w) (hs : w.fam.sessions s.id = some s)
-    (hne : who ≠ s.custody) (hf : Funded ⟨h, net, c, k, caller, entryPolicy⟩ s who w m) :
+    (hne : who ≠ s.custody) (hf : Funded ⟨h, time, net, c, k, caller, entryPolicy⟩ s who w m) :
     m.fam.sessions = w.fam.sessions ∧ m.fam.custodyOf = w.fam.custodyOf ∧
     m.ledger.amount (custodyKey s) = s.liability + s.stake ∧
     ∀ j u, w.fam.sessions j = some u → j ≠ s.id →
@@ -71,9 +71,9 @@ theorem Funded.sound {h : Nat} {s : Session} {who : AccountId} {w m : World (Sta
       have n2 : custodyKey u ≠ walletKey who s := fun e => hS.safe_source hu safe e.symm
       rw [← hl, ham, if_neg nw, if_neg n2, if_neg n1, hS.key hu, hc, ← hS.key hu]
 
-theorem joinSession_sound {h : Nat} {who : AccountId} {a : JoinArgs} {w w' : World (State A)}
+theorem joinSession_sound {h time : Nat} {who : AccountId} {a : JoinArgs} {w w' : World (State A)}
     (hk : k.Clean c net) (hS : Sound c net w)
-    (hr : (joinSession ⟨h, net, c, k, caller, entryPolicy⟩ who a).run w = .ok ((), w')) : Sound c net w' := by
+    (hr : (joinSession ⟨h, time, net, c, k, caller, entryPolicy⟩ who a).run w = .ok ((), w')) : Sound c net w' := by
   obtain ⟨s, m, hs, hg, hf, _, rfl⟩ := joinSession_ok.1 hr
   have hs' := rooted_lookup hS hs
   simp only [joinGuards, List.cons_append, passed_cons, beq_iff_eq, bne_iff_ne] at hg
@@ -87,10 +87,10 @@ theorem joinSession_sound {h : Nat} {who : AccountId} {a : JoinArgs} {w w' : Wor
   · simp [sealed, joined, hph, Phase.closed] at hc
 
 /-- Exact effect of an initial award on the family's accounting and on every custody balance. -/
-theorem PaidOut.sound {h : Nat} {s t : Session} {rs : List Nat} {rf : Bool}
+theorem PaidOut.sound {h time : Nat} {s t : Session} {rs : List Nat} {rf : Bool}
     {w m : World (State A)} (hk : k.Clean c net) (hS : Sound c net w)
     (hs : w.fam.sessions s.id = some s) (hph : s.phase.closed = false)
-    (hp : PaidOut ⟨h, net, c, k, caller, entryPolicy⟩ s rs rf w t m) :
+    (hp : PaidOut ⟨h, time, net, c, k, caller, entryPolicy⟩ s rs rf w t m) :
     m.fam.sessions = w.fam.sessions ∧ m.fam.custodyOf = w.fam.custodyOf ∧
     t.id = s.id ∧ t.custody = s.custody ∧ t.asset = s.asset ∧ t.stake = s.stake ∧
     t.players = s.players ∧

@@ -156,6 +156,10 @@ What exists so far:
   Replay retains at most sixteen verified successors per turn and completes the receipt
   and pending marker in one atomic publication. `relay_once` connects owner-token
   loopback certificate reads to this workflow without forwarding private bodies or credentials.
+  The native AMX registration tests retain the original loopback listeners and
+  compare the signed Global fee policy with committed State. Generated Global
+  transactions pay for bytes and gas. Both successful registration and rejection
+  for missing permission must debit exactly the validated receipt amount.
 - `provisioning`: retains the exact child registration, imports its owner into a
   separate public parent wallet, and coordinates the canonical faucet and paid SNS
   operations under finite client fee and rent limits. Native certificates establish the

@@ -79,8 +79,8 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
     # A template authored at another view would be proposed.
     (AUTHORED, "_48 = Ne(move _49, move _50)", "_48 = Eq(move _49, move _50)", "(i.originView == i.view)"),
     # The own proposal would replace a held proposal.
-    (SEND, "_139 = std::option::Option::<Held>::is_none(move _140)",
-     "_139 = std::option::Option::<Held>::is_some(move _140)", "if Option.isSome i.held then"),
+    (SEND, "_139 = std::option::Option::<machine::Held>::is_none(move _140)",
+     "_139 = std::option::Option::<machine::Held>::is_some(move _140)", "if Option.isSome i.held then"),
     # A record of another view would be re-sent.
     (RESEND_MATCH, "_3 = Eq(move _4, move _5)", "_3 = Ne(move _4, move _5)", "(r.view != i.view)"),
 ])
@@ -141,6 +141,9 @@ def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header,
     # A new writer of the record's proposal.
     (RESTORE, "    bb0: {\n",
      "    bb0: {\n        (_2.5: std::option::Option<safety::RecordedProposal>) = const Option::<RecordedProposal>::None;\n"),
+    # The predecessor cleanup path must retain its own audited proposal drop.
+    ("fn give_back(", "drop((_8.5: std::option::Option<safety::RecordedProposal>)) -> [return: bb87, unwind terminate(cleanup)];",
+     "goto -> bb87;"),
     # A function between the decision and accept_proposal writes Core.view.
     (PUT_BODY, "    bb0: {\n", "    bb0: {\n        ((*_1).21: u64) = const 7_u64;\n"),
     # A function between the decision and accept_proposal mutably borrows Core.high_tc.

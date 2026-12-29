@@ -4,6 +4,10 @@
 //! prepaid candidate before touching monetary state; no public mutation or allocation escape
 //! is available after publication.
 
+mod global;
+pub(in crate::sumeragi::amx) use global::Edit;
+pub use global::RetainedGlobalAmx;
+
 use iroha_allocation::{
     AllocationBudget, AllocationCharge, AllocationRefusal, AllocationReservation, ChargedBuffer,
     ChargedBufferError, ChargedShared, PrepaidBufferError, RetainedPayload,

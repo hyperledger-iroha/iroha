@@ -2,8 +2,18 @@ import Iroha.Isi.Amx.Reachable
 
 /-! Tracking a single Begin through all interleavings of the existing native AMX instruction
 model. A due, successfully finalized global block resolves the transaction even if no vote
-was relayed. A stopped global root does not satisfy that progress hypothesis. -/
+was relayed. A stopped global root does not satisfy that progress hypothesis.
+The transition assumes successful allocation and publication. The native coordinator
+plans the edit against an immutable predecessor and funds both generations and the
+recording batch before publication. Resource refusal cannot advance the modeled cut.
+The model does not derive allocation bounds or prove allocator availability. -/
 
+-- Rust: crates/iroha_core/src/sumeragi/amx/mod.rs::fn advance_sumeragi_amx(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/retained/global.rs::fn project(
+-- Rust: crates/iroha_core/src/sumeragi/amx/captured.rs::fn begin_with(
+-- Rust: crates/iroha_core/src/sumeragi/amx/captured.rs::fn expire_with(
+-- Rust: crates/iroha_core/src/sumeragi/amx/captured.rs::fn relay_with(
+-- Rust: crates/iroha_core/src/exec_witness/amx.rs::fn record(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx.rs::fn is_due(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/state.rs::fn begin(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/state.rs::fn relay_prepared(

@@ -29,7 +29,7 @@ pub struct CheckedWire<'a> {
     block: SignedBlock,
     wire: &'a [u8],
     prepared_registry: Option<parent::Registry>,
-    provisional: Option<Identities>,
+    provisional: Option<parent::ParentProjection<'a>>,
 }
 
 impl<'a> CheckedWire<'a> {

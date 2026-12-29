@@ -5,6 +5,7 @@ import {
   ConnectJournalRecord,
   ConnectJournalError,
 } from "./connectJournalRecord.js";
+import { paddedSessionBase64, sessionByteSource } from "./connectQueueSession.js";
 
 const DEFAULT_MAX_RECORDS = 32;
 const DEFAULT_MAX_BYTES = 1 << 20;
@@ -281,91 +282,23 @@ function normalizeStorage(value) {
 }
 
 function normalizeSessionId(input) {
-  if (input instanceof Uint8Array) {
-    return ensureNonEmptyBytes(new Uint8Array(input), "sessionId");
-  }
-  if (ArrayBuffer.isView(input)) {
-    const view = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-    return ensureNonEmptyBytes(view.slice(), "sessionId");
-  }
-  if (input instanceof ArrayBuffer) {
-    const view = new Uint8Array(input);
-    return ensureNonEmptyBytes(view.slice(), "sessionId");
-  }
-  if (Array.isArray(input)) {
-    return normalizeByteArray(input, "sessionId");
-  }
   if (typeof input === "string") {
-    const decoded = decodeBase64Url(input);
-    if (decoded.length === 0) {
-      throw new ConnectJournalError("sessionId must not be empty");
+    const trimmed = input.trim();
+    if (!trimmed) throw new ConnectJournalError("sessionId must not be empty");
+    const padded = paddedSessionBase64(trimmed);
+    const decoded = padded === null ? null : atob(padded);
+    if (decoded === null || btoa(decoded) !== padded) {
+      throw new ConnectJournalError("sessionId must be a valid base64url string");
     }
-    return decoded;
+    return Uint8Array.from(decoded, (byte) => byte.charCodeAt(0));
   }
-  if (input && typeof input.length === "number") {
-    return normalizeByteArray(input, "sessionId");
+  const source = sessionByteSource(input, "sessionId", ConnectJournalError);
+  if (source === null) {
+    throw new ConnectJournalError("sessionId must be binary data or base64url string");
   }
-  throw new ConnectJournalError("sessionId must be binary data or base64url string");
-}
-
-function ensureNonEmptyBytes(bytes, name) {
-  if (bytes.length === 0) {
-    throw new ConnectJournalError(`${name} must not be empty`);
-  }
+  const bytes = new Uint8Array(source);
+  if (bytes.length === 0) throw new ConnectJournalError("sessionId must not be empty");
   return bytes;
-}
-
-function normalizeByteArray(value, name) {
-  const bytes = Array.from(value);
-  if (bytes.length === 0) {
-    throw new ConnectJournalError(`${name} must not be empty`);
-  }
-  const normalized = bytes.map((entry, index) => {
-    if (
-      typeof entry !== "number"
-      || !Number.isInteger(entry)
-      || entry < 0
-      || entry > 0xff
-    ) {
-      throw new ConnectJournalError(`${name}[${index}] must be a byte`);
-    }
-    return entry;
-  });
-  return new Uint8Array(normalized);
-}
-
-function decodeBase64Url(input) {
-  if (!input) {
-    throw new ConnectJournalError("sessionId must not be empty");
-  }
-  const trimmed = input.trim();
-  if (!trimmed) {
-    throw new ConnectJournalError("sessionId must not be empty");
-  }
-  const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
-  let padded = normalized;
-  const paddingIndex = normalized.indexOf("=");
-  if (paddingIndex !== -1) {
-    const head = normalized.slice(0, paddingIndex);
-    const padding = normalized.slice(paddingIndex);
-    if (!/^[0-9A-Za-z+/]*$/.test(head) || !/^={1,2}$/.test(padding)) {
-      throw new ConnectJournalError("sessionId must be a valid base64url string");
-    }
-    if (normalized.length % 4 !== 0) {
-      throw new ConnectJournalError("sessionId must be a valid base64url string");
-    }
-  } else {
-    if (!/^[0-9A-Za-z+/]+$/.test(normalized) || normalized.length % 4 === 1) {
-      throw new ConnectJournalError("sessionId must be a valid base64url string");
-    }
-    const padLength = (4 - (normalized.length % 4)) % 4;
-    padded = normalized + "=".repeat(padLength);
-  }
-  const decoded = atob(padded);
-  if (btoa(decoded) !== padded) {
-    throw new ConnectJournalError("sessionId must be a valid base64url string");
-  }
-  return Uint8Array.from(decoded, (byte) => byte.charCodeAt(0));
 }
 
 function hasIndexedDbSupport(factory) {

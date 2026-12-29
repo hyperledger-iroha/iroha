@@ -27917,6 +27917,14 @@
         "type": "Option<SignedStockCheckpointV1>"
       },
       {
+        "name": "deadline_ms",
+        "type": "u64"
+      },
+      {
+        "name": "simulation_state",
+        "type": "Vec<u8>"
+      },
+      {
         "name": "pending_certificate",
         "type": "Option<GameCommitmentSetV1>"
       },

@@ -34,6 +34,16 @@ fn pinned_original_verifies_signer_configuration_and_rejects_gaps() {
         fee.sponsor_vault_custody_account_id
     );
     assert_eq!(fee.per_gas_unit_fee.to_string(), "0.00005");
+    let lanes = origin.lane_policy().unwrap();
+    assert_eq!(
+        lanes
+            .fixed
+            .iter()
+            .map(|fixed| (fixed.lane.as_u32(), fixed.committee.len()))
+            .collect::<Vec<_>>(),
+        (1..=7).map(|lane| (lane, 4)).collect::<Vec<_>>()
+    );
+    assert!(lanes.autoscale.is_none());
     origin.config_fingerprint().unwrap();
     let mut history = origin.into_history();
     let initial = history.tip();
@@ -110,6 +120,85 @@ fn source_anchor_binds_verified_archive_edge_and_finalizing_committee() {
         assert_eq!(anchor.parent_state_root(), execution.parent_state_root);
         assert_eq!(anchor.post_state_root(), execution.post_state_root);
     }
+}
+
+#[test]
+fn a_test_committee_changes_only_whom_the_tip_authorizes() {
+    let mut walk = TairaOriginV1::authenticate(&proof(1))
+        .unwrap()
+        .into_history();
+    let certified = walk.advance_with_commitment(&proof(2)).unwrap().schedule;
+    let mut other = certified.clone();
+    let crate::sumeragi_finality::ScheduledSlot::Ready(next) = &mut other.next else {
+        panic!("height 3 is scheduled");
+    };
+    next.epoch.leader_seed[0] ^= 1;
+    let mut replaced = walk.clone().with_test_committee_for_tests(other);
+    assert_eq!(replaced.tip(), walk.tip());
+    assert!(replaced.advance(&proof(3)).is_err());
+    assert_eq!(replaced.tip(), walk.tip());
+    let mut restored = replaced.with_test_committee_for_tests(certified);
+    restored.advance(&proof(3)).unwrap();
+}
+
+/// `schedule` with another leader seed in its epoch. It is valid in itself.
+pub(super) fn reseeded(mut schedule: ScheduleOutcome) -> ScheduleOutcome {
+    schedule.current.leader_seed[0] ^= 1;
+    for slot in [&mut schedule.next, &mut schedule.after_next] {
+        let ScheduledSlot::Ready(slot) = slot else {
+            panic!("the epoch goes on");
+        };
+        slot.epoch.leader_seed[0] ^= 1;
+    }
+    schedule.validate().unwrap();
+    schedule
+}
+
+#[test]
+fn a_test_schedule_changes_only_the_schedule_of_the_source_anchor_before_the_named_block() {
+    let mut walk = TairaOriginV1::authenticate(&proof(1))
+        .unwrap()
+        .into_history();
+    let original = walk.advance_with_source_anchor(&proof(2)).unwrap();
+    let certified = &original.commitment().schedule;
+    let other = reseeded(certified.clone());
+    // No block has this result, so no other test of this process sees the entry.
+    let named = *b"a result of this test alone.....";
+    TairaHistoryV1::use_test_committee_before_archived(named, other.clone());
+    let changed = original.clone().with_test_schedule_for_tests(&named);
+    assert_eq!(changed.commitment().schedule, other);
+    // Another result, and a block that is not the one before.
+    let unnamed = original
+        .clone()
+        .with_test_schedule_for_tests(b"no test names this result.......");
+    assert_eq!(&unnamed.commitment().schedule, certified);
+    let mut later = walk.clone();
+    let later = later.advance_with_source_anchor(&proof(3)).unwrap();
+    assert_eq!(
+        later
+            .clone()
+            .with_test_schedule_for_tests(&named)
+            .commitment(),
+        later.commitment()
+    );
+    assert_ne!(
+        changed.commitment().schedule,
+        original.commitment().schedule
+    );
+    assert_eq!(
+        changed.commitment().execution,
+        original.commitment().execution
+    );
+    assert_eq!(changed.header(), original.header());
+    assert_eq!(changed.core_header(), original.core_header());
+    assert_eq!(
+        (changed.height(), changed.core_hash(), changed.result()),
+        walk.tip()
+    );
+    assert_eq!(
+        changed.archive_certificate().commit_qc(),
+        original.archive_certificate().commit_qc()
+    );
 }
 
 #[test]
@@ -276,4 +365,37 @@ fn startup_header_cursor_descends_both_original_chains_only_after_success() {
     let second = cursor.read_previous(&proof(2)).unwrap();
     assert_eq!((second.instance, second.height), (instance, 2));
     assert!(cursor.read_previous(&genesis).is_err());
+}
+
+/// A wallet or service that reads a transaction out of an old proof's `block_wire` cannot use this
+/// data model for it. The archive reader authenticates the same bytes without decoding them.
+#[test]
+fn the_ordinary_block_decoder_refuses_every_original_block() {
+    for height in [1, 2, 3, 31] {
+        let original = proof(height);
+        assert!(!original.block_wire.is_empty());
+        assert!(
+            crate::block::decode_framed_signed_block(&original.block_wire).is_err(),
+            "original block {height} decoded as a current block"
+        );
+    }
+}
+
+/// What a client needs from the original block 1 to build its trust root: signer, validators and
+/// signed parameters. It has to take them from this reader, because the ordinary block decoder
+/// refuses the same bytes.
+#[test]
+fn a_client_builds_its_root_from_block_one_without_decoding_it() {
+    let first = proof(1);
+    assert!(crate::block::decode_framed_signed_block(&first.block_wire).is_err());
+    let origin = TairaOriginV1::authenticate(&first).unwrap();
+    assert_eq!(
+        origin.authority(),
+        &GENESIS_KEY.parse::<PublicKey>().unwrap()
+    );
+    assert_eq!(origin.validators().len(), 4);
+    assert_eq!(origin.validators(), first.committee.as_slice());
+    assert_eq!(origin.header().hash(), first.block_header.hash());
+    origin.handshake().unwrap();
+    origin.config_fingerprint().unwrap();
 }

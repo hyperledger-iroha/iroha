@@ -492,6 +492,41 @@ impl State {
         Ok(commitments.is_some())
     }
 
+    /// Count the leading heights that the original Taira archive proves to have no DA bundle.
+    ///
+    /// The count is zero on every other network. The strict startup audit authenticated each
+    /// archived header and found no commitment or pin hash. A body that agrees with such a
+    /// header has no bundle, or an empty one, and neither changes an index. The State hash of
+    /// each height is still compared to the journal, as it is when a body is read.
+    fn archived_taira_heights_without_da(
+        &self,
+        committed: &[HashOf<BlockHeader>],
+    ) -> Result<usize, DaIndexHydrationError> {
+        let Some(last_archived) = self.kura.taira_heights_without_da() else {
+            return Ok(0);
+        };
+        let count = usize::try_from(last_archived)
+            .unwrap_or(usize::MAX)
+            .min(committed.len());
+        for (index, expected) in committed[..count].iter().enumerate() {
+            let slot = NonZeroUsize::MIN.saturating_add(index);
+            let height = NonZeroU64::MIN.saturating_add(index as u64);
+            let actual = self
+                .kura
+                .get_durable_block_hash(slot)
+                .ok_or(DaIndexHydrationFailure::MissingBlock { height })?;
+            if actual != *expected {
+                return Err(DaIndexHydrationFailure::BlockHashMismatch {
+                    height,
+                    expected: *expected,
+                    actual,
+                }
+                .into());
+            }
+        }
+        Ok(count)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn build_da_indexes_from_kura(
         &self,
@@ -611,9 +646,10 @@ impl State {
                 .into()
             }
         })?;
-        let begin = portable.map_or(0, |proof| {
-            proof.checkpoint().header().height().get() as usize
-        });
+        let begin = match portable {
+            Some(proof) => proof.checkpoint().header().height().get() as usize,
+            None => self.archived_taira_heights_without_da(&committed_hash_prefix)?,
+        };
         for (idx, expected_hash) in committed_hash_prefix.iter().enumerate().skip(begin) {
             let height = idx + 1;
             let height_u64 = u64::try_from(height).expect("committed block height must fit u64");
@@ -713,3 +749,7 @@ impl State {
 #[cfg(test)]
 #[path = "da_hydration_release_tests.rs"]
 mod release_tests;
+
+#[cfg(test)]
+#[path = "da_hydration_taira_tests.rs"]
+mod taira_tests;

@@ -24,6 +24,9 @@ impl AvailabilitySchedule for PinnedSchedule {
     fn instance(&self) -> Hash32 {
         self.instance
     }
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+        None
+    }
     fn height_config(
         &self,
         height: u64,

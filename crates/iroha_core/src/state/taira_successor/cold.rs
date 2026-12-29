@@ -4,7 +4,12 @@
 
 use super::super::deserialize::{StateRestoreError, taira_cold};
 use iroha_allocation::AllocationBudget;
+use iroha_config::parameters::actual::SnapshotResourcePolicy;
 use norito::json;
+use std::num::NonZeroUsize;
+
+mod rows;
+pub use rows::{open_table, opens_with_identifier_policy};
 
 /// A source-independent refusal suitable for an operator log. No decoder messages,
 /// user-provided field names, addresses or original values cross this boundary.
@@ -192,8 +197,39 @@ pub fn omitted(selection: &str) -> Result<Vec<(&'static str, Option<&'static str
     taira_cold::omitted(selection)
 }
 
+/// What a node must allow in its settings to read a State at its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotNeeds {
+    /// `snapshot.max_payload_bytes` and `snapshot.max_read_buffer_bytes`.
+    pub payload_bytes: usize,
+    /// `snapshot.resources.max_decode_items`.
+    pub decode_items: usize,
+    /// `snapshot.resources.max_transient_bytes`. Program bytes count about five times here.
+    pub transient_bytes: usize,
+}
+
+/// Count what a seat must allow to read this State.
+///
+/// Depth, strings and blobs are checked with the limits of `seat`. The other values are counted,
+/// so that the caller can compare them with the settings, with room for the next block, and can
+/// name the setting and the value.
+///
+/// # Errors
+/// Refuses more than 4 GiB, a damaged envelope, and a depth, string or blob above `seat`.
+pub fn needs(input: &[u8], seat: SnapshotResourcePolicy) -> Result<SnapshotNeeds, ColdError> {
+    let offline = crate::snapshot::taira_offline_resources();
+    let policy = SnapshotResourcePolicy {
+        max_decode_items: offline.max_decode_items,
+        max_transient_bytes: offline.max_transient_bytes,
+        ..seat
+    };
+    crate::snapshot::taira_snapshot_needs(input, NonZeroUsize::MAX, policy)
+        .ok_or_else(|| ColdError::new(207, "state"))
+}
+
 fn checked_input(input: &[u8]) -> Result<&str, ColdError> {
-    if !crate::snapshot::validate_taira_snapshot_resources(input) {
+    let policy = crate::snapshot::taira_offline_resources();
+    if !crate::snapshot::validate_taira_snapshot_resources(input, NonZeroUsize::MAX, policy) {
         return Err(ColdError::new(207, "state"));
     }
     std::str::from_utf8(input).map_err(|_| ColdError::new(208, "state"))

@@ -25,6 +25,145 @@ fn host_with_prior_effect() -> CoreHost {
     host
 }
 
+fn definition_change() -> InstructionBox {
+    let id = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("wonderland", "universal").unwrap(),
+        "issued".parse().unwrap(),
+    );
+    Unregister::asset_definition(id).into()
+}
+
+#[test]
+fn staged_effects_restore_the_prefix_and_accounting_before_a_successful_retry() {
+    let vm = IVM::new(1_000_000);
+    let mut host = host_with_prior_effect();
+    let prior = host.queued[0].instruction().unwrap().clone();
+    let before = (host.retained_output_items(), host.retained_output_bytes());
+    let result = host.stage_queued_syscall(&vm, |stage| {
+        stage.queue_instruction(definition_change())?;
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+    });
+    assert!(matches!(
+        result,
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+    ));
+    assert_eq!(host.queued, vec![prior.clone()]);
+    assert_eq!(host.asset_definition_queue_end, 0);
+    assert_eq!(
+        (host.retained_output_items(), host.retained_output_bytes()),
+        before
+    );
+    let gas = host
+        .stage_queued_syscall(&vm, |stage| stage.queue_instruction(definition_change()))
+        .unwrap();
+    assert!(gas > 0);
+    assert_eq!(host.queued, vec![prior, definition_change()]);
+    assert_eq!(host.asset_definition_queue_end, 2);
+    assert_eq!(host.retained_output_items(), before.0 + 1);
+    assert!(host.retained_output_bytes() > before.1);
+}
+
+#[test]
+fn refused_staged_suffix_retains_the_budget_fault_and_no_partial_effects() {
+    let mut host = CoreHost::new(ALICE_ID.clone());
+    host.restrict_output_limits(HostOutputLimits::new(2, u64::MAX));
+    host.queue_instruction(definition_change()).unwrap();
+    let before = host.retained_output_bytes();
+    let result = host.stage_queued_syscall(&IVM::new(1_000_000), |stage| {
+        stage.queue_instruction(definition_change())?;
+        stage.queue_instruction(definition_change())
+    });
+    assert!(matches!(
+        result,
+        Err(ivm::VMError::Trap(VmTrap::HostOutputBudgetExceeded {
+            resource: ivm::HostOutputResource::Items,
+            attempted: 3,
+            limit: 2,
+        }))
+    ));
+    assert_eq!(host.queued, vec![definition_change()]);
+    assert_eq!(host.asset_definition_queue_end, 1);
+    assert_eq!(host.retained_output_items(), 1);
+    assert_eq!(host.retained_output_bytes(), before);
+    assert!(host.output_budget_violation().is_some());
+    assert!(host.take_execution_artifacts(None).is_err());
+}
+
+#[test]
+fn interrupted_staged_syscall_keeps_the_prior_effect_and_prevents_export() {
+    let mut host = host_with_prior_effect();
+    let prior = host.queued[0].instruction().unwrap().clone();
+    let before = (host.retained_output_items(), host.retained_output_bytes());
+    let vm = IVM::new(1_000_000);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        host.stage_queued_syscall(&vm, |stage| {
+            stage.queue_instruction(definition_change())?;
+            panic!("interrupted after enqueue");
+        })
+    }))
+    .unwrap_err();
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"interrupted after enqueue")
+    );
+    assert_eq!(host.queued, vec![prior]);
+    assert_eq!(host.asset_definition_queue_end, 0);
+    assert_eq!(
+        (host.retained_output_items(), host.retained_output_bytes()),
+        before
+    );
+    assert!(matches!(
+        host.take_execution_artifacts(None),
+        Err(ExecutionAttemptError::Deferred(_))
+    ));
+    assert!(host.drain_instructions().is_err());
+}
+
+#[test]
+fn unfinished_child_blocks_root_exports_and_rollback_restores_the_definition_boundary() {
+    let vm = IVM::new(1_000_000);
+    for outcome in [
+        NestedContractCallOutcome::Rollback,
+        NestedContractCallOutcome::RollbackPreservingReads,
+    ] {
+        let mut host = host_with_prior_effect();
+        let prior = host.queued[0].instruction().unwrap().clone();
+        let before = (host.retained_output_items(), host.retained_output_bytes());
+        let snapshot = host.snapshot_nested_contract_call();
+        host.queue_instruction(definition_change()).unwrap();
+        assert_eq!(host.asset_definition_queue_end, 2);
+        assert!(matches!(
+            host.finish_contract_result(&vm),
+            Err(ivm::VMError::Deferred(_))
+        ));
+        assert!(matches!(
+            host.finish_local_contract_result(&vm, "test"),
+            Err(ivm::VMError::Deferred(_))
+        ));
+        assert!(matches!(host.finish_tx(), Err(ivm::VMError::Deferred(_))));
+        assert!(matches!(
+            host.take_execution_artifacts(None),
+            Err(ExecutionAttemptError::Deferred(_))
+        ));
+        assert!(matches!(
+            host.drain_instructions(),
+            Err(ivm::VMError::Deferred(_))
+        ));
+        assert!(matches!(
+            host.drain_queued_effects_with_contract_runtime_context(None),
+            Err(ivm::VMError::Deferred(_))
+        ));
+        assert_eq!(host.queued.len(), 2);
+        host.finish_nested_contract_call(snapshot, outcome).unwrap();
+        assert_eq!(host.asset_definition_queue_end, 0);
+        assert_eq!(
+            (host.retained_output_items(), host.retained_output_bytes()),
+            before
+        );
+        assert_eq!(host.drain_instructions().unwrap(), vec![prior]);
+    }
+}
+
 #[test]
 fn real_map_scratch_refusal_keeps_original_owner_and_prevents_artifact_export() {
     let value = HashMap::from([(1_u64, 7_u64), (3, 11)]);

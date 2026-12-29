@@ -72,6 +72,7 @@ pub mod issued_assets;
 pub mod predecessor;
 pub mod retained_history;
 pub mod sora2_claim;
+pub mod taira_cut;
 pub mod taira_parliament;
 /// ABI commitment for the ordinary contract host in the Taira account migration
 /// draft. A historical signature cannot authorize a replacement executable.
@@ -86,6 +87,15 @@ pub mod xor_checkpoint;
 
 #[cfg(test)]
 mod tests;
+
+/// The largest text of an old Taira State that a tool of this crate reads. The converted State has
+/// the same limit, because it holds almost the same rows.
+///
+/// The State at 22,508 has about 200 MB. Any account can store a program of 16 MiB for a small fee,
+/// and its text takes up to four times as much. So a low limit would let a stranger stop the
+/// conversion. Before the last old block is chosen, the operators compare the size of the
+/// snapshot with that of the last trial.
+pub const OLD_SNAPSHOT_LIMIT: usize = 4 << 30;
 
 /// Controller tag of a retired single-key payload whose key fits a `u8` length.
 const RETIRED_SINGLE_KEY_TAG: u8 = 0x00;

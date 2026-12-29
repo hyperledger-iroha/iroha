@@ -8786,6 +8786,22 @@ fn governance_runtime_dag_lookup_block_by_field(
         .find(|block| block.get(field_name).and_then(Value::as_str) == Some(cid_hex))
         .cloned())
 }
+/// Validate the entire lookup, including on cache hits, but clone only the requested prefix.
+/// A zero limit checks the index without materializing any response rows.
+fn governance_lookup_page<'a>(
+    positions: &[Value],
+    limit: usize,
+    resolve: impl Fn(&Value) -> Result<&'a Value, Response>,
+) -> Result<(usize, Vec<Value>), Response> {
+    let mut page = Vec::with_capacity(positions.len().min(limit));
+    for position in positions {
+        let row = resolve(position)?;
+        if page.len() < limit {
+            page.push(row.clone());
+        }
+    }
+    Ok((positions.len(), page))
+}
 fn governance_runtime_dag_index_lookup_response(
     state: &SharedAppState,
     headers: &HeaderMap,
@@ -8799,27 +8815,29 @@ fn governance_runtime_dag_index_lookup_response(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let blocks = match governance_runtime_dag_lookup_blocks(&index, map_name, key) {
-        Ok(blocks) if blocks.is_empty() => {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                format!("governance DAG runtime {query} `{key}` was not found"),
-            );
-        }
-        Ok(blocks) => blocks,
-        Err(response) => return response,
-    };
     let limit_component = limit.to_string();
     let etag = governance_dag_representation_etag(
         &metadata.etag,
         "runtime-index-lookup",
         &[schema, query, map_name, key, limit_component.as_str()],
     );
-    if let Some(response) = governance_dag_not_modified_response(headers, &etag) {
+    let cached = governance_dag_not_modified_response(headers, &etag);
+    let page_limit = if cached.is_some() { 0 } else { limit };
+    let (count, blocks) =
+        match governance_runtime_dag_lookup_blocks(&index, map_name, key, page_limit) {
+            Ok((0, _)) => {
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    format!("governance DAG runtime {query} `{key}` was not found"),
+                );
+            }
+            Ok(page) => page,
+            Err(response) => return response,
+        };
+    if let Some(response) = cached {
         return response;
     }
-    let count = blocks.len();
-    let (blocks, truncated) = limit_governance_readback_values(blocks, limit);
+    let truncated = count > limit;
     let mut response = Map::new();
     response.insert("schema".into(), Value::from(schema));
     insert_governance_dag_source_metadata(&mut response, &metadata);
@@ -8837,7 +8855,8 @@ fn governance_runtime_dag_lookup_blocks(
     index: &Value,
     map_name: &str,
     key: &str,
-) -> Result<Vec<Value>, Response> {
+    limit: usize,
+) -> Result<(usize, Vec<Value>), Response> {
     let Some(lookup) = index.get(map_name).and_then(Value::as_object) else {
         return Err(json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -8845,11 +8864,10 @@ fn governance_runtime_dag_lookup_blocks(
         ));
     };
     let Some(positions) = lookup.get(key).and_then(Value::as_array) else {
-        return Ok(Vec::new());
+        return Ok((0, Vec::new()));
     };
     let blocks = governance_runtime_dag_blocks(index)?;
-    let mut found = Vec::with_capacity(positions.len());
-    for position in positions {
+    governance_lookup_page(positions, limit, |position| {
         let Some(position) = position.as_u64() else {
             return Err(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -8862,7 +8880,7 @@ fn governance_runtime_dag_lookup_blocks(
                 "governance DAG runtime index block position exceeds host limits",
             )
         })?;
-        let Some(block) = blocks.get(position).cloned() else {
+        let Some(block) = blocks.get(position) else {
             return Err(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "governance DAG runtime index lookup points outside `blocks` array",
@@ -8884,9 +8902,8 @@ fn governance_runtime_dag_lookup_blocks(
                 format!("governance DAG runtime `{map_name}` lookup is inconsistent"),
             ));
         }
-        found.push(block);
-    }
-    Ok(found)
+        Ok(block)
+    })
 }
 fn governance_publish_index_lookup_response(
     state: &SharedAppState,
@@ -8901,27 +8918,29 @@ fn governance_publish_index_lookup_response(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let entries = match governance_publish_index_lookup_entries(&index, map_name, key) {
-        Ok(entries) if entries.is_empty() => {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                format!("governance DAG publish index {query} `{key}` was not found"),
-            );
-        }
-        Ok(entries) => entries,
-        Err(response) => return response,
-    };
     let limit_component = limit.to_string();
     let etag = governance_dag_representation_etag(
         &metadata.etag,
         "publish-index-lookup",
         &[schema, query, map_name, key, limit_component.as_str()],
     );
-    if let Some(response) = governance_dag_not_modified_response(headers, &etag) {
+    let cached = governance_dag_not_modified_response(headers, &etag);
+    let page_limit = if cached.is_some() { 0 } else { limit };
+    let (count, entries) =
+        match governance_publish_index_lookup_page(&index, map_name, key, page_limit) {
+            Ok((0, _)) => {
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    format!("governance DAG publish index {query} `{key}` was not found"),
+                );
+            }
+            Ok(page) => page,
+            Err(response) => return response,
+        };
+    if let Some(response) = cached {
         return response;
     }
-    let count = entries.len();
-    let (entries, truncated) = limit_governance_readback_values(entries, limit);
+    let truncated = count > limit;
     let mut response = Map::new();
     response.insert("schema".into(), Value::from(schema));
     insert_governance_dag_source_metadata(&mut response, &metadata);
@@ -8940,6 +8959,15 @@ fn governance_publish_index_lookup_entries(
     map_name: &str,
     key: &str,
 ) -> Result<Vec<Value>, Response> {
+    // Summaries must account for every matching publication before limiting the response.
+    governance_publish_index_lookup_page(index, map_name, key, usize::MAX).map(|(_, rows)| rows)
+}
+fn governance_publish_index_lookup_page(
+    index: &Value,
+    map_name: &str,
+    key: &str,
+    limit: usize,
+) -> Result<(usize, Vec<Value>), Response> {
     let Some(lookup) = index.get(map_name).and_then(Value::as_object) else {
         return Err(json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -8947,7 +8975,7 @@ fn governance_publish_index_lookup_entries(
         ));
     };
     let Some(positions) = lookup.get(key).and_then(Value::as_array) else {
-        return Ok(Vec::new());
+        return Ok((0, Vec::new()));
     };
     let entries = index
         .get("entries")
@@ -8958,8 +8986,7 @@ fn governance_publish_index_lookup_entries(
                 "governance DAG publish index is missing `entries` array",
             )
         })?;
-    let mut found = Vec::with_capacity(positions.len());
-    for position in positions {
+    governance_lookup_page(positions, limit, |position| {
         let Some(position) = position.as_u64() else {
             return Err(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -8972,15 +8999,14 @@ fn governance_publish_index_lookup_entries(
                 "governance DAG publish index position exceeds host limits",
             )
         })?;
-        let Some(entry) = entries.get(position).cloned() else {
+        let Some(entry) = entries.get(position) else {
             return Err(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "governance DAG publish index lookup points outside `entries` array",
             ));
         };
-        found.push(entry);
-    }
-    Ok(found)
+        Ok(entry)
+    })
 }
 struct VerifiedTransparencyPublication {
     entry: Value,
@@ -10311,27 +10337,29 @@ fn governance_car_queue_lookup_response(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let segments = match governance_car_queue_lookup_segments(&queue, map_name, key) {
-        Ok(segments) if segments.is_empty() => {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                format!("governance DAG CAR queue {query} `{key}` was not found"),
-            );
-        }
-        Ok(segments) => segments,
-        Err(response) => return response,
-    };
     let limit_component = limit.to_string();
     let etag = governance_dag_representation_etag(
         &metadata.etag,
         "car-queue-lookup",
         &[schema, query, map_name, key, limit_component.as_str()],
     );
-    if let Some(response) = governance_dag_not_modified_response(headers, &etag) {
+    let cached = governance_dag_not_modified_response(headers, &etag);
+    let page_limit = if cached.is_some() { 0 } else { limit };
+    let (count, segments) =
+        match governance_car_queue_lookup_segments(&queue, map_name, key, page_limit) {
+            Ok((0, _)) => {
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    format!("governance DAG CAR queue {query} `{key}` was not found"),
+                );
+            }
+            Ok(page) => page,
+            Err(response) => return response,
+        };
+    if let Some(response) = cached {
         return response;
     }
-    let count = segments.len();
-    let (segments, truncated) = limit_governance_readback_values(segments, limit);
+    let truncated = count > limit;
     let mut response = Map::new();
     response.insert("schema".into(), Value::from(schema));
     insert_governance_dag_source_metadata(&mut response, &metadata);
@@ -10358,9 +10386,12 @@ fn governance_car_queue_archive_lookup_response(
         &queue,
         "by_car_archive_blake3",
         car_archive_blake3,
-    ) {
-        Ok(mut segments) if segments.len() == 1 => segments.pop().expect("length checked"),
-        Ok(segments) if segments.is_empty() => {
+        1,
+    )
+    .map(|(count, mut segments)| (count, segments.pop()))
+    {
+        Ok((1, Some(segment))) => segment,
+        Ok((0, _)) => {
             return json_error(
                 StatusCode::NOT_FOUND,
                 format!("governance DAG CAR queue archive `{car_archive_blake3}` was not found"),
@@ -10401,7 +10432,8 @@ fn governance_car_queue_lookup_segments(
     queue: &Value,
     map_name: &str,
     key: &str,
-) -> Result<Vec<Value>, Response> {
+    limit: usize,
+) -> Result<(usize, Vec<Value>), Response> {
     let Some(lookup) = queue.get(map_name).and_then(Value::as_object) else {
         return Err(json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -10409,7 +10441,7 @@ fn governance_car_queue_lookup_segments(
         ));
     };
     let Some(positions) = lookup.get(key).and_then(Value::as_array) else {
-        return Ok(Vec::new());
+        return Ok((0, Vec::new()));
     };
     let segments = queue
         .get("segments")
@@ -10420,8 +10452,7 @@ fn governance_car_queue_lookup_segments(
                 "governance DAG CAR queue is missing `segments` array",
             )
         })?;
-    let mut found = Vec::with_capacity(positions.len());
-    for position in positions {
+    governance_lookup_page(positions, limit, |position| {
         let Some(position) = position.as_u64() else {
             return Err(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -10434,15 +10465,14 @@ fn governance_car_queue_lookup_segments(
                 "governance DAG CAR queue segment position exceeds host limits",
             )
         })?;
-        let Some(segment) = segments.get(position).cloned() else {
+        let Some(segment) = segments.get(position) else {
             return Err(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "governance DAG CAR queue lookup points outside `segments` array",
             ));
         };
-        found.push(segment);
-    }
-    Ok(found)
+        Ok(segment)
+    })
 }
 fn normalize_governance_publish_digest_hex(raw: &str) -> Result<String, Response> {
     let digest_hex = normalize_governance_dag_lookup_hex(raw, "encoded_blake3_hex")?;
@@ -33366,14 +33396,82 @@ mod advert_tests {
             sorafs_app_state_with_governance_car_queue();
         let car_queue = read_publication_section_fixture(&car_app, "car_queue");
         validate_governance_dag_car_queue(&car_queue).expect("typed CAR queue remains valid");
-        let mut segments =
-            governance_car_queue_lookup_segments(&car_queue, "by_payload_kind", kind)
+        let (count, mut segments) =
+            governance_car_queue_lookup_segments(&car_queue, "by_payload_kind", kind, 1)
                 .expect("resolve typed CAR segments");
+        assert_eq!(count, 1);
         assert_eq!(segments.len(), 1);
         segments.push(segments[0].clone());
         let (segments, truncated) = limit_governance_readback_values(segments, 1);
         assert_eq!(segments.len(), 1);
         assert!(truncated);
+    }
+    #[test]
+    fn governance_lookup_pages_keep_order_and_counts_without_allocating_full_results() {
+        let index: Value = json::from_str(
+            r#"{
+                "by_payload_kind": {"report": [2, 0, 1]},
+                "entries": ["a", "b", "c"],
+                "segments": ["a", "b", "c"],
+                "blocks": [
+                    {"payload_kind": "report", "sequence": 1},
+                    {"payload_kind": "report", "sequence": 2},
+                    {"payload_kind": "report", "sequence": 3}
+                ]
+            }"#,
+        )
+        .expect("lookup fixture");
+        let map = "by_payload_kind";
+        let all = governance_publish_index_lookup_entries(&index, map, "report")
+            .expect("summary includes every matching entry");
+        assert_eq!(all, ["c", "a", "b"].map(Value::from));
+        for limit in [0, 1, 2, 3, 4] {
+            let returned = limit.min(all.len());
+            let (count, entries) =
+                governance_publish_index_lookup_page(&index, map, "report", limit)
+                    .expect("publish page");
+            let (segment_count, segments) =
+                governance_car_queue_lookup_segments(&index, map, "report", limit)
+                    .expect("CAR page");
+            let (block_count, blocks) =
+                governance_runtime_dag_lookup_blocks(&index, map, "report", limit)
+                    .expect("runtime page");
+            assert_eq!((count, segment_count, block_count), (3, 3, 3));
+            assert_eq!(entries, all[..returned]);
+            assert_eq!(segments, entries);
+            assert_eq!(
+                blocks
+                    .iter()
+                    .map(|block| block.json_u64(&["sequence"]))
+                    .collect::<Vec<_>>(),
+                [Some(3), Some(1), Some(2)][..returned],
+            );
+            for rows in [&entries, &segments, &blocks] {
+                assert_eq!(rows.capacity(), returned);
+            }
+        }
+    }
+    #[test]
+    fn governance_lookup_pages_check_invalid_suffix_even_on_cache_hits() {
+        let index: Value = json::from_str(
+            r#"{
+                "by_payload_kind": {"report": [0, 1]},
+                "entries": ["a"],
+                "segments": ["a"],
+                "blocks": [{"payload_kind": "report"}, {"payload_kind": "other"}]
+            }"#,
+        )
+        .expect("lookup fixture");
+        for limit in [0, 1] {
+            for result in [
+                governance_publish_index_lookup_page(&index, "by_payload_kind", "report", limit),
+                governance_car_queue_lookup_segments(&index, "by_payload_kind", "report", limit),
+                governance_runtime_dag_lookup_blocks(&index, "by_payload_kind", "report", limit),
+            ] {
+                let response = result.expect_err("invalid lookup suffix must fail closed");
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
     }
     #[tokio::test]
     async fn governance_dag_car_queue_and_lookups_read_local_queue() {
@@ -33579,6 +33677,16 @@ mod advert_tests {
                 .and_then(Value::as_str),
             Some(digest_hex.as_str())
         );
+        // A cache hit skips copying rows, but cannot turn a missing lookup into a 304.
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
+        for (kind, expected) in [
+            (APPEAL_FINANCE_REPORT_KIND, StatusCode::NOT_MODIFIED),
+            ("unpublished", StatusCode::NOT_FOUND),
+        ] {
+            let response = api_test_route!(get_governance_dag_runtime_kind; State(app.clone()); headers.clone(); Path(kind.to_owned()); axum::extract::RawQuery(None));
+            assert_eq!(response.status(), expected);
+        }
     }
     #[test]
     fn governance_dag_runtime_rejects_unsigned_provenance_substitution() {
@@ -41545,7 +41653,7 @@ mod advert_tests {
             )
             .layer(axum::middleware::from_fn_with_state(
                 context.app.clone(),
-                crate::inject_remote_addr_header,
+                crate::enforce_preauth,
             ))
             .with_state(context.app.clone());
         let request = |headers: HeaderMap, remote: ConnectInfo<SocketAddr>| {

@@ -892,6 +892,29 @@ pub struct HistoryWindowQuery {
     /// Optional result cap (0 yields an empty result set).
     pub limit: Option<u64>,
 }
+/// Response header of a block or transaction history: the first block height that this release
+/// can read.
+///
+/// Only the original Taira network sends it. Its history starts after the governed cut, because
+/// this release has no decoder for the blocks before it (working choice of owner decision 20:
+/// "Lists start at the cut and say so"). A list that reaches this height ends normally.
+pub(crate) const HISTORY_START_HEADER: &str = "x-iroha-history-starts-at";
+/// The first block height whose content this node can read. It is 1 on every network
+/// except the original Taira network.
+pub(crate) fn history_start_height(state: &CoreState) -> u64 {
+    u64::try_from(state.kura().first_readable_height().get()).unwrap_or(u64::MAX)
+}
+/// Name the first readable height on a history page ([`HISTORY_START_HEADER`]).
+pub(crate) fn with_history_start(state: &CoreState, mut response: Response) -> Response {
+    let start = history_start_height(state);
+    if start > 1 {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static(HISTORY_START_HEADER),
+            axum::http::HeaderValue::from(start),
+        );
+    }
+    response
+}
 include!("routing/pagination_ordering.rs");
 app_api_items! {
 struct PageResult<T> {
@@ -6276,6 +6299,7 @@ pub fn map_current_finality_error(err: &iroha_core::sumeragi::finality::ProofErr
         ProofError::Chain(
             ChainReadError::NotCommitted { .. }
             | ChainReadError::NotInView { .. }
+            | ChainReadError::Archived { .. }
             | ChainReadError::MissingCertificate { .. },
         ) => Error::Query(iroha_data_model::ValidationFail::QueryFailed(
             iroha_data_model::query::error::QueryExecutionFail::NotFound,
@@ -7699,20 +7723,22 @@ fn bounded_sumeragi_evidence_list_json_response(
         .map_err(|_| sumeragi_evidence_response_encode_error())?;
     Ok(application_json_response(body))
 }
-/// GET /v1/sumeragi/evidence/count — returns the number of committed native evidence records.
+/// GET /v1/sumeragi/evidence/count — returns the number of committed evidence records.
 #[iroha_futures::telemetry_future]
 pub async fn handle_v1_sumeragi_evidence_count(
     State(state): State<std::sync::Arc<CoreState>>,
     accept: Option<axum::http::HeaderValue>,
 ) -> Result<Response> {
-    let world = state.world_view();
-    let count = u64::try_from(world.consensus_evidence().iter().count()).map_err(|_| {
-        conversion_error("Sumeragi evidence count is not representable as u64".to_owned())
-    })?;
     let format = match crate::utils::negotiate_response_format(accept.as_ref()) {
         Ok(fmt) => fmt,
         Err(resp) => return Ok(resp),
     };
+    let count = u64::try_from(iroha_core::query::evidence_count_from_world(
+        &state.world_view(),
+    ))
+    .map_err(|_| {
+        conversion_error("Sumeragi evidence count is not representable as u64".to_owned())
+    })?;
     bounded_sumeragi_evidence_count_response(
         SumeragiEvidenceCountResponse { count },
         format,
@@ -8346,6 +8372,11 @@ pub async fn handle_v1_sumeragi_evidence_list(
         .limit
         .unwrap_or(SUMERAGI_EVIDENCE_LIST_DEFAULT_LIMIT as usize);
     let capacity = evidence_page_capacity(offset, limit)?;
+    // Reject unsupported representations before taking a snapshot or ranking records.
+    let format = match crate::utils::negotiate_response_format(accept.as_ref()) {
+        Ok(fmt) => fmt,
+        Err(resp) => return Ok(resp),
+    };
     let world = state.world_view();
     // Select the retained closed material before pagination. Projection does not
     // authenticate SCCP evidence or enable its separate runtime admission path.
@@ -8367,10 +8398,6 @@ pub async fn handle_v1_sumeragi_evidence_list(
     let total = u64::try_from(total).map_err(|_| {
         conversion_error("Sumeragi evidence total is not representable as u64".to_owned())
     })?;
-    let format = match crate::utils::negotiate_response_format(accept.as_ref()) {
-        Ok(fmt) => fmt,
-        Err(resp) => return Ok(resp),
-    };
     if matches!(format, crate::utils::ResponseFormat::Norito) {
         // This is the sole full-record ownership copy. The page-count bound and
         // committed evidence-table byte invariant bound it before the canonical
@@ -34028,7 +34055,7 @@ fn build_contract_event_index(
     };
     let Some(expected_end_hash) = history_cache_anchor(index.cache_key.committed_height, index.cache_key.tip_block_hash.as_deref())? else { return Ok(index); };
     for projection in
-        contract_event_projections_for_height_range(state, 1, cache_key.committed_height, expected_end_hash)?
+        contract_event_projections_for_height_range(state, state.kura().first_readable_height().get(), cache_key.committed_height, expected_end_hash)?
     {
         append_contract_event_projection(&mut index, projection);
     }
@@ -42966,12 +42993,13 @@ pub async fn handle_v1_kaigi_call_signals(
     } else {
         None
     };
-    Ok(JsonBody(KaigiCallSignalListDto {
+    let response = JsonBody(KaigiCallSignalListDto {
         has_more,
         next_cursor,
         items,
     })
-    .into_response())
+    .into_response();
+    Ok(collection_sources::with_history_start(&state, response))
 }
 fn parse_kaigi_kind_filter(kind: Option<&str>) -> Option<BTreeSet<String>> {
     let raw = kind?.trim();
@@ -47674,10 +47702,10 @@ pub async fn handle_v1_contracts_rollups_swaps_fills_get(
 ) -> Result<impl IntoResponse> {
     validate_swap_rollup_count_mode(params.count_mode.as_deref(), ENDPOINT_CONTRACTS_ROLLUPS_SWAPS_FILLS)?;
     let rollup = load_swap_fill_rollup(endpoint, &(state), &visibility, &params)?;
-    Ok(infallible_pretty_json_response(
+    Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(
         &swap_fill_rollup_to_json_value(&rollup, params.limit, params.offset),
         "{}",
-    ))
+    )))
 }
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
 pub async fn handle_v1_contracts_rollups_swaps_candles_get(
@@ -47702,10 +47730,10 @@ pub async fn handle_v1_contracts_rollups_swaps_candles_get(
             count_mode: None,
         },
     )?;
-    Ok(infallible_pretty_json_response(
+    Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(
         &swap_candle_rollup_to_json_value(&fills, &params),
         "{}",
-    ))
+    )))
 }
 fn swap_candle_rollup_to_json_value(
     fills: &SwapFillRollup,
@@ -47829,7 +47857,7 @@ pub async fn handle_v1_contracts_rollups_uranai_markets_history_get(
         ENDPOINT_CONTRACTS_ROLLUPS_URANAI_MARKETS_HISTORY,
     );
     let index = contract_event_index_snapshot(state.as_ref())?;
-    Ok(infallible_pretty_json_response(
+    Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(
         &uranai_market_history_rollup_to_json_value(
             index.as_ref(),
             &params,
@@ -47844,7 +47872,7 @@ pub async fn handle_v1_contracts_rollups_uranai_markets_history_get(
             },
         ),
         "{}",
-    ))
+    )))
 
     }.await;
     visibility_owner.finish()?;
@@ -47889,7 +47917,7 @@ pub async fn handle_v1_contracts_rollups_trader_activity_get(
         Value::Array(contract_event_projections_to_json(&activity_items)),
     );
     insert_page_metadata(&mut top, &page, count_mode);
-    Ok(infallible_pretty_json_response(&Value::Object(top), "{}"))
+    Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(&Value::Object(top), "{}")))
 
     }.await;
     visibility_owner.finish()?;
@@ -47970,7 +47998,7 @@ pub async fn handle_v1_contracts_rollups_trader_account_get(
         "activity".into(),
         Value::Array(contract_event_projections_to_json(&activity_items)),
     );
-    Ok(infallible_pretty_json_response(&Value::Object(top), "{}"))
+    Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(&Value::Object(top), "{}")))
 
     }.await;
     visibility_owner.finish()?;
@@ -51659,7 +51687,8 @@ fn faucet_pow_recent_claims(
     );
     let start_height = anchor_height
         .saturating_sub(faucet.pow_adaptive_lookback_blocks.saturating_sub(1))
-        .max(1);
+        // Block 1, or on the original Taira network the first block after the governed cut.
+        .max(collection_sources::history_start_height(&app.state));
     let mut total = 0u64;
     for height in start_height..=anchor_height {
         let Some(nonzero_height) = usize::try_from(height).ok().and_then(NonZeroUsize::new) else {
@@ -55930,6 +55959,42 @@ pub fn handle_v1_explorer_blocks_sync(
     response
 }
 }
+// Clients recognise the original Taira network by block 1 and look its old blocks up by hash. This
+// release cannot read those bodies, so it answers with the committed height and hash alone.
+#[cfg(all(test, feature = "app_api"))]
+routing_test! { async explorer_names_every_block_of_the_original_archive
+    let store = iroha_core::sumeragi::certified_chain::AdoptedTairaStore::new(3, 3);
+    let first_current = store.last_archived() + 1;
+    for height in 1..=first_current {
+        let expected = norito::json::to_value(&store.hash(height)).expect("block hash JSON");
+        for identifier in [height.to_string(), store.hash(height).to_string()] {
+            let detail = handle_v1_explorer_block_detail(
+                store.state().clone(),
+                MaybeTelemetry::disabled(),
+                DataspaceReadVisibility::all_for_tests(),
+                identifier,
+            )
+            .await
+            .expect("every committed block has an identity");
+            assert_eq!(detail.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(detail.into_body(), usize::MAX)
+                .await
+                .expect("detail body");
+            let payload: norito::json::Value =
+                norito::json::from_slice(&bytes).expect("detail json");
+            assert_eq!(
+                payload.get("height").and_then(norito::json::Value::as_u64),
+                Some(height)
+            );
+            assert_eq!(payload.get("hash"), Some(&expected));
+            // Only a block that this release can read has a time.
+            assert_eq!(
+                payload.get("created_at").and_then(norito::json::Value::as_str) == Some(""),
+                height < first_current
+            );
+        }
+    }
+}
 #[cfg(all(test, feature = "app_api"))]
 routing_test! { async explorer_blocks_falls_back_to_hash_only_committed_journal
     let state = Arc::new(CoreState::new_for_testing(
@@ -56533,6 +56598,7 @@ fn average_block_time_ms(
     if latest <= 1 || window == 0 {
         return Ok(None);
     }
+    let first_readable = collection_sources::history_start_height(state);
     let mut height = latest;
     let mut prev_ts_ms: Option<u128> = None;
     let mut deltas: Vec<u128> = Vec::new();
@@ -56548,7 +56614,7 @@ fn average_block_time_ms(
                 deltas.push(prev - ts_ms);
             }
         prev_ts_ms = Some(ts_ms);
-        if height == 1 {
+        if height <= first_readable {
             break;
         }
         height -= 1;
@@ -56791,6 +56857,7 @@ fn handle_v1_explorer_transactions_sync(
             items,
         };
         crate::history_producer::HistoryProducerOwner::current()?.json(&page)
+            .map(|response| collection_sources::with_history_start(state, response))
     })();
     record_explorer_endpoint_result(
         telemetry,
@@ -56854,6 +56921,7 @@ fn handle_v1_explorer_transactions_latest_sync(
             items,
         };
         crate::history_producer::HistoryProducerOwner::current()?.json(&body)
+            .map(|response| collection_sources::with_history_start(state, response))
     })();
     record_explorer_endpoint_result(
         telemetry,
@@ -56947,6 +57015,7 @@ fn handle_v1_explorer_instructions_sync(
             items,
         };
         crate::history_producer::HistoryProducerOwner::current()?.json(&page)
+            .map(|response| collection_sources::with_history_start(state, response))
     })();
     record_explorer_endpoint_result(
         telemetry,
@@ -57019,6 +57088,7 @@ fn handle_v1_explorer_instructions_latest_sync(
             items,
         };
         crate::history_producer::HistoryProducerOwner::current()?.json(&body)
+            .map(|response| collection_sources::with_history_start(state, response))
     })();
     record_explorer_endpoint_result(
         telemetry,
@@ -57210,7 +57280,7 @@ fn collect_transaction_summaries(
         (initial_height > 0 && initial_height <= scope.snapshot_height)
             .then(|| crate::explorer::ExplorerHistoryPosition::transaction_start(initial_height))
     });
-    let lower_bound = filters.block.unwrap_or(1);
+    let lower_bound = filters.block.unwrap_or_else(|| collection_sources::history_start_height(state));
     if let (Some(expected), Some(position)) = (filters.block, scan_position)
         && position.height != expected
     {
@@ -57335,7 +57405,8 @@ fn collect_instruction_history(
     let initial_height = indexed_transaction_height
         .or(filters.block)
         .unwrap_or(scope.snapshot_height);
-    let lower_bound = indexed_transaction_height.or(filters.block).unwrap_or(1);
+    let lower_bound = indexed_transaction_height.or(filters.block)
+        .unwrap_or_else(|| collection_sources::history_start_height(state));
     let mut scan_position = scope.resume.or_else(|| {
         (initial_height > 0 && initial_height <= scope.snapshot_height).then(|| {
             crate::explorer::ExplorerHistoryPosition::instruction_start(initial_height)
@@ -58162,7 +58233,9 @@ const ISSUANCE_SERIES_DAYS: usize = 30;
     let mut read_budget = HistoryReadBudget::new();
     if max_height > 0 {
         let mut height = max_height;
-        while let Some(nonzero_height) = nonzero_height(height) {
+        while let Some(nonzero_height) = nonzero_height(height)
+            .filter(|height| *height >= state.kura().first_readable_height())
+        {
             let block = read_budget.read(state.as_ref(), nonzero_height)?;
             let block_ref = block.as_ref();
             let block_ms: u64 = block_ref
@@ -58403,7 +58476,7 @@ const ISSUANCE_SERIES_DAYS: usize = 30;
         issuance_windows,
         issuance_series,
     };
-    Ok(JsonBody(dto).into_response())
+    Ok(collection_sources::with_history_start(&state, JsonBody(dto).into_response()))
 }
 #[cfg(all(test, feature = "app_api"))]
 mod explorer_asset_definition_econometrics_tests {

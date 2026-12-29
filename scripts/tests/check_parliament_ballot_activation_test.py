@@ -138,6 +138,24 @@ class ActivationRunner(unittest.TestCase):
         lines = [line.replace("activation=false", "activation=true") for line in output(gate.CANDIDATE)]
         self.assertFalse(gate.case_verdict(gate.CANDIDATE, 0, lines)["passed"])
 
+    def test_chain_pins_and_wrong_chain_control_keep_the_canonical_ascii_grammar(self):
+        def verdict(label):
+            lines = [line.replace("chain=local ", f"chain={label} ") for line in output(gate.ACTIVATION)]
+            return gate.case_verdict(gate.ACTIVATION, 0, lines)
+
+        for chain in ("a", "9", "CHAIN.a_b:c-1", "a" * 128, "0" + ":" * 126 + "Z"):
+            with self.subTest(chain=chain):
+                self.assertEqual(verdict(chain)["pins"][0], chain)
+                other = gate.wrong_chain(chain)
+                self.assertNotEqual(other, chain)
+                self.assertEqual(len(other), len(chain))
+                self.assertEqual(verdict(other)["pins"][0], other)
+        for chain in ("", "a" * 129, "-chain", "chain_", ":a", "a.", "a b", "a/b", "aé1", "a\0b"):
+            with self.subTest(chain=chain):
+                self.assertFalse(verdict(chain)["passed"])
+                with self.assertRaisesRegex(ValueError, "invalid replay chain"):
+                    gate.wrong_chain(chain)
+
     def test_wrong_network_is_a_checked_literal_with_the_same_marked_byte(self):
         other = gate.wrong_network(NETWORK)
         self.assertEqual(other, "hash:22C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#7CA2")
@@ -259,6 +277,13 @@ class ActivationRunner(unittest.TestCase):
                 "blocks": 5, "accepted": 2, "casts": casts, "rejected_duplicate": 0, "rejected_outside_window": 0,
                 "ballots_verified": 2, "other_scope_ballots": 0, "result_root": "ab" * 64,
                 "closure": {"network_id": NETWORK,
+                            "proposal_content_id": "ab" * 32, "proposal_digest": "ce" * 64,
+                            "governance_attempt_id": "01" * 32, "election_attempt_id": "02" * 32,
+                            "body_instance_id": "03" * 32, "body_role": "policy-jury",
+                            "scope": "04" * 64, "profile_id": "05" * 64, "policy_hash": "06" * 64,
+                            "list_digest": "07" * 64, "registration_mapping_digest": "08" * 64,
+                            "corpus_root": "09" * 64, "outcome": {"kind": "no_quorum", "detail": None},
+                            "narrow": False,
                             "opening_anchor": {"height": 22, "position": 0, "timestamp_ms": 9},
                             "casting_clock_height": 23,
                             "casting_clock_timestamp_ms": 10, "casting_window_ms": 1800000,
@@ -289,6 +314,7 @@ class ActivationRunner(unittest.TestCase):
                     source = Path(source)
                     failure = None
                     if chain != "local":
+                        self.assertEqual(chain, gate.wrong_chain("local"))
                         failure = b"proof breaks authenticated instance"
                     elif network != NETWORK:
                         failure = b"genesis differs from the configured network"
@@ -394,6 +420,31 @@ class ActivationRunner(unittest.TestCase):
                             {**observed, "committed_duplicates": "1"})
                 self.assertEqual(committed[-1]["authenticated_replay"]["duplicate"], "committed_rejection")
                 receipt = original
+            for changed, reason in (
+                ({"account": "untrusted-message"}, "closure fields"),
+                ({"body_role": "confirmation-jury"}, "jury or outcome"),
+                ({"narrow": 0}, "jury or outcome"),
+                ({"narrow": True}, "jury or outcome"),
+                ({"outcome": "no_quorum"}, "jury or outcome"),
+                ({"outcome": {"kind": "no_quorum"}}, "jury or outcome"),
+                ({"outcome": {"kind": "rejected", "detail": None}}, "jury or outcome"),
+                ({"outcome": {"kind": "no_quorum", "detail": None, "voter": "private"}}, "jury or outcome"),
+                ({"proposal_content_id": "ab" * 64}, "closure identity"),
+                ({"proposal_digest": "ab" * 32}, "closure identity"),
+                ({"list_digest": "FF" * 64}, "closure identity"),
+                ({"scope": {"account": "private"}}, "closure identity"),
+            ):
+                with self.subTest(closure=changed):
+                    broken = json.loads(receipt)
+                    broken["closure"].update(changed)
+                    (archive / "verified.json").write_text(json.dumps(broken))
+                    with self.assertRaisesRegex(ValueError, reason):
+                        gate.replay(home, archive, pins, {}, self.fail, observed)
+            broken = json.loads(receipt)
+            del broken["closure"]["corpus_root"]
+            (archive / "verified.json").write_text(json.dumps(broken))
+            with self.assertRaisesRegex(ValueError, "closure fields"):
+                gate.replay(home, archive, pins, {}, self.fail, observed)
             for changed in (
                 {"height": 23}, {"height": 25}, {"height": True}, {"input_index": -1},
                 {"input_index": 1 << 32}, {"input_index": False}, {"vote_code": 1}, {"vote_code": False},
@@ -407,6 +458,7 @@ class ActivationRunner(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "inconsistent replay casts"):
                         gate.replay(home, archive, pins, {}, self.fail, observed)
             for changed, reason in (
+                (receipt.replace(b'"result_root": "' + b"ab" * 64 + b'"', b'"result_root": null'), "inconsistent"),
                 (receipt.replace(b'"nay": 1', b'"nay": true'), "integer"),
                 (receipt.replace(b'"nay": 1', b'"nay": 0, "nay": 1'), "duplicate"),
                 (receipt.replace(b'"position": 1', b'"position": 4294967296'), "anchor"),

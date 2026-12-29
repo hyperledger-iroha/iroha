@@ -13,7 +13,7 @@ fn failure(reason: impl Into<String>) -> CatalogError {
 impl ReleaseCatalog {
     /// Compile every currently supported native service family before publishing migrations.
     pub(super) fn compile_native_amx_capture(&mut self) -> Result<(), CatalogError> {
-        let compositions = self.compose_service_addition(
+        self.native_amx_capture_compositions = self.compose_service_addition(
             additions::NATIVE_AMX_CAPTURE.module,
             ServiceEntryV1 {
                 name: SERVICE.into(),
@@ -22,24 +22,6 @@ impl ReleaseCatalog {
             None,
             true,
         )?;
-        // Grant and revoke keep their exact paired owners when AMX is
-        // installed first, including on an independently governed child.
-        let mut restricted_reads = BTreeMap::new();
-        for composition in compositions.values() {
-            for (before, addition) in &self.restricted_read_compositions {
-                let Some(&after) = composition.replacements.get(before) else {
-                    continue;
-                };
-                let mut successor = addition.clone();
-                successor.implementation = *composition
-                    .replacements
-                    .get(&addition.implementation)
-                    .ok_or_else(|| failure("missing AMX-bound restricted-read successor"))?;
-                restricted_reads.insert(after, successor);
-            }
-        }
-        self.restricted_read_compositions.extend(restricted_reads);
-        self.native_amx_capture_compositions = compositions;
         Ok(())
     }
 

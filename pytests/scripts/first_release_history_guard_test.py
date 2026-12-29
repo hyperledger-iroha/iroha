@@ -903,15 +903,23 @@ def test_current_inventory_pins_the_future_checkpoint_rule() -> None:
         "Authenticated complete-State checkpoint restoration remains unfinished." in statement
         for statement in rule["statements"]
     )
+    assert "Nonempty World-only snapshots require native certified replay." in rule["statements"]
+    node = "crates/iroha_core/src/sumeragi/node.rs"
+    decoder = "crates/iroha_core/src/state/deserialize_core.rs"
     assert [anchor["path"] for anchor in rule["anchors"]] == [
-        "crates/iroha_core/src/sumeragi/node.rs",
-        "crates/iroha_core/src/state/deserialize_core.rs",
+        node,
+        decoder,
+        decoder,
+        decoder,
+        node,
         "crates/iroha_core/src/state/keyed_state/recovery.rs",
         "crates/iroha_core/src/state/native_execution_tip.rs",
         "crates/iroha_core/src/state/world_projection.rs",
         "crates/iroha_core/src/state/native_execution_tip/finalized_world.rs",
     ]
-    assert any("NativeExecutionReplayRequired" in anchor["contains"] for anchor in rule["anchors"])
+    pins = {(anchor["path"], anchor["contains"]) for anchor in rule["anchors"]}
+    assert (decoder, ".keyed_claim(keyed_state, certified_state_root)?") in pins
+    assert (node, ".authenticate_restored_keyed_state()") in pins
     assert any("claim.certified" in anchor["contains"] for anchor in rule["anchors"])
     assert any("GenesisReplayRequired" in anchor["contains"] for anchor in rule["anchors"])
     assert any("TODO(S9)" in anchor["contains"] for anchor in rule["anchors"])
@@ -920,6 +928,28 @@ def test_current_inventory_pins_the_future_checkpoint_rule() -> None:
     section = GUARD.contract_section(contract, rule["section"])
     assert section is not None
     assert hashlib.sha256(section.encode("utf-8")).hexdigest() == rule["section_sha256"]
+
+
+@pytest.mark.parametrize("pattern", ["(false, Some(_))", "(true, None)"])
+def test_checkpoint_rule_pins_both_keyed_claim_rejections(
+    tmp_path: Path, pattern: str
+) -> None:
+    data, errors = GUARD.load_inventory(ROOT)
+    assert errors == []
+    paths = {anchor["path"] for anchor in data["future_checkpoint_rule"]["anchors"]}
+    for relative in paths | {data["contract"]}:
+        write(tmp_path, relative, (ROOT / relative).read_bytes())
+    assert GUARD.check_checkpoint_rule(tmp_path, data) == []
+    source = "crates/iroha_core/src/state/deserialize_core.rs"
+    rejection = f"{pattern} => Err(StateRestoreError::NativeExecutionReplayRequired),"
+    edit(tmp_path, source, rejection, f"{pattern} => Ok(None),")
+    assert_single(
+        tuple(GUARD.check_checkpoint_rule(tmp_path, data)),
+        source,
+        "future-checkpoint anchor",
+        rejection,
+        "is missing",
+    )
 
 
 @pytest.mark.parametrize(

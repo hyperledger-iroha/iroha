@@ -5,26 +5,50 @@ The trace begins when the first signed identity is selected for dispatch or insp
 A transition projects a successful durable operation. Signing, source/debit authorization,
 journal storage and native compare-and-publish must succeed for a replacement. Refusal,
 ambiguous transport and restarts that recover the same durable state may stutter. An
-independently observed handoff effect or expiry decision has a different completion rule.
-Validated backpressure preserves the selected identity. Its dispatch accounting is
-below this projection. The extra lookup of a reopened ambiguous Settle uses the
+independently observed handoff effect or business expiry decision has a different
+completion rule. Expiring a carrier authorizes neither settlement nor completion.
+Validated backpressure preserves the selected identity. A signed attempt with
+zero admissions can take the same expiry step without a dispatch. Dispatch
+accounting and classification of HTTP replies are below this projection. The extra lookup of a reopened ambiguous Settle uses the
 same search and prefix steps. An identical send does not change the identity
 ordinal, and the extra lookup cannot take the replacement step.
 
-A durable write requires room in the journal sequence. Before preparing a
-send, dispatch checks five slots for intent, response or interruption, a
-pipeline observation, finality and cancellation. A native payment needs a
-sixth slot for its receipt. Each successful commit, including cancellation,
-advances by one and rechecks the remaining obligations of the proposed state.
-The arithmetic below assumes the Rust projection of those obligations. It
-does not imply that storage, a compare-and-swap or a later retry succeeds.
-A refused write cannot count as successful persistence for fair delivery.
+Before each send, including retransmission, dispatch checks that the journal
+sequence has room for five writes covering intent, response or interruption,
+a possible pipeline observation, one concurrent cancellation and finality.
+A native payment needs a sixth slot for its receipt. Each successful commit,
+including cancellation, advances the sequence by one and preserves room for
+the remaining recovery writes in the proposed state. The arithmetic below
+assumes the Rust projection of those obligations. Storage, compare-and-swap
+and later retries may still fail. A refused write preserves the last durable
+state and cannot count as successful persistence for fair delivery.
+
+For a private destination the original plan fixes one of two distinct accounts.
+Prepare uses the primary account. Settle and Global handoff use the dedicated
+recovery account. The durable binding precedes scanning. Isolation protects
+recovery from depletion by Prepare, but sufficient recovery funds and a valid
+destination fee authorization remain hypotheses.
 
 The archive is the immutable authenticated destination history. A row models the checked
-external transaction preimage and its execution proof. `prior` is proof history of selected
+transaction preimage and its execution proof. For sealed inputs the signed hash denotes
+the inner transaction, even when the outer entry hash differs. `prior` is proof history of selected
 identities. The workflow journal may consume additional ordinals before selection. -/
 
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn check_signed(
+-- Rust: crates/iroha_payment/src/client/workflow_ledger.rs::fn verified_account_transaction(
+-- Rust: crates/iroha_payment/src/client/workflow_ledger.rs::fn verify_authorization(
+-- Rust: crates/iroha_payment/src/client/workflow_ledger.rs::fn try_dispatch_identity(
+-- Rust: crates/iroha_payment/src/workflow/contract.rs::pub const TRANSACTION_TRANSITIONS_V1:
+-- Rust: crates/iroha_payment/src/workflow/contract.rs::pub const fn holds(self, facts: TransactionGuardFactsV1)
+-- Rust: crates/iroha_payment/src/workflow/journal.rs::pub fn apply_transaction(
+-- Rust: crates/iroha_core/src/tx.rs::fn validate_entrypoint_with_signature_check(
 -- Rust: crates/irohad/src/amx_relay.rs::const MAX_CARRIER_IDENTITIES:
+-- Rust: crates/irohad/src/amx_relay.rs::fn validate_route_set(
+-- Rust: crates/irohad/src/amx_relay.rs::fn recovery_instruction(
+-- Rust: crates/iroha_config/src/parameters/actual/amx_relay.rs::pub fn validate_fee_authorization(
+-- Rust: crates/iroha_config/src/parameters/actual/amx_relay.rs::pub fn validate_recovery_isolation(
+-- Rust: crates/irohad/src/amx_relay/funding.rs::pub(super) fn check_private_policy(
+-- Rust: crates/irohad/src/amx_relay/funding.rs::pub(super) fn bind_accounts(
 -- Rust: crates/irohad/src/amx_relay.rs::fn build_transaction<'a>(
 -- Rust: crates/irohad/src/amx_relay.rs::async fn deliver(
 -- Rust: crates/irohad/src/amx_relay.rs::fn uncertain_settlement(
@@ -36,6 +60,14 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn carrier_block(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn carrier_index(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn carrier_evidence(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn certified_expiry(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn verified_expiry(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn identify(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn certified_undispatched_expiry<'a>(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn deadline(
+-- Rust: crates/iroha_core/src/block.rs::fn validate_static_state_dependent<'policy, 'block>(
+-- Rust: crates/iroha_core/src/block.rs::fn validate_static_with_snapshot(
+-- Rust: crates/iroha_core/src/tx.rs::fn pre_signature_checks_with_len<'c>(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn verified_outcome(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn outcome(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn check_payload(
@@ -46,6 +78,9 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn prepare_dispatch<'a>(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn conservative_dispatch(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn rebind_after_durable_rejected_attempt(
+-- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn rebind_after_durable_expiry(
+-- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn remember_lifetime(
+-- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn carrier_deadline(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn publish_body(
 -- Rust: crates/iroha_payment/src/workflow/journal.rs::impl TransactionOperationV1 {
 -- Rust: crates/iroha_payment/src/workflow/engine.rs::fn recovery_writes(
@@ -105,6 +140,61 @@ structure Row where
   deriving DecidableEq
 
 abbrev Archive := Nat → List Row
+
+/-- The guard consumes the native block timestamp, never the local clock or a locator.
+Equality remains admissible for a transaction with this signed deadline. -/
+def certifiedExpiry (inspected certifiedTimeMs expiresAtMs : Nat) (included : Bool) : Bool :=
+  decide (2 ≤ inspected ∧ included = false ∧ expiresAtMs < certifiedTimeMs)
+
+/-- Expiry requires absence of the signature even under a different entrypoint.
+An unreadable execution result or a different entry hash cannot establish absence. -/
+def Occurs (a : Archive) (signedHash height : Nat) : Prop :=
+  ∃ row ∈ a height, row.id.signedHash = signedHash
+
+structure ExpiryRead where
+  signedHash : Nat
+  inspected : Nat
+  certifiedTimeMs : Nat
+  expiresAtMs : Nat
+  included : Bool
+  deriving DecidableEq, Repr
+
+def ExpiryRead.permits (x : ExpiryRead) (id : Identity) (tip : Nat) : Bool :=
+  x.signedHash == id.signedHash && id.signedHash == id.entryHash && x.inspected == tip &&
+    certifiedExpiry x.inspected x.certifiedTimeMs x.expiresAtMs x.included
+
+/-- Native refinement assumptions. The original checked signed bytes fix the deadline.
+The authenticated, uninterrupted walk covers all inputs through the imported tip.
+The same history extends under monotone certified block time, with TTL enforced at
+the block's time for every inclusion of this exact signed transaction. -/
+structure AuthenticatedExpiry (a : Archive) where
+  read : ExpiryRead
+  blockTime : Nat → Nat
+  signedDeadline : Nat → Option Nat
+  pin : signedDeadline read.signedHash = some read.expiresAtMs
+  nativeTime : blockTime read.inspected = read.certifiedTimeMs
+  scanned : ∀ h, h ≤ read.inspected → Occurs a read.signedHash h → read.included = true
+  monotone : ∀ h k, 2 ≤ h → h ≤ k → blockTime h ≤ blockTime k
+  admission : ∀ h deadline, signedDeadline read.signedHash = some deadline →
+    Occurs a read.signedHash h → blockTime h ≤ deadline
+
+/-- Every prefix occurrence contradicts the scan. Any later one would require
+admission after the signed deadline. An outstanding higher locator is immaterial. -/
+theorem expiry_excludes_occurrence {a} (proof : AuthenticatedExpiry a) {id tip}
+    (ok : proof.read.permits id tip = true) : ∀ h, ¬ Occurs a id.signedHash h := by
+  simp only [ExpiryRead.permits, certifiedExpiry, Bool.and_eq_true, beq_iff_eq,
+    decide_eq_true_eq] at ok
+  rcases ok with ⟨⟨⟨same, _⟩, _⟩, lo, clear, expired⟩
+  intro h found
+  rw [← same] at found
+  by_cases old : h ≤ proof.read.inspected
+  · have marked := proof.scanned h old found
+    rw [clear] at marked
+    contradiction
+  · have order := proof.monotone _ h lo (by omega)
+    have bound := proof.admission h _ proof.pin found
+    rw [proof.nativeTime] at order
+    omega
 
 /-- The destination height supplies a verified block. Both identity hashes select an
 external input, then route, original instruction and execution evidence must agree.
@@ -257,13 +347,18 @@ inductive Recovery where
   | terminal (applied : Bool)
   deriving DecidableEq, Repr
 
+/-- A nested signature is a hit for the walk, but cannot prove external execution. -/
+def signedInput (id : Identity) (r : Row) : Bool :=
+  r.id.signedHash == id.signedHash && r.id.signedHash == id.entryHash
+
+/-- Execution recovery alone. On a miss the expiry check precedes any new search. -/
 def recover (p : Plan) (a : Archive) (s : State) : Recovery :=
   if s.id.signedHash ≠ s.id.entryHash then .refuse
   else if 2 ≤ s.cursor.target ∧ s.cursor.tip = s.cursor.target then
     match evidence p a s.cursor.target s.id with
     | some result => .terminal result
     | none =>
-      if (a s.cursor.target).any (fun r => r.external && r.id == s.id) then .refuse else .consult
+      if (a s.cursor.target).any (signedInput s.id) then .refuse else .consult
   else .consult
 
 /-- A complete receipt determines the outcome even when status has disappeared.
@@ -281,18 +376,18 @@ theorem recover_terminal_iff {p a s result} :
     · simp_all
 
 /-- Publication for one authenticated step of the carrier walk. Stop at the
-first matching external input even if the untrusted locator points higher. -/
+first matching signed input even if the untrusted locator points higher. -/
 def checkpoint (a : Archive) (id : Identity) (hint height : Nat) : Cursor :=
-  if 2 ≤ height ∧ height < hint ∧ (a height).any (fun r => r.external && r.id == id)
+  if 2 ≤ height ∧ height < hint ∧ (a height).any (signedInput id)
   then ⟨height, height⟩ else ⟨hint, height⟩
 
 theorem earlier_execution_survives {p a} {s : State} {hint height result}
     (same : s.id.signedHash = s.id.entryHash) (lo : 2 ≤ height) (early : height < hint)
     (execution : evidence p a height s.id = some result) :
     recover p a {s with cursor := checkpoint a s.id hint height} = .terminal result := by
-  obtain ⟨r,mem,ext,eq,_⟩ := evidence_origin execution
-  have hit : (a height).any (fun r => r.external && r.id == s.id) = true :=
-    List.any_eq_true.mpr ⟨r,mem,by simp [ext,eq]⟩
+  obtain ⟨r,mem,_,eq,_⟩ := evidence_origin execution
+  have hit : (a height).any (signedInput s.id) = true :=
+    List.any_eq_true.mpr ⟨r,mem,by simp [signedInput,eq,same]⟩
   rw [recover_terminal_iff]
   simp [AtReceipt,checkpoint,lo,early,hit,same,execution]
 
@@ -335,26 +430,50 @@ def freshPayload (p : Plan) (f : FreshSource) : Bool :=
     f.network == some p.network && f.payer == p.authority && f.instructions == some [p.instruction] &&
     f.plainMetadata && f.noAttachments && f.routeFee == f.payloadFee && debitOK p f
 
+/-- The old carrier has a certified negative execution or a certified absence
+through expiry. The latter is independent of any remaining locator target. -/
+def Retired (p : Plan) (a : Archive) (s : State) : Prop :=
+  AtReceipt p a s false ∨
+    ∃ proof : AuthenticatedExpiry a, proof.read.permits s.id s.cursor.tip = true
+
+def RuledOut (p : Plan) (a : Archive) (id : Identity) : Prop :=
+  (∃ h, evidence p a h id = some false) ∨ ∀ h, ¬ Occurs a id.signedHash h
+
+theorem Retired.ruledOut {p a s} (retired : Retired p a s) : RuledOut p a s.id := by
+  rcases retired with receipt | ⟨proof, ok⟩
+  · exact .inl ⟨_, receipt.2.2⟩
+  · exact .inr (expiry_excludes_occurrence proof ok)
+
 /-- Eligibility of a new signature when an older selected identity occupies the slot.
 An idle reservation is handled by the first signing branch and is outside this gate. -/
-def mayReplace (p : Plan) (a : Archive) (s : State) (n : Nat) (f : FreshSource) : Bool :=
-  freshPayload p f && decide (0 < n ∧ n ≤ 3) && decide (2 ≤ s.cursor.target) &&
-    s.cursor.tip == s.cursor.target && evidence p a s.cursor.target s.id == some false
+def mayReplace (p : Plan) (a : Archive) (s : State) (n : Nat) (f : FreshSource)
+    (expiry : Option (AuthenticatedExpiry a)) : Bool :=
+  freshPayload p f && decide (0 < n ∧ n ≤ 3) &&
+    match expiry with
+    | none => decide (2 ≤ s.cursor.target) && s.cursor.tip == s.cursor.target &&
+        evidence p a s.cursor.target s.id == some false
+    | some proof => proof.read.permits s.id s.cursor.tip
 
-private theorem replacement_guards {p a s n f} (yes : mayReplace p a s n f = true) :
-    freshPayload p f = true ∧ n ≤ 3 ∧ AtReceipt p a s false := by
-  simp only [mayReplace, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at yes
-  exact ⟨yes.1.1.1.1, yes.1.1.1.2.2, yes.1.1.2, yes.1.2, yes.2⟩
+private theorem replacement_guards {p a s n f expiry}
+    (yes : mayReplace p a s n f expiry = true) :
+    freshPayload p f = true ∧ n ≤ 3 ∧ Retired p a s := by
+  cases expiry with
+  | none =>
+    simp only [mayReplace, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at yes
+    exact ⟨yes.1.1, yes.1.2.2, .inl ⟨yes.2.1.1, yes.2.1.2, yes.2.2⟩⟩
+  | some proof =>
+    simp only [mayReplace, Bool.and_eq_true, decide_eq_true_eq] at yes
+    exact ⟨yes.1.1, yes.1.2.2, .inr ⟨proof, yes.2⟩⟩
 
 /-- The ordinal and unique signed hash come from the authentic workflow journal.
-Only a complete native rejection permits changing the identity of this custody slot.
+Only a complete native rejection or certified expiry permits changing this identity.
 Each step presupposes the original lease and successful atomic persistence as applicable. -/
 inductive Step (p : Plan) (a : Archive) : State → State → Prop where
   | wait (s) : Step p a s s
   | prefixRead {s h} (live : s.delivered = false) (located : 2 ≤ h) (fits : h < 2^64) :
       Step p a s {s with cursor := extend s.cursor h}
-  | replace {s id n} (live : s.delivered = false) (source : FreshSource)
-      (authorized : mayReplace p a s n source = true) (ordinal : s.ordinal < n)
+  | replace {s id n expiry} (live : s.delivered = false) (source : FreshSource)
+      (authorized : mayReplace p a s n source expiry = true) (ordinal : s.ordinal < n)
       (fresh : id.signedHash ∉ (s.id :: s.prior).map Identity.signedHash) :
       Step p a s (selected id n (s.id :: s.prior))
   | finish {s} (live : s.delivered = false) (receipt : AtReceipt p a s true) :
@@ -401,7 +520,7 @@ structure Invariant (p : Plan) (a : Archive) (s : State) : Prop where
   hashes : ((s.id :: s.prior).map Identity.signedHash).Nodup
   count : s.prior.length + 1 ≤ s.ordinal
   cap : s.ordinal ≤ 3
-  ruledOut : ∀ i ∈ s.prior, ∃ h, evidence p a h i = some false
+  ruledOut : ∀ i ∈ s.prior, RuledOut p a i
   closed : s.delivered = true → AtReceipt p a s true
 
 private theorem preserve {p a s t} (inv : Invariant p a s) (step : Step p a s t) :
@@ -418,12 +537,12 @@ private theorem preserve {p a s t} (inv : Invariant p a s) (step : Step p a s t)
       omega
     · intro i mem
       rcases List.mem_cons.mp mem with rfl | older
-      · exact ⟨_, old.2.2⟩
+      · exact old.ruledOut
       · exact inv.ruledOut _ older
   | finish _ receipt => exact ⟨inv.hashes, inv.count, inv.cap, inv.ruledOut, fun _ => receipt⟩
 
 /-- For every trace prefix (including competing locators), each superseded identity
-has a certified rejection. No more than three selected signed hashes can accumulate
+has a certified rejection or cannot occur. No more than three selected hashes can accumulate
 and ordinary completion always names the currently selected applied execution. -/
 theorem custody_invariant {p a id n s} (pos : 1 ≤ n) (room : n ≤ 3)
     (run : Reach p a (selected id n) s) : Invariant p a s := by
@@ -435,6 +554,14 @@ theorem custody_invariant {p a id n s} (pos : 1 ≤ n) (room : n ≤ 3)
 def ConsistentResults (p : Plan) (a : Archive) : Prop :=
   ∀ h k i, evidence p a h i = some false → evidence p a k i ≠ some true
 
+theorem ruled_out_never_applies {p a id h} (blocked : RuledOut p a id)
+    (consistent : ConsistentResults p a) : evidence p a h id ≠ some true := by
+  rcases blocked with ⟨height, rejected⟩ | absent
+  · exact consistent height h id rejected
+  · intro applied
+    obtain ⟨row, mem, _, same, _⟩ := evidence_origin applied
+    exact absent h ⟨row, mem, by rw [same]⟩
+
 /-- Across an entire retained sequence of funded replacements at most one selected
 identity can have applied, even if network hints or journal labels report differently. -/
 theorem unique_application {p a s i j h k} (inv : Invariant p a s) (consistent : ConsistentResults p a)
@@ -443,8 +570,7 @@ theorem unique_application {p a s i j h k} (inv : Invariant p a s) (consistent :
   have current {v t} (member : v ∈ s.id :: s.prior) (applied : evidence p a t v = some true) : v = s.id := by
     rcases List.mem_cons.mp member with head | tail
     · exact head
-    · obtain ⟨height, rejected⟩ := inv.ruledOut _ tail
-      exact False.elim (consistent height t v rejected applied)
+    · exact False.elim (ruled_out_never_applies (inv.ruledOut _ tail) consistent applied)
   exact (current mi ai).trans (current mj aj).symm
 
 /-- One serviced operation with a stable, correct locator: publish the next authenticated
@@ -578,10 +704,10 @@ private theorem Reach.trans {p a s t u} (st : Reach p a s t) (tu : Reach p a t u
   | refl => exact st
   | step _ step ih => exact .step ih step
 
-/-- A prior rejected fee carrier cannot be replaced for Prepare without the current
+/-- A rejected or expired fee carrier cannot be replaced for Prepare without the current
 fee intent, original payload and approval at the verified height. The approval and
 its relay must both match the independently selected debit. -/
-theorem prepare_requires_consent {p a s n f} (yes : mayReplace p a s n f = true)
+theorem prepare_requires_consent {p a s n f expiry} (yes : mayReplace p a s n f expiry = true)
     (prepare : p.prepare = true) :
     f.routeFee = f.payloadFee ∧ f.network = some p.network ∧ f.payer = p.authority ∧
     f.instructions = some [p.instruction] ∧ p.originalPlan = f.requestedPlan ∧
@@ -598,35 +724,35 @@ theorem prepare_requires_consent {p a s n f} (yes : mayReplace p a s n f = true)
     simp_all
 
 /-- Whenever a live transition changes identity, an authorized signing observation,
-a higher journal ordinal and an exact certified rejection witness the change. -/
+a higher journal ordinal and an exact certified rejection or expiry witness the change. -/
 theorem replacement_origin {p a s t} (transition : Step p a s t) (changed : t.id ≠ s.id) :
-    ∃ f, mayReplace p a s t.ordinal f = true ∧ s.ordinal < t.ordinal ∧
-      AtReceipt p a s false ∧ t.prior = s.id :: s.prior := by
+    ∃ f expiry, mayReplace p a s t.ordinal f expiry = true ∧ s.ordinal < t.ordinal ∧
+      Retired p a s ∧ t.prior = s.id :: s.prior := by
   cases transition with
-  | replace _ f auth later _ => exact ⟨f, auth, later, (replacement_guards auth).2.2, rfl⟩
+  | replace _ f auth later _ => exact ⟨f, _, auth, later, (replacement_guards auth).2.2, rfl⟩
   | _ => exact False.elim (changed rfl)
 
 /-- Given successful original reauthorization, signing, and durable selection of a fresh
 ordinal, an executed replacement can settle the relay despite any finite read refusals.
-The resulting history retains the rejection of the carrier it replaced. -/
-theorem fair_funded_replacement {p a s id n h} (live : s.delivered = false)
-    (source : FreshSource) (reauthenticated : mayReplace p a s n source = true) (ordinal : s.ordinal < n)
+The resulting history retains the certified retirement of the carrier it replaced. -/
+theorem fair_funded_replacement {p a s id n h expiry} (live : s.delivered = false)
+    (source : FreshSource) (reauthenticated : mayReplace p a s n source expiry = true) (ordinal : s.ordinal < n)
     (fresh : id.signedHash ∉ (s.id :: s.prior).map Identity.signedHash)
     (lo : 2 ≤ h) (fits : h < 2^64) (applied : evidence p a h id = some true)
     (served : Nat → Bool) (fair : ∀ t, ∃ u ≥ t, served u = true) :
     let next := selected id n (s.id :: s.prior)
     ∃ k, ∀ j ≥ k, let t := run p a h served next j
-      Reach p a s t ∧ t.delivered = true ∧ t.id = id ∧ evidence p a s.cursor.target s.id = some false := by
+      Reach p a s t ∧ t.delivered = true ∧ t.id = id ∧ Retired p a s := by
   intro next
   have old := (replacement_guards reauthenticated).2.2
   have opened : Reach p a s next := .step .refl (.replace live source reauthenticated ordinal fresh)
   obtain ⟨k, done⟩ := fair_delivery (s := next) lo fits applied served fair
-  exact ⟨k, fun j hj => ⟨opened.trans (done j hj).1, (done j hj).2, run_id _ _ _ _ _ _, old.2.2⟩⟩
+  exact ⟨k, fun j hj => ⟨opened.trans (done j hj).1, (done j hj).2, run_id _ _ _ _ _ _, old⟩⟩
 
-/-- A certified rejection at the final ordinal cannot be turned into a delivery by any
+/-- A rejection or expiry at the final ordinal cannot be turned into a delivery by any
 further sequence of native reads, compare-and-publish operations, or retries. -/
-theorem exhausted_stays_unpaid {p a s t h} (inv : Invariant p a s)
-    (cap : s.ordinal = 3) (rejected : evidence p a h s.id = some false)
+theorem exhausted_stays_unpaid {p a s t} (inv : Invariant p a s)
+    (cap : s.ordinal = 3) (blocked : RuledOut p a s.id)
     (consistent : ConsistentResults p a) (later : Reach p a s t) : t.delivered = false := by
   have kept : t.id = s.id ∧ t.ordinal = 3 ∧ Invariant p a t := by
     induction later with
@@ -644,7 +770,7 @@ theorem exhausted_stays_unpaid {p a s t h} (inv : Invariant p a s)
   | true =>
     have proof := (kept.2.2.closed yes).2.2
     rw [kept.1] at proof
-    exact False.elim (consistent _ _ _ rejected proof)
+    exact False.elim (ruled_out_never_applies blocked consistent proof)
 
 private def route : Plan := ⟨7, 4, 30, true, 80⟩
 private def firstId : Identity := ⟨1,1⟩
@@ -689,12 +815,45 @@ A new fee intent, stale approval, incomplete old prefix, substituted instruction
 exhausted ordinal all refuse the proposed replacement. -/
 theorem funded_retry_guards :
     let s := { selected firstId 1 with cursor := ⟨3,3⟩ }
-    mayReplace route blocks s 2 funded = true ∧
-    mayReplace route blocks s 2 {funded with routeFee := 10} = false ∧
-    mayReplace route blocks s 2 {funded with verifiedHeight := 9} = false ∧
-    mayReplace route blocks s 2 {funded with instructions := some [30,30]} = false ∧
-    mayReplace route blocks {s with cursor := ⟨3,2⟩} 2 funded = false ∧
-    mayReplace route blocks s 4 funded = false := by decide
+    mayReplace route blocks s 2 funded none = true ∧
+    mayReplace route blocks s 2 {funded with routeFee := 10} none = false ∧
+    mayReplace route blocks s 2 {funded with verifiedHeight := 9} none = false ∧
+    mayReplace route blocks s 2 {funded with instructions := some [30,30]} none = false ∧
+    mayReplace route blocks {s with cursor := ⟨3,2⟩} 2 funded none = false ∧
+    mayReplace route blocks s 4 funded none = false := by decide
+
+private def emptyHistory : Archive := fun _ => []
+
+private def expired : AuthenticatedExpiry emptyHistory where
+  read := ⟨1,4,4,3,false⟩
+  blockTime := fun h => h
+  signedDeadline := fun _ => some 3
+  pin := rfl
+  nativeTime := rfl
+  scanned := by simp [Occurs, emptyHistory]
+  monotone := by intro _ _ _ le; exact le
+  admission := by simp [Occurs, emptyHistory]
+
+/-- A higher hint does not postpone a verified expiry. Neither the missing signature
+alone nor expiry with an unauthorized fee, stale approval or fourth ordinal suffices. -/
+theorem expiry_retry_guards :
+    let s := { selected firstId 1 with cursor := ⟨9,4⟩ }
+    mayReplace route emptyHistory s 2 funded (some expired) = true ∧
+    mayReplace route emptyHistory s 2 funded none = false ∧
+    mayReplace route emptyHistory {s with cursor := ⟨9,3⟩} 2 funded (some expired) = false ∧
+    mayReplace route emptyHistory {s with id := nextId} 2 funded (some expired) = false ∧
+    mayReplace route emptyHistory s 2 {funded with payloadFee := 10} (some expired) = false ∧
+    mayReplace route emptyHistory s 2 {funded with verifiedHeight := 9} (some expired) = false ∧
+    mayReplace route emptyHistory s 4 funded (some expired) = false ∧
+    certifiedExpiry 1 4 3 false = false ∧ certifiedExpiry 2 4 3 true = false ∧
+    certifiedExpiry 2 3 3 false = false ∧ certifiedExpiry 2 2 3 false = false := by decide
+
+theorem sealed_alias_blocks_expiry :
+    let sealed := { carrier ⟨1,42⟩ true with external := false }
+    let history : Archive := fun _ => [sealed]
+    Occurs history firstId.signedHash 4 ∧ checkpoint history firstId 9 4 = ⟨4,4⟩ ∧
+      recover route history {selected firstId 1 with cursor := ⟨4,4⟩} = .refuse := by
+  exact ⟨⟨_, List.mem_cons_self, rfl⟩, by decide⟩
 
 /-- A corrected locator restarts a high saved prefix from genesis. A subsequent missed
 service leaves that published height intact before the contiguous walk and fresh receipt. -/

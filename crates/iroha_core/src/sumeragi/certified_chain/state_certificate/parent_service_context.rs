@@ -2,6 +2,8 @@
 
 use super::*;
 use iroha_data_model::sumeragi_finality::PortableCertifiedBlockV1;
+#[cfg(feature = "taira-cut")]
+use iroha_data_model::sumeragi_finality::taira_history::TairaSourceAnchorV1;
 
 /// Only authenticated ancestry can lend this metadata. It grants no body custody.
 pub(super) trait ParentServiceBlock {
@@ -24,6 +26,10 @@ pub(super) trait ParentServiceCurrent: ParentServiceBlock {}
 
 impl ParentServiceCurrent for CommittedBlock {}
 impl ParentServiceCurrent for PortableCertifiedBlockV1 {}
+/// The archived decision of A is the current service target only in the one-time run at the cut.
+/// The sole caller is the parent service of `taira_cut`, which selects it from the audited archive.
+#[cfg(feature = "taira-cut")]
+impl ParentServiceCurrent for TairaSourceAnchorV1 {}
 
 impl ParentServiceBlock for CommittedBlock {
     fn height(&self) -> u64 {

@@ -108,8 +108,11 @@ Global authenticates the funded `ExpireAmxV1` against the original Begin and the
 bank refunds only on certified Abort. A cold custody test recovers every ordinary
 slot, both reserved handoff slots and the separate approval floor together.
 Each destination verification walk retains three resident decisions.
-Qualify these paths together at whole-node resource limits under delayed delivery,
-refused admission and partitions. Preserve each outstanding obligation's original
+Qualify signed carrier expiry after a contiguous certified absence walk, including
+zero-admission recovery and interrupted publication. Measure peak State allocation
+with both coordinator generations, original witness buffers and restored proof
+readers alive. Qualify these paths together at whole-node resource limits under
+delayed delivery, refused admission and partitions. Preserve each outstanding obligation's original
 carrier and authenticated progress without empty blocks, unrelated transactions or
 local-time escrow release. This depends on
 the application clock guards in [Sumeragi §4.5](specs/sumeragi.md). Full State roots now forward the certified

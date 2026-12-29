@@ -278,6 +278,9 @@ impl BlockStore for FakeBlocks {
     fn height(&self) -> u64 {
         u64::try_from(self.entries.lock().len()).unwrap_or(u64::MAX)
     }
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+        None
+    }
 
     fn entry(&self, height: u64) -> Result<Option<SyncEntry>, Attempt<io::Error>> {
         self.reads.fetch_add(1, Ordering::SeqCst);

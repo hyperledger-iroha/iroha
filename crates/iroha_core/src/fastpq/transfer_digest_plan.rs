@@ -409,6 +409,71 @@ impl PreparedTransferDigests {
             .unwrap_or_else(|| Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(words)))
     }
 
+    /// Verify a complete map of prepared singleton payments without serializing
+    /// any fields on workers. A miss gives the whole traversal back to the owner,
+    /// including selection of the first failure and any missing-digest work.
+    pub(crate) fn all_prepared_transcripts_match(
+        &self,
+        transcripts: &std::collections::BTreeMap<
+            Hash,
+            Vec<iroha_data_model::fastpq::TransferTranscript>,
+        >,
+        pool: &ThreadPool,
+    ) -> bool {
+        let eligible = || {
+            norito::core::unmetered_encode_root()
+                && norito::core::effective_decode_flags().is_none()
+                && norito::core::default_encode_flags() == norito::core::WireLayout::Compact.code()
+        };
+        if self.0.is_none()
+            || transcripts.len() < 256
+            || pool.current_num_threads() < 2
+            || !eligible()
+        {
+            return false;
+        }
+        // BTreeMap's parallel iterator materializes the entire index. Hand out
+        // bounded batches of borrows instead, with one packer per worker job.
+        let mut entries = transcripts.iter();
+        let batches = std::iter::from_fn(|| {
+            let first = entries.next()?;
+            let rest = std::array::from_fn::<_, 63, _>(|_| entries.next());
+            Some((first, rest))
+        });
+        pool.install(|| {
+            batches
+                .par_bridge()
+                .map_init(Vec::new, |words, (first, rest)| {
+                    words.clear();
+                    if !eligible() || words.try_reserve_exact(MAX_WORDS).is_err() {
+                        return false;
+                    }
+                    std::iter::once(first)
+                        .chain(rest.into_iter().flatten())
+                        .all(|(call, bundle)| {
+                            let [transcript] = bundle.as_slice() else {
+                                return false;
+                            };
+                            let ([delta], Some(digest)) = (
+                                transcript.deltas.as_slice(),
+                                transcript.poseidon_preimage_digest,
+                            ) else {
+                                return false;
+                            };
+                            let Some(prefix) = self.1.delta_prefix(delta) else {
+                                return false;
+                            };
+                            // Bind the live typed fields and the entire call, including
+                            // the final shared word and delimiter, as in digest().
+                            prefix.pack(words, call);
+                            transcript.batch_hash == *call
+                                && self.lookup(call, words) == Some(digest)
+                        })
+                })
+                .all(|matched| matched)
+        })
+    }
+
     fn lookup(&self, call: &Hash, words: &[u64]) -> Option<Hash> {
         let runs = self.0.as_ref()?;
         runs.rest
@@ -1011,6 +1076,74 @@ mod tests {
             );
             assert_eq!(hints.digest(&delta, hash, &mut scratch), expected);
         }
+    }
+
+    #[test]
+    fn parallel_seal_rechecks_every_prepared_call_and_returns_misses_to_the_owner() {
+        let (payment, delta) = payment();
+        let calls: Vec<_> = (0_u32..257).map(|i| Hash::new(i.to_le_bytes())).collect();
+        let budget = AllocationBudget::new(1 << 20);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let (mut plan, pending) = PreparedTransferDigests::pack(
+            calls.iter().map(|&call| (call, &payment)),
+            Some(&pool),
+            &budget,
+            129,
+            Accounts::new(8, &budget),
+        );
+        let ((), completed) = pending.unwrap().finish_during(&pool, || ());
+        completed.install(&mut plan);
+        let authority_digest = super::super::authority_digest(&ALICE_ID);
+        let mut scratch = PoseidonDigestScratch::default();
+        let mut transcripts = calls
+            .into_iter()
+            .map(|call| {
+                (
+                    call,
+                    vec![TransferTranscript {
+                        batch_hash: call,
+                        authority_digest,
+                        deltas: vec![delta.clone()],
+                        poseidon_preimage_digest: Some(plan.digest(&delta, &call, &mut scratch)),
+                    }],
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let reserved = budget.reserved_bytes();
+        assert!(plan.all_prepared_transcripts_match(&transcripts, &pool));
+        assert_eq!(
+            validate_precomputed_transfer_transcript_digests_in_map(&transcripts, &plan),
+            Ok(false)
+        );
+        {
+            let _guard =
+                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            assert!(!plan.all_prepared_transcripts_match(&transcripts, &pool));
+        }
+        // The last batch has a single entry. It must be checked even on an
+        // otherwise complete plan and the supplied value must never be repaired.
+        let key = *transcripts.last_key_value().unwrap().0;
+        let original = transcripts[&key][0].clone();
+        for mutation in 0..5 {
+            let row = &mut transcripts.get_mut(&key).unwrap()[0];
+            *row = original.clone();
+            match mutation {
+                0 => row.poseidon_preimage_digest = Some(Hash::new(b"substituted")),
+                1 => row.poseidon_preimage_digest = None,
+                2 => row.deltas[0].amount = Quantity::from(2_u32),
+                3 => row.batch_hash = Hash::new(b"another call"),
+                _ => row.deltas.push(delta.clone()),
+            }
+            let before = row.clone();
+            assert!(!plan.all_prepared_transcripts_match(&transcripts, &pool));
+            assert_eq!(transcripts[&key][0], before);
+        }
+        assert_eq!(budget.reserved_bytes(), reserved);
+        drop(plan);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     #[test]

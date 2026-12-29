@@ -586,6 +586,14 @@ async fn unapproved_prepare_never_signs_or_dispatches_and_resumes_exact_signed_i
         "a signed resumed payload must recheck debit consent before transport"
     );
     assert!(ledger.begin_test_observation(settle, None).is_err());
+    assert_eq!(
+        handle.journal_snapshot().unwrap_err().code,
+        WorkflowErrorCode::LocalResourceUnavailable,
+        "loss of the observation lease must not classify signed bytes as corrupt"
+    );
+    ledger
+        .begin_test_observation(digest, Some(approval.clone()))
+        .unwrap();
     let signed = handle.journal_snapshot().unwrap().unwrap();
     assert_eq!(
         signed.steps[0]

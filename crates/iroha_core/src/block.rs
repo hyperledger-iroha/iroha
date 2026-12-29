@@ -3177,7 +3177,7 @@ mod chained {
     }
 
     impl BlockBuilder<Chained> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "iroha-core-tests"))]
         /// Derive the clock from the exact retained transaction inputs.
         pub(crate) fn with_network_input_time_floor(mut self, minimum: Duration) -> Option<Self> {
             let inputs = self
@@ -8131,9 +8131,16 @@ pub(crate) mod valid {
                     })?;
                 }
                 // AMX deadline decisions (`specs/sumeragi.md` §11.5) are World writes too.
-                state
-                    .advance_sumeragi_amx()
-                    .map_err(|error| Self::amx_deadline_error(&error))?;
+                state.advance_sumeragi_amx().map_err(|error| match error {
+                    crate::sumeragi::amx::AmxWriteError::Record(error) => {
+                        Self::amx_deadline_error(&error)
+                    }
+                    crate::sumeragi::amx::AmxWriteError::Graph(error) => {
+                        BlockValidationError::StateStorageAdmission(
+                            crate::state::StateStorageAdmissionError::NativeAmx(error),
+                        )
+                    }
+                })?;
                 Self::validate_native_genesis_policy(source, state)?;
                 Self::finalize_owned_execution_metadata(
                     source,

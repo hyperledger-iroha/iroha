@@ -3233,6 +3233,10 @@ mod tests {
         fn instance(&self) -> iroha_sumeragi::types::Hash32 {
             self.instance
         }
+        /// A chain that starts at its own genesis has no block in the original Taira encoding.
+        fn lane_cut_tip(&self) -> Option<iroha_core::sumeragi::lanes::original::LaneCutTip> {
+            None
+        }
         fn height_config(
             &self,
             height: u64,

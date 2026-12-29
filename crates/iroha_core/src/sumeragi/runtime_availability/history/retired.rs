@@ -171,6 +171,10 @@ impl Lookup {
         selector.observe(height, lanes)
     }
 
+    pub(super) fn incarnation(&self) -> Option<[u8; 32]> {
+        self.selected.map(|selected| selected.incarnation)
+    }
+
     pub(super) fn retired(&self) -> Option<(LaneId, [u8; 32], Hash32)> {
         self.selected
             .filter(|s| s.retired && s.frontier.height > 0)
@@ -265,6 +269,7 @@ impl RetiredRead {
             authority,
             &state.ivm_execution_budget(),
         )?;
+        let lane_cut_tip = scan.lane_cut_tip();
         let authority = self
             .scan
             .take()
@@ -275,6 +280,7 @@ impl RetiredRead {
             schedule: Arc::new(PinnedLaneAvailability {
                 instance,
                 authority,
+                lane_cut_tip,
             }),
             frontier: self
                 .target

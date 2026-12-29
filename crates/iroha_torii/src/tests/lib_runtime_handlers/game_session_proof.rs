@@ -176,6 +176,19 @@ async fn check_game_session_projection(replay: bool) {
             .any(|profile| profile["profile_id"] == stock_id),
         replay,
     );
+    // Without the Stock release a dispute has no minimum time.
+    for (field, value) in [
+        ("input_window_blocks", 15),
+        ("input_window_ms", if replay { 90_000 } else { 0 }),
+        ("checkpoint_window_blocks", 30),
+        ("checkpoint_window_ms", if replay { 180_000 } else { 0 }),
+    ] {
+        assert_eq!(
+            capabilities[field],
+            norito::json::Value::from(value),
+            "{field}"
+        );
+    }
     let list = game_session_proof_get(
         &f.fixture,
         "/v1/games/sessions",
@@ -196,6 +209,27 @@ async fn check_game_session_projection(replay: bool) {
         StatusCode::OK,
     )
     .await;
+    // The published schemas are written by hand, so hold them to the real replies.
+    let record = if replay {
+        "ReplayGameSessionV1"
+    } else {
+        "GameSessionRecordV1"
+    };
+    let returned: norito::json::Value = norito::json::from_slice(&direct).unwrap();
+    for (name, reply) in [("GameCapabilitiesV1", &capabilities), (record, &returned)] {
+        let schema = &crate::openapi::compiled_spec()["components"]["schemas"][name];
+        let required: std::collections::BTreeSet<_> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field.as_str().unwrap())
+            .collect();
+        let fields = |value: &norito::json::Value| -> Vec<String> {
+            value.as_object().unwrap().keys().cloned().collect()
+        };
+        assert_eq!(fields(reply), Vec::from_iter(required), "{name}");
+        assert_eq!(fields(reply), fields(&schema["properties"]), "{name}");
+    }
     let path = format!("/v1/games/sessions/{id}/proof");
     let norito =
         game_session_proof_get(&f.fixture, &path, "application/x-norito", StatusCode::OK).await;

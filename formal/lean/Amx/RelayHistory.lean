@@ -20,6 +20,8 @@ RelayHistoricalHandoff.publication_gate models this shared check. -/
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn acquire(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn compare_and_publish(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn rebind_after_durable_rejected_attempt(
+-- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn rebind_after_durable_expiry(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) fn verified_expiry(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn decode_checked(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn verify_step(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn advance_native(
@@ -169,6 +171,27 @@ theorem replacement_window {o p a s old c id candidate}
   obtain ⟨_, exactTip, rejected, got⟩ := RelayRestart.reopened_replacement_requires_rejection saved distinct ok
   simp [handle, ok, rename, closed, saved, got, exactTip]
   simpa only [exactTip] using rejected
+
+/-- Both publications can lose their directory sync. Losing the expiry rename
+restores the previous carrier. Once the replacement is visible, even a power
+loss can only restore the authenticated expiry or keep its signed successor. -/
+theorem expired_replacement_window {o p a s old c id checked candidate}
+    (proof : RelayDelivery.AuthenticatedExpiry a)
+    (saved : load o s.visible = some (.carrier old c)) (distinct : old ≠ id)
+    (expired : prepare o p a s.visible s.visible (.expire proof.read) = some checked)
+    (retry : prepare o p a checked checked (.select id) = some candidate) :
+    let first := handle o p a s (.attempt s.visible (.expire proof.read) false)
+    let next := handle o p a first (.attempt checked (.select id) false)
+    (∀ h, ¬ RelayDelivery.Occurs a old.signedHash h) ∧
+      load o (handle o p a first (.powerLoss false)).visible = some (.carrier old c) ∧
+      load o (handle o p a next (.powerLoss false)).visible = some (.expired old proof.read) ∧
+      load o (handle o p a next (.powerLoss true)).visible = some (.signed id) ∧
+      handle o p a (handle o p a next .inventorySync) (.powerLoss false) = closed candidate := by
+  obtain ⟨_, _, imported⟩ := RelayRestart.expiry_publication proof saved expired
+  obtain ⟨_, _, absent, got⟩ :=
+    RelayRestart.reopened_expiry_requires_absence proof imported distinct retry
+  refine ⟨absent, ?_⟩
+  simp [handle, expired, retry, rename, closed, saved, imported, got]
 
 inductive WalkEvent where
   | pause

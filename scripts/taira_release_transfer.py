@@ -5,6 +5,8 @@ Requires Python 3.11+, Git, the selected GPG or OpenSSH verifiers and the
 pinned OVH SSH route. The x86_64 Linux receiver requires noninteractive sudo
 to root, Git, the source signature verifier and an existing private runtime root. Only signed public
 source, all release executables and public receipts cross SSH.
+A package for an in-place upgrade does not travel here. It holds five more programs
+and files that this import does not carry; see docs/source/sumeragi_pq_archive.md.
 Import never activates services. Explicit --native-plan delegates one operation
 to imported iroha/kagami; native code alone owns deployment and recovery.
 Guest credential files are passed as descriptors, never read by this transport.
@@ -83,6 +85,13 @@ BASE_FIELDS = frozenset("commit signer_fingerprint native_check_scope native_inc
     "environment_sha256 native_environment_sha256 tree target profile jobs source_unchanged "
     "toolchain_unchanged source_snapshot_sha256 source_root source_output_target compiler_tools "
     "tools command release_qualified deployed".split())
+# The producer adds exactly these fields to a release. None is optional.
+RESULT_FIELDS = BASE_FIELDS | {"artifacts", "timings_seconds", "attempt", "resolved_features_sha256"}
+# The five programs that only an in-place upgrade needs, by their fields in the request. One field
+# stands for one Cargo run. Every reader of a completed import wants exactly the nine programs above.
+IN_PLACE = {"seat_signer_command": ("taira-seat-sign",),
+            "cut_run_command": ("taira-cut-run", "taira-verify-history", "taira-cut-transactions"),
+            "checkpoint_check_command": ("taira-checkpoint-check",)}
 
 
 class TransferError(ValueError):
@@ -363,6 +372,8 @@ def admit_preparation(plan, loaded, tree, root):
     result = decode(raw)
     need(release.canonical_json_bytes(result) == raw, "preparation result is not canonical")
     request = release.read_record(output / "request.json")
+    extra = ", ".join(name for field, names in IN_PLACE.items() if field in request for name in names)
+    need(not extra, f"this release holds {extra}: a package for an in-place upgrade does not travel by this script")
     need(set(request) == BASE_FIELDS | {"schema", "repo_root", "target_dir"}
          and request["schema"] == release.SESSION_SCHEMA, "current exact preparation request required")
     need(Path(request["repo_root"]) == root,
@@ -506,7 +517,7 @@ def expected_receipts(request, destination, facts):
 def verify_build_identity(build, request):
     """Bind the exact OVH target, preparation and every ELF role to the transfer."""
     from release_artifact_contract import canonical_json_bytes
-    need(isinstance(build, dict) and set(build) == BASE_FIELDS | {"artifacts", "timings_seconds", "attempt"}
+    need(isinstance(build, dict) and set(build) == RESULT_FIELDS
          and sha(canonical_json_bytes(build)) == request["result_sha256"]
          and build["commit"] == request["commit"] and build["tree"] == request["tree"]
          and build["signer_fingerprint"] == request["signer_fingerprint"]
@@ -521,6 +532,9 @@ def verify_build_identity(build, request):
              and artifact["package"] == package
              and {key: artifact[key] for key in ("name", "size", "sha256")} == row,
              "native preparation/import artifact differs")
+    # The list stays with the producer, and admit_preparation compares it there.
+    # The receiver does not get it, so it can check only the form of the digest.
+    need(digest(build["resolved_features_sha256"]), "compiled feature list digest is malformed")
 
 
 def verify_receiver_payloads(request, destination):

@@ -2,12 +2,9 @@
 use super::*;
 use iroha_data_model::{
     game::{
-        GameAccessV1, SignedStockCheckpointV1, game_custody_account_v1, game_message_hash_v1,
-        replay_game_dispute_root_v1,
+        GameAccessV1, game_custody_account_v1, game_message_hash_v1, replay_game_dispute_root_v1,
     },
-    isi::game::{
-        CommitStockCheckpointV1, JoinGameSessionV1, OpenGameSessionV1, StartGameSessionV1,
-    },
+    isi::game::{JoinGameSessionV1, OpenGameSessionV1, StartGameSessionV1},
 };
 
 /// Validate the exact public paid lobby or initial playing cut. Authentication of
@@ -40,6 +37,7 @@ pub fn validate_stock_lobby_v1(row: &ReplayGameSessionV1) -> Result<()> {
             && row.next_tick == 0
             && row.epoch == 0
             && row.deadline_height > 0
+            && row.deadline_ms == 0
             && row.result.is_none()
             && row.verification_id.is_none()
             && row.terminal_at_height.is_none()
@@ -87,6 +85,7 @@ pub fn validate_stock_lobby_v1(row: &ReplayGameSessionV1) -> Result<()> {
     } else {
         ensure!(
             row.checkpoint.is_none()
+                && row.simulation_state.is_empty()
                 && row.roster_hash == Hash::new([])
                 && row.input_commitments.is_empty()
                 && row.input_reveals.is_empty(),
@@ -94,44 +93,6 @@ pub fn validate_stock_lobby_v1(row: &ReplayGameSessionV1) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// Replay a cooperative race from its authenticated initial state. Returns the
-/// result only after verifying every ordered gameplay signature.
-///
-/// # Errors
-/// Rejects a nonterminal, partial, inconsistent or unsigned checkpoint.
-pub fn stock_checkpoint_result_v1(
-    row: &ReplayGameSessionV1,
-    signed: &SignedStockCheckpointV1,
-) -> Result<iroha_data_model::game::GameOutcomeV1> {
-    let next = checkpoint_successor(row, signed)?;
-    let (_, outcome) = execution_proofs::derive_stock_settlement_v1(&next)
-        .map_err(|_| eyre!("Stock checkpoint did not yield a signed terminal history"))?;
-    Ok(outcome)
-}
-
-fn checkpoint_successor(
-    row: &ReplayGameSessionV1,
-    signed: &SignedStockCheckpointV1,
-) -> Result<ReplayGameSessionV1> {
-    validate_stock_lobby_v1(row)?;
-    ensure!(
-        row.phase == GamePhaseV1::Playing && signed.checkpoint.terminal,
-        "expected a terminal Stock checkpoint"
-    );
-    execution_proofs::validate_stock_checkpoint_v1(row, signed)
-        .map_err(|_| eyre!("invalid Stock replay"))?;
-    let mut next = row.clone();
-    next.phase = GamePhaseV1::AwaitingProof;
-    next.next_tick = signed.checkpoint.tick;
-    next.checkpoint = Some(signed.clone());
-    next.revision = next
-        .revision
-        .checked_add(1)
-        .ok_or_else(|| eyre!("revision overflow"))?;
-    next.dispute_root = replay_game_dispute_root_v1(&next);
-    Ok(next)
 }
 
 impl VerifiedStockReadV1<'_> {
@@ -178,21 +139,27 @@ impl VerifiedStockReadV1<'_> {
                 && row.participants.starts_with(&old.participants),
             "Stock terms or roster changed"
         );
-        if old.phase == GamePhaseV1::Playing {
-            let commit =
-                self.approved_instruction::<CommitStockCheckpointV1>(expected, committed)?;
-            ensure!(
-                commit.session_id == row.session_id
-                    && commit.frontier.is_none()
-                    && self.settlement.is_some()
-                    && *row == checkpoint_successor(old, &commit.checkpoint)?,
-                "unexpected Stock checkpoint result"
-            );
-            return Ok(());
-        }
-        validate_stock_lobby_v1(row)?;
+        // Every operation on a started race is a recovery operation.
+        ensure!(
+            old.phase == GamePhaseV1::Lobby,
+            "unexpected Stock instruction"
+        );
         let height = self.block.height();
-        if row.phase == GamePhaseV1::Playing {
+        let entrants = row.participants.len() - old.participants.len();
+        let untouched = row.phase == GamePhaseV1::Playing && row.next_tick == 0;
+        if row.phase != GamePhaseV1::Lobby && !untouched {
+            // A rival can challenge or publish controls in the same block as the
+            // start. The reader has already replayed that later record.
+            let started = u64::try_from(entrants)
+                .ok()
+                .and_then(|joins| old.revision.checked_add(joins)?.checked_add(1));
+            ensure!(
+                row.phase != GamePhaseV1::Cancelled
+                    && started.is_some_and(|revision| row.revision > revision),
+                "unexpected Stock entry phase"
+            );
+        } else if untouched {
+            validate_stock_lobby_v1(row)?;
             ensure!(
                 height.checked_add(300) == Some(row.deadline_height)
                     && (row.participants.len() == usize::from(row.manifest.max_participants)
@@ -200,6 +167,7 @@ impl VerifiedStockReadV1<'_> {
                 "unexpected start height"
             );
         } else {
+            validate_stock_lobby_v1(row)?;
             ensure!(
                 old.deadline_height == row.deadline_height,
                 "Stock join deadline changed"
@@ -215,7 +183,7 @@ impl VerifiedStockReadV1<'_> {
         {
             let start = self.approved_instruction::<StartGameSessionV1>(expected, committed)?;
             ensure!(
-                start.session_id == row.session_id && row.phase == GamePhaseV1::Playing,
+                start.session_id == row.session_id && row.phase != GamePhaseV1::Lobby,
                 "unexpected Stock start"
             );
         } else {

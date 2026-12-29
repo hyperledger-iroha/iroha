@@ -6345,12 +6345,12 @@ impl Queue {
         )
     }
     fn oldest_queued_tx_age_ms(&self) -> u64 {
-        // A resident ballot waits for its window and its block budget, not for ordinary
-        // capacity: its age never saturates ordinary admission.
+        // Ballots wait for their own window and block budget. Only ordinary residents
+        // contribute to ordinary age pressure.
         let Some(enqueued_at_ms) = self
             .pending_order
             .lock()
-            .front_where(|entry| entry.partition == ResidentPartition::Ordinary)
+            .ordinary_front()
             .map(|entry| entry.enqueued_at_ms)
         else {
             return 0;
@@ -12194,6 +12194,14 @@ pub mod tests {
         assert_ne!(defaults.per_byte_fee, Quantity::zero());
         assert_eq!(defaults.per_instruction_fee, Quantity::zero());
         assert_ne!(defaults.per_gas_unit_fee, Quantity::zero());
+        // A separately authored instruction charge must also survive routing.
+        let mut instruction_fees = fees.clone();
+        instruction_fees.per_instruction_fee = Quantity::one();
+        let priced = nexus_routing_fixture_with_nexus(Nexus::default(), instruction_fees.clone());
+        assert_eq!(
+            priced.state.world.parameters.view().get().root_fees(),
+            Some(&instruction_fees)
+        );
         let fixture = nexus_routing_fixture_with_nexus(Nexus::default(), fees.clone());
         assert_eq!(
             fixture.state.world.parameters.view().get().root_fees(),

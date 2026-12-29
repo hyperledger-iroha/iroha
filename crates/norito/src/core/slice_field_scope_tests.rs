@@ -152,3 +152,69 @@ fn slice_field_restores_parent_scope_on_success_error_and_unwind() {
     });
     assert_eq!(budget.consumed_allocated_bytes(), 10);
 }
+
+#[test]
+fn record_decoder_observes_live_limits_and_charges_before_body_extent() {
+    let bytes = [2, 2, 9, 3, 1];
+    let outer = DecodeBudgetContext::new(DecodeLimits::new(8, 8, 8, 10, 3));
+    let inner = DecodeBudgetContext::new(DecodeLimits::new(8, 8, 8, 1, 3));
+    outer.with(|| {
+        with_payload_ctx_schema_and_flags(&bytes, [7; 16], header_flags::COMPACT_LEN, || {
+            with_slice_record_decoder(|record| {
+                let mut offset = 0;
+                let _ambient = DecodeFlagsGuard::enter(0);
+                let first = record.take_field(&bytes, &mut offset).unwrap();
+                assert_eq!(first, &[2, 9]);
+                record
+                    .with_layout(|| record.decode_slice::<Probe>(first))
+                    .unwrap();
+                assert_eq!(effective_decode_flags(), Some(0));
+                assert_eq!(outer.consumed_allocated_bytes(), 4);
+                assert_eq!(payload_ctx_max_access(), Some(3));
+                // The next prefix uses the record's layout and the nested
+                // limit installed after the reader was created.
+                let result = inner.with(|| record.take_field(&bytes, &mut offset));
+                assert!(matches!(
+                    result,
+                    Err(Error::TotalAllocationExceeded {
+                        attempted: 3,
+                        limit: 1
+                    })
+                ));
+                assert_eq!(offset, 3);
+                assert_eq!(payload_ctx_max_access(), Some(4));
+                assert_eq!(inner.consumed_allocated_bytes(), 0);
+                assert_eq!(outer.consumed_allocated_bytes(), 7);
+                assert!(matches!(
+                    record.take_field(&bytes, &mut offset),
+                    Err(Error::LengthMismatch)
+                ));
+                assert_eq!(offset, 3);
+                assert_eq!(outer.consumed_allocated_bytes(), 10);
+            });
+        });
+    });
+}
+
+#[test]
+fn record_decoder_preserves_exact_consumption_and_layout_on_failure() {
+    let bytes = [2, 1, 1];
+    with_payload_ctx_schema_and_flags(&bytes, [7; 16], header_flags::COMPACT_LEN, || {
+        with_slice_record_decoder(|record| {
+            let _ambient = DecodeFlagsGuard::enter(0);
+            assert!(matches!(
+                record.with_layout(|| record.decode_slice::<Probe>(&bytes)),
+                Err(Error::LengthMismatch)
+            ));
+            assert_eq!(effective_decode_flags(), Some(0));
+            #[cfg(panic = "unwind")]
+            {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    record.with_layout(|| panic!("unwind inside a record"));
+                }));
+                assert!(result.is_err());
+                assert_eq!(effective_decode_flags(), Some(0));
+            }
+        });
+    });
+}

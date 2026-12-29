@@ -12,9 +12,11 @@ use iroha_data_model::{
 use iroha_wallet::stock::{StockBeaconVerifierV1, StockHistoryPageV1};
 use std::{collections::BTreeSet, num::NonZeroU64, time::Instant};
 
-// H6/H7 overlap runtime activation and support. H14/H15 overlap the
-// second paid join and Start. H16 is the checkpoint, H17 settlement.
-const EPOCH: u64 = 8;
+// H14/H15 overlap runtime activation and support. H30/H31 overlap the
+// second paid join and Start. H32 is the checkpoint, H33 settlement.
+const EPOCH: u64 = 16;
+const FREEZE: u64 = EPOCH - 2;
+const OPENING: u64 = EPOCH - 1;
 const _: () = assert!(CHECKPOINT == 2 * EPOCH);
 
 pub(super) fn configure(builder: NetworkBuilder) -> Result<NetworkBuilder> {
@@ -75,7 +77,7 @@ pub(super) fn verify(deployment: &Deployment, through: u64) -> Result<()> {
         )?;
         ensure!(bytes.starts_with(&height.to_be_bytes()));
         let frame = &bytes[8..];
-        if matches!(height % EPOCH, 6 | 7) {
+        if matches!(height % EPOCH, FREEZE | OPENING) {
             let mut stripped: StockHistoryPageV1 = norito::decode_canonical_with_limits(
                 frame,
                 norito::canonical_decode_limits(frame.len()),
@@ -106,7 +108,7 @@ pub(super) fn verify(deployment: &Deployment, through: u64) -> Result<()> {
                 && verifier.last_beacon_draw() == wallet.last_draw(),
             "wrong authenticated beacon at {height}"
         );
-        if matches!(height % EPOCH, 6 | 7) {
+        if matches!(height % EPOCH, FREEZE | OPENING) {
             let retained = committed.read(beacon_name(height), MAX_FREEZE_BYTES)?;
             ensure!(
                 decision.beacon.as_deref() == Some(retained.as_slice()),

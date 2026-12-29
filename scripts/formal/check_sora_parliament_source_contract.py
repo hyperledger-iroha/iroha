@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import posixpath
 import re
 import sys
 from pathlib import Path
@@ -512,6 +513,9 @@ def require_parliament_identifiers(
 
 SUMERAGI_SOURCE_DIR = "crates/iroha_core/src/sumeragi"
 SUMERAGI_MODULE_ROOT = SUMERAGI_SOURCE_DIR + "/mod.rs"
+# The Taira cut's SCCP reader lives with State but is compiled as a child of
+# the Sumeragi archive reader. Remove this input with the cut module.
+SUMERAGI_SCCP_SOURCE = "crates/iroha_core/src/state/taira_successor/source_sccp.rs"
 # Modules compiled only for tests: unit-test modules and the certified test-chain
 # harness. Every other module declaration, gated or not, is production code.
 TEST_ONLY_MODULE_GATES = (
@@ -522,12 +526,14 @@ MODULE_DECLARATION = re.compile(r"(?<![A-Za-z0-9_])mod\s+([A-Za-z_][A-Za-z0-9_]*
 
 
 def sumeragi_sources() -> dict[str, str]:
-    """Read every Rust source below the Sumeragi node driver, keyed by repository path."""
+    """Read the driver and its external SCCP module, keyed by repository path."""
     directory = ROOT / SUMERAGI_SOURCE_DIR
-    return {
+    sources = {
         path.relative_to(ROOT).as_posix(): read(path.relative_to(ROOT).as_posix())
         for path in sorted(directory.rglob("*.rs"))
     }
+    sources[SUMERAGI_SCCP_SOURCE] = read(SUMERAGI_SCCP_SOURCE)
+    return sources
 
 
 def sumeragi_production_modules(sources: dict[str, str]) -> dict[str, str]:
@@ -571,17 +577,23 @@ def sumeragi_production_modules(sources: dict[str, str]) -> dict[str, str]:
                     index -= 1
                 if index < 1 or code[index - 1] != "#":
                     break
-                attributes.append(re.sub(r"\s+", "", source[index - 1:end]))
+                attributes.append(source[index - 1:end])
                 end = len(code[:index - 1].rstrip())
-            if any(attribute in TEST_ONLY_MODULE_GATES for attribute in attributes):
+            if any(re.sub(r"\s+", "", attribute) in TEST_ONLY_MODULE_GATES for attribute in attributes):
                 continue
             name = declaration.group(1)
-            explicit = [
-                re.fullmatch(r'#\[path="([^"]+)"\]', attribute) for attribute in attributes
-            ]
-            explicit = [match.group(1) for match in explicit if match is not None]
+            explicit = []
+            for attribute in attributes:
+                if not re.search(r"\bpath\s*=", attribute):
+                    continue
+                match = re.fullmatch(r'#\[\s*path\s*=\s*"([a-zA-Z0-9_./-]+)"\s*\]', attribute)
+                if not match or explicit or match[1].startswith("/"):
+                    raise RuntimeError(f"{relative}: unsupported production module path for {name!r}")
+                explicit.append(match[1])
             if explicit:
-                candidates = [(location.parent / explicit[0]).as_posix()]
+                # Resolve relative to the declaring file. Only an exact key in
+                # the fixed input inventory is eligible, never a filesystem read.
+                candidates = [posixpath.normpath((location.parent / explicit[0]).as_posix())]
             else:
                 candidates = [(base / f"{name}.rs").as_posix(), (base / name / "mod.rs").as_posix()]
             present = [candidate for candidate in candidates if candidate in sources]
@@ -1636,12 +1648,16 @@ def require_block_start_construction(state: str) -> None:
     # it is not a complete semantic proof of arbitrary Rust programs.
     for location, expected in (
         (path, "d694204747a41789095c7da99feef666ad4312e211f2ef1ae5af861ea8e1c4d8"),
-        (runtime_path, "e41e1b591e85ae5c2388051a9dc97fbdfc4e953de9352427db6172c7b8525d85"),
+        # The status projection takes the same World parameters directly.
+        # Block construction and its acquired owners are unchanged.
+        (runtime_path, "770e88992257a03184373d5fdcc9099addbc6d16052931e647bb4db8bf535aa0"),
         (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
-        # Proposal readiness uses try_read(). Before projecting intents in wire
-        # order, hydration checks both DA bundles against the certified header.
-        (hydration_path, "ed1ec13215249427c171c355af4c9a9a5f978a24e1cd5c63f2969bab0a9eaf0b"),
+        # Proposal readiness uses try_read(). Without a portable checkpoint,
+        # only the audited Taira prefix can omit body reads. Kura has ruled
+        # out both DA hashes and hydration still checks every archived hash
+        # against State. Later bodies retain both certified bundle checks.
+        (hydration_path, "ab715507efde81c16d6fb67c67be6b31967ec14656346361ac5022f70f3b1313"),
     ):
         if rust_token_digest(sources[location]) != expected:
             raise RuntimeError(f"{location}: start construction changed its defining module tokens")
@@ -5262,6 +5278,52 @@ def require_encrypted_beacon_dkg_source(model: str, core: str) -> None:
         raise RuntimeError(f"{core_path}: geometry and original verifier must precede event admission")
 
 
+def require_transfer_payment_order(transfer: str, asset_path: str) -> None:
+    """Bind the consuming wrapper and both balance writers to the checked retail hook."""
+    def body(declaration: str) -> str:
+        method = mask_rust(rust_item(transfer, declaration, asset_path))
+        return compact_rust(method[method.index("{"):])
+
+    payment = "crate::retail_fee::record_payment("
+    principal = ".apply_prechecked_numeric_asset_transfer_delta_exact("
+    wrapper = body("fn apply(")
+    delegate = "self.apply_in_place(state_transaction)?;"
+    if (not wrapper.startswith("{" + delegate + "Ok(AppliedNumericTransfer{")
+            or wrapper.count(".apply_in_place(") != 1 or payment in wrapper or principal in wrapper):
+        raise RuntimeError(f"{asset_path}: transfer must propagate in-place apply before success")
+
+    # Match the whole prefix through the first write. A conditional, early return
+    # or swallowed error around either call must not satisfy an ordering check.
+    checks = {
+        "fn apply_in_place(": """
+            let current = self.ensure_current(state_transaction);
+            let retail_usage_update = self.retail_usage_update.take();
+            current?;
+        """,
+        "fn apply_after_batch_preflight(": """
+            debug_assert!(self.control_update.is_none(), "",);
+        """,
+    }
+    charge_and_apply = """
+        debug_assert!(self.numeric_spec.check(self.amount.as_numeric()).is_ok(), "",);
+        if self.retail_payment {
+            crate::retail_fee::record_payment(
+                state_transaction, &self.source_id, self.destination_id.account(), &self.amount,
+            )?;
+        }
+        state_transaction.world.apply_prechecked_numeric_asset_transfer_delta_exact(
+            &self.source_id, &self.destination_id, &self.amount, &self.prechecked_delta,
+            self.source_policy,
+        )?;
+    """
+    for declaration, check in checks.items():
+        apply = body(declaration)
+        prefix = compact_rust(mask_rust("{" + check + charge_and_apply))
+        if (not apply.startswith(prefix) or apply.count(payment) != 1
+                or apply.count(principal) != 1):
+            raise RuntimeError(f"{asset_path}: native assessment must precede principal transfer in {declaration}")
+
+
 def require_signed_deferred_authority_and_native_fees(
     fee: str, authority: str, retail: str, asset: str, transaction: str, core: str,
     admission_source: str,
@@ -5528,14 +5590,7 @@ def require_signed_deferred_authority_and_native_fees(
         "retail_payment: matches!(source_policy, NumericAssetTransferSourcePolicy::User"
         " | NumericAssetTransferSourcePolicy::PrivacyPoolDeposit(_))",
     ))
-    for declaration in ("fn apply(", "fn apply_after_batch_preflight("):
-        apply = item(transfer, declaration, asset_path)
-        require(asset_path, apply, (
-            "if self.retail_payment {crate::retail_fee::record_payment(state_transaction, &self.source_id, self.destination_id.account(), &self.amount,)?;}",
-            ".apply_prechecked_numeric_asset_transfer_delta_exact(",
-        ))
-        if apply.index("crate::retail_fee::record_payment(") > apply.index(".apply_prechecked_numeric_asset_transfer_delta_exact("):
-            raise RuntimeError(f"{asset_path}: native assessment must precede principal transfer")
+    require_transfer_payment_order(transfer, asset_path)
 
     admission = item(transaction, "pub(crate) fn validate_stateful_admission(", tx_path)
     require(tx_path, admission, (

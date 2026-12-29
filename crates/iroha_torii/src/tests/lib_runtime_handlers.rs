@@ -30,4 +30,5 @@ pub(crate) mod tests_runtime_handlers {
     include!("lib_runtime_handlers/iso_payment_outcome_past_fetch_budget.rs");
     include!("lib_runtime_handlers/asset_home_iterable_routes.rs");
     include!("lib_runtime_handlers/stored_continuation_routes.rs");
+    include!("lib_runtime_handlers/adopted_history_http.rs");
 }
