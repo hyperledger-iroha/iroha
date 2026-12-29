@@ -904,6 +904,10 @@ pub struct StartupArgs {
     /// Norito JSON object instead of the `Ready`/`Pending` line.
     #[arg(long, requires = "check_config")]
     pub json: bool,
+    /// Prepare the release catalog, then wait on stdin for the managed launcher to publish
+    /// the generation before opening its absolute configuration path.
+    #[arg(long, hide = true, requires_all = ["config", "check_config", "json"])]
+    pub managed_wait_for_generation: bool,
     /// Inspect the stopped node's Kura store read-only with this build's decoders, print its
     /// durable tip as one Norito JSON object and exit nonzero when a block cannot be read.
     ///
@@ -8696,6 +8700,33 @@ fn install_fastpq_queue_probe(labels: FastpqDeviceLabels) {
         })
         .expect("spawn FASTPQ Metal queue telemetry thread");
 }
+/// Resolve the generation directory lexically, while it may still be unpublished.
+fn managed_generation_dir(config: Option<&Path>) -> ReportResult<&Path, MainError> {
+    config
+        .filter(|path| path.is_absolute() && path.file_name().is_some())
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            Report::new(MainError::Config)
+                .attach("--managed-wait-for-generation requires an absolute --config file path")
+        })
+}
+/// The launcher owns the deadline and closes the pipe after the publication marker.
+/// A closed pipe alone means the launcher abandoned generation.
+fn wait_for_managed_generation(input: impl std::io::Read) -> ReportResult<(), MainError> {
+    use std::io::Read as _;
+
+    let mut marker = Vec::with_capacity(2);
+    input
+        .take(2)
+        .read_to_end(&mut marker)
+        .change_context(MainError::Config)
+        .attach("could not read the managed generation marker")?;
+    if marker != [1] {
+        return Err(Report::new(MainError::Config)
+            .attach("expected one managed generation marker byte (0x01) followed by EOF"));
+    }
+    Ok(())
+}
 fn run_main(
     build: CompiledBuildMetadata,
     runtime_provider_registry: Option<&dyn IrohaRuntimeProviderRegistryV1>,
@@ -8733,6 +8764,19 @@ fn run_main_with_config_guard(
     // read and decode the genesis block. Without this call, decoding the
     // embedded `InstructionBox` values would panic with "instruction registry is not initialized".
     init_genesis_instruction_registry();
+    if args.startup.managed_wait_for_generation {
+        let directory = managed_generation_dir(args.config.as_deref())?;
+        iroha_core::runtime::release_catalog()
+            .change_context(MainError::Config)
+            .attach("could not prepare the release catalog for managed preflight")?;
+        wait_for_managed_generation(std::io::stdin().lock())?;
+        // Match the ordinary preflight child's working directory only after publication.
+        env::set_current_dir(directory)
+            .change_context(MainError::Config)
+            .attach_with(|| {
+                format!("could not enter managed generation {}", directory.display())
+            })?;
+    }
     let (config, genesis) =
         read_config_and_genesis(&args)
             .change_context(MainError::Config)
@@ -13789,6 +13833,7 @@ mod tests {
                 startup: StartupArgs {
                     check_config: false,
                     json: false,
+                    managed_wait_for_generation: false,
                     check_storage: false,
                     check_replay: false,
                     attest_runtime_floor: None,
@@ -13894,6 +13939,7 @@ mod tests {
                 startup: StartupArgs {
                     check_config: false,
                     json: false,
+                    managed_wait_for_generation: false,
                     check_storage: false,
                     check_replay: false,
                     attest_runtime_floor: None,

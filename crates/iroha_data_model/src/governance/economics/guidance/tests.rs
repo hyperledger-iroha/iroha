@@ -28,6 +28,15 @@ fn policy() -> PathPolicyV1 {
         pause_bp: 1000,
         coverage_target_bp: Some(10_000),
         minimum_depth: 1,
+        reserves: ReserveTermsV1 {
+            junior_floor: 100,
+            junior_buffer: 100,
+            cash_floor: 100,
+            cash_buffer: 100,
+            protection_floor: 100,
+            recovery_closes: 1,
+            yellow_bp: 5000,
+        },
     }
 }
 
@@ -50,6 +59,21 @@ fn report() -> ObservationV1 {
         depth: 1,
         realizable: 100,
         required: 100,
+        capital: CapitalV1 {
+            cash: 1400,
+            earmarks: 100,
+            marked: 300,
+            senior: 800,
+            arrears: 10,
+            coupon: 20,
+            queued: 20,
+            protection: 200,
+            surplus: 0,
+            import_gap: 0,
+            healthy: true,
+            resolution: false,
+        },
+        fresh_exits: 0,
     }
 }
 
@@ -60,6 +84,12 @@ const CLEAR: BrakeStateV1 = BrakeStateV1 {
 
 #[test]
 fn committed_guidance_roundtrips() {
+    let path = include_bytes!("../../../../../../fixtures/governance/parliament_path_v1.nrt");
+    let close = include_bytes!("../../../../../../fixtures/governance/parliament_close_v1.nrt");
+    assert_eq!(frame(&policy()).unwrap().as_slice(), path);
+    assert_eq!(frame(&report()).unwrap().as_slice(), close);
+    assert_eq!(read_frame::<PathPolicyV1>(path), Ok(policy()));
+    assert_eq!(read_frame::<ObservationV1>(close), Ok(report()));
     roundtrip(policy());
     roundtrip(PathPolicyV1 {
         coverage_target_bp: None,
@@ -416,7 +446,10 @@ fn i18_last_loss_authority_precedes_both_milestones() {
 #[test]
 fn g01_no_future_or_stale_evidence() {
     let x = report();
-    assert_eq!(policy().quota(5, 20, CLEAR, None), Err(RefusalV1::Evidence));
+    assert_eq!(
+        policy().quota(5, 20, CLEAR, None, None),
+        Err(RefusalV1::Evidence)
+    );
     for (bad, refusal) in [
         (
             ObservationV1 {
@@ -458,7 +491,7 @@ fn g01_no_future_or_stale_evidence() {
         (ObservationV1 { quarter: 5, ..x }, RefusalV1::Stale),
         (ObservationV1 { depth: 0, ..x }, RefusalV1::Capacity),
     ] {
-        assert_eq!(policy().quota(5, 20, CLEAR, Some(&bad)), Err(refusal));
+        assert_eq!(policy().quota(5, 20, CLEAR, None, Some(&bad)), Err(refusal));
     }
     assert_eq!(trailing_output(100, 2, &[110, 120]), Ok(430));
     assert_eq!(
@@ -491,7 +524,7 @@ fn g01_brake_boundaries_and_final_rounding() {
     assert!(brake_active(true, 301, 400, 100));
     assert!(!brake_active(true, 300, 400, 100));
     assert!(!brake_active(true, 299, 400, 100));
-    let q = |p: PathPolicyV1, x| p.quota(5, 20, CLEAR, Some(&x)).unwrap();
+    let q = |p: PathPolicyV1, x| p.quota(5, 20, CLEAR, None, Some(&x)).unwrap();
     let base = q(policy(), report());
     assert_eq!((base.state, base.annual, base.budget), (CLEAR, 150, 37));
     assert_eq!(
@@ -579,6 +612,66 @@ fn g02_future_schedules_never_assume_growth() {
     assert_eq!(project_schedule(0, 80, &[]), Err(RefusalV1::InvalidTerms));
     assert_eq!(quarter_close(u64::MAX, 1, 0), Err(RefusalV1::Overflow));
     assert_eq!(quarter_close(u64::MAX, 1, 1).unwrap().carry, u64::MAX);
+}
+
+#[test]
+fn g02_delaying_the_first_issue_cannot_spend_unclosed_budgets() {
+    let draw = |proposed| DrawSlotV1 {
+        due: 0,
+        proposed,
+        hard_cap: Some(60),
+    };
+    // G02 third quarter. Even two intervening empty slots cannot clear the
+    // actual 70 carried into a 50 budget at the time of approval.
+    assert_eq!(
+        project_schedule(70, 50, &[draw(0), draw(30)]),
+        Err(RefusalV1::Limit)
+    );
+    assert_eq!(
+        project_schedule(70, 50, &[draw(0), draw(0), draw(1)]),
+        Err(RefusalV1::Limit)
+    );
+    // Fourth quarter. Exactly 40 fits the first positive slot. Later issues
+    // retain the full budget, including after a second gap.
+    assert_eq!(
+        project_schedule(20, 60, &[draw(0), draw(41)]),
+        Err(RefusalV1::Limit)
+    );
+    assert_eq!(
+        project_schedule(20, 60, &[draw(0), draw(40), draw(60), draw(0), draw(60)]),
+        Ok(160)
+    );
+}
+
+#[test]
+fn g02_prior_draws_can_increase_the_carry_before_a_delayed_start() {
+    let slot = |due, proposed| DrawSlotV1 {
+        due,
+        proposed,
+        hard_cap: None,
+    };
+    // 20 carried plus 75 already due against 60 leaves 35. With another
+    // 5 due at the first issue, 20 fits. The original 20 is not added twice.
+    assert_eq!(
+        project_schedule(20, 60, &[slot(75, 0), slot(5, 20), slot(0, 60)]),
+        Ok(80)
+    );
+    assert_eq!(
+        project_schedule(20, 60, &[slot(75, 0), slot(5, 21)]),
+        Err(RefusalV1::Limit)
+    );
+    let capped = DrawSlotV1 {
+        hard_cap: Some(74),
+        ..slot(75, 0)
+    };
+    assert_eq!(
+        project_schedule(20, 60, &[capped, slot(5, 20)]),
+        Err(RefusalV1::Limit)
+    );
+    assert_eq!(
+        project_schedule(u64::MAX, 1, &[slot(2, 0), slot(0, 1)]),
+        Err(RefusalV1::Overflow)
+    );
 }
 
 #[test]
@@ -818,6 +911,36 @@ fn g01_malformed_policy_is_rejected_before_any_observation() {
         },
     ] {
         assert_eq!(bad.validate(), Err(RefusalV1::InvalidTerms));
-        assert_eq!(bad.quota(5, 20, CLEAR, None), Err(RefusalV1::InvalidTerms));
+        assert_eq!(
+            bad.quota(5, 20, CLEAR, None, None),
+            Err(RefusalV1::InvalidTerms)
+        );
     }
+}
+
+#[test]
+fn g06_capital_is_a_fifth_factor_before_rounding() {
+    let mut p = policy();
+    let mut x = report();
+    // A quota of 1.875 times 60% exposes any premature minor-unit rounding.
+    p.floor_bp = 0;
+    p.target = 1015;
+    p.coefficient_bp = 5000;
+    p.reserves.yellow_bp = 6000;
+    x.capital.senior = 1450;
+    let q = p.quota(5, 20, CLEAR, None, Some(&x)).unwrap();
+    assert_eq!((q.reserves.result.regime, q.budget), (RegimeV1::Yellow, 1));
+    roundtrip(q.reserves);
+    // An FX-target exemption does not waive junior solvency or domestic liquidity.
+    p.coverage_target_bp = None;
+    x.capital.import_gap = 1;
+    let q = p.quota(5, 20, CLEAR, None, Some(&x)).unwrap();
+    assert_eq!((q.reserves.result.regime, q.budget), (RegimeV1::Red, 0));
+    x.capital.import_gap = 0;
+    x.capital.senior = u64::MAX;
+    let q = p.quota(5, 20, CLEAR, None, Some(&x)).unwrap();
+    assert_eq!((q.reserves.result.regime, q.budget), (RegimeV1::Black, 0));
+    assert!(q.reserves.result.equity < 0);
+    p.reserves.recovery_closes = 0;
+    assert_eq!(p.validate(), Err(RefusalV1::InvalidTerms));
 }

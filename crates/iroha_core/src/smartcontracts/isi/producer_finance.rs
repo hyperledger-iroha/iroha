@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use iroha_data_model::{
     account::AccountId,
-    asset::{AssetBalancePolicy, AssetId},
+    asset::{AssetBalancePolicy, AssetId, Mintable},
     governance::{
         anonymous_ballot::{
             framing::{decode_enc_bounded, enc_bounded},
@@ -249,7 +249,20 @@ pub fn order_status(
     Ok(Some(loan.status(terms.facility, height)))
 }
 
-/// Public governing terms and cumulative balances. No borrower documents are returned.
+// Use the same financial scope for current and historical public reads.
+// Otherwise two order receipts or heads could reveal one civic payment.
+fn financial_totals(book: &Book) -> Result<TotalsV1> {
+    let mut totals = book.totals;
+    totals.custody = totals
+        .custody
+        .checked_sub(book.civic_balance)
+        .filter(|remaining| *remaining >= totals.administration)
+        .ok_or(R::Evidence)?;
+    Ok(totals)
+}
+
+/// Governing terms and financial balances. Custody includes administration
+/// and protection, and excludes restricted civic funds.
 ///
 /// # Errors
 /// Fails if committed data is malformed.
@@ -257,10 +270,12 @@ pub fn summary(
     world: &impl WorldReadOnly,
     facility: Id,
 ) -> Result<Option<reads::FacilitySummaryV1>> {
-    Ok(read::<Book>(world, "book", facility)?.map(|b| {
-        let exposure = b.exposure();
-        (b.terms, b.action, b.totals, b.revision, exposure)
-    }))
+    let Some(b) = read::<Book>(world, "book", facility)? else {
+        return Ok(None);
+    };
+    let exposure = b.exposure();
+    let totals = financial_totals(&b)?;
+    Ok(Some((b.terms, b.action, totals, b.revision, exposure)))
 }
 
 fn has_completion(world: &impl WorldReadOnly) -> bool {
@@ -269,6 +284,16 @@ fn has_completion(world: &impl WorldReadOnly) -> bool {
         &crate::runtime::change_set::PublishedDefinitions(world.runtime_definitions()),
         ExecuteEconomicOperationV1::WIRE_ID,
     )
+}
+
+/// A finite mint budget belongs to the definition and cannot be reserved for
+/// this loan. Another authorized mint could use the final token before delivery.
+/// The economic book independently limits every draw and cumulative issuance.
+pub(crate) fn require_productive_mintability(mode: Mintable) -> Result<()> {
+    match mode {
+        Mintable::Infinitely => Ok(()),
+        Mintable::Not | Mintable::Once | Mintable::Limited(_) => Err(R::Currency),
+    }
 }
 
 // G3 invokes this only after checking the actual certificate and its predecessors.
@@ -442,14 +467,19 @@ pub(crate) fn completes(
 }
 
 fn account_cash(b: &mut Book, cash: &[Cash]) -> Result<()> {
-    let mut custody = b.totals.custody;
+    // A single atomic payment may pass through a full vault. Check every
+    // debit in order and bound the balance committed after all legs settle.
+    let mut custody = u128::from(b.totals.custody);
     for movement in cash {
         custody = match movement {
-            Cash::Lock(n) => add(custody, *n)?,
-            Cash::Pay(_, n) | Cash::Retire(n) => sub(custody, *n)?,
+            Cash::Lock(n) => custody.checked_add(u128::from(*n)).ok_or(R::Overflow)?,
+            Cash::Pay(_, n) | Cash::Retire(n) => {
+                custody.checked_sub(u128::from(*n)).ok_or(R::Limit)?
+            }
             Cash::Issue(..) => custody,
         };
     }
+    let custody = u64::try_from(custody).map_err(|_| R::Overflow)?;
     if custody < add(b.totals.administration, b.civic_balance)? {
         return Err(R::Limit);
     }
@@ -724,7 +754,8 @@ impl Execute for ExecuteEconomicOperationV1 {
         }
         let p = prepare(state, a, &op).map_err(refusal)?;
         let asset = &p.terms.currency.asset;
-        if state.world.asset_definition(asset)?.balance_scope_policy() != AssetBalancePolicy::Global
+        let definition = state.world.asset_definition(asset)?;
+        if definition.balance_scope_policy() != AssetBalancePolicy::Global
             || state.numeric_spec_for(asset)?.scale() != Some(p.terms.currency.scale)
         {
             return Err(refusal(R::Currency));
@@ -739,6 +770,22 @@ impl Execute for ExecuteEconomicOperationV1 {
                     refusal(R::Pending)
                 }
             });
+        }
+        // Recheck before accepting a new credit application or committing any
+        // capital. A grant alone does not retain the definition. Existing
+        // payments, recoveries, and refunds require no new mint authority.
+        if p.terms.funding == FundingV1::Productive
+            && matches!(
+                op.action,
+                ActionV1::Apply(_)
+                    | ActionV1::SealClearing(_)
+                    | ActionV1::Subscribe
+                    | ActionV1::Reserve
+                    | ActionV1::Deposit
+                    | ActionV1::Start
+            )
+        {
+            require_productive_mintability(definition.mintable()).map_err(refusal)?;
         }
         if !p.cash.is_empty() {
             super::helpers::ensure_custody_account(&p.terms.custody(), state)?;

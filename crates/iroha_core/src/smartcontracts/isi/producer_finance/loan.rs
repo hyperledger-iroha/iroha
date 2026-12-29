@@ -237,6 +237,37 @@ impl Loan {
         self.quotes.get(self.provider()?).ok_or(R::Evidence)
     }
 
+    // The selected fee can still be earned until the first cancellation,
+    // write-off or discharge. Amendments cannot reprice the original quote.
+    pub(super) fn pending_fee(&self) -> Result<u64> {
+        if !self.subscribed
+            || matches!(self.stage, StageV1::Closed | StageV1::Impaired)
+            || self.milestones.values().any(|row| row.cancelled)
+        {
+            return Ok(0);
+        }
+        Ok(self.quote()?.fee)
+    }
+
+    // Reservation must precede or coincide with the first possible draw. A
+    // longer title or quotation cannot keep a missed draw window open.
+    fn reservation_deadline(&self) -> Result<u64> {
+        let first = self.c.schedule.first().ok_or(R::Evidence)?.earliest;
+        let deadline = first.min(self.c.title_until);
+        Ok(if self.selected.is_some() {
+            deadline.min(self.quote()?.valid_until)
+        } else {
+            deadline
+        })
+    }
+
+    fn require_payer(&self, signer: &AccountId) -> Result<()> {
+        if ![&self.c.producer, &self.c.buyer].contains(&signer) {
+            return Err(R::Unauthorized);
+        }
+        Ok(())
+    }
+
     pub(super) fn selection(&self) -> Result<Id> {
         digest(&(
             digest(&self.c)?,
@@ -387,6 +418,7 @@ impl Loan {
         {
             return Err(R::Closed);
         }
+        let previous_fee = self.pending_fee()?;
         match &op.action {
             Quote(q) if t == Quoting => {
                 self.accept_quote(a, h)?;
@@ -456,7 +488,7 @@ impl Loan {
                 if self.subscribed {
                     return Err(R::Duplicate);
                 }
-                if h > self.quote()?.valid_until || h > self.c.title_until {
+                if h > self.reservation_deadline()? {
                     return Err(R::Expired);
                 }
                 if !self
@@ -468,6 +500,9 @@ impl Loan {
                 }
                 let stake = self.quote()?.protection;
                 book.check_award(&self.c, h, Some(stake))?;
+                if funding == FundingV1::Productive {
+                    book.guidance_period(h)?;
+                }
                 let pool = if funding == FundingV1::Subscribed {
                     self.c.principal
                 } else {
@@ -485,10 +520,7 @@ impl Loan {
                 if !self.subscribed {
                     return Err(R::Pending);
                 }
-                if h > self.quote()?.valid_until
-                    || h > self.c.title_until
-                    || h > self.c.schedule.first().ok_or(R::Evidence)?.earliest
-                {
+                if h > self.reservation_deadline()? {
                     return Err(R::Expired);
                 }
                 book.reserve(m, &self.c, self.protection, h)?;
@@ -756,9 +788,7 @@ impl Loan {
                 self.expire(book, m, h, cash)?;
             }
             Repay(n) if matches!(t, Current | StageV1::Workout | Working) => {
-                if ![&self.c.producer, &self.c.buyer].contains(&a) {
-                    return Err(R::Unauthorized);
-                }
+                self.require_payer(a)?;
                 if *n == 0 || *n > self.outstanding {
                     return Err(R::Limit);
                 }
@@ -782,7 +812,9 @@ impl Loan {
                 self.collect(book, m, *n, junior, cash)?;
             }
             PayFee if t == Current && self.outstanding == 0 => {
-                require(a, &self.c.producer)?;
+                // Either principal payer may explicitly fund the final fee.
+                // Lock always debits this operation's signer.
+                self.require_payer(a)?;
                 let fee = self.quote()?.fee;
                 if fee == 0 {
                     return Err(R::Closed);
@@ -794,7 +826,15 @@ impl Loan {
                 self.stage = Closed;
             }
             ActionV1::Workout(evidence) if t == Current && self.outstanding > 0 => {
-                require(a, &m.manager)?;
+                // After sunset the title custodian can record arrears if the old
+                // operator disappears. Always use the original loan's officers.
+                // The independent valuation and write-off still require its auditor.
+                if a != &m.manager {
+                    require(a, &m.custodian)?;
+                    if h <= m.expires && m.sequence > book.extinguished_through {
+                        return Err(R::Unauthorized);
+                    }
+                }
                 if h <= self.c.due {
                     return Err(R::Pending);
                 }
@@ -877,6 +917,11 @@ impl Loan {
                     };
             }
         }
+        // Reserve room for the fee atomically with subscription. Payment
+        // exchanges that reservation for realized fees in the same revision.
+        let pending = add(sub(book.pending_fees, previous_fee)?, self.pending_fee()?)?;
+        add(book.totals.fees, pending)?;
+        book.pending_fees = pending;
         self.validate(m)?;
         book.validate()
     }
@@ -917,12 +962,14 @@ impl Loan {
         let revoked =
             book.action == EconomicActionV1::Terminate || m.sequence <= book.extinguished_through;
         if matches!(self.stage, Quoting | Selected) {
-            if !revoked
-                && h <= self.c.title_until
-                && book.terms == *m
-                && self.quote().map_or(true, |q| h <= q.valid_until)
-            {
-                return Err(R::Pending);
+            if !revoked && book.terms == *m && book.admits(h) && h <= self.reservation_deadline()? {
+                // A paid-cost award can expire before the draw or quote.
+                // A temporary capacity refusal cannot cancel a live offer.
+                match book.check_award(&self.c, h, None) {
+                    Err(R::Expired) => {}
+                    Ok(()) => return Err(R::Pending),
+                    Err(error) => return Err(error),
+                }
             }
             if self.subscribed {
                 let unused = if m.funding == FundingV1::Subscribed {

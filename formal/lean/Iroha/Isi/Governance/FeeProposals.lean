@@ -97,7 +97,8 @@ theorem once {c : Codec} {a i} {w w' : World (State R)} (h : (exec c a i).run w 
     Extends w.fam w'.fam := propose_extends h
 
 isi "iroha.instruction.v1::governance::ProposeValidationFeePolicy" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeValidationFeePolicy", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_validation_fee_policy_proposal(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validation_fee_policy_registry(", "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeValidationFeePolicy", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_validation_fee_policy_proposal(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validation_fee_policy_registry(", "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn storage_invariant_error("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
@@ -173,7 +174,8 @@ theorem once {c : Codec} {a i} {w w' : World (State R)} (h : (exec c a i).run w 
     Extends w.fam w'.fam := propose_extends h
 
 isi "iroha.instruction.v1::governance::ProposeValidationFeePayoutLifecycle" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeValidationFeePayoutLifecycle", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_payout_lane_has_staking_owner(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validation_fee_policy_registry(", "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeValidationFeePayoutLifecycle", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_payout_lane_has_staking_owner(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validation_fee_policy_registry(", "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn storage_invariant_error("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

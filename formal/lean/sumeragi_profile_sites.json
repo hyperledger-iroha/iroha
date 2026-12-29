@@ -1836,7 +1836,7 @@
     "input_ir interface"
    ],
    "independent": {
-    "bounds": 2,
+    "bounds": 3,
     "division": 0,
     "unwrap": 0,
     "panic": 0,

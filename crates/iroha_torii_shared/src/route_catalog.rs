@@ -3408,6 +3408,11 @@ pub mod runtime_governance {
         "governance.economics.participation",
         "/v1/gov/economics/facilities/{id}/participation",
     );
+    /// Read the authenticated caller's own invitation and active campaign backing.
+    pub const GOV_ECONOMIC_OWN_PARTICIPATION: RouteDescriptor = app_signed_get(
+        "governance.economics.own_participation",
+        "/v1/gov/economics/facilities/{id}/participation/me",
+    );
     /// Read whether the caller's citizenship bond can be released.
     pub const GOV_CITIZENSHIP_RELEASE: RouteDescriptor = app_signed_get(
         "governance.citizenship.release",
@@ -3507,6 +3512,7 @@ pub mod runtime_governance {
         GOV_ECONOMIC_RECEIPT,
         GOV_ECONOMIC_PETITION,
         GOV_ECONOMIC_PARTICIPATION,
+        GOV_ECONOMIC_OWN_PARTICIPATION,
         GOV_CITIZENSHIP_RELEASE,
         GOV_ESCROWS_LIST,
         GOV_ESCROW_GET,

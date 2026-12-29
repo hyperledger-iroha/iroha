@@ -51,6 +51,12 @@ are external observations on the same child. -/
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn successor(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn close_administration(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn admits(
+-- Rust: crates/iroha_data_model/src/governance/economics/guidance/capital.rs::pub fn assess(
+-- Rust: crates/iroha_data_model/src/governance/economics/guidance/quota.rs::pub fn quota(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn guidance_period(
+-- Rust: crates/iroha_data_model/src/governance/economics/guidance/quota.rs::pub fn quarter_close(
+-- Rust: crates/iroha_data_model/src/governance/economics/guidance/quota.rs::pub fn project_schedule(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::fn schedule(
 -- Rust: crates/iroha_data_model/src/governance/economics/guidance.rs::pub fn mul_ceil(
 -- Rust: crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs::pub fn clear(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn seal_clearing(
@@ -447,6 +453,131 @@ def rustEconomicClose (signer : Nat) (owner : Option Nat) (n live civic : Nat)
 def rustEconomicAdmits (action : EconomicAction) (start review height : Nat) : Bool :=
   decide (action ≠ .terminate ∧ action ≠ .suspend ∧ start ≤ height ∧ height ≤ review)
 
+/-- Projection of credit eligibility on successful checked balances.
+The previous severity (Green 0 through Black 3) and duration are supplied
+by the ordered history reducer. No forecast or surplus can offset a breach. -/
+structure EconomicCapital where
+  cash : Nat
+  earmarks : Nat
+  marked : Nat
+  senior : Nat
+  arrears : Nat
+  coupon : Nat
+  queued : Nat
+  protection : Nat
+  gap : Nat
+  healthy : Bool
+  resolution : Bool
+  juniorFloor : Nat
+  juniorBuffer : Nat
+  cashFloor : Nat
+  cashBuffer : Nat
+  protectionFloor : Nat
+  previous : Nat
+  healthyCloses : Nat
+  recoveryCloses : Nat
+  yellow : Nat
+
+def EconomicCapital.due (c : EconomicCapital) : Nat :=
+  c.earmarks + c.arrears + c.coupon + c.queued
+
+def EconomicCapital.equity (c : EconomicCapital) : Int :=
+  Int.ofNat (c.cash - c.earmarks) + c.marked - Int.ofNat (max c.senior c.queued) - c.arrears
+
+def rustEconomicSeverity (c : EconomicCapital) : Nat :=
+  let liquid := c.cash - c.due
+  if c.resolution ∨ c.equity < 0 then 3
+  else if !c.healthy ∨ c.queued > c.senior ∨ c.gap ≠ 0 ∨ c.cash < c.due ∨ c.protection < c.protectionFloor ∨
+      liquid < c.cashFloor ∨ c.equity < c.juniorFloor then 2
+  else if liquid ≤ c.cashFloor + c.cashBuffer ∨ c.equity ≤ c.juniorFloor + c.juniorBuffer then 1
+  else 0
+
+def rustEconomicCredit (c : EconomicCapital) : Nat :=
+  let severity := if c.healthyCloses ≥ c.recoveryCloses then rustEconomicSeverity c
+    else max (rustEconomicSeverity c) c.previous
+  if severity = 0 then 10000 else if severity = 1 then c.yellow else 0
+
+/-- The annual clamped path retains its basis-point denominator.
+The four path factors and checked capital close are input observations. -/
+structure EconomicQuota where
+  annualScaled : Nat
+  inflation : Nat
+  loss : Nat
+  market : Nat
+  coverage : Nat
+  capital : EconomicCapital
+
+def rustEconomicFactors (q : EconomicQuota) : Nat :=
+  q.inflation * q.loss * q.market * q.coverage * rustEconomicCredit q.capital
+
+def rustEconomicBudget (q : EconomicQuota) : Nat :=
+  let unit := 10000
+  let radix := unit * unit
+  let factors := rustEconomicFactors q
+  let scaled := (q.annualScaled / radix) * factors +
+    (q.annualScaled % radix) * factors / radix
+  scaled / (4 * unit ^ 4)
+
+/-- Both reported outputs and the entire reserve history must match
+the last stored close, including the regime recovery counters. -/
+structure EconomicGuidance where
+  periodValid : Bool
+  policyPresent : Bool
+  quotaAccepted : Bool
+  quota : EconomicQuota
+  storedBudget : Nat
+  sameBrakes : Bool
+  sameReserves : Bool
+
+def EconomicGuidance.budget (g : EconomicGuidance) : Nat := rustEconomicBudget g.quota
+
+def rustEconomicGuidance (g : EconomicGuidance) : Bool :=
+  g.periodValid && g.policyPresent && g.quotaAccepted &&
+  g.budget == g.storedBudget && g.sameBrakes && g.sameReserves && g.budget != 0
+
+/-- The sum of two u64 operands is exact in u128. -/
+def rustEconomicQuarter (carry due budget : Nat) : Option (Nat × Nat) :=
+  let owed := carry + due
+  if owed - budget ≤ u64Max then some (owed - budget, budget - owed) else none
+
+structure EconomicSlot where
+  due : Nat
+  proposed : Nat
+  cap : Option Nat
+
+def rustEconomicSlots (initial budget : Nat) : List EconomicSlot → Nat → Nat → Option Nat
+  | [], _, requested => if requested = 0 then none else some requested
+  | s :: more, carry, requested =>
+    if s.cap.any (fun cap => (rustEconomicRoom cap s.due 0 s.proposed).isNone) then none
+    else
+      let charged := if requested = 0 ∧ s.proposed > 0 then max carry initial else carry
+      match rustEconomicQuarter charged s.due budget with
+      | none => none
+      | some (over, room) =>
+        if s.proposed ≤ room ∧ requested + s.proposed ≤ u64Max then
+          rustEconomicSlots initial budget more over (requested + s.proposed)
+        else none
+
+def rustEconomicProjection (carry budget : Nat) (slots : List EconomicSlot) : Option Nat :=
+  if slots.isEmpty || slots.length > 256 then none
+  else rustEconomicSlots carry budget slots carry 0
+
+/-- The two bounded map walks supply the dated obligations and
+apply the checked increments. A projection alone cannot authorize the reservation. -/
+structure EconomicSchedule where
+  guidance : EconomicGuidance
+  slotsChecked : Bool
+  carry : Nat
+  slots : List EconomicSlot
+  updated : Bool
+
+def EconomicSchedule.projected (s : EconomicSchedule) : Option Nat :=
+  rustEconomicProjection s.carry s.guidance.storedBudget s.slots
+
+def rustEconomicSchedule (s : EconomicSchedule) (senior : Nat) : Bool :=
+  rustEconomicGuidance s.guidance && s.slotsChecked &&
+  s.projected == some senior && s.updated
+
 /-- Source inputs are u64, so the product is exact in u128. -/
 def rustEconomicCeil (amount numerator denominator : Nat) : Option Nat := do
   guard (0 < denominator)
@@ -489,9 +620,11 @@ def rustEconomicClear (batch : EconomicBatch) (height : Nat) : Option Nat := do
 
 def rustEconomicSeal (b : EconomicBook) (action : EconomicAction)
     (batch : EconomicBatch) (review height signer auditor : Nat)
-    (alreadySealed : Bool) : Option Nat :=
+    (alreadySealed : Bool) (g : EconomicGuidance) : Option Nat :=
   if signer = auditor ∧ rustEconomicAdmits action batch.start review height ∧
-      rustEconomicReady b ∧ alreadySealed = false then rustEconomicClear batch height
+      rustEconomicReady b ∧ alreadySealed = false ∧
+      (b.productive → batch.rows.any (fun r => r.2 != 0) → rustEconomicGuidance g)
+  then rustEconomicClear batch height
   else none
 
 structure EconomicAward where
@@ -533,7 +666,7 @@ structure EconomicReservation where
   junior : Nat
   protection : Nat
   funding : EconomicFunding
-  scheduled : Bool
+  schedule : EconomicSchedule
   clusterPrior : Nat
   clusterCountAfter : Nat
   clusterBoundedAfter : Bool
@@ -558,7 +691,8 @@ def rustEconomicReserve (b : EconomicBook) (s : EconomicReservation) : Bool :=
   rustEconomicAward s.award s.principal s.junior (some s.protection) && s.juniorSumChecked &&
   decide (s.junior ≤ s.principal ∧ s.protection ≤ s.principal - s.junior) &&
   (if s.funding = .productive then
-    s.scheduled && decide (copy.juniorUndrawn ≤ u64Max ∧ copy.reserved ≤ u64Max)
+    rustEconomicSchedule s.schedule (s.principal - s.junior) &&
+      decide (copy.juniorUndrawn ≤ u64Max ∧ copy.reserved ≤ u64Max)
    else decide (s.funding = .subscribed)) &&
   decide (copy.undrawn ≤ u64Max ∧ copy.atRisk ≤ u64Max ∧
           s.clusterPrior + s.principal ≤ u64Max ∧ s.clusterCountAfter ≤ 1024) &&

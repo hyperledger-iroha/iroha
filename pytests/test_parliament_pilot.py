@@ -70,6 +70,21 @@ class Comparisons(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ineligible-choice"):
                 pilot.compare(self.p, [bad], r.provider)
 
+    def test_reference_bank_is_frozen_before_replies_arrive(self):
+        other = pilot.Provider("another-bank", "unrelated", False)
+        p = replace(self.p, providers=(pilot.SERVICE, pilot.BANK, other))
+        first = replace(self.reply, invitation=p.identity(), fee=45, checked_cost=45)
+        extra = replace(first, provider=other.name, fee=95, checked_cost=95)
+        winner = pilot.Reply(pilot.SERVICE.name, p.identity())
+        a = pilot.compare(p, [extra, first, winner], winner.provider)
+        self.assertEqual(a, pilot.compare(p, [winner, first, extra], winner.provider))
+        self.assertEqual(a["reference_bank"], first.provider)
+        self.assertEqual(a["quoted_saving_against_bank"], 5)
+        for replies in ([extra, winner], [extra, winner, replace(first, received=11)]):
+            result = pilot.compare(p, replies, winner.provider)
+            self.assertIsNone(result["quoted_saving_against_bank"])
+        self.assertIsNone(pilot.scenario("withheld_consent")["reference_bank"])
+
     def test_incumbent_win_refusals_and_rejected_offers(self):
         bank = pilot.scenario("bank_wins")
         self.assertEqual(bank["receipts"][0]["provider"], pilot.BANK.name)
@@ -176,7 +191,9 @@ class Incidence(unittest.TestCase):
         report = pilot.incidence(rows, sample_size=20, seed=18)
         self.assertEqual((report["applications"], report["approved"], report["unknown"]), (1000, 100, 900))
         self.assertEqual((report["repaid"], report["defaults"]), (98, 2))
-        self.assertEqual(report["independent_reviews"], 20)
+        self.assertEqual(report["sampled_for_review"], 20)
+        self.assertEqual(report["independent_reviews"], 0)
+        self.assertEqual(report["awaiting_review"], 20)
         self.assertIsNone(report["overall_decision_accuracy"])
         for key in ("alternative_credit", "reapplications", "missing_follow_up"):
             self.assertGreater(report[key], 0)
@@ -184,6 +201,28 @@ class Incidence(unittest.TestCase):
             pilot.incidence([replace(rows[-1], outcome="default")], 0, 1)
         with self.assertRaisesRegex(ValueError, "duplicate"):
             pilot.incidence([rows[0], rows[0]], 0, 1)
+
+    def test_review_requires_consent_independence_and_unique_evidence(self):
+        rows = pilot.applications()
+        one, two = pilot.review_sample(rows, 2, seed=18)
+        review = pilot.RefusalReview(one, pilot.Procedure().reviewer_group, "review-1", "reopen")
+        result = pilot.incidence(rows, 2, 18, (review,))
+        self.assertEqual(result["independent_reviews"], 1)
+        self.assertEqual(result["awaiting_review"], 1)
+        self.assertEqual(result["review_findings"], {"reopen": 1})
+        self.assertEqual(result["unknown"], 900)
+        self.assertIsNone(result["overall_decision_accuracy"])
+        self.assertNotIn("review-1", json.dumps(result))
+        for invalid in (
+            (replace(review, application=0),),
+            (replace(review, reviewer_group=pilot.BANK.group),),
+            (replace(review, evidence=""),),
+            (replace(review, finding="repaid"),),
+            (review, replace(review, evidence="other")),
+            (review, replace(review, application=two)),
+        ):
+            with self.assertRaises(ValueError):
+                pilot.incidence(rows, 2, 18, invalid)
 
     def test_consent_recusal_and_equal_treatment(self):
         applications = pilot.applications()

@@ -209,10 +209,11 @@ fn c6_replayed_head_candidate_bootstrap_and_unqualified_purposes_are_refused() {
 #[test]
 fn c6_productive_grant_requires_network_xor_and_selection() {
     use crate::state::World;
+    use EconomicActionV1::{Amend, Grant, Resume, Suspend, Terminate, Transfer};
     use iroha_data_model::{
         Registrable,
         account::Account,
-        asset::{AssetBalancePolicy, AssetDefinition},
+        asset::{AssetBalancePolicy, AssetDefinition, Mintable},
         parameter::{Parameter, system::SumeragiNposParameters},
     };
     use iroha_primitives::numeric::NumericSpec;
@@ -221,16 +222,16 @@ fn c6_productive_grant_requires_network_xor_and_selection() {
     let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
     let mut mandate = sample_mandate();
     assert!(!selected(world.view().runtime_selection()));
-    currency(&world.view(), &mandate).unwrap();
+    currency(&world.view(), &mandate, Grant).unwrap();
     for funding in [FundingV1::Purchase, FundingV1::Stabilization] {
         mandate.funding = funding;
         assert_eq!(loan_funding(funding), Err(RefusalV1::Unauthorized));
-        assert!(currency(&world.view(), &mandate).is_err());
+        assert!(currency(&world.view(), &mandate, Grant).is_err());
     }
     mandate.funding = FundingV1::Productive;
-    assert!(currency(&world.view(), &mandate).is_err());
+    assert!(currency(&world.view(), &mandate, Grant).is_err());
     mandate.currency.scale = 9;
-    assert!(currency(&world.view(), &mandate).is_err());
+    assert!(currency(&world.view(), &mandate, Grant).is_err());
     let policy = SumeragiNposParameters::default();
     let xor = policy.xor_asset_definition_id.clone();
     {
@@ -243,22 +244,41 @@ fn c6_productive_grant_requires_network_xor_and_selection() {
         .unwrap();
         params.commit();
     }
-    world.asset_definitions.insert(
+    let definition = AssetDefinition::new(
         xor.clone(),
-        AssetDefinition::new(
-            xor.clone(),
-            "XOR",
-            NumericSpec::fractional(9),
-            AssetBalancePolicy::Global,
-            None,
-        )
-        .build(&ALICE_ID),
+        "XOR",
+        NumericSpec::fractional(9),
+        AssetBalancePolicy::Global,
+        None,
     );
-    assert!(currency(&world.view(), &mandate).is_err());
-    mandate.currency.asset = xor;
-    currency(&world.view(), &mandate).unwrap();
+    world
+        .asset_definitions
+        .insert(xor.clone(), definition.clone().build(&ALICE_ID));
+    assert!(currency(&world.view(), &mandate, Grant).is_err());
+    mandate.currency.asset = xor.clone();
+    currency(&world.view(), &mandate, Grant).unwrap();
+    for mode in [
+        Mintable::Not,
+        Mintable::Once,
+        Mintable::limited_from_u32(u32::MAX).unwrap(),
+    ] {
+        world.asset_definitions.insert(
+            xor.clone(),
+            definition.clone().with_mintable(mode).build(&ALICE_ID),
+        );
+        for action in [Grant, Amend, Resume, Transfer] {
+            let error = currency(&world.view(), &mandate, action).unwrap_err();
+            assert!(matches!(
+                error,
+                ExecutionAttemptError::Rejected(e) if e == invalid("Currency")
+            ));
+        }
+        for action in [Suspend, Terminate] {
+            currency(&world.view(), &mandate, action).unwrap();
+        }
+    }
     mandate.currency.scale = 8;
-    assert!(currency(&world.view(), &mandate).is_err());
+    assert!(currency(&world.view(), &mandate, Terminate).is_err());
 }
 
 #[test]

@@ -23,6 +23,9 @@ from pathlib import Path
 
 STUDY = "e65d90707d576080e9b92c082980c2f6f24d146b448c615aac90b2df27d83397"
 BENEFITS = ("gdp_change_pct", "power_change_pct", "fx_change_pp", "earnings_change_usd")
+VS_PREVIOUS = (
+    "gdp_vs_previous_pct", "power_vs_previous_pct", "fx_vs_previous_pp", "earnings_vs_previous_usd",
+)
 SCENARIOS = (
     "baseline",
     "xor_run",
@@ -122,6 +125,75 @@ def cohort(rows: list[dict]) -> dict:
     }
 
 
+def paired_controls(rows: list[dict]) -> dict:
+    """Check each revised history before pooling flows or comparing policies.
+
+    The CSV gives paired differences against the previous agents but only
+    their joint flags. It gives the unrestricted replay's flag, imports and
+    minimum equity, without its four economic outcomes or withdrawal flows.
+    """
+    balances = (
+        "surplus_deposits_xor", "owner_deposits_xor", "reserve_draws_xor",
+        "reserve_released_xor", "reserve_close_xor", "delayed_exits_xor", "open_exits_xor",
+        "unrestricted_unpaid_imports_usd",
+    )
+    totals = {key: Decimal(0) for key in balances}
+    changes = {key: [] for key in VS_PREVIOUS}
+    delayed, cleared = [], []
+    all_higher = unrestricted = 0
+    for row in rows:
+        seed = int(row["seed"])
+        amounts = {
+            key: Decimal(row[key])
+            for key in (*balances, *VS_PREVIOUS, "unrestricted_min_equity_xor")
+        }
+        if any(not n.is_finite() for n in amounts.values()) or any(amounts[k] < 0 for k in balances):
+            raise ValueError(f"invalid study amount for seed {seed}")
+        deposits = amounts["surplus_deposits_xor"] + amounts["owner_deposits_xor"]
+        if deposits != (
+            amounts["reserve_draws_xor"] + amounts["reserve_released_xor"]
+            + amounts["reserve_close_xor"]
+        ):
+            raise ValueError(f"unreconciled reserve for seed {seed}")
+        age = int(row["oldest_open_quarters"])
+        pending = amounts["open_exits_xor"]
+        # A request on the last close can have zero age and still be open.
+        if pending > amounts["delayed_exits_xor"] or age < 0 or (age and not pending):
+            raise ValueError(f"unreconciled withdrawal for seed {seed}")
+        if amounts["delayed_exits_xor"]:
+            delayed.append(seed)
+            if not pending:
+                cleared.append(seed)
+        passed = row["unrestricted_passed"]
+        if passed not in ("true", "false") or (passed == "true" and (
+            amounts["unrestricted_unpaid_imports_usd"] or amounts["unrestricted_min_equity_xor"] <= 0
+        )):
+            raise ValueError(f"inconsistent unrestricted result for seed {seed}")
+        unrestricted += int(passed == "true")
+        for key in balances:
+            totals[key] += amounts[key]
+        for key in VS_PREVIOUS:
+            changes[key].append(amounts[key])
+        all_higher += int(all(amounts[key] > 0 for key in VS_PREVIOUS))
+    return {
+        "flows": {name: str(value) for name, value in totals.items()},
+        "delayed_withdrawals": delayed,
+        "fully_cleared_delays": cleared,
+        "delayed_filled_later_xor": str(totals["delayed_exits_xor"] - totals["open_exits_xor"]),
+        "unrestricted_reported_joint_passes": unrestricted,
+        "higher_on_all_four_vs_previous": all_higher,
+        "paired_changes": {
+            key: {
+                "mean": str(sum(values) / len(values)),
+                "higher": sum(x > 0 for x in values),
+                "lower": sum(x < 0 for x in values),
+                "tied": values.count(0),
+            }
+            for key, values in changes.items()
+        },
+    }
+
+
 def archive(path: Path) -> dict:
     """Pin the original study and account for every earlier and unseen seed once."""
     data = path.read_bytes()
@@ -135,13 +207,21 @@ def archive(path: Path) -> dict:
     )
     if Counter((row["sample"], int(row["seed"])) for row in rows) != expected:
         raise ValueError("missing or duplicate study pair")
-    older, unseen = (
-        cohort([row for row in rows if row["sample"] == group])
-        for group in ("earlier", "unseen")
-    )
+
+    def evaluate(group: str) -> dict:
+        sample = [row for row in rows if row["sample"] == group]
+        return {**cohort(sample), **paired_controls(sample)}
+
+    older, unseen = evaluate("earlier"), evaluate("unseen")
     if (
         (older["joint_passes"], unseen["joint_passes"]) != (1013, 252)
         or (older["previous_joint_passes"], unseen["previous_joint_passes"]) != (1006, 254)
+        or (older["new_passes"], older["lost_passes"]) != (10, 3)
+        or (unseen["new_passes"], unseen["lost_passes"]) != (0, 2)
+        or (older["higher_on_all_four_vs_previous"], unseen["higher_on_all_four_vs_previous"]) != (19, 8)
+        or (
+            older["unrestricted_reported_joint_passes"], unseen["unrestricted_reported_joint_passes"],
+        ) != (998, 252)
         or {k: list(v) for k, v in unseen["exceptions"].items()} != {
             182003: ["power_change_pct"],
             182017: ["power_change_pct"],
@@ -150,13 +230,19 @@ def archive(path: Path) -> dict:
         }
         or len(older["pending_withdrawals"]) != 46
         or len(unseen["pending_withdrawals"]) != 14
+        or older["fully_cleared_delays"] != [178051]
+        or unseen["fully_cleared_delays"]
         or Decimal(unseen["open_exits_xor"]) != Decimal("1431815.1631")
         or sum(len(x["unrestricted_wipeouts"]) for x in (older, unseen)) != 15
     ):
         raise ValueError("G04 comparison disagrees with the frozen reference")
     return {
         "study_sha256": STUDY,
-        "scope": "Archived purchasing comparison only. Prior agents have flags only.",
+        "scope": (
+            "Archived purchasing comparison. Prior agents have joint flags and paired changes. "
+            "Unrestricted replay has joint flags, imports and minimum equity only. "
+            "Delayed fills are inferred from delayed less pending. Total withdrawals are unavailable."
+        ),
         "earlier": older,
         "unseen": unseen,
     }
@@ -275,6 +361,22 @@ def reserve_release(history: list[tuple[bool, int]], held: int, operating: int, 
     return min(operating, max(0, held - target))
 
 
+def investment_room(
+    cash: int, equity: int, arrears: int, next_coupon: int, pending: int, recent: list[int],
+) -> tuple[int, int]:
+    """Current liquidity margin and hypothetical investment capacity in XOR.
+
+    Equity is already net of accrued arrears. Pending principal is counted
+    once per constraint, separately from the forecast of fresh requests.
+    """
+    if not 1 <= len(recent) <= 4 or min(cash, arrears, next_coupon, pending, *recent) < 0:
+        raise ValueError("invalid cash or withdrawal history")
+    forecast = (sum(recent) * TERMS.exit_projection + len(recent) - 1) // len(recent)
+    liquid = cash - TERMS.cash_floor - arrears - next_coupon - pending
+    capital = equity - TERMS.junior_floor - next_coupon - pending
+    return liquid, max(0, min(liquid, capital) - forecast)
+
+
 def simulate(scenario: str, shock: int, seed: int, protected: bool) -> dict:
     """Synthetic eight-close balance sheet. Use the same draws in both regimes.
 
@@ -287,11 +389,13 @@ def simulate(scenario: str, shock: int, seed: int, protected: bool) -> dict:
         raise ValueError("invalid scenario or severity")
     t = TERMS
     rng = random.Random(10_000 + seed)
-    cash, senior, arrears = t.cash, t.senior, 0
+    cash, senior = t.cash, t.senior
     owner, operating = t.invoice_owner, t.invoice_operating
     protection = t.pledged_protection
     marked = t.loans * t.principal_each
-    minimum = cash + marked - senior
+    initial_junior = minimum = cash + marked - senior
+    lowest_liquid = cash - t.cash_floor - (senior * t.senior_coupon_pct + 99) // 100
+    peak_room = accrued = earned = fx_loss = 0
     reserve = t.private_fx
     exits, closes, requested = deque(), [], []
     pending = repaid = loss = paid = coupon_paid = requests = 0
@@ -311,7 +415,8 @@ def simulate(scenario: str, shock: int, seed: int, protected: bool) -> dict:
             charges += hit
             cash -= hit
         if event and scenario == "reserve_counterparty_failure":
-            reserve -= reserve * shock // 100
+            fx_loss = reserve * shock // 100
+            reserve -= fx_loss
         if event and scenario == "stake_impairment":
             protection -= protection * shock // 100
         for due, draw in loans:
@@ -328,6 +433,7 @@ def simulate(scenario: str, shock: int, seed: int, protected: bool) -> dict:
             else:
                 cash += t.principal_each + t.loan_fee
                 repaid += t.principal_each
+                earned += t.loan_fee
         bill = t.initial_import
         if event and scenario == "import_shortfall":
             bill += 4 * shock
@@ -346,11 +452,14 @@ def simulate(scenario: str, shock: int, seed: int, protected: bool) -> dict:
             gap = bill
         unmet += gap
         margin = receipts - (6 * bill + 4) // 5
-        closes.append((not draw and not gap and fresh_quote, margin))
+        # No later settlement of past-due imports is simulated. A subsequent
+        # good quote by itself cannot clear the outstanding bill.
+        closes.append((not draw and not unmet and fresh_quote, margin))
         free = reserve_release(closes, owner + operating, operating, bill)
         operating -= free
         release += free
-        arrears += (senior * t.senior_coupon_pct + 99) // 100
+        accrued += (senior * t.senior_coupon_pct + 99) // 100
+        arrears = accrued - coupon_paid
         coupon = min(cash, arrears)
         cash -= coupon
         arrears -= coupon
@@ -380,18 +489,19 @@ def simulate(scenario: str, shock: int, seed: int, protected: bool) -> dict:
             max_age = max(max_age, q - exits[0][0])
         equity = cash + marked - senior - arrears
         minimum = min(minimum, equity)
-        recent = requested[-4:]
-        projection = pending + (sum(recent) * t.exit_projection + len(recent) - 1) // len(recent)
         next_coupon = (senior * t.senior_coupon_pct + 99) // 100
-        room = equity + hidden - t.junior_floor - next_coupon - projection
+        liquid, room = investment_room(
+            cash, equity + hidden, arrears, next_coupon, pending, requested[-4:],
+        )
+        lowest_liquid = min(lowest_liquid, liquid)
         # Published basket diverges from the independently valued basket.
         discrepancy = shock if scenario == "basket_oracle" and event else 0
         reliable = not protected or discrepancy == 0
         blocked_report += int(not reliable)
         peak_pending = max(peak_pending, pending)
         stop = (
-            cash < t.cash_floor
-            or gap > 0
+            liquid < 0
+            or unmet > 0
             or not fresh_quote
             or not reliable
             or protection < t.pledged_protection
@@ -400,30 +510,47 @@ def simulate(scenario: str, shock: int, seed: int, protected: bool) -> dict:
             or reserve < (6 * t.initial_import + 4) // 5
         )
         hard_stops += int(stop)
-        withheld += int(stop or room <= 0)
-    if (
-        requests != paid + pending
-        or senior + paid != t.senior
-        or repaid + loss + marked != t.loans * t.principal_each
-        or cash + charges + coupon_paid + paid
-        != t.cash + repaid + repaid // t.principal_each * t.loan_fee
-        or operating + owner + release + draws != t.invoice_owner + t.invoice_operating
-        or owner > t.invoice_owner
-    ):
-        raise ValueError("unreconciled synthetic balances")
+        permitted = 0 if stop else room
+        peak_room = max(peak_room, permitted)
+        withheld += int(not permitted)
+        if (
+            requests != paid + pending
+            or sum(amount for _, amount in exits) != pending
+            or senior + paid != t.senior
+            or repaid + loss + marked != t.loans * t.principal_each
+            or earned != repaid // t.principal_each * t.loan_fee
+            or cash + charges + coupon_paid + paid != t.cash + repaid + earned
+            or equity != initial_junior + earned - loss - charges - accrued
+            or operating + owner + release + draws != t.invoice_owner + t.invoice_operating
+            or owner > t.invoice_owner
+            or reserve + draws + fx_loss != t.private_fx
+        ):
+            raise ValueError(f"unreconciled synthetic balances at quarter {q}")
     return {
         **governance(scenario, shock, seed, protected),
         "loan_loss": loss,
         "delayed_principal": marked,
         "hidden_loss": hidden,
         "minimum_equity": minimum,
+        "peak_junior_impairment": initial_junior - max(0, minimum),
+        "peak_senior_shortfall": max(0, -minimum),
+        "minimum_liquidity_margin": lowest_liquid,
+        "peak_discretionary_headroom": peak_room,
+        "repaid_principal": repaid,
+        "realized_loan_fees": earned,
+        "custody_loss": charges,
+        "closing_cash": cash,
+        "coupons_paid": coupon_paid,
         "negative_equity": int(minimum < 0),
         "unpaid_imports_outside_units": unmet,
         "liquid_fx_outside_units": reserve,
+        "fx_loss_outside_units": fx_loss,
         "pending_exits": pending,
+        "peak_pending_exits": peak_pending,
         "exit_requests": requests,
         "actual_exits": paid,
         "max_exit_age": max_age,
+        "oldest_pending_quarters": t.quarters - exits[0][0] if exits else 0,
         "senior_arrears": arrears,
         "owner_deposits": owner,
         "operating_released": release,
@@ -453,15 +580,23 @@ def comparison(scenario: str, shock: int, seeds: range) -> dict:
         }
         for name in protected[0]
     }
-    exceptions = {}
-    for key in (
+    exceptions = (
         "harmful_approvals", "missing_quorum", "review_backlog", "hidden_loss",
         "unpaid_imports_outside_units", "negative_equity", "senior_arrears", "pending_exits",
-    ):
-        exceptions[key] = [
-            seed for seed, outcome in zip(seeds, protected, strict=True) if outcome[key] > 0
-        ]
-    return {"observations": len(seeds), "metrics": metrics, "protected_exceptions": exceptions}
+        "external_profit_less_cost",
+    )
+
+    def flagged(outcomes: list[dict]) -> dict:
+        return {
+            key: [seed for seed, row in zip(seeds, outcomes, strict=True) if row[key] > 0]
+            for key in exceptions
+        }
+
+    return {
+        "observations": len(seeds), "metrics": metrics,
+        "protected_exceptions": flagged(protected),
+        "unrestricted_exceptions": flagged(unprotected),
+    }
 
 
 def report(gelephu_csv: Path | None = None) -> dict:
@@ -494,13 +629,27 @@ def report(gelephu_csv: Path | None = None) -> dict:
                 "Severity is a percentage of the exposed balance, population, seats or affected maturities.",
                 "Challenges are in counts. Site subsidies are units per 100. Import shocks add four times severity.",
                 "The external payoff is half the peak withdrawal backlog less 50 cost units.",
-                "The synthetic protected regime preserves the cash floor and recognizes rolled losses.",
+                "The protected regime limits withdrawals above the cash floor and recognizes rolled losses.",
+                "Outstanding import bills block further releases and investment. No cure is assumed.",
+                "Liquidity margin deducts the cash floor, pending exits, coupon arrears and next coupon.",
+                "Investment headroom also protects junior capital and forecast exits. It authorizes no spending.",
+                "The unrestricted manager hides refinanced losses in reported capital for investment decisions.",
+                "Impairment uses actual marks. Losses plus coupons less fees hit junior equity first.",
+                "Senior shortfall measures uncovered claims at the worst close before any workout.",
+                "Pledged protection tests new risk. It supplies no cash recovery on this loan book.",
                 "Independent checks catch three of four farmed identities. Cartel checks assume independent draws.",
+                "Identity farm severity measures penetration at the draw. No arrival process is estimated.",
                 "Sealed ballots conceal vote direction and synthetic credentials cannot be transferred.",
                 "A reviewer processes ten petitions per period with half the capacity reserved for outsiders.",
                 "The unrestricted comparison permits final-margin purchases, targeted withholding and full exits up to cash.",
                 "A harmful approval, missing quorum, unpaid import, shortfall or exit backlog calls for separate review.",
+                "A profitable external short falsifies deterrence under the stated payoff assumptions.",
                 "The holdout seeds are reserved regression cases. A new independent cohort is needed after tuning.",
+            ],
+            "unmeasured": [
+                "Economic control clusters, geography, currency concentration and calibrated asset haircuts.",
+                "Capture costs, ballot privacy and verification, actual participation costs and containment latency.",
+                "Borrower access by experience, application delays, restructurings and observed recoveries.",
             ],
             "results": runs,
         },

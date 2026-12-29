@@ -248,7 +248,8 @@ pub struct PhoenixReplayV1 {
     healthy: bool,
     resolution: bool,
     regime: RegimeV1,
-    streak: u32,
+    qualified: u32,
+    green: u32,
 }
 
 fn add(total: &mut u64, amount: u64) -> Result<(), R> {
@@ -296,7 +297,8 @@ impl PhoenixReplayV1 {
             healthy: false,
             resolution: false,
             regime: RegimeV1::Red,
-            streak: 0,
+            qualified: 0,
+            green: 0,
         };
         book.assessment()?;
         for &entry in history {
@@ -413,7 +415,8 @@ impl PhoenixReplayV1 {
         let result = next.assessment()?;
         if result.regime > next.regime {
             next.regime = result.regime;
-            next.streak = 0;
+            next.qualified = 0;
+            next.green = 0;
         }
         next.history.push(entry);
         *self = next;
@@ -712,9 +715,11 @@ impl PhoenixReplayV1 {
             return Err(R::Expired);
         }
         let spent = mul_ceil(report.draw, xor, outside)?;
-        let owner = self.owner.min(spent);
-        self.owner -= owner;
-        take(&mut self.operating, spent - owner)?;
+        // Charge the operating tranche first. Spending the owner's earmark
+        // prematurely would leave too much eligible for a later release.
+        let operating = self.operating.min(spent);
+        self.operating -= operating;
+        take(&mut self.owner, spent - operating)?;
         add(&mut self.flows.imports, spent)?;
         // An expired quote or disrupted project breaks the clean-close streak
         // even when the current invoice was zero.
@@ -763,15 +768,17 @@ impl PhoenixReplayV1 {
         }
         let c = self.capital()?;
         let t = self.terms.reserve;
-        let candidate = c.assess(t, self.regime, t.recovery_closes, self.forecast())?;
-        self.streak = if candidate.regime < RegimeV1::Red {
-            self.streak.saturating_add(1)
-        } else {
-            0
+        let candidate = c.assess(t, RegimeV1::Green, 0, self.forecast())?.regime;
+        let count = |prior: u32, threshold| {
+            if candidate <= threshold {
+                prior.saturating_add(1).min(t.recovery_closes)
+            } else {
+                0
+            }
         };
-        self.regime = c
-            .assess(t, self.regime, self.streak, self.forecast())?
-            .regime;
+        self.qualified = count(self.qualified, RegimeV1::Yellow);
+        self.green = count(self.green, RegimeV1::Green);
+        self.regime = candidate.max(t.recovery_floor(self.regime, self.qualified, self.green));
         Ok(())
     }
 }

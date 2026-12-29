@@ -192,6 +192,9 @@ impl CivicStateV1 {
             case.validate(self, id)?;
         }
         self.unreserved_investigation_cash()?;
+        if let Some(terms) = &self.policy.experiment {
+            self.validate_enrollment(terms)?;
+        }
         self.backing.validate(self)?;
         self.trial.validate(self)?;
         self.escrow_balance()?;
@@ -401,6 +404,7 @@ impl CivicStateV1 {
         {
             return Err(Error::Duplicate);
         }
+        self.correct_enrollment(&row)?;
         self.pending.remove(key);
         self.accreditation.insert(key.clone(), row);
         Ok(())

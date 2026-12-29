@@ -173,7 +173,11 @@ def compare(p: Procedure, replies: list[Reply], choice: str | None) -> dict:
     selected = by_name.get(choice)
     categories = Counter(statuses.values())
     eligible = [r for r in replies if statuses[r.provider] == "eligible"]
-    incumbent = next((r for r in eligible if not invited[r.provider].service), None)
+    # The first ordinary lender in the frozen invitation is the comparator.
+    # A missing or late quote leaves the comparison unknown, even if a
+    # different bank offered dearer credit that would make the service look good.
+    benchmark = next(provider.name for provider in p.providers if not provider.service)
+    incumbent = by_name[benchmark] if statuses[benchmark] == "eligible" else None
     # No outside price is inferred from a domestic loan or another provider.
     rows = []
     for name in sorted(invited, key=lambda n: (n != choice, n)):
@@ -230,6 +234,7 @@ def compare(p: Procedure, replies: list[Reply], choice: str | None) -> dict:
         "remaining_expense_budget": p.expense_budget - p.hours * p.rate - p.investigation,
         "receipts": rows,
         "response_count": sum(categories.values()) - categories["unanswered"],
+        "reference_bank": benchmark if p.disclose and invited[benchmark].disclose else None,
         "quoted_saving_against_bank": (
             incumbent.checked_cost - selected.checked_cost if comparable else None
         ),
@@ -341,7 +346,23 @@ def review_sample(rows: list[Application], count: int, seed: int) -> list[int]:
     return random.Random(seed).sample(pool, count)
 
 
-def incidence(rows: list[Application], sample_size: int, seed: int) -> dict:
+@dataclass(frozen=True)
+class RefusalReview:
+    """Private procedural review. No finding supplies a repayment outcome."""
+
+    application: int
+    reviewer_group: str
+    evidence: str
+    finding: str
+
+
+def incidence(
+    rows: list[Application],
+    sample_size: int,
+    seed: int,
+    reviews: tuple[RefusalReview, ...] = (),
+    procedure: Procedure = Procedure(),
+) -> dict:
     """Preserve unknown counterfactuals instead of scoring refused borrowers."""
     if len({r.number for r in rows}) != len(rows):
         raise ValueError("duplicate-application")
@@ -357,6 +378,23 @@ def incidence(rows: list[Application], sample_size: int, seed: int) -> dict:
     known = Counter(r.outcome for r in rows)
     decisions = Counter(r.decision for r in rows)
     refused = [r for r in rows if r.decision == "declined"]
+    procedure.validate()
+    sampled = set(review_sample(rows, sample_size, seed))
+    reviewed = set()
+    evidence = set()
+    findings = Counter()
+    for review in reviews:
+        if review.application not in sampled:
+            raise ValueError("outside-consented-sample")
+        if review.reviewer_group != procedure.reviewer_group:
+            raise ValueError("missing-independent-review")
+        if review.application in reviewed or review.evidence in evidence:
+            raise ValueError("duplicate-review")
+        if not review.evidence.strip() or review.finding not in {"upheld", "reopen", "inconclusive"}:
+            raise ValueError("invalid-review")
+        reviewed.add(review.application)
+        evidence.add(review.evidence)
+        findings[review.finding] += 1
     return {
         "applications": len(rows),
         "approved": decisions["approved"],
@@ -365,7 +403,10 @@ def incidence(rows: list[Application], sample_size: int, seed: int) -> dict:
         "repaid": known["repaid"],
         "defaults": known["default"],
         "unknown": known[None],
-        "independent_reviews": len(review_sample(rows, sample_size, seed)),
+        "sampled_for_review": len(sampled),
+        "independent_reviews": len(reviewed),
+        "awaiting_review": len(sampled - reviewed),
+        "review_findings": dict(findings),
         "consenting_refusals": sum(r.review_consent for r in refused),
         "reapplications": sum(r.reapplied for r in refused),
         "alternative_credit": sum(r.alternative_credit for r in refused),

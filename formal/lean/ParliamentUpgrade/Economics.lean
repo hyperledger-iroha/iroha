@@ -217,11 +217,117 @@ theorem paid_clearing {batch : EconomicBatch} {height left : Nat}
 
 theorem auditor_seal {b : EconomicBook} {action : EconomicAction} {batch : EconomicBatch}
     {review height signer auditor left : Nat} {already : Bool}
-    (ok : rustEconomicSeal b action batch review height signer auditor already = some left) :
+    {g : EconomicGuidance}
+    (ok : rustEconomicSeal b action batch review height signer auditor already g = some left) :
     signer = auditor ∧ rustEconomicReady b ∧ already = false ∧
-    rustEconomicClear batch height = some left := by
+    rustEconomicClear batch height = some left ∧
+    (b.productive → batch.rows.any (fun r => r.2 != 0) → rustEconomicGuidance g) := by
   unfold rustEconomicSeal at ok
   split at ok <;> grind
+
+/-- Limb arithmetic in the Rust budget does not introduce a second
+minor-unit rounding, even when the path and every brake are fractional. -/
+theorem exact_budget (q : EconomicQuota) :
+    rustEconomicBudget q = q.annualScaled * rustEconomicFactors q / (4 * 10000^6) := by
+  let r := 10000 * 10000
+  let f := rustEconomicFactors q
+  let n := q.annualScaled
+  have limb : n * f / r = n / r * f + n % r * f / r := by
+    calc n * f / r = (r * (n / r) + n % r) * f / r := by rw [Nat.div_add_mod]
+         _ = _ := by rw [Nat.add_mul, Nat.mul_assoc, Nat.mul_add_div (by decide : 0 < r)]
+  change (n / r * f + n % r * f / r) / (4 * 10000^4) = n * f / _
+  have denominator : r * (4 * 10000^4) = 4 * 10000^6 := by decide +kernel
+  rw [← limb, Nat.div_div_eq_div_mul, denominator]
+
+/-- Correct prior history can delay a recovery, never override a breach. -/
+theorem reserve_stop (q : EconomicQuota)
+    (breach : q.capital.resolution ∨ q.capital.equity < 0 ∨ !q.capital.healthy ∨
+      q.capital.queued > q.capital.senior ∨ q.capital.gap ≠ 0 ∨ q.capital.cash < q.capital.due ∨
+      q.capital.protection < q.capital.protectionFloor ∨
+      q.capital.cash - q.capital.due < q.capital.cashFloor ∨
+      q.capital.equity < q.capital.juniorFloor) :
+    rustEconomicBudget q = 0 := by
+  have h : 2 ≤ rustEconomicSeverity q.capital := by
+    unfold rustEconomicSeverity
+    dsimp only
+    split
+    · decide
+    · split
+      · decide
+      · grind
+  have stopped : rustEconomicCredit q.capital = 0 := by
+    unfold rustEconomicCredit
+    dsimp only
+    split <;> split <;> first | omega | split <;> omega
+  simp [exact_budget, rustEconomicFactors, stopped]
+
+/-- A successful productive reservation is tied to a positive recomputed
+quota with exactly the stored brake state and the projected senior amount. -/
+theorem current_guidance {b : EconomicBook} {s : EconomicReservation}
+    (ok : rustEconomicReserve b s) (productive : s.funding = .productive) :
+    let g := s.schedule.guidance
+    g.quotaAccepted ∧ g.sameBrakes ∧ g.sameReserves ∧ g.budget = g.storedBudget ∧ 0 < g.budget ∧
+    s.schedule.projected = some (s.principal - s.junior) := by
+  simp only [rustEconomicReserve, productive, if_true, Bool.and_eq_true] at ok
+  have hs := ok.1.1.2.1
+  simp only [rustEconomicSchedule, rustEconomicGuidance, Bool.and_eq_true, beq_iff_eq,
+             bne_iff_ne] at hs
+  exact ⟨hs.1.1.1.1.1.1.1.2, hs.1.1.1.1.1.2, hs.1.1.1.1.2, hs.1.1.1.1.1.1.2,
+    Nat.pos_of_ne_zero hs.1.1.1.2, hs.1.2⟩
+
+private theorem first_slot_room {initial budget carry amount : Nat}
+    {lead tail : List EconomicSlot} {first : EconomicSlot}
+    (empty : ∀ s ∈ lead, s.proposed = 0) (draw : 0 < first.proposed)
+    (ok : rustEconomicSlots initial budget (lead ++ first :: tail) carry 0 = some amount) :
+    initial + first.due + first.proposed ≤ budget := by
+  induction lead generalizing carry with
+  | nil =>
+    simp only [List.nil_append, rustEconomicSlots, rustEconomicQuarter, draw,
+      and_self, if_true] at ok
+    split at ok
+    · contradiction
+    split at ok
+    · contradiction
+    · rename_i _ _ _ eq
+      split at eq
+      · simp only [Option.some.injEq, Prod.mk.injEq] at eq
+        split at ok
+        · omega
+        · contradiction
+      · contradiction
+  | cons s rest ih =>
+    have zero := empty s (by simp)
+    have remaining : ∀ t ∈ rest, t.proposed = 0 :=
+      fun t ht => empty t (List.mem_cons_of_mem _ ht)
+    simp only [List.cons_append, rustEconomicSlots, zero, Nat.add_zero] at ok
+    split at ok
+    · contradiction
+    split at ok
+    · contradiction
+    · split at ok
+      · exact ih remaining ok
+      · contradiction
+
+/-- A delayed first issue cannot consume existing carry by projecting
+empty quarters. Only an actual close pays down the admission charge. -/
+theorem delayed_first_issue {b : EconomicBook} {s : EconomicReservation}
+    {lead tail : List EconomicSlot} {first : EconomicSlot}
+    (ok : rustEconomicReserve b s) (productive : s.funding = .productive)
+    (slots : s.schedule.slots = lead ++ first :: tail)
+    (empty : ∀ d ∈ lead, d.proposed = 0) (draw : 0 < first.proposed) :
+    s.schedule.carry + first.due + first.proposed ≤ s.schedule.guidance.storedBudget := by
+  have accepted := (current_guidance ok productive).2.2.2.2.2
+  unfold EconomicSchedule.projected rustEconomicProjection at accepted
+  rw [slots] at accepted
+  split at accepted
+  · contradiction
+  · exact first_slot_room empty draw accepted
+
+example :
+    rustEconomicProjection 70 50 [⟨0, 0, none⟩, ⟨0, 30, none⟩] = none ∧
+    rustEconomicProjection 20 60 [⟨0, 0, none⟩, ⟨0, 40, none⟩, ⟨0, 60, none⟩] = some 100 ∧
+    rustEconomicProjection 20 60 [⟨0, 0, none⟩, ⟨0, 41, none⟩] = none :=
+  by decide +kernel
 
 /-- A paid-cost award may be smaller than the sealed maximum. It never
 finances a second customer deposit, own contribution or junior tranche. -/

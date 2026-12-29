@@ -57,6 +57,49 @@ class PurchasingStudy(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unrecognized Gelephu"):
                 stress.archive(path)
 
+    def control(self):
+        return dict(
+            self.row(), surplus_deposits_xor="2.50", owner_deposits_xor="0.25",
+            reserve_draws_xor="0.50", reserve_released_xor="0.25", reserve_close_xor="2.00",
+            unrestricted_unpaid_imports_usd="0", unrestricted_passed="false",
+            gdp_vs_previous_pct="1", power_vs_previous_pct="0.1", fx_vs_previous_pp="2",
+            earnings_vs_previous_usd="3",
+        )
+
+    def test_g04_reconciles_exits_and_direct_comparisons_separately(self):
+        delayed = dict(self.control(), oldest_open_quarters="0")
+        cleared = dict(
+            delayed, seed="43", open_exits_xor="0", power_vs_previous_pct="-0.2",
+            gdp_vs_previous_pct="0", unrestricted_passed="true", unrestricted_min_equity_xor="0.01",
+        )
+        result = stress.paired_controls([delayed, cleared])
+        self.assertEqual(result["delayed_withdrawals"], [42, 43])
+        self.assertEqual(result["fully_cleared_delays"], [43])
+        self.assertEqual(result["delayed_filled_later_xor"], "8.77")
+        self.assertEqual(result["flows"]["reserve_close_xor"], "4.00")
+        self.assertEqual(result["higher_on_all_four_vs_previous"], 1)
+        self.assertEqual(result["unrestricted_reported_joint_passes"], 1)
+        self.assertEqual(result["paired_changes"]["gdp_vs_previous_pct"]["tied"], 1)
+        self.assertEqual(result["paired_changes"]["power_vs_previous_pct"], {
+            "mean": "-0.05", "higher": 1, "lower": 1, "tied": 0,
+        })
+
+    def test_g04_cannot_net_mismatched_reserves_across_histories(self):
+        row = self.control()
+        with self.assertRaisesRegex(ValueError, "unreconciled reserve"):
+            stress.paired_controls([
+                dict(row, reserve_close_xor="2.01"), dict(row, seed="43", reserve_close_xor="1.99"),
+            ])
+        for invalid in (
+            {"reserve_draws_xor": "-0.01"}, {"gdp_vs_previous_pct": "Infinity"},
+            {"open_exits_xor": "6"}, {"open_exits_xor": "0"}, {"oldest_open_quarters": "-1"},
+            {"unrestricted_passed": "unknown"}, {"unrestricted_passed": "true"},
+            {"unrestricted_passed": "true", "unrestricted_min_equity_xor": "1",
+             "unrestricted_unpaid_imports_usd": "0.01"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                stress.paired_controls([dict(row, **invalid)])
+
 
 class SyntheticStress(unittest.TestCase):
     def test_ballot_boundaries(self):
@@ -77,6 +120,24 @@ class SyntheticStress(unittest.TestCase):
         with self.assertRaises(ValueError):
             stress.reserve_release(clean, 10, 20, 100)
 
+    def test_g06_liquid_and_capital_constraints_bind_independently(self):
+        # 50 cash floor, 5 arrears, 10 next coupon, 20 queued. Capital is
+        # already net of arrears. The four fresh requests imply 110 more.
+        def room(cash, equity):
+            return stress.investment_room(cash, equity, 5, 10, 20, [0, 0, 10, 30])
+
+        self.assertEqual(room(295, 340), (210, 100))
+        self.assertEqual(room(245, 340), (160, 50))
+        self.assertEqual(room(295, 290), (210, 50))
+        self.assertEqual(room(295, 240), (210, 0))
+        self.assertEqual(room(195, 340), (110, 0))
+        self.assertEqual(room(84, 340), (-1, 0))
+        self.assertEqual(room(295, -1), (210, 0))
+        self.assertEqual(stress.investment_room(55, 200, 0, 0, 0, [1, 0, 0, 0]), (5, 2))
+        for history in ([], [-1], [1] * 5):
+            with self.assertRaises(ValueError):
+                stress.investment_room(55, 200, 0, 0, 0, history)
+
     def test_g06_accounting_at_all_stress_levels(self):
         for scenario in stress.SCENARIOS:
             for shock in (0, *stress.INTENSITIES, 100):
@@ -86,6 +147,16 @@ class SyntheticStress(unittest.TestCase):
                     self.assertLessEqual(row["owner_deposits"], stress.TERMS.invoice_owner)
                     self.assertLessEqual(row["operating_released"], stress.TERMS.invoice_operating)
                     self.assertLessEqual(row["hard_stops"], row["paused_closes"])
+                    self.assertLessEqual(row["oldest_pending_quarters"], row["max_exit_age"])
+                    self.assertLessEqual(row["pending_exits"], row["peak_pending_exits"])
+                    self.assertEqual(
+                        row["closing_cash"] + row["custody_loss"] + row["coupons_paid"] + row["actual_exits"],
+                        stress.TERMS.cash + row["repaid_principal"] + row["realized_loan_fees"],
+                    )
+                    self.assertEqual(
+                        row["liquid_fx_outside_units"] + row["fx_loss_outside_units"] + row["invoice_draws"],
+                        stress.TERMS.private_fx,
+                    )
                     self.assertEqual(
                         row["owner_deposits"] + row["operating_deposits"]
                         + row["operating_released"] + row["invoice_draws"],
@@ -95,6 +166,35 @@ class SyntheticStress(unittest.TestCase):
                         self.assertEqual(row["hidden_loss"], 0)
         with self.assertRaises(ValueError):
             stress.simulate("unknown", 10, 1, True)
+
+    def test_g06_unpaid_imports_block_release_even_after_four_good_quotes(self):
+        expired = stress.simulate("expired_fx", 80, 1001, True)
+        self.assertEqual(expired["unpaid_imports_outside_units"], 100)
+        self.assertEqual(expired["hard_stops"], stress.TERMS.quarters - 1)
+        self.assertEqual(expired["invoice_draws"], 0)
+        self.assertEqual(expired["operating_released"], 0)
+        self.assertEqual(expired["operating_deposits"], stress.TERMS.invoice_operating)
+        self.assertEqual(expired["owner_deposits"], stress.TERMS.invoice_owner)
+        self.assertGreater(stress.simulate("baseline", 0, 1001, True)["operating_released"], 0)
+
+    def test_g06_solvency_and_liquidity_are_distinct(self):
+        loss = stress.simulate("correlated_defaults", 100, 1001, True)
+        self.assertEqual(loss["loan_loss"], 1000)
+        self.assertEqual(loss["peak_junior_impairment"], 400)
+        self.assertEqual(loss["realized_loan_fees"], 0)
+        self.assertEqual(
+            loss["peak_senior_shortfall"], 600 + loss["coupons_paid"] + loss["senior_arrears"],
+        )
+        self.assertGreater(loss["minimum_liquidity_margin"], 0)
+        self.assertEqual(loss["peak_discretionary_headroom"], 0)
+        run = stress.simulate("xor_run", 100, 1001, True)
+        self.assertEqual(run["peak_senior_shortfall"], 0)
+        self.assertLess(run["minimum_liquidity_margin"], 0)
+        self.assertGreater(run["peak_pending_exits"], 0)
+        self.assertGreater(run["max_exit_age"], 0)
+        self.assertEqual(run["pending_exits"], 0)
+        self.assertEqual(run["oldest_pending_quarters"], 0)
+        self.assertGreater(run["hard_stops"], 0)
 
     def test_g06_stress_channels(self):
         def probe(case, protected=True):
@@ -140,6 +240,16 @@ class SyntheticStress(unittest.TestCase):
         self.assertEqual(stress.count_tail([3, 2, 1]), {
             "min": 1, "max": 3, "total": 6, "p05": 1, "median": 2, "p95": 3,
         })
+
+    def test_exceptions_remain_traceable_in_each_regime(self):
+        seeds = range(1001, 1005)
+        hidden = stress.comparison("refinancing", 100, seeds)
+        self.assertEqual(hidden["unrestricted_exceptions"]["hidden_loss"], list(seeds))
+        self.assertEqual(hidden["protected_exceptions"]["hidden_loss"], [])
+        self.assertEqual(hidden["protected_exceptions"]["negative_equity"], list(seeds))
+        self.assertEqual(hidden["unrestricted_exceptions"]["negative_equity"], list(seeds))
+        run = stress.comparison("external_short", 100, seeds)
+        self.assertIn(1001, run["protected_exceptions"]["external_profit_less_cost"])
 
 
 if __name__ == "__main__":

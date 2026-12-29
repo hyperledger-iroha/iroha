@@ -32,19 +32,28 @@ fn allocation(ids: &DefinitionIds) -> usize {
     std::ptr::from_ref(&**ids).addr()
 }
 
-/// One service adds the same storage to every owner's access lists. Compute
-/// that union once per shared input and retain the interned result, even
-/// when several different predecessors widen to the same list.
+/// Compute one service's storage additions or one table cutover once per
+/// shared, sorted access list. Intern equal outputs across distinct inputs.
 pub(super) struct AccessProjection {
     storage: Vec<DefinitionId>,
-    widened: BTreeMap<usize, (DefinitionIds, DefinitionIds)>,
+    removed: Option<DefinitionId>,
+    projected: BTreeMap<usize, (DefinitionIds, DefinitionIds)>,
 }
 
 impl AccessProjection {
     pub(super) fn new(storage: impl Iterator<Item = DefinitionId>) -> Self {
         Self {
             storage: storage.collect(),
-            widened: BTreeMap::new(),
+            removed: None,
+            projected: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn cutover(source: DefinitionId, target: DefinitionId) -> Self {
+        Self {
+            storage: vec![target],
+            removed: Some(source),
+            projected: BTreeMap::new(),
         }
     }
 
@@ -53,8 +62,13 @@ impl AccessProjection {
         source: &DefinitionIds,
         memo: &mut Option<BuildMemo>,
     ) -> DefinitionIds {
-        let (_, result) = self.widened.entry(allocation(source)).or_insert_with(|| {
+        let (_, result) = self.projected.entry(allocation(source)).or_insert_with(|| {
             let mut result = source.clone();
+            if let Some(old) = self.removed
+                && let Ok(index) = result.binary_search(&old)
+            {
+                result.remove(index);
+            }
             declare(&mut result, self.storage.iter().copied());
             if let Some(memo) = memo {
                 memo.share(&mut result);
@@ -350,17 +364,37 @@ mod tests {
         let first = access.project(&empty, &mut memo);
         assert_eq!(first, vec![id(1), id(3)]);
         assert!(first.shares_storage_with(&access.project(&source, &mut memo)));
-        assert_eq!(access.widened.len(), 1);
+        assert_eq!(access.projected.len(), 1);
         source.push(id(1));
         assert!(first.shares_storage_with(&access.project(&source, &mut memo)));
         source.push(id(2));
         let other = access.project(&source, &mut memo);
         assert_eq!(other, vec![id(1), id(2), id(3)]);
-        assert_eq!(access.widened.len(), 3);
+        assert_eq!(access.projected.len(), 3);
         assert!(empty.is_empty());
         assert_eq!(source, vec![id(1), id(2)]);
         let mut separate = AccessProjection::new([id(7)].into_iter());
         assert_eq!(separate.project(&empty, &mut None), vec![id(7)]);
+    }
+
+    #[test]
+    fn cutover_matches_the_sorted_set_for_present_and_missing_tables() {
+        let mut memo = Some(BuildMemo::default());
+        for removed in 0..5 {
+            for added in 0..5 {
+                let mut projection = AccessProjection::cutover(id(removed), id(added));
+                for mask in 0..32 {
+                    let input: DefinitionIds =
+                        (0..5).filter(|i| mask & (1 << i) != 0).map(id).collect();
+                    let mut expected: BTreeSet<_> = input.iter().copied().collect();
+                    expected.remove(&id(removed));
+                    expected.insert(id(added));
+                    let actual = projection.project(&input, &mut memo);
+                    assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
+                    assert!(actual.shares_storage_with(&projection.project(&input, &mut memo)));
+                }
+            }
+        }
     }
 
     #[test]

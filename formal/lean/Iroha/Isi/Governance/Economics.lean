@@ -225,7 +225,9 @@ structure Order where
   title : Nat
   own : Nat
   deposits : List Contribution
+  firstEarliest : Nat
   firstDeadline : Nat
+  due : Nat
   provider : AccountId
   approvals : List AccountId
   subscribed : Bool
@@ -326,6 +328,9 @@ structure Review where
   anonymousAdmission : Bool
   retained : Bool
   admits : Bool
+  /-- Book.guidance_period checks the dated quota, positive budget and brakes.
+  Calendar and market arithmetic are observations of the corresponding reducers. -/
+  guidanceReady : Bool
   stopped : Bool
   terminated : Bool
   noLiveOrders : Bool
@@ -335,6 +340,7 @@ structure Review where
   matchingLoss : Bool
   globalBalance : Bool
   networkXor : Bool
+  infiniteMintability : Bool
   assetPolicy : Bool
   civicAuthority : Bool
   civicCompletion : Bool
@@ -368,13 +374,14 @@ def authorized (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
   let o := f.order
   match a with
   | .createEconomicAttempt => x.actor == f.proposer && f.recusals.contains x.actor
-  | .fundAdministration | .reserve | .start | .release | .workout => x.actor == m.manager
-  | .apply | .choose | .decline | .payFee => x.actor == o.producer
+  | .fundAdministration | .reserve | .start | .release => x.actor == m.manager
+  | .workout => x.actor == m.manager || x.actor == m.custodian
+  | .apply | .choose | .decline => x.actor == o.producer
   | .quote | .refuse => o.invited.contains x.actor
   | .approve => (approvers m o).contains x.actor
   | .subscribe => x.actor == o.provider
   | .deposit => o.dueFrom x.actor > 0
-  | .repay => x.actor == o.producer || x.actor == o.buyer
+  | .repay | .payFee => x.actor == o.producer || x.actor == o.buyer
   | .inspect => x.actor == o.inspector
   | .resolve => x.actor == m.appeal
   | .dispute => [o.producer, o.supplier, o.buyer, o.provider].contains x.actor
@@ -511,6 +518,15 @@ def sealAllowed (s : State) (m : Terms) (x : Request) (b : Clearing) : Bool :=
   !s.seals.contains b.policy && s.clearing.all (fun old => old.mandate != b.mandate) &&
   b.valid m x.height
 
+/-- Once the last legal reservation height passes, even a still-valid
+quotation cannot strand a subscription. Temporary quota limits are irrelevant. -/
+def reservationExpired (s : State) (m : Terms) (x : Request) (f : Review) : Bool :=
+  let o := f.order
+  f.terminated || m.sequence ≤ s.extinguishedThrough || s.head != m.id || !f.admits ||
+    x.height > o.firstEarliest || x.height > o.titleUntil ||
+    (s.stage == .selected && x.height > o.validUntil) ||
+    (m.priority.isSome && s.clearing.any (fun b => b.mandate == m.id && b.expires ≤ x.height))
+
 def stepAllowed (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
   let o := f.order
   let answered := o.quotes ++ o.refusals
@@ -522,7 +538,8 @@ def stepAllowed (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) 
       (x.height > m.expires || f.terminated ||
        (s.renewalRequired && s.administrator == some x.actor)) && s.administrator.isSome
   | .observe => nextCarry s a f < 2^64
-  | .sealClearing => sealAllowed s m x f.batch
+  | .sealClearing => sealAllowed s m x f.batch &&
+      (!m.productive || !(f.batch.rows.any (fun r => f.batch.fill r != 0)) || f.guidanceReady)
   | .civic => s.administrator.isSome && civicBalanced s m f
   | .apply => s.stage == .absent && x.prior == 0 && administrationReady s m &&
       x.height < o.quoteUntil && o.invited.length ≥ 2 && o.invited.length ≤ 8 &&
@@ -534,8 +551,10 @@ def stepAllowed (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) 
   | .decline => s.stage == .quoting || (s.stage == .selected && !o.subscribed)
   | .approve => s.stage == .selected && !(o.approvals.contains x.actor)
   | .subscribe => s.stage == .selected && !o.subscribed && f.titleFree && selected &&
-      (approvers m o).all o.approvals.contains && awardAllows s m x o true
-  | .reserve => s.stage == .selected && o.subscribed && selected && awardAllows s m x o true
+      x.height ≤ o.firstEarliest && (approvers m o).all o.approvals.contains &&
+      awardAllows s m x o true && (!m.productive || f.guidanceReady)
+  | .reserve => s.stage == .selected && o.subscribed && selected &&
+      x.height ≤ o.firstEarliest && awardAllows s m x o true && (!m.productive || f.guidanceReady)
   | .deposit => s.stage == .reserved && x.height ≤ o.firstDeadline &&
       !s.contributors.contains x.actor && o.amount == o.dueFrom x.actor &&
       referencesAfter s f x.actor > 0
@@ -547,15 +566,23 @@ def stepAllowed (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) 
   | .reconcile => reconciliation s m x f
   | .resolve => s.stage == .working && f.claim.objected
   | .release => releasable s m x f
-  | .expire => [.quoting, .selected, .reserved, .working].contains s.stage &&
-      o.amount ≤ o.undrawn && f.outside.refundable
+  | .expire =>
+      if s.stage == .quoting || s.stage == .selected then reservationExpired s m x f
+      else (s.stage == .reserved || s.stage == .working) && o.amount ≤ o.undrawn && f.outside.refundable
   | .repay => [.working, .current, .workout].contains s.stage &&
       o.amount > 0 && o.amount ≤ o.outstanding &&
       (o.amount ≤ o.outstanding - o.juniorOpen || o.undrawn == o.juniorUndrawn)
   | .payFee => s.stage == .current && o.outstanding == 0 && o.amount > 0
-  | .workout => s.stage == .current && o.outstanding > 0
+  | .workout => s.stage == .current && o.outstanding > 0 && x.height > o.due &&
+      (x.actor == m.manager || x.height > m.expires || m.sequence ≤ s.extinguishedThrough)
   | .writeOff => s.stage == .workout && o.amount == min o.protection (o.outstanding - o.juniorOpen)
   | .recover => s.stage == .impaired && f.matchingLoss && o.amount > 0 && o.amount ≤ o.unpaidLoss
+
+/-- A finite shared mint allowance can disappear before the draw.
+The loan's own authority remains independently bounded. -/
+def needsMintability : Action → Bool
+  | .apply | .sealClearing | .subscribe | .reserve | .deposit | .start => true
+  | _ => false
 
 def admitted (w : World State) (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
   let s := w.fam
@@ -570,6 +597,7 @@ def admitted (w : World State) (a : Action) (m : Terms) (x : Request) (f : Revie
     f.currentEvidence && f.validBooks && f.globalBalance && m.scale ≤ maxScale &&
     w.ledger.spec m.asset == some ⟨some m.scale⟩ &&
     (!m.productive || f.networkXor) && f.assetPolicy &&
+    (!m.productive || !needsMintability a || f.infiniteMintability) &&
     (f.bindings.map Binding.account).Nodup && f.bindings.all (bindingAllowed w) &&
     ((x.business == x.facility) == facilityAction a) &&
     (facilityAction a || (ranksValid m f.order && f.order.validContributors m)) &&
@@ -616,7 +644,12 @@ def legs (s : State) (a : Action) (m : Terms) (f : Review) : List Cash :=
     if deposit == 0 then [] else [.lock deposit]
   | .start => refund o.supplier o.contributions
   | .release => draw m o
-  | .expire => refund o.provider o.providerRefund ++ contributionRefunds s o ++ stake
+  | .expire =>
+    let early := s.stage == .quoting || s.stage == .selected
+    let unused := if m.productive then o.junior else o.principal
+    let returned := if early then (if o.subscribed then o.protection + unused else 0)
+      else o.providerRefund
+    refund o.provider returned ++ contributionRefunds s o ++ (if early then [] else stake)
   | .repay => .lock o.amount :: (collect m o (o.outstanding - o.juniorOpen) ++ stake)
   | .recover => .lock o.amount :: (collect m o (o.unpaidLoss - o.juniorLoss) ++ stake)
   | .payFee => [.lock o.amount, .pay o.provider o.amount]
@@ -628,11 +661,29 @@ def legs (s : State) (a : Action) (m : Terms) (f : Review) : List Cash :=
   | _ => []
 
 def accountCash : List Cash → Nat → Option Nat
-  | [], b => some b
-  | .lock q :: cs, b => if b + q < 2^64 then accountCash cs (b + q) else none
+  | [], b => if b < 2^64 then some b else none
+  | .lock q :: cs, b => if b + q < 2^128 then accountCash cs (b + q) else none
   | .pay _ q :: cs, b | .retire q :: cs, b =>
     if q ≤ b then accountCash cs (b - q) else none
   | .issue _ _ :: cs, b => accountCash cs b
+
+/-- An accepted fee occupies space in the sum of earned and pending fees.
+Paying it preserves that sum, and even a full vault can receive the exact
+amount and transfer it onward within the same atomic operation. The payer's
+funds and asset host's authorization are separate execution preconditions. -/
+theorem fee_capacity_at_payment (vault earned pending fee : Nat) (provider : AccountId)
+    (balance : vault < 2^64) (room : earned + pending < 2^64) (reserved : fee ≤ pending) :
+    earned + fee + (pending - fee) = earned + pending ∧
+    earned + fee < 2^64 ∧
+    accountCash [.lock fee, .pay provider fee] vault = some vault := by
+  have scratch : vault + fee < 2^128 := by omega
+  have funded : fee ≤ vault + fee := by omega
+  exact ⟨by omega, by omega, by simp [accountCash, scratch, funded, balance]⟩
+
+/-- Widening the temporary balance does not allow an oversized final balance. -/
+theorem unpaired_deposit_overflow (vault deposit : Nat) (h : 2^64 ≤ vault + deposit) :
+    accountCash [.lock deposit] vault = none := by
+  simp [accountCash, Nat.not_lt.mpr h]
 
 def administrationAfter (s : State) (a : Action) (f : Review) : Nat :=
   match a with
@@ -642,6 +693,29 @@ def administrationAfter (s : State) (a : Action) (f : Review) : Nat :=
 
 def civicAfter (s : State) (a : Action) (f : Review) : Nat :=
   if a == .civic then f.civicAfter else s.civicEscrow
+
+/-- Public financial snapshots subtract segregated civic funds at the same
+revision and retain the entire administrative reserve. -/
+def financialCustody (cash civic admin : Nat) : Option Nat :=
+  if civic ≤ cash ∧ admin ≤ cash - civic then some (cash - civic) else none
+
+theorem insufficient_financial_custody (cash civic admin : Nat)
+    (short : cash < civic + admin) :
+    financialCustody cash civic admin = none := by
+  unfold financialCustody
+  split <;> first | rfl | omega
+
+/-- Every balanced civic leg preserves this particular observation, even
+across two different financial receipts. This makes no assertion about
+information available from transaction history or other observations. -/
+theorem civic_financial_custody (s : State) (m : Terms) (f : Review) (b : Nat)
+    (valid : civicBalanced s m f = true)
+    (paid : accountCash (legs s .civic m f) s.custody = some b) :
+    financialCustody b f.civicAfter s.administration =
+      financialCustody s.custody s.civicEscrow s.administration := by
+  cases pay : f.civicPayment <;>
+    simp [civicBalanced, pay, legs, accountCash] at valid paid <;>
+    unfold financialCustody <;> split <;> split <;> first | rfl | congr 1 <;> omega
 
 def movements (m : Terms) (x : Request) (leg : Cash) : List LedgerEvent :=
   let key := fun who => AssetKey.mk who m.asset .global
@@ -856,6 +930,15 @@ theorem funded_conserves {a m x host w w'} (h : (exec a m x host).run w = .ok ((
     (funded : m.productive = false) : w'.ledger.supply = w.ledger.supply :=
   (within a m x host).supply_eq (by simp [bounds, funded]) (by simp [bounds, funded]) rfl h
 
+/-- A fee may only pass through the vault, never consume locked protection. -/
+theorem paid_fee_preserves_custody {m x host w w'}
+    (h : (exec .payFee m x host).run w = .ok ((), w')) :
+    w'.fam.custody = w.fam.custody := by
+  obtain ⟨_, b, _, hb, _, rfl⟩ := (ok_iff ..).1 h
+  change b = w.fam.custody
+  simp [balance, legs, accountCash] at hb
+  split at hb <;> simp_all
+
 theorem receipt_once {a m x host w w'} (h : (exec a m x host).run w = .ok ((), w'))
     (regular : a ≠ .createEconomicAttempt) :
     x.operation ∉ w.fam.receipts ∧ w'.fam.receipts = x.operation :: w.fam.receipts ∧
@@ -881,6 +964,28 @@ theorem journal_step {a m x host w w'} (h : (exec a m x host).run w = .ok ((), w
       assumption
     · contradiction
 
+/-- A successful civic operation preserves the published financial balance
+under the same projection used for heads and non-civic receipts. -/
+theorem civic_preserves_financial_balance {m x host w w'}
+    (h : (exec .civic m x host).run w = .ok ((), w')) :
+    financialCustody w'.fam.custody w'.fam.civicEscrow w'.fam.administration =
+      financialCustody w.fam.custody w.fam.civicEscrow w.fam.administration := by
+  obtain ⟨hg, b, _, hb, _, rfl⟩ := (ok_iff ..).1 h
+  have ha := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hg).1).2
+  simp only [admitted, beq_eq_false_iff_ne.mpr (show Action.civic ≠
+    Action.createEconomicAttempt by decide), Bool.false_eq_true, if_false, Bool.and_eq_true] at ha
+  have step := ha.2.2
+  simp only [stepAllowed, Bool.and_eq_true] at step
+  simp [balance] at hb
+  split at hb
+  · contradiction
+  · rename_i cash
+    split at hb
+    · cases hb
+      simpa [publish, civicAfter, administrationAfter] using
+        civic_financial_custody _ _ _ _ step.2 cash
+    · contradiction
+
 theorem proposal_only {m x host w w'}
     (h : (exec .createEconomicAttempt m x host).run w = .ok ((), w')) :
     w'.fam = { w.fam with attempts := (x.operation, x.attempt) :: w.fam.attempts } ∧
@@ -903,6 +1008,25 @@ theorem no_revival {m x host w w'} (h : (exec .release m x host).run w = .ok (()
   have hr := release_covered h
   simp only [releasable, canRelease, Bool.and_eq_true, decide_eq_true_eq] at hr
   exact ⟨by grind, by grind⟩
+
+/-- Arrears recognition has no cash legs. The original custodian has standing
+only after a sunset. A changed manager cannot inherit an earlier order. -/
+theorem workout_after_due {m x host w w'}
+    (h : (exec .workout m x host).run w = .ok ((), w')) :
+    let f := host w .workout m x
+    f.order.due < x.height ∧ f.order.outstanding > 0 ∧
+      (x.actor = m.manager ∨ (x.actor = m.custodian ∧
+        (m.expires < x.height ∨ m.sequence ≤ w.fam.extinguishedThrough))) ∧
+      legs w.fam .workout m f = [] := by
+  have hg := ((ok_iff ..).1 h).1
+  have ha := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hg).1).2
+  simp only [admitted, beq_eq_false_iff_ne.mpr (show Action.workout ≠
+    Action.createEconomicAttempt by decide), Bool.false_eq_true, if_false, Bool.and_eq_true] at ha
+  have hs := ha.2.2
+  have actor := (authority h).2.2.2
+  simp only [stepAllowed, authorized, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq,
+    decide_eq_true_eq] at hs actor
+  exact ⟨hs.1.2, hs.1.1.2, by grind, rfl⟩
 
 theorem reconciliation_checked {m x host w w'}
     (h : (exec .reconcile m x host).run w = .ok ((), w')) :
@@ -949,7 +1073,9 @@ theorem seal_checked {m x host w w'}
     let b := (host w .sealClearing m x).batch
     x.actor = m.auditor ∧ b.policy ∉ w.fam.seals ∧
       (b.rows.map b.fill).sum ≤ b.backed ∧
-      w'.fam.seals = b.policy :: w.fam.seals ∧ w'.ledger = w.ledger := by
+      w'.fam.seals = b.policy :: w.fam.seals ∧ w'.ledger = w.ledger ∧
+      (m.productive → b.rows.any (fun r => b.fill r != 0) →
+        (host w .sealClearing m x).guidanceReady) := by
   have signer : x.actor = m.auditor := beq_iff_eq.mp (authority h).2.2.2
   obtain ⟨hg, _, _, _, hr, rfl⟩ := (ok_iff ..).1 h
   have ha := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hg).1).2
@@ -957,13 +1083,26 @@ theorem seal_checked {m x host w w'}
     Action.createEconomicAttempt by decide), Bool.false_eq_true, if_false, Bool.and_eq_true] at ha
   have step := ha.2.2
   simp only [stepAllowed, sealAllowed, Bool.and_eq_true] at step
-  have valid := step.2
+  have valid := step.1.2
   simp only [Clearing.valid, Bool.and_eq_true, decide_eq_true_eq] at valid
   simp [events, legs, replay] at hr
-  refine ⟨signer, ?_, valid.2, ?_, ?_⟩
-  · simpa using step.1.1
+  refine ⟨signer, ?_, valid.2, ?_, ?_, ?_⟩
+  · simpa using step.1.1.1
   · simp [publish]
   · simp [hr]
+  · intro productive positive
+    simpa [productive, positive] using step.2
+
+/-- Neither a subscription nor a subsequent reservation can borrow the quota
+from an outdated close. The second check occurs even when funds are held. -/
+theorem fresh_risk_checked {a m x host w w'}
+    (h : (exec a m x host).run w = .ok ((), w'))
+    (kind : a = .subscribe ∨ a = .reserve) (productive : m.productive) :
+    (host w a m x).guidanceReady := by
+  obtain ⟨hg, _, _, _, _, _⟩ := (ok_iff ..).1 h
+  have ha := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hg).1).2
+  rcases kind with rfl | rfl <;>
+    simp [admitted, stepAllowed, productive] at ha <;> exact ha.2.2.2
 
 /-- Attestation alone has no effect on the monetary ledger. Its receipt persists. -/
 theorem settlement_checked {m x host w w'}
@@ -1038,7 +1177,8 @@ def order (a : Action) : Order :=
     invited := [⟨11⟩, ⟨12⟩, ⟨13⟩], provider := ⟨11⟩, serviceProvider := ⟨12⟩,
     quoteUntil := if [Action.apply, .quote, .refuse].contains a then 30 else 20,
     validUntil := 35, titleUntil := 60, title := 46,
-    own := if a == .deposit || a == .start then 5 else 0, deposits := [], firstDeadline := 50,
+    own := if a == .deposit || a == .start then 5 else 0, deposits := [],
+    firstEarliest := 30, firstDeadline := 50, due := 55,
     quotes := if [Action.apply, .quote, .refuse].contains a then [] else [⟨11⟩],
     refusals := if a == .apply then [] else [⟨12⟩],
     approvals := if a == .approve then [] else [⟨8⟩, ⟨10⟩, ⟨9⟩, ⟨4⟩, ⟨6⟩],
@@ -1052,9 +1192,9 @@ def order (a : Action) : Order :=
 def review (a : Action) : Review :=
   { canonical := true, proposalDigest := 4, proposer := ⟨7⟩, recusals := [⟨7⟩, ⟨13⟩],
     qualified := true, anonymousAdmission := true,
-    retained := true, admits := true, stopped := false, terminated := false,
+    retained := true, admits := true, guidanceReady := true, stopped := false, terminated := false,
     noLiveOrders := true, titleFree := true, currentEvidence := true, validBooks := true,
-    matchingLoss := true, globalBalance := true, networkXor := true, assetPolicy := true,
+    matchingLoss := true, globalBalance := true, networkXor := true, infiniteMintability := true, assetPolicy := true,
     civicAuthority := true, civicCompletion := false, civicPayment := .lock 8, civicAfter := 8,
     serviceBefore := false, serviceAfter := true, bindings := [⟨⟨7⟩, 0, 1, false⟩],
     observation := ⟨none, none⟩,
@@ -1093,7 +1233,8 @@ def input (a : Action) : Request :=
   { actor := actor a, facility := 1, mandate := 2, operation := 4, attempt := 0,
     business := if stage a == .facility then 1 else 6,
     prior := if a == .apply || a == .createEconomicAttempt || a == .fundAdministration then 0 else 3,
-    height := if a == .closeAdministration then 61 else 25, network := 3 }
+    height := if a == .closeAdministration then 61 else if a == .workout then 56 else 25,
+    network := 3 }
 
 def ledger : Ledger :=
   { spec := fun d => if d == terms.asset then some ⟨some 0⟩ else none
@@ -1120,6 +1261,46 @@ theorem funded_examples (a : Action) :
   cases a <;> decide +kernel
 
 def productive := { terms with productive := true }
+
+example :
+    let fixed : Host := fun _ a _ _ => { review a with infiniteMintability := false }
+    let run := fun m a => (exec a m (input a) fixed).succeeds (world a)
+    run productive .apply = false ∧ run productive .subscribe = false ∧
+    run productive .reserve = false ∧ run productive .repay = true ∧
+    run terms .apply = true ∧ run terms .reserve = true := by decide +kernel
+
+-- Disputed prices stop fresh risk. A hired supplier retains an accepted
+-- draw, the borrower can still repay, and funded business needs no quota.
+example :
+    let stale : Host := fun _ a _ _ => { review a with guidanceReady := false }
+    let run := fun m a => (exec a m (input a) stale).succeeds (world a)
+    run productive .subscribe = false ∧ run productive .reserve = false ∧
+    run productive .release = true ∧ run productive .repay = true ∧
+    run terms .subscribe = true ∧ run terms .reserve = true := by decide +kernel
+
+-- At equality the manager may still reserve. Next height permits only a
+-- refund, for the exact held amount in each funding mode.
+example :
+    let s := (world .reserve).fam
+    let f := review .reserve
+    let atLast := { input .reserve with height := 30 }
+    let missed := { atLast with height := 31 }
+    stepAllowed s .reserve terms atLast f = true ∧
+      stepAllowed s .expire terms atLast f = false ∧
+      stepAllowed s .reserve terms missed f = false ∧
+      stepAllowed s .expire terms missed f = true ∧
+      stepAllowed s .expire terms atLast { f with admits := false } = true ∧
+      legs s .expire terms f = [.pay f.order.provider 25] ∧
+      legs s .expire productive f = [.pay f.order.provider 5] := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+-- A fee is payable by the buyer even after intake closes. A supplier has
+-- no authority to debit either principal payer.
+example :
+    let x := { input .payFee with actor := ⟨8⟩, height := 61 }
+    (exec .payFee terms x host).succeeds (world .payFee) = true ∧
+    (exec .payFee terms { x with actor := ⟨10⟩ } host).succeeds (world .payFee) = false :=
+  by decide +kernel
 
 -- I18. Four boats each cover 50. A missing boat blocks Start. A partial
 -- escrow refund follows the schedule even if the boats arrived out of order.
@@ -1188,6 +1369,16 @@ example :
     let f := { review .observe with firstClose := some 1, scheduled := 1000 }
     nextCarry s .observe f = 20 ∧ nextDraws s .observe productive f = [(3,7)] ∧
     nextCarry s .observe { f with firstClose := none } = 10 := by decide +kernel
+
+example :
+    let x := { input .workout with actor := terms.custodian }
+    let retired := { world .workout with fam :=
+      { (world .workout).fam with extinguishedThrough := 1 } }
+    (exec .workout terms x host).succeeds (world .workout) = false ∧
+      (exec .workout terms { x with height := 55 } host).succeeds retired = false ∧
+      (exec .workout terms x host).succeeds retired = true ∧
+      (exec .workout terms { x with height := 61 } host).succeeds (world .workout) = true :=
+  by decide +kernel
 
 example : (exec .release productive (input .release) host).succeeds
     { world .release with fam := { (world .release).fam with drawn := [(3, 1)] } } = false :=
@@ -1315,6 +1506,7 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs::impl PaidBatchV1",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn clearing_key(",
     "crates/iroha_data_model/src/governance/economics/order.rs::impl CommitmentV1",
+    "crates/iroha_data_model/src/governance/economics.rs::impl MandateV1",
     "crates/iroha_data_model/src/governance/economics/order.rs::pub struct ClaimV1",
     "crates/iroha_data_model/src/governance/economics/order.rs::pub struct CommitmentV1",
     "crates/iroha_data_model/src/governance/economics/guidance/settlement.rs::impl SettlementTermsV1",
@@ -1333,15 +1525,23 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn completion(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn account_cash(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn financial_totals(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub fn summary(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) struct Entry",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::impl References",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn verify(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::fn replay(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::impl Reconciliation",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::fn check(world:",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl VerifiedMovement",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::impl Book",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn require_productive_mintability(",
+    "crates/iroha_data_model/src/governance/economics/guidance/capital.rs::impl CapitalV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/capital.rs::impl ReserveStateV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/capital.rs::impl ReserveTermsV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/quota.rs::impl PathPolicyV1",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_economic_movement(",
     "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn ensure_custody_account(",
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::pub(crate) fn create_economic_attempt(",
@@ -1349,6 +1549,8 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(",
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit(",
     "crates/iroha_core/src/governance/economic_participation.rs::pub fn apply(",
+    "crates/iroha_core/src/governance/economic_participation/petition.rs::impl Case",
+    "crates/iroha_data_model/src/governance/economics/civic/petition.rs::pub enum PetitionStepV1",
     "crates/iroha_core/src/governance/economic_participation.rs::pub fn outstanding_obligations(",
     "crates/iroha_core/src/governance/economic_participation/backing.rs::pub(crate) fn sync_pulse(",
     "crates/iroha_core/src/governance/economic_participation/backing.rs::pub(crate) fn replay_pulse(",
@@ -1360,7 +1562,8 @@ isi "iroha.governance.economics.execute.v1" where
     reconciliation_checked, settlement_checked, administration_reauthorized, seal_checked, deposit_checked,
     service_provider_heard]
   conservation := [funded_conserves]
-  invariant := [proposal_only, receipt_once, journal_step, no_second_entry]
+  invariant := [proposal_only, receipt_once, journal_step, no_second_entry, paid_fee_preserves_custody,
+    civic_preserves_financial_balance]
 witness "iroha.governance.economics.execute.v1" := Example.funded_examples
 
 /-- Each enum case registers its own specialized handler and closed, executable witness.

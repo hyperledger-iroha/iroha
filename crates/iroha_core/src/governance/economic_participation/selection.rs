@@ -8,6 +8,90 @@ use iroha_data_model::governance::types::{
 
 use super::*;
 
+/// Campaign facts are taken from the last confirmed review at or before
+/// cutoff. A later renewal of general standing never extends this term.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::governance::economic_participation::CampaignStanding")]
+pub(super) struct CampaignStanding {
+    service_eligible: bool,
+    completed_services: u16,
+    valid_through: u64,
+}
+
+impl From<&AccreditationV1> for CampaignStanding {
+    fn from(row: &AccreditationV1) -> Self {
+        Self {
+            service_eligible: row.service_eligible,
+            completed_services: row.completed_services,
+            valid_through: row.valid_through,
+        }
+    }
+}
+
+impl CampaignStanding {
+    pub(super) fn eligible(self, at: u64) -> bool {
+        self.service_eligible && at <= self.valid_through
+    }
+
+    fn permits_renewal(self, row: &AccreditationV1) -> bool {
+        self.service_eligible == row.service_eligible
+            && self.completed_services == row.completed_services
+            && self.valid_through <= row.valid_through
+    }
+}
+
+impl CivicStateV1 {
+    fn active_enrollment(&self, key: &AccountId, terms: &ParticipationTermsV1) -> bool {
+        (self.backing.applicants.contains_key(key)
+            && (self.height <= terms.maturity || self.backing.personal.contains_key(key)))
+            || (self.trial.enrolled.contains_key(key) && self.height <= terms.service_end)
+    }
+
+    // Confirmation, not proposal or applicant acceptance, is the effective
+    // correction. Both rosters must see the same change on the cutoff block.
+    pub(super) fn correct_enrollment(&mut self, row: &AccreditationV1) -> Result<()> {
+        let Some(terms) = self.policy.experiment else {
+            return Ok(());
+        };
+        let key = &row.holder.account;
+        let active = self.active_enrollment(key, &terms);
+        for frozen in [
+            self.backing.applicants.get_mut(key),
+            self.trial.enrolled.get_mut(key),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if self.height <= terms.cutoff {
+                *frozen = row.into();
+            } else if active && !frozen.permits_renewal(row) {
+                return Err(Error::Closed);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_enrollment(&self, terms: &ParticipationTermsV1) -> Result<()> {
+        for roster in [&self.backing.applicants, &self.trial.enrolled] {
+            for (key, frozen) in roster {
+                let row = self.accreditation.get(key).ok_or(Error::Evidence)?;
+                if frozen.valid_through == 0
+                    || self.height <= terms.cutoff && *frozen != row.into()
+                    || self
+                        .trial
+                        .enrolled
+                        .get(key)
+                        .is_some_and(|other| other != frozen)
+                    || self.active_enrollment(key, terms) && !frozen.permits_renewal(row)
+                {
+                    return Err(Error::Evidence);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Standing under the selected trial, separate from an election decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::governance::economic_participation::ProposedRegistrationV1")]
@@ -89,11 +173,11 @@ impl CivicStateV1 {
                         .checked_sub(entry.since)
                         .is_some_and(|age| age >= t.tenure)
             })
-            && self.accreditation.get(member).is_some_and(|a| {
-                a.valid_through >= height
-                    && a.service_eligible
-                    && a.completed_services >= t.required_services
-            })
+            && self
+                .backing
+                .applicants
+                .get(member)
+                .is_some_and(|a| a.eligible(height) && a.completed_services >= t.required_services)
     }
 
     /// Build a private comparison snapshot. There are no caller-supplied

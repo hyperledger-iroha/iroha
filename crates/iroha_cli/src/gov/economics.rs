@@ -3,10 +3,14 @@
 use super::shared::{decode_hex32, parse_governance_proposal_id_v1};
 use crate::{Run, RunContext};
 use eyre::Result;
+use iroha::client::Client;
 use iroha_data_model::governance::economics::{
     TotalsV1,
     civic::{CohortV1, MaterialKindV1, PetitionStatusV1},
-    reads::{FacilityReadV1, OrderReadV1, ParticipationReadV1, PetitionReadV1, ReceiptReadV1},
+    reads::{
+        FacilityReadV1, InvitationAssignmentV1, OrderReadV1, OwnParticipationReadV1,
+        ParticipationReadV1, PetitionReadV1, ReceiptReadV1,
+    },
 };
 use norito::{json, json::Value};
 
@@ -19,7 +23,7 @@ pub enum Command {
     Order(Identifier),
     /// Read an operation outcome and any public petition remedy.
     Receipt(Identifier),
-    /// Read current status and public evidence commitments of a filed petition.
+    /// Read the earliest remaining appeal block, status and public evidence commitments.
     Petition {
         /// Exact facility identifier.
         #[command(flatten)]
@@ -30,6 +34,8 @@ pub enum Command {
     },
     /// Read aggregate service results or the reason they are withheld.
     Participation(Identifier),
+    /// Read the signing account's own service invitation and experimental backing.
+    OwnParticipation(Identifier),
 }
 
 /// Exact business identity.
@@ -67,7 +73,23 @@ fn facility(view: FacilityReadV1) -> Value {
     let head = view.head.map(|h| {
         let limits = h.limits;
         let guidance = h.exposure.guidance.map(|g| {
+            let reserves = g.reserves.map(|row| {
+                let a = row.assessment;
+                json!({
+                    "regime":(format!("{:?}", a.regime)),
+                    "credit_bp":(a.credit_bp.to_string()),
+                    "equity":(a.equity.to_string()),
+                    "liquid":(a.liquid.to_string()),
+                    "protection":(row.protection.to_string()),
+                    "queued":(row.queued.to_string()),
+                    "projected_exits":(a.projected_exits.to_string()),
+                    "import_gap":(row.import_gap.to_string()),
+                    "headroom":(a.headroom.to_string()),
+                    "distributable":(a.distributable.to_string())
+                })
+            });
             json!({
+                "reserves":(reserves),
                 "quarter":(g.quarter.to_string()),
                 "version":(g.version.to_string()),
                 "expires_at":(g.expires_at.to_string()),
@@ -180,19 +202,37 @@ fn status(p: PetitionStatusV1) -> Value {
     })
 }
 
-fn petition(view: PetitionReadV1) -> Value {
-    let docket=view.docket.map(|record|{
-        let materials=record.materials.iter().map(|item|{
-            let (kind,related)=match item.kind {
-                MaterialKindV1::Response(id)=>("Response".to_owned(),Some(hex::encode(id))),
-                MaterialKindV1::Translation(id)=>("Translation".to_owned(),Some(hex::encode(id))),
-                other=>(format!("{other:?}"),None),
-            };
-            json!({"kind":(kind),"content":(hex::encode(item.content)),"related":(related)})
-        }).collect::<Vec<_>>();
-        json!({"evidence":(hex::encode(record.evidence)),"status":(status(record.status)),"materials":(materials)})
+fn petition(view: PetitionReadV1) -> Result<Value> {
+    // Only a current docket can describe a remaining window. A historical
+    // operation receipt retains its original clocks without this projection.
+    let earliest = Client::economic_appeal_height(&view)?;
+    let open = earliest.is_some_and(|height| Some(height) == view.height.checked_add(1));
+    let docket = view.docket.map(|record| {
+        let materials = record
+            .materials
+            .iter()
+            .map(|item| {
+                let (kind, related) = match item.kind {
+                    MaterialKindV1::Response(id) => ("Response".to_owned(), Some(hex::encode(id))),
+                    MaterialKindV1::Translation(id) => {
+                        ("Translation".to_owned(), Some(hex::encode(id)))
+                    }
+                    other => (format!("{other:?}"), None),
+                };
+                json!({"kind":(kind),"content":(hex::encode(item.content)),"related":(related)})
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "evidence":(hex::encode(record.evidence)),
+            "status":(status(record.status)),
+            "earliest_appeal_height":(earliest.map(|height| height.to_string())),
+            "appeal_open_next_block":(open),
+            "materials":(materials)
+        })
     });
-    json!({"network":(view.network),"height":(view.height.to_string()),"facility":(hex::encode(view.facility)),"case":(hex::encode(view.case)),"docket":(docket)})
+    Ok(
+        json!({"network":(view.network),"height":(view.height.to_string()),"facility":(hex::encode(view.facility)),"case":(hex::encode(view.case)),"docket":(docket)}),
+    )
 }
 
 fn cohort(group: CohortV1) -> Value {
@@ -208,11 +248,41 @@ fn participation(view: ParticipationReadV1) -> Value {
         json!({
             "prepaid":(cohort(r.prepaid)), "ordinary":(cohort(r.ordinary)),
             "before_seal":(r.before_seal),"after_seal":(r.after_seal),
-            "alternate_paid":(r.alternate_paid.to_string())
+            "alternate_paid":(r.alternate_paid.map(|amount|amount.to_string()))
         })
     });
     json!({"network":(view.network),"height":(view.height.to_string()),"facility":(hex::encode(view.facility)),
         "report":(report),"refusal":(view.refusal.map(|code|format!("{code:?}")))})
+}
+
+fn own_participation(view: OwnParticipationReadV1) -> Value {
+    let assignment = view.assignment.map(|row| {
+        let invitation = row.invitation.map(|treatment| {
+            let (arrangement, advance) = match treatment {
+                InvitationAssignmentV1::Advance(n) => ("Advance", Some(n.to_string())),
+                InvitationAssignmentV1::Ordinary => ("Ordinary", None),
+                InvitationAssignmentV1::Alternate => ("Alternate", None),
+            };
+            json!({"arrangement":(arrangement), "assigned_advance":(advance)})
+        });
+        let backing = row.backing.map(|funding| {
+            json!({
+                "principal":(funding.principal.to_string()),
+                "personal":(funding.personal),
+                "withdraw_from":(funding.withdraw_from.to_string())
+            })
+        });
+        json!({
+            "campaign":(hex::encode(row.campaign)), "slot":(row.slot.to_string()),
+            "service_end":(row.service_end.to_string()), "erase_from":(row.erase_from.to_string()),
+            "invitation":(invitation), "backing":(backing)
+        })
+    });
+    json!({
+        "network":(view.network), "height":(view.height.to_string()),
+        "facility":(hex::encode(view.facility)), "account_id":(view.account.to_string()),
+        "assignment":(assignment)
+    })
 }
 
 fn receipt(view: ReceiptReadV1) -> Value {
@@ -244,9 +314,12 @@ impl Run for Command {
         let observation = match self {
             Self::Petition { facility, case } => petition(
                 client.get_economic_petition(decode_hex32(&facility.id)?, decode_hex32(&case)?)?,
-            ),
+            )?,
             Self::Participation(args) => {
                 participation(client.get_economic_participation(decode_hex32(&args.id)?)?)
+            }
+            Self::OwnParticipation(args) => {
+                own_participation(client.get_own_economic_participation(decode_hex32(&args.id)?)?)
             }
             Self::Facility(args) => {
                 facility(client.get_economic_facility(decode_hex32(&args.id)?)?)
@@ -269,6 +342,129 @@ mod tests {
     struct Fixture {
         #[command(subcommand)]
         command: Command,
+    }
+
+    #[test]
+    fn economic_cli_only_projects_remaining_appeals_on_current_dockets() {
+        use iroha_data_model::governance::economics::{civic::PetitionPhaseV1, reads::DocketV1};
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([21; 32]),
+        ));
+        let case = [1; 32];
+        let decision = PetitionStatusV1 {
+            case,
+            received: 10,
+            eligibility: [2; 32],
+            threshold: 1,
+            support: 1,
+            phase: PetitionPhaseV1::DecisionDue,
+            decision_by: 15,
+            appeal_from: 16,
+            appeal_until: 20,
+            deferrals: Vec::new(),
+            refusal: None,
+            reason: None,
+            appeal: None,
+            withdrawal: None,
+            order: None,
+            record: case,
+            unanswered: 0,
+        };
+        assert!(
+            status(decision.clone())
+                .get("earliest_appeal_height")
+                .is_none()
+        );
+        for (height, earliest, open) in [
+            (11, Some("16"), false),
+            (15, Some("16"), true),
+            (19, Some("20"), true),
+            (20, None, false),
+        ] {
+            let output = petition(PetitionReadV1 {
+                network,
+                height,
+                facility: [4; 32],
+                case,
+                docket: Some(DocketV1 {
+                    status: decision.clone(),
+                    evidence: [3; 32],
+                    materials: Vec::new(),
+                }),
+            })
+            .unwrap();
+            let current = &output["docket"];
+            assert_eq!(current["earliest_appeal_height"].as_str(), earliest);
+            assert_eq!(current["appeal_open_next_block"].as_bool(), Some(open));
+            assert_eq!(current["status"]["appeal_until"].as_str(), Some("20"));
+        }
+    }
+
+    #[test]
+    fn economic_cli_distinguishes_a_suppressed_alternate_payment_from_zero() {
+        use iroha_data_model::governance::economics::civic::ParticipationReportV1;
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([21; 32]),
+        ));
+        let mut report = ParticipationReportV1::default();
+        report.prepaid.invited = 4;
+        report.ordinary.invited = 4;
+        report.after_seal = 1;
+        let show = |report| {
+            participation(ParticipationReadV1::project(network, 50, [8; 32], Ok(report)).unwrap())
+        };
+        assert!(show(report)["report"]["alternate_paid"].is_null());
+        report.before_seal = 1;
+        report.alternate_paid = Some(0);
+        assert_eq!(show(report)["report"]["alternate_paid"].as_str(), Some("0"));
+    }
+
+    #[test]
+    fn economic_cli_private_assignment_keeps_treatment_separate_from_backing() {
+        use iroha_data_model::governance::economics::{
+            MandateV1, read_frame,
+            reads::{CampaignBackingV1, OwnParticipationV1},
+        };
+        let m: MandateV1 = read_frame(include_bytes!(
+            "../../../../fixtures/governance/parliament_funded_v1.nrt"
+        ))
+        .unwrap();
+        let facility = hex::encode(m.facility);
+        let args = ["economics", "own-participation", "--id", &facility];
+        assert!(Fixture::try_parse_from(args).is_ok());
+        assert!(Fixture::try_parse_from(args.into_iter().chain(["--account", "other"])).is_err());
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([21; 32]),
+        ));
+        let show = |height| {
+            own_participation(
+                OwnParticipationReadV1::project(
+                    network,
+                    height,
+                    m.facility,
+                    m.manager.clone(),
+                    Some(OwnParticipationV1 {
+                        campaign: [9; 32],
+                        slot: 10,
+                        service_end: 24,
+                        erase_from: 30,
+                        invitation: Some(InvitationAssignmentV1::Advance(35)),
+                        backing: Some(CampaignBackingV1 {
+                            principal: 1_000,
+                            personal: false,
+                            withdraw_from: 80,
+                        }),
+                    }),
+                )
+                .unwrap(),
+            )
+        };
+        let current = show(20);
+        let row = &current["assignment"];
+        assert_eq!(row["invitation"]["assigned_advance"].as_str(), Some("35"));
+        assert_eq!(row["backing"]["principal"].as_str(), Some("1000"));
+        assert_eq!(row["backing"]["personal"].as_bool(), Some(false));
+        assert!(show(30)["assignment"].is_null());
     }
 
     #[test]
@@ -329,6 +525,7 @@ mod tests {
                 version: 3,
                 expires_at: 200,
                 disputed: true,
+                reserves: None,
                 carry: 65,
                 budget: 0,
             }),
@@ -353,7 +550,7 @@ mod tests {
             junior_recovered: 0,
             unresolved_external_claims: 1,
         };
-        let after = facility(view);
+        let after = facility(view.clone());
         let head = &after["head"];
         assert_eq!(head["administration_ready"].as_bool(), Some(true));
         assert_eq!(head["live_orders"].as_str(), Some("1"));
@@ -361,6 +558,40 @@ mod tests {
         assert_eq!(head["junior_open"].as_str(), Some("20"));
         assert_eq!(head["guidance"]["carry"].as_str(), Some("65"));
         assert_eq!(head["guidance"]["budget"].as_str(), Some("0"));
+        assert!(head["guidance"]["reserves"].is_null());
+        use iroha_data_model::governance::economics::{
+            guidance::{CapitalResultV1, RegimeV1},
+            reads::ReserveReadV1,
+        };
+        let g = view
+            .head
+            .as_mut()
+            .unwrap()
+            .exposure
+            .guidance
+            .as_mut()
+            .unwrap();
+        g.disputed = false;
+        g.reserves = Some(ReserveReadV1 {
+            queued: 20,
+            import_gap: 4,
+            protection: 8,
+            assessment: CapitalResultV1 {
+                regime: RegimeV1::Black,
+                equity: -30,
+                liquid: 10,
+                projected_exits: 31,
+                headroom: 0,
+                distributable: 0,
+                credit_bp: 0,
+            },
+        });
+        let public = facility(view);
+        let row = &public["head"]["guidance"]["reserves"];
+        assert_eq!(row["regime"].as_str(), Some("Black"));
+        assert_eq!(row["equity"].as_str(), Some("-30"));
+        assert_eq!(row["queued"].as_str(), Some("20"));
+        assert_eq!(row["projected_exits"].as_str(), Some("31"));
         let output =
             order(OrderReadV1::project(network, 120, position.order, Some(position)).unwrap());
         assert_eq!(output["status"]["protection"].as_str(), Some("50"));
@@ -426,7 +657,8 @@ mod tests {
             facility: [5; 32],
             case: [6; 32],
             docket: None,
-        });
+        })
+        .unwrap();
         assert!(docket["docket"].is_null());
         let result = ParticipationReadV1::project(
             network,

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::governance::parliament::aligned_sortition_pulse_height_v1;
+use selection::CampaignStanding;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::governance::economic_participation::Backing")]
@@ -11,7 +12,7 @@ pub(super) struct Backing {
     // Restoring a post-maturity record must still recover the original draw size.
     returned: u64,
     pub(super) personal: BTreeMap<AccountId, u64>,
-    applicants: BTreeSet<AccountId>,
+    pub(super) applicants: BTreeMap<AccountId, CampaignStanding>,
     pub(super) selected: BTreeSet<AccountId>,
     pub(super) draw: Option<Id>,
     recorded: bool,
@@ -78,7 +79,7 @@ impl CivicStateV1 {
                 }
             })?;
             if let Some(seed) = Self::verified_seed(state.world(), network, session, terms.slot)? {
-                self.draw(network, terms.slot, seed)?;
+                self.draw(network, terms.slot, seed, now)?;
                 observation.pulse = Some((terms.slot, seed));
             }
         }
@@ -171,7 +172,7 @@ impl CivicStateV1 {
             if !(terms.slot..=terms.maturity).contains(&height) || slot != terms.slot {
                 return Err(Error::Evidence);
             }
-            self.draw(network, slot, seed)?;
+            self.draw(network, slot, seed, height)?;
         }
         if observation.holds.is_some() != (height >= terms.maturity) {
             return Err(Error::Evidence);
@@ -206,19 +207,28 @@ impl CivicStateV1 {
         self.backing.checked_at = Some(now);
     }
 
-    pub(super) fn draw(&mut self, network: &NetworkId, slot: u64, output: Id) -> Result<()> {
+    pub(super) fn draw(
+        &mut self,
+        network: &NetworkId,
+        slot: u64,
+        output: Id,
+        height: u64,
+    ) -> Result<()> {
         let terms = self.policy.experiment.as_ref().ok_or(Error::Closed)?;
         if self.backing.draw.is_some() || self.backing.returned != 0 {
             return Err(Error::Duplicate);
         }
-        if slot != terms.slot {
+        if slot != terms.slot || !(slot..=terms.maturity).contains(&height) {
             return Err(Error::Stale);
         }
         let key = digest(&(terms.campaign, *network, slot, output))?;
         let available = self.backing.total()? / terms.registration_floor;
-        let ranking = rank(&self.backing.applicants, key, 0)?;
+        let ranking = rank_enrolled(&self.backing.applicants, terms.slot, key, 0)?;
         let count = usize::try_from(available).unwrap_or(usize::MAX);
-        if !self.trial.archived() && self.height <= terms.service_end {
+        // The pulse identifies the draw. Only its observation height determines
+        // whether a new service invitation can still be acted on. self.height
+        // still refers to the preceding civic action during sync and replay.
+        if !self.trial.archived() && height <= terms.service_end {
             self.trial.draw(terms, key)?;
         }
         self.backing.selected = ranking.into_iter().take(count).collect();
@@ -251,7 +261,7 @@ impl CivicStateV1 {
                     return Err(Error::InvalidTerms);
                 }
                 let group = self.accredited(signer)?.holder.group;
-                if self.backing.applicants.iter().any(|m| {
+                if self.backing.applicants.keys().any(|m| {
                     self.accreditation
                         .get(m)
                         .is_none_or(|a| a.holder.group == group)
@@ -270,8 +280,13 @@ impl CivicStateV1 {
                 Ok(Some(transfer(signer, escrow, amount)))
             }
             Action::ApplyForBacking => {
-                self.require_applicant(signer, t)?;
-                if !self.backing.applicants.insert(signer.clone()) {
+                let standing = self.require_applicant(signer, t)?;
+                if self
+                    .backing
+                    .applicants
+                    .insert(signer.clone(), standing)
+                    .is_some()
+                {
                     return Err(Error::Duplicate);
                 }
                 Ok(None)
@@ -355,7 +370,7 @@ impl CivicStateV1 {
         &self,
         signer: &AccountId,
         t: &ParticipationTermsV1,
-    ) -> Result<()> {
+    ) -> Result<CampaignStanding> {
         if self.height > t.cutoff || self.backing.draw.is_some() {
             return Err(Error::Closed);
         }
@@ -370,8 +385,24 @@ impl CivicStateV1 {
         }) {
             return Err(Error::Conflict);
         }
-        Ok(())
+        Ok(row.into())
     }
+}
+
+// A corrected enrollment stays in the intake record, but a decision made
+// before cutoff can disqualify it from both independent draws.
+pub(super) fn rank_enrolled(
+    enrolled: &BTreeMap<AccountId, CampaignStanding>,
+    slot: u64,
+    key: Id,
+    domain: u8,
+) -> Result<Vec<AccountId>> {
+    let eligible = enrolled
+        .iter()
+        .filter(|(_, row)| row.eligible(slot))
+        .map(|(id, _)| id.clone())
+        .collect();
+    rank(&eligible, key, domain)
 }
 
 /// Use separate draw domains for sponsored places, service invitations and
@@ -390,12 +421,11 @@ impl Backing {
         accounts.extend(self.contributions.keys().cloned());
         accounts.extend(self.personal.keys().cloned());
         if !self.contributions.is_empty() {
-            let retained = if self.draw.is_some() {
-                &self.selected
+            if self.draw.is_some() {
+                accounts.extend(self.selected.iter().cloned());
             } else {
-                &self.applicants
-            };
-            accounts.extend(retained.iter().cloned());
+                accounts.extend(self.applicants.keys().cloned());
+            }
         }
     }
 
@@ -417,12 +447,7 @@ impl Backing {
             .contributions
             .iter()
             .any(|(a, n)| *n == 0 || !state.accreditation.contains_key(a))
-            || !self.selected.is_subset(&self.applicants)
             || !self.held.is_subset(&self.selected)
-            || self
-                .applicants
-                .iter()
-                .any(|a| !state.accreditation.contains_key(a))
             || self
                 .personal
                 .iter()
@@ -438,7 +463,7 @@ impl Backing {
             return Err(Error::Evidence);
         }
         if let Some(key) = self.draw {
-            let ranked = rank(&self.applicants, key, 0)?;
+            let ranked = rank_enrolled(&self.applicants, t.slot, key, 0)?;
             let total = self
                 .total()?
                 .checked_add(self.returned)

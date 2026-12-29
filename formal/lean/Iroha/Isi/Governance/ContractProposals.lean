@@ -79,7 +79,8 @@ theorem once {c : Codec} {a i} {w w' : World (State R)} (h : (exec c a i).run w 
     Extends w.fam w'.fam := propose_extends h
 
 isi "iroha.instruction.v1::governance::ProposeDeployContract" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeDeployContract", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_governance_deploy_contract_input(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_certificate_only_proposal_status_v1(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn standalone_governance_state_contains_proposal_id_v1("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeDeployContract", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_governance_deploy_contract_input(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_certificate_only_proposal_status_v1(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn standalone_governance_state_contains_proposal_id_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn storage_invariant_error("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

@@ -1339,6 +1339,65 @@ mod governance_account_reads_http {
         }
     }
 
+    #[tokio::test]
+    async fn own_economic_participation_uses_only_the_authenticated_account() {
+        use iroha_data_model::governance::economics::{
+            MAX_OPERATION_BYTES, read_frame, reads::OwnParticipationReadV1,
+        };
+        let civic = Civic::start();
+        let facility = [0xab; 32];
+        let uri = format!(
+            "/v1/gov/economics/facilities/{}/participation/me",
+            hex::encode(facility)
+        );
+        assert_eq!(
+            civic.send_request(&uri, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        for key in [&civic.ann, &civic.ben] {
+            let mut request = Request::builder()
+                .uri(uri.as_str())
+                .header("accept", crate::utils::NORITO_MIME_TYPE)
+                .body(Body::empty())
+                .unwrap();
+            request
+                .headers_mut()
+                .extend(civic.sign_request(&uri, &id(key), key));
+            request
+                .extensions_mut()
+                .insert(crate::loopback_connect_info());
+            let reply = civic.http.router.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(
+                reply.headers()["content-type"],
+                crate::utils::NORITO_MIME_TYPE
+            );
+            assert_eq!(reply.headers()["cache-control"], "private, no-store");
+            let bytes = axum::body::to_bytes(reply.into_body(), MAX_OPERATION_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(
+                read_frame(&bytes),
+                Ok(OwnParticipationReadV1 {
+                    network: civic.chain.network_id(),
+                    height: civic.chain.height(),
+                    facility,
+                    account: id(key),
+                    assignment: None,
+                })
+            );
+        }
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("account_id", &id(&civic.ben).to_string())
+            .finish();
+        let override_uri = format!("{uri}?{query}");
+        let signed = civic.sign_request(&override_uri, &id(&civic.ann), &civic.ann);
+        assert_eq!(
+            civic.send_headers(&override_uri, signed).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
     /// The server mounts each published governance route once.
     #[tokio::test]
     async fn the_server_mounts_the_account_reads_with_the_governance_routes() {
@@ -1380,6 +1439,7 @@ mod governance_account_reads_http {
             "/v1/gov/economics/receipts/{id}",
             "/v1/gov/economics/facilities/{id}/petitions/{case}",
             "/v1/gov/economics/facilities/{id}/participation",
+            "/v1/gov/economics/facilities/{id}/participation/me",
         ] {
             let mounted = manifest.explicit_routes().iter();
             assert_eq!(mounted.filter(|route| route.path() == path).count(), 1);

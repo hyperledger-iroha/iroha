@@ -1,6 +1,9 @@
 //! Shared real four-validator network builders and signed fee funding for the Parliament corridors.
 //! All transitions are submitted as signed transactions; there is no direct certificate/state setup.
+#[path = "sora_parliament_replay.rs"]
+mod evidence;
 use super::*;
+pub(crate) use evidence::Sample;
 use iroha::data_model::prelude::AssetId;
 
 /// Positive corridor genesis: proof-valid beacon custody and the short signed `NPoS` epoch
@@ -90,11 +93,12 @@ pub fn builder_with_signer_modes(
 
 // Caller-registered citizens are absent from the network's fee bootstrap. Fund them with
 // ordinary signed transfers using the exact XOR definition in the signed NPoS parameters.
+// Report the number of signed batches so an isolated corridor can track its exact tip.
 pub async fn fund_citizen_fees(
     network: &iroha_test_network::Network,
     client: &Client,
     citizens: &[AccountId],
-) -> Result<()> {
+) -> Result<u64> {
     let mut snapshots = network
         .genesis_isi()
         .iter()
@@ -128,7 +132,9 @@ pub async fn fund_citizen_fees(
             .intrinsic
             .max_transcripts,
     )?;
-    for batch in citizens.chunks(transfers_per_transaction) {
+    let batches = citizens.chunks(transfers_per_transaction);
+    let count = u64::try_from(batches.len())?;
+    for batch in batches {
         submit_parliament_instructions(
             client,
             batch.iter().map(|citizen| {
@@ -141,6 +147,135 @@ pub async fn fund_citizen_fees(
         )
         .await?;
     }
+    Ok(count)
+}
+
+/// Kura can persist the carrier before the peer publishes its State. Require
+/// every peer to expose the exact expected height before inspecting the result.
+pub async fn observe_economic_height(
+    network: &iroha_test_network::Network,
+    height: u64,
+) -> Result<()> {
+    network.ensure_blocks(height).await?;
+    for peer in network.peers() {
+        observe_exact_height(&peer.client(), height, "economic State publication").await?;
+    }
+    Ok(())
+}
+
+/// Keep independently replayable public evidence from this synthetic network
+/// separate from the nodes' configuration, logs and signing material. Witnesses
+/// may differ across validators. The certified context and World roots must agree.
+pub(crate) async fn retain_economic_history(
+    network: &iroha_test_network::Network,
+    tip: u64,
+    sample: Sample,
+) -> Result<()> {
+    use iroha_data_model::sumeragi_finality::{
+        FinalityValidator, SumeragiFinalityProof, SumeragiFinalityVerifier,
+    };
+    use std::fs;
+
+    let dir = network.env_dir().join("economic-evidence");
+    fs::create_dir_all(&dir)?;
+    let genesis = network.native_genesis_provisioning_bundle()?;
+    fs::write(dir.join("manifest.json"), genesis.manifest_json)?;
+    fs::write(dir.join("genesis.wire"), genesis.signed_wire)?;
+    fs::write(dir.join("signer.pub"), genesis.public_key.to_string())?;
+    fs::write(dir.join("genesis.hash"), genesis.block_hash.to_string())?;
+    let manifest = norito::json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+    let anchor = iroha_genesis::validate_prepared_genesis_bundle(
+        &fs::read(dir.join("genesis.wire"))?,
+        &manifest,
+        &genesis.public_key,
+        genesis.block_hash,
+    )?;
+    let mut context = None;
+    for (index, peer) in network.peers().iter().enumerate() {
+        let validators = anchor
+            .validator_pops()
+            .iter()
+            .map(|(key, pop)| FinalityValidator {
+                public_key: key.clone(),
+                proof_of_possession: pop.clone(),
+            })
+            .collect();
+        let mut replay =
+            SumeragiFinalityVerifier::new(anchor.block(), network.chain_id().as_ref(), validators)?;
+        let path = dir.join(format!("validator-{index}"));
+        fs::create_dir(&path)?;
+        let common = dir.clone();
+        let mut previous = None;
+        let (_, last) = finality::visit_certified_prefix(
+            network,
+            &peer.client(),
+            tip,
+            move |proof, certified| {
+                let height = certified.height();
+                // Re-read the actual retained bytes through an independent verifier.
+                let saved = path.join(format!("{height:04}.nrt"));
+                fs::write(&saved, norito::encode_canonical(proof)?)?;
+                let proof: SumeragiFinalityProof = norito::decode_canonical(&fs::read(saved)?)?;
+                let restored = replay.verify(&proof)?;
+                assert_eq!(restored.context_id(), certified.context_id());
+                let execution = restored.execution();
+                assert_eq!(restored.header().prev_block_hash(), previous);
+                previous = Some(restored.block().hash());
+                let compare = |height: u64, kind: &str, id: String| -> Result<()> {
+                    let file = common.join(format!("{height:04}.{kind}"));
+                    if index == 0 {
+                        fs::write(file, id)?;
+                    } else {
+                        assert_eq!(fs::read_to_string(file)?, id);
+                    }
+                    Ok(())
+                };
+                compare(height, "context", certified.context_id().to_string())?;
+                compare(
+                    height,
+                    "executed",
+                    hex::encode(execution.world_state_root.0),
+                )?;
+                // Publication includes changes after execution. Only the next
+                // certified pre-state authenticates that published World.
+                if height > 1 {
+                    compare(
+                        height - 1,
+                        "published",
+                        hex::encode(execution.parent_world_state_root.0),
+                    )?;
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        assert_eq!(last.height(), tip);
+        assert_eq!(*context.get_or_insert(last.context_id()), last.context_id());
+    }
+    assert_eq!(network.peers().len(), VALIDATOR_COUNT);
+    // Run the offline reader with pins from this fixture, independent of
+    // the retained files. Keep the handoff format executable in CI.
+    evidence::verify(
+        sample,
+        &dir,
+        &genesis.public_key.to_string(),
+        &genesis.block_hash.to_string(),
+        tip,
+        &context
+            .ok_or_else(|| eyre!("empty validator history"))?
+            .to_string(),
+    )?;
+    // Network::drop removes a successful run. Move only the checked public
+    // records to a private sibling. Do not retain validator working directories.
+    let saved = tempfile::Builder::new().prefix("parliament-").tempdir_in(
+        network
+            .env_dir()
+            .parent()
+            .ok_or_else(|| eyre!("missing network parent"))?,
+    )?;
+    std::fs::rename(&dir, saved.path().join("economic-evidence"))?;
+    let path = saved.keep().join("economic-evidence");
+    eprintln!("Parliament economic proofs at {}", path.display());
     Ok(())
 }
 
@@ -150,17 +285,27 @@ pub async fn fund_citizen_fees(
 pub async fn assert_economic_release_refused(
     network: &iroha_test_network::Network,
     operation: &iroha_data_model::governance::economics::OperationV1,
+    prior: u64,
 ) -> Result<u64> {
     use iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1;
     let client = network.client();
-    let height = tick(&client, "economic refusal admission control").await?;
-    network.ensure_blocks(height).await?;
+    let height = prior
+        .checked_add(EXECUTION_CARRIER_BLOCKS)
+        .ok_or_else(|| eyre!("economic admission control height overflow"))?;
+    tick(&client, "economic refusal admission control").await?;
+    observe_economic_height(network, height).await?;
     let (_, control) = finality::certified_block(network, &client, height).await?;
     let request = ExecuteEconomicOperationV1::new(operation)
         .map_err(|r| eyre!("could not encode the release operation {r:?}"))?;
     let transaction = submission::prepare_parliament_transaction(&client, [request]).await?;
     transaction.verify_signature()?;
     let wire = transaction.encode_wire_v1()?;
+    let evidence = network
+        .env_dir()
+        .join("economic-evidence")
+        .join(format!("admission-{height}"));
+    std::fs::create_dir_all(&evidence)?;
+    std::fs::write(evidence.join("signed-request.wire"), &wire)?;
     // The SDK's submission report formats queue errors as text. Preserve the
     // typed Norito envelope by sending the unchanged SDK-signed V1 frame.
     let http = reqwest::Client::builder()
@@ -168,7 +313,7 @@ pub async fn assert_economic_release_refused(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(OPERATION_TIMEOUT)
         .build()?;
-    for peer in network.peers() {
+    for (index, peer) in network.peers().iter().enumerate() {
         let mut response = http
             .post(format!("{}/v1/pipeline/transactions", peer.torii_url()))
             .header("Content-Type", "application/x-norito")
@@ -217,6 +362,7 @@ pub async fn assert_economic_release_refused(
         assert_eq!(receipt.height, height);
         assert_eq!(head.network, receipt.network);
         assert!(head.head.is_none() && receipt.receipt.is_none());
+        std::fs::write(evidence.join(format!("refusal-{index}.nrt")), body)?;
     }
     Ok(height)
 }

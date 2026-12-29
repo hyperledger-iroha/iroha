@@ -1537,6 +1537,7 @@ fn parliament_network_corridor_has_no_legacy_or_consensus_bypass_surface() {
         include_str!("sora_parliament_lifecycle_smoke.rs"),
         include_str!("sora_parliament_lifecycle_support.rs"),
         include_str!("sora_parliament_enactment.rs"),
+        include_str!("sora_parliament_replay.rs"),
         include_str!("sora_parliament_funded.rs"),
         include_str!("sora_parliament_no_result_paths.rs"),
         include_str!("sora_parliament_failure_paths.rs"),
@@ -1699,7 +1700,7 @@ async fn economic_release_before_grant() -> Result<()> {
         .await?
         .ok_or_else(|| eyre!("economic qualification requires four real validators"))?;
     assert_eq!(network.peers().len(), 4);
-    network.ensure_blocks(1).await?;
+    enactment::observe_economic_height(&network, 1).await?;
     let mut op = OperationV1 {
         facility: [1; 32],
         business: [2; 32],
@@ -1708,7 +1709,7 @@ async fn economic_release_before_grant() -> Result<()> {
         prior: 0,
         action: ActionV1::Release([5; 32]),
     };
-    let tip = enactment::assert_economic_release_refused(&network, &op).await?;
+    let tip = enactment::assert_economic_release_refused(&network, &op, 1).await?;
     let hash = exact_block(&network.client(), tip, &network).await?.hash();
     let layers = network.config_layers().collect::<Vec<_>>();
     for peer in network.peers() {
@@ -1719,14 +1720,16 @@ async fn economic_release_before_grant() -> Result<()> {
         )
         .await??;
         tokio::time::timeout(network.sync_timeout(), peer.once_block(tip)).await?;
+        observe_exact_height(&peer.client(), tip, "economic refusal restart").await?;
         assert_eq!(
             exact_block(&peer.client(), tip, &network).await?.hash(),
             hash
         );
     }
-    enactment::assert_economic_release_refused(&network, &op).await?;
+    let tip = enactment::assert_economic_release_refused(&network, &op, tip).await?;
     op.action = ActionV1::Release([6; 32]);
-    enactment::assert_economic_release_refused(&network, &op).await?;
+    let tip = enactment::assert_economic_release_refused(&network, &op, tip).await?;
+    enactment::retain_economic_history(&network, tip, enactment::Sample::Admission).await?;
     network.shutdown().await;
     Ok(())
 }

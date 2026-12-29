@@ -14,6 +14,7 @@ pub(super) struct Reconciliation {
     lost: u64,
     recovered: u64,
     fees: u64,
+    pending_fees: u64,
     junior_open: u64,
     junior_undrawn: u64,
     junior_released: u64,
@@ -39,6 +40,7 @@ impl Reconciliation {
         self.lost = add(self.lost, loan.lost)?;
         self.recovered = add(self.recovered, loan.recovered)?;
         self.fees = add(self.fees, loan.fees_paid)?;
+        self.pending_fees = add(self.pending_fees, loan.pending_fee()?)?;
         self.junior_open = add(self.junior_open, loan.junior_open)?;
         self.junior_undrawn = add(self.junior_undrawn, loan.junior_undrawn)?;
         self.junior_released = add(self.junior_released, loan.junior_released()?)?;
@@ -54,6 +56,7 @@ impl Reconciliation {
 
     pub(super) fn check(&self, b: &Book) -> Result<()> {
         let t = b.totals;
+        add(self.fees, self.pending_fees)?;
         let held = add(add(self.owed, b.civic_balance)?, t.administration)?;
         let senior_paid = sub(self.released, self.junior_released)?;
         let senior_open = sub(self.outstanding, self.junior_open)?;
@@ -78,6 +81,7 @@ impl Reconciliation {
             || self.lost != t.realized
             || self.recovered != t.recovered
             || self.fees != t.fees
+            || self.pending_fees != b.pending_fees
             || self.released != t.released
             || self.junior_undrawn != t.junior_undrawn
             || self.junior_released != t.junior_released

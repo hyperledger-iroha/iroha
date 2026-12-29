@@ -297,6 +297,48 @@ fn g06_aged_exit_coupons_arrears_and_recovery_keep_original_priority() {
 }
 
 #[test]
+fn g06_invoice_draws_consume_operating_cash_before_owner_earmarks() {
+    let invoice = |amount, price| {
+        let mut action = close(2);
+        if let Close {
+            ref mut report,
+            ref mut xor,
+            ..
+        } = action
+        {
+            report.draw = amount;
+            *xor = price;
+        }
+        action
+    };
+    // One outside unit costs the quoted number of XOR. Begin with 20
+    // operating and 80 owner XOR. The ordinary reserve target is 20.
+    for (amount, price, owner, operating) in [
+        (10, 1, 80, 10),
+        (10, 2, 80, 0),
+        (7, 3, 79, 0),
+        (10, 10, 0, 0),
+    ] {
+        let mut b = book(terms(), 80);
+        accepted(&mut b, 7, invoice(amount, price));
+        assert_eq!(b.import_balances(), (owner, operating));
+        assert_eq!(b.flows().imports, amount * price);
+        assert_eq!(b.capital().unwrap().import_gap, amount * price);
+        for q in 3..=5 {
+            accepted(&mut b, 5 + q, close(q));
+            assert_eq!(b.flows().released, 0);
+        }
+        // Four new clean closes can return only the unused operating lot.
+        accepted(&mut b, 11, close(6));
+        assert_eq!(b.flows().released, operating);
+        assert_eq!(b.import_balances(), (owner, 0));
+    }
+    let mut b = book(terms(), 80);
+    refused(&mut b, 7, invoice(1, 101), R::Limit);
+    assert_eq!(b.import_balances(), (80, 20));
+}
+
+#[test]
 fn g06_owner_escrow_survives_stress_and_operating_releases_only_once() {
     let mut b = book(terms(), 20);
     for q in 2..=3 {
@@ -423,6 +465,62 @@ fn g06_recovery_requires_consecutive_clean_closes() {
         *resolution = true;
     }
     assert_eq!(accepted(&mut b, 11, resolution).regime, RegimeV1::Black);
+}
+
+#[test]
+fn g06_a_yellow_close_cannot_qualify_for_green_lending() {
+    let mut t = terms();
+    t.cap = 301;
+    t.reserve.junior_buffer = 200;
+    t.reserve.recovery_closes = 2;
+    let mut b = book(t, 100);
+    // The first close has minimum coverage but exactly meets the buffer.
+    let first = b.capital().unwrap().close(t.reserve, 1, 0, None).unwrap();
+    assert_eq!(first.result, b.assessment().unwrap());
+    assert_eq!(
+        (first.result.regime, first.result.equity),
+        (RegimeV1::Red, 200)
+    );
+    let deposit = Deposit {
+        rank: Junior,
+        amount: 1,
+        maturity: 0,
+    };
+    assert_eq!(accepted(&mut b, 7, deposit).regime, RegimeV1::Red);
+    let yellow = accepted(&mut b, 8, close(2));
+    let second = b
+        .capital()
+        .unwrap()
+        .close(t.reserve, 2, 0, Some(&first))
+        .unwrap();
+    assert_eq!(yellow, second.result);
+    assert_eq!((yellow.regime, yellow.headroom), (RegimeV1::Yellow, 100));
+    let fund = Fund {
+        senior: 0,
+        junior: 101,
+        paid: 101,
+        sponsored: 0,
+        due: 12,
+        fee: 0,
+    };
+    refused(&mut b, 9, fund, R::Limit);
+    let green = accepted(&mut b, 9, close(3));
+    let third = b
+        .capital()
+        .unwrap()
+        .close(t.reserve, 3, 0, Some(&second))
+        .unwrap();
+    assert_eq!(green, third.result);
+    assert_eq!((green.regime, green.headroom), (RegimeV1::Green, 201));
+    accepted(&mut b, 10, fund);
+    // A mid-quarter impairment downgrades immediately. Reversing the mark
+    // cannot recover the prior streak or turn a revaluation into cash.
+    for (id, value) in [(11, 100), (12, 101)] {
+        let r = accepted(&mut b, id, Mark { loan: 10, value });
+        assert_eq!((r.regime, r.distributable), (RegimeV1::Yellow, 0));
+    }
+    assert_eq!(accepted(&mut b, 13, close(4)).regime, RegimeV1::Yellow);
+    assert_eq!(accepted(&mut b, 14, close(5)).regime, RegimeV1::Green);
 }
 
 #[test]

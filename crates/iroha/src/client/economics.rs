@@ -2,11 +2,17 @@
 
 use super::*;
 use iroha_data_model::governance::economics::{
-    Id, MAX_OPERATION_BYTES,
+    Id, MAX_OPERATION_BYTES, RefusalV1,
     authority::EconomicActionV1,
-    civic::{AccreditationV1, CivicActionV1, FilingV1, PetitionCommandV1, PetitionStepV1},
-    read_frame,
-    reads::{FacilityReadV1, OrderReadV1, ParticipationReadV1, PetitionReadV1, ReceiptReadV1},
+    civic::{
+        AccreditationV1, CivicActionV1, FilingV1, MAX_CIVIC_ACCOUNTS, MaterialKindV1 as Kind,
+        PetitionCommandV1, PetitionPhaseV1 as Phase, PetitionStatusV1, PetitionStepV1,
+    },
+    digest, read_frame,
+    reads::{
+        DocketV1, FacilityReadV1, OrderReadV1, OwnParticipationReadV1, ParticipationReadV1,
+        PetitionReadV1, ReceiptReadV1,
+    },
 };
 use iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1;
 use iroha_torii_shared::route_catalog::runtime_governance as routes;
@@ -18,8 +24,9 @@ impl AccountClient {
     /// signed or submitted and no fee payer substitution is permitted.
     ///
     /// # Errors
-    /// Rejects a foreign observation, missing head, malformed command, another
-    /// holder's consent, stale accreditation or invalid transaction parameters.
+    /// Rejects a foreign observation, missing head, consent or filing during
+    /// closed intake, another holder's consent, stale accreditation, malformed
+    /// commands and invalid transaction parameters.
     pub fn prepare_civic_action(
         &self,
         view: &FacilityReadV1,
@@ -28,6 +35,34 @@ impl AccountClient {
         fee: FeePaymentIntent,
     ) -> Result<TransactionPayload> {
         eyre::ensure!(view.network == *self.network_id(), "foreign civic network");
+        // Intake requires acceptance of the current terms. A retained reserve
+        // can still service an earlier appeal while renewal is pending.
+        if matches!(
+            action,
+            CivicActionV1::Accept(_)
+                | CivicActionV1::Petition(PetitionCommandV1 {
+                    step: PetitionStepV1::File(_),
+                    ..
+                })
+        ) {
+            let height = view
+                .height
+                .checked_add(1)
+                .ok_or_else(|| eyre!("invalid intake height"))?;
+            let head = view
+                .head
+                .as_ref()
+                .ok_or_else(|| eyre!("missing economic facility"))?;
+            eyre::ensure!(
+                head.exposure.administration_ready
+                    && !matches!(
+                        head.action,
+                        EconomicActionV1::Suspend | EconomicActionV1::Terminate
+                    )
+                    && (head.starts..=head.review).contains(&height),
+                "economic facility closed to new civic intake"
+            );
+        }
         if let CivicActionV1::Accept(row) = action {
             eyre::ensure!(
                 self.authority() == &row.holder.account,
@@ -50,7 +85,8 @@ impl AccountClient {
     /// Check an affected principal's exact reviewed filing and prepare its
     /// unsigned payload. The delegate is authorized only for this filing. The
     /// same case ID identifies either route and the resulting public docket.
-    /// Core checks committed standing, control groups and the filing interval.
+    /// The public head omits the civic policy. Core checks that a policy is
+    /// installed, its filing deadline, standing, control groups and filing interval.
     /// The payer and its limits remain bound through fee quotation and signing.
     ///
     /// # Errors
@@ -68,17 +104,6 @@ impl AccountClient {
             .height
             .checked_add(1)
             .ok_or_else(|| eyre!("invalid filing height"))?;
-        let head = view
-            .head
-            .as_ref()
-            .ok_or_else(|| eyre!("missing economic facility"))?;
-        eyre::ensure!(
-            !matches!(
-                head.action,
-                EconomicActionV1::Suspend | EconomicActionV1::Terminate
-            ) && (head.starts..=head.review).contains(&height),
-            "economic facility closed to new filings"
-        );
         let case = filing
             .case_for(self.authority(), standing, height)
             .map_err(|reason| eyre!("invalid civic standing: {reason:?}"))?;
@@ -91,6 +116,186 @@ impl AccountClient {
             self.prepare_civic_action(view, operation, &action, fee)?,
         ))
     }
+
+    /// Prepare an unsigned challenge to a refusal or missed decision deadline.
+    /// Supply the original filing privately. Only the case and reason digests
+    /// enter the petition step. Filing delegation conveys no right of appeal.
+    /// Core checks the actual inclusion height and the current facility revision.
+    ///
+    /// # Errors
+    /// Refuses inconsistent snapshots, a changed filing, an unauthorized signer,
+    /// an empty reason, a window excluding the next block or an invalid draft.
+    pub fn prepare_economic_appeal(
+        &self,
+        view: &FacilityReadV1,
+        petition: &PetitionReadV1,
+        operation: Id,
+        filing: &FilingV1,
+        reason: Id,
+        fee: FeePaymentIntent,
+    ) -> Result<TransactionPayload> {
+        let case = digest(filing).map_err(|e| eyre!("invalid economic filing: {e:?}"))?;
+        eyre::ensure!(
+            petition.matches(self.network_id(), view.facility, case)
+                && petition.height == view.height
+                && petition
+                    .docket
+                    .as_ref()
+                    .is_some_and(|d| d.evidence == filing.evidence),
+            "economic appeal observations disagree with filing"
+        );
+        eyre::ensure!(
+            self.authority() == &filing.principal || self.authority() == &filing.speaker,
+            "economic appeal requires the principal or speaker"
+        );
+        eyre::ensure!(reason != [0; 32], "missing economic appeal reason");
+        eyre::ensure!(
+            Client::economic_appeal_height(petition)?
+                .is_some_and(|height| Some(height) == view.height.checked_add(1)),
+            "economic appeal unavailable in the next block"
+        );
+        let action = CivicActionV1::Petition(PetitionCommandV1 {
+            case,
+            step: PetitionStepV1::Appeal(reason),
+        });
+        self.prepare_civic_action(view, operation, &action, fee)
+    }
+}
+
+// Publication order is public. Authors and investigation attachments are
+// private, so the client cannot independently reconstruct the signed root.
+fn check_materials(docket: &DocketV1) -> Result<()> {
+    let s = &docket.status;
+    eyre::ensure!(
+        s.record != [0; 32]
+            && if docket.materials.is_empty() {
+                s.record == s.case
+            } else {
+                matches!(s.phase, Phase::Hearing | Phase::Closed)
+            },
+        "inconsistent economic hearing record"
+    );
+    let mut published = BTreeMap::new();
+    let mut open = BTreeSet::new();
+    for item in &docket.materials {
+        match item.kind {
+            Kind::Question => {
+                open.insert(item.content);
+            }
+            Kind::Response(id) => {
+                eyre::ensure!(
+                    published.get(&id) == Some(&Kind::Question),
+                    "unknown economic question"
+                );
+                open.remove(&id);
+            }
+            Kind::Translation(id) => {
+                eyre::ensure!(
+                    published.contains_key(&id),
+                    "unknown economic translation source"
+                );
+            }
+            _ => {}
+        }
+        eyre::ensure!(
+            item.content != [0; 32] && published.insert(item.content, item.kind).is_none(),
+            "missing or duplicate economic material"
+        );
+    }
+    eyre::ensure!(
+        open.len() == usize::from(s.unanswered),
+        "economic question count mismatch"
+    );
+    if s.phase == Phase::Closed {
+        eyre::ensure!(
+            [
+                Kind::Proposal,
+                Kind::Competing,
+                Kind::NoAction,
+                Kind::Investigation
+            ]
+            .iter()
+            .all(|required| published.values().any(|kind| kind == required))
+                && published
+                    .values()
+                    .any(|kind| matches!(kind, Kind::Translation(_))),
+            "incomplete closed economic hearing"
+        );
+    }
+    Ok(())
+}
+
+fn check_appeal_clock(s: &PetitionStatusV1, height: u64) -> Result<()> {
+    eyre::ensure!(
+        s.received > 0
+            && s.received <= height
+            && s.decision_by > s.received
+            && s.appeal_until >= s.appeal_from
+            && s.deferrals.len() <= 8,
+        "invalid economic petition dates"
+    );
+    // Every deferral adds exactly one original decision period.
+    let span = s.decision_by - s.received;
+    let periods = 1 + u64::try_from(s.deferrals.len())?;
+    eyre::ensure!(
+        span.is_multiple_of(periods),
+        "unequal economic decision periods"
+    );
+    let mut earliest = s.received;
+    let mut deadline = s.received;
+    for &(at, reason) in &s.deferrals {
+        deadline += span / periods;
+        eyre::ensure!(
+            (earliest..=deadline.min(height)).contains(&at) && reason != [0; 32],
+            "invalid economic deferral"
+        );
+        earliest = at;
+    }
+    let valid_start = if let Some(reason) = s.reason {
+        reason != [0; 32]
+            && matches!(
+                s.refusal,
+                Some(RefusalV1::Conflict | RefusalV1::Capacity | RefusalV1::Unauthorized)
+            )
+            && (earliest..=s.decision_by.min(height)).contains(&s.appeal_from)
+    } else {
+        // A challenge to silence can later encounter insufficient panel capacity.
+        s.decision_by.checked_add(1) == Some(s.appeal_from)
+            && (s.refusal.is_none()
+                || (s.appeal.is_some() && s.refusal == Some(RefusalV1::Capacity)))
+    };
+    eyre::ensure!(
+        valid_start
+            && s.eligibility != [0; 32]
+            && s.threshold > 0
+            && usize::from(s.threshold) <= MAX_CIVIC_ACCOUNTS
+            && s.support > 0
+            && usize::from(s.support) <= MAX_CIVIC_ACCOUNTS
+            && (matches!(s.phase, Phase::Withdrawn | Phase::Lapsed)
+                || (s.support < s.threshold) == (s.phase == Phase::Collecting))
+            && (s.phase == Phase::Withdrawn) == s.withdrawal.is_some()
+            && s.withdrawal != Some([0; 32])
+            && (s.phase != Phase::Refused || s.reason.is_some())
+            && (s.phase != Phase::Appealed || s.appeal.is_some())
+            && (!matches!(s.phase, Phase::DecisionDue | Phase::Collecting) || s.reason.is_none())
+            && s.appeal.is_none_or(|appeal| appeal != [0; 32]
+                && height >= s.appeal_from
+                && matches!(
+                    s.phase,
+                    Phase::Appealed | Phase::Withdrawn | Phase::Hearing | Phase::Closed
+                )),
+        "inconsistent economic remedy"
+    );
+    if let Some(order) = s.order {
+        let appeal = s
+            .appeal
+            .ok_or_else(|| eyre!("economic order without appeal"))?;
+        eyre::ensure!(
+            digest(&(s.case, appeal)) == Ok(order),
+            "economic remedy order mismatch"
+        );
+    }
+    Ok(())
 }
 
 impl Client {
@@ -181,10 +386,40 @@ impl Client {
             .replace("{case}", &hex::encode(case));
         let view: PetitionReadV1 = self.read_economics(&path, facility)?;
         eyre::ensure!(
-            view.matches(&self.network_id, facility, case),
+            view.network == self.network_id && view.facility == facility && view.case == case,
             "economic petition response binding mismatch"
         );
+        Self::economic_appeal_height(&view)?;
         Ok(view)
+    }
+
+    /// Validate a current docket and return the earliest remaining block for an
+    /// initial appeal if its status stays unchanged. Both endpoints are inclusive.
+    /// A missing, expired, challenged or otherwise ineligible case returns `None`.
+    /// This checks public consistency only. It certifies neither inclusion nor
+    /// the availability of the underlying documents.
+    ///
+    /// # Errors
+    /// Rejects inconsistent dates, case bindings, material links and question counts.
+    pub fn economic_appeal_height(view: &PetitionReadV1) -> Result<Option<u64>> {
+        eyre::ensure!(
+            view.matches(&view.network, view.facility, view.case),
+            "inconsistent economic petition"
+        );
+        let Some(docket) = &view.docket else {
+            return Ok(None);
+        };
+        let s = &docket.status;
+        check_appeal_clock(s, view.height)?;
+        check_materials(docket)?;
+        if !matches!(s.phase, Phase::DecisionDue | Phase::Refused) {
+            return Ok(None);
+        }
+        Ok(view
+            .height
+            .checked_add(1)
+            .map(|next| next.max(s.appeal_from))
+            .filter(|first| *first <= s.appeal_until))
     }
 
     /// Read privacy-filtered service results or the reason they are withheld.
@@ -206,6 +441,31 @@ impl Client {
         );
         Ok(view)
     }
+
+    /// Read the signing account's own experimental backing and service invitation.
+    /// The assigned advance does not establish an outstanding payment. An absent
+    /// assignment covers unknown facilities, unassigned accounts and expired views.
+    ///
+    /// # Errors
+    /// Rejects failed transport, noncanonical records, a foreign signer or facility,
+    /// inconsistent assignments and personal records at or after erasure.
+    pub fn get_own_economic_participation(&self, facility: Id) -> Result<OwnParticipationReadV1> {
+        let view: OwnParticipationReadV1 =
+            self.read_economics(routes::GOV_ECONOMIC_OWN_PARTICIPATION.path(), facility)?;
+        let expected = OwnParticipationReadV1::project(
+            self.network_id,
+            view.height,
+            facility,
+            self.account.clone(),
+            view.assignment,
+        )
+        .map_err(|e| eyre!("inconsistent economic assignment: {e:?}"))?;
+        eyre::ensure!(
+            expected == view,
+            "private economic participation response mismatch"
+        );
+        Ok(view)
+    }
 }
 
 #[cfg(test)]
@@ -217,19 +477,102 @@ mod tests {
         },
         tests::assert_canonical_account_signed_request,
     };
-    use iroha_data_model::governance::economics::frame;
+    use iroha_data_model::governance::economics::{civic::PublicationV1, frame};
+
+    fn pending_docket(
+        network: iroha_data_model::NetworkId,
+        facility: Id,
+        case: Id,
+    ) -> PetitionReadV1 {
+        PetitionReadV1 {
+            network,
+            height: 20,
+            facility,
+            case,
+            docket: Some(DocketV1 {
+                evidence: [33; 32],
+                materials: Vec::new(),
+                status: PetitionStatusV1 {
+                    case,
+                    received: 10,
+                    eligibility: [15; 32],
+                    threshold: 2,
+                    support: 2,
+                    phase: Phase::DecisionDue,
+                    decision_by: 20,
+                    appeal_from: 21,
+                    appeal_until: 26,
+                    deferrals: vec![(15, [65; 32])],
+                    refusal: None,
+                    reason: None,
+                    appeal: None,
+                    withdrawal: None,
+                    order: None,
+                    record: case,
+                    unanswered: 0,
+                },
+            }),
+        }
+    }
+
+    fn civic_facility(
+        network: &iroha_data_model::NetworkId,
+    ) -> iroha_data_model::governance::economics::MandateV1 {
+        use iroha_data_model::governance::economics::{
+            MandateV1,
+            civic::{CivicPolicyV1, OfficerV1},
+        };
+        let mut m: MandateV1 = read_frame(include_bytes!(
+            "../../../../fixtures/governance/parliament_funded_v1.nrt"
+        ))
+        .unwrap();
+        m.root = *network.as_bytes();
+        let officer = |id: u8| OfficerV1 {
+            account: iroha_data_model::account::AccountId::new(
+                iroha_crypto::KeyPair::try_from_seed(
+                    vec![id; 32],
+                    iroha_crypto::Algorithm::Ed25519,
+                )
+                .unwrap()
+                .public_key()
+                .clone(),
+            ),
+            group: [id; 32],
+        };
+        let mut reviewers = vec![officer(24), officer(25)];
+        reviewers.sort_unstable_by(|a, b| a.account.cmp(&b.account));
+        m.civic_policy = Some(
+            frame(&CivicPolicyV1 {
+                escrow: m.custody(),
+                registrar: officer(20),
+                auditor: officer(21),
+                agenda: officer(22),
+                investigation_treasury: officer(23),
+                reviewers,
+                review_quorum: 2,
+                threshold: 2,
+                filing_interval: 3,
+                filing_end: m.review,
+                decision_blocks: 5,
+                max_deferrals: 1,
+                appeal_blocks: 6,
+                investigation_cost: 30,
+                procedure: [26; 32],
+                experiment: None,
+            })
+            .unwrap(),
+        );
+        m
+    }
 
     #[test]
     fn sponsored_filing_binds_the_reviewed_authority_fee_and_exact_translated_form() {
         use iroha_data_model::governance::economics::{
-            ActionV1, MandateV1, TotalsV1, civic::OfficerV1, digest,
+            ActionV1, TotalsV1, civic::OfficerV1, reads::ExposureV1,
         };
         let sponsor = client_with_base_url(base_url()).account_client().unwrap();
         let principal = client_with_base_url(base_url()).account_client().unwrap();
-        let m: MandateV1 = read_frame(include_bytes!(
-            "../../../../fixtures/governance/parliament_funded_v1.nrt"
-        ))
-        .unwrap();
+        let m = civic_facility(principal.network_id());
         let filing = FilingV1 {
             principal: principal.authority().clone(),
             speaker: principal.authority().clone(),
@@ -255,6 +598,11 @@ mod tests {
         let program =
             FeeSponsorProgramId::new(sponsor.authority().clone(), "petitions".parse().unwrap());
         let fee = FeePaymentIntent::sponsor(program, 3, Vec::new(), None);
+        let totals = TotalsV1 {
+            administration: m.limits.administration,
+            custody: m.limits.administration,
+            ..TotalsV1::default()
+        };
         let view = FacilityReadV1::project(
             *principal.network_id(),
             20,
@@ -262,13 +610,79 @@ mod tests {
             Some((
                 m,
                 EconomicActionV1::Grant,
-                TotalsV1::default(),
+                totals,
                 7,
-                Default::default(),
+                ExposureV1 {
+                    administration_ready: true,
+                    ..ExposureV1::default()
+                },
             )),
         )
         .unwrap();
         let approve = CivicActionV1::Accept(standing.clone());
+        let mut renewing = view.clone();
+        renewing
+            .head
+            .as_mut()
+            .unwrap()
+            .exposure
+            .administration_ready = false;
+        assert!(
+            principal
+                .prepare_civic_action(&renewing, [40; 32], &approve, fee.clone())
+                .is_err()
+        );
+        for signer in [&principal, &sponsor] {
+            let error = signer
+                .prepare_economic_filing(&renewing, [41; 32], &standing, &filing, fee.clone())
+                .unwrap_err();
+            assert!(error.to_string().contains("closed to new civic intake"));
+        }
+        let appeal = CivicActionV1::Petition(PetitionCommandV1 {
+            case,
+            step: PetitionStepV1::Appeal([77; 32]),
+        });
+        let petition = pending_docket(view.network, view.facility, case);
+        let challenge = |signer: &AccountClient,
+                         docket: &PetitionReadV1,
+                         filing: &FilingV1,
+                         reason| {
+            signer.prepare_economic_appeal(&renewing, docket, [43; 32], filing, reason, fee.clone())
+        };
+        let draft = challenge(&principal, &petition, &filing, [77; 32]).unwrap();
+        assert_eq!(draft.fee_payment, fee);
+        let Executable::Instructions(list) = draft.instructions else {
+            panic!("native appeal instruction")
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0]
+                .as_any()
+                .downcast_ref::<ExecuteEconomicOperationV1>()
+                .unwrap()
+                .operation()
+                .unwrap(),
+            renewing.civic_operation([43; 32], &appeal).unwrap()
+        );
+        assert!(challenge(&sponsor, &petition, &filing, [77; 32]).is_err());
+        assert!(challenge(&principal, &petition, &filing, [0; 32]).is_err());
+        let mut alternate = filing.clone();
+        alternate.speaker = sponsor.authority().clone();
+        assert!(challenge(&sponsor, &petition, &alternate, [77; 32]).is_err());
+        let mut alternate_view =
+            pending_docket(view.network, view.facility, digest(&alternate).unwrap());
+        assert!(challenge(&sponsor, &alternate_view, &alternate, [77; 32]).is_ok());
+        alternate_view.height -= 1;
+        assert!(challenge(&principal, &alternate_view, &alternate, [77; 32]).is_err());
+        alternate_view.height += 1;
+        alternate_view.docket.as_mut().unwrap().evidence = [99; 32];
+        assert!(challenge(&principal, &alternate_view, &alternate, [77; 32]).is_err());
+        let mut early = petition.clone();
+        early.docket.as_mut().unwrap().status.received += 1;
+        early.docket.as_mut().unwrap().status.decision_by += 1;
+        early.docket.as_mut().unwrap().status.appeal_from += 1;
+        early.docket.as_mut().unwrap().status.appeal_until += 1;
+        assert!(challenge(&principal, &early, &filing, [77; 32]).is_err());
         let consent = principal
             .prepare_civic_action(&view, [40; 32], &approve, fee.clone())
             .unwrap();
@@ -324,6 +738,89 @@ mod tests {
             .header("content-type", APPLICATION_NORITO)
             .body(bytes)
             .unwrap()
+    }
+
+    #[test]
+    fn appeal_clock_distinguishes_inclusive_refusal_silence_and_pending_review() {
+        let client = client_with_base_url(base_url());
+        let mut view = pending_docket(client.network_id, [11; 32], [12; 32]);
+        for (at, expected) in [
+            (15, Some(21)),
+            (20, Some(21)),
+            (25, Some(26)),
+            (26, None),
+            (u64::MAX, None),
+        ] {
+            view.height = at;
+            assert_eq!(Client::economic_appeal_height(&view).unwrap(), expected);
+        }
+        view.height = 18;
+        let s = &mut view.docket.as_mut().unwrap().status;
+        s.phase = Phase::Refused;
+        s.refusal = Some(RefusalV1::Unauthorized);
+        s.reason = Some([7; 32]);
+        s.appeal_from = 18;
+        s.appeal_until = 23;
+        assert_eq!(Client::economic_appeal_height(&view).unwrap(), Some(19));
+        let s = &mut view.docket.as_mut().unwrap().status;
+        s.phase = Phase::Appealed;
+        s.appeal = Some([9; 32]);
+        assert_eq!(Client::economic_appeal_height(&view).unwrap(), None);
+        let s = &mut view.docket.as_mut().unwrap().status;
+        s.phase = Phase::Refused;
+        assert!(Client::economic_appeal_height(&view).is_err());
+    }
+
+    #[test]
+    fn petition_reader_checks_dated_extensions_and_material_references() {
+        let client = client_with_base_url(base_url());
+        let read = |view: &PetitionReadV1| {
+            capture_request(response(frame(view).unwrap()), |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .get_economic_petition(view.facility, view.case)
+            })
+            .0
+        };
+        let mut view = pending_docket(client.network_id, [11; 32], [12; 32]);
+        view.docket.as_mut().unwrap().status.deferrals[0].0 = 16;
+        assert!(read(&view).is_err());
+        view.docket.as_mut().unwrap().status.deferrals[0].0 = 15;
+        view.docket.as_mut().unwrap().status.appeal_from = 20;
+        assert!(read(&view).is_err());
+        let docket = view.docket.as_mut().unwrap();
+        docket.status.appeal_from = 21;
+        docket.status.phase = Phase::Closed;
+        docket.status.record = [56; 32];
+        docket.status.unanswered = 1;
+        let item = |kind, id| PublicationV1 {
+            kind,
+            content: [id; 32],
+        };
+        docket.materials = vec![
+            item(Kind::Proposal, 1),
+            item(Kind::Competing, 2),
+            item(Kind::Translation([2; 32]), 3),
+            item(Kind::Investigation, 4),
+            item(Kind::NoAction, 5),
+            item(Kind::Question, 6),
+            item(Kind::Question, 7),
+            item(Kind::Response([6; 32]), 8),
+            item(Kind::Response([6; 32]), 9),
+        ];
+        assert_eq!(read(&view).unwrap(), view);
+        for (index, invalid) in [
+            (2, item(Kind::Translation([4; 32]), 3)),
+            (7, item(Kind::Response([2; 32]), 8)),
+            (8, item(Kind::Response([6; 32]), 8)),
+            (8, item(Kind::Response([7; 32]), 9)),
+            (3, item(Kind::Dissent, 4)),
+        ] {
+            let mut altered = view.clone();
+            altered.docket.as_mut().unwrap().materials[index] = invalid;
+            assert!(read(&altered).is_err());
+        }
     }
 
     #[test]
@@ -483,5 +980,69 @@ mod tests {
                 .get_economic_participation(facility)
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn private_economic_participation_rejects_foreign_and_expired_assignments() {
+        use iroha_data_model::governance::economics::reads::{
+            InvitationAssignmentV1, OwnParticipationV1,
+        };
+        let client = client_with_base_url(base_url());
+        let facility = [11; 32];
+        let view = OwnParticipationReadV1 {
+            network: client.network_id,
+            height: 15,
+            facility,
+            account: client.account.clone(),
+            assignment: Some(OwnParticipationV1 {
+                campaign: [12; 32],
+                slot: 12,
+                service_end: 19,
+                erase_from: 20,
+                invitation: Some(InvitationAssignmentV1::Ordinary),
+                backing: None,
+            }),
+        };
+        let read = |answer: &OwnParticipationReadV1| {
+            capture_request(response(frame(answer).unwrap()), |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .get_own_economic_participation(facility)
+            })
+        };
+        let (result, snapshot) = read(&view);
+        assert_eq!(result.unwrap(), view);
+        assert_canonical_account_signed_request(&client, &snapshot);
+        assert_eq!(
+            snapshot.url.path(),
+            format!(
+                "/v1/gov/economics/facilities/{}/participation/me",
+                hex::encode(facility)
+            )
+        );
+        assert!(snapshot.url.query().is_none());
+        for invalid in [
+            OwnParticipationReadV1 {
+                account: client_with_base_url(base_url()).account,
+                ..view.clone()
+            },
+            OwnParticipationReadV1 {
+                facility: [42; 32],
+                ..view.clone()
+            },
+            OwnParticipationReadV1 {
+                height: 20,
+                ..view.clone()
+            },
+        ] {
+            assert!(read(&invalid).0.is_err());
+        }
+        let erased = OwnParticipationReadV1 {
+            height: 20,
+            assignment: None,
+            ..view
+        };
+        assert_eq!(read(&erased).0.unwrap(), erased);
     }
 }

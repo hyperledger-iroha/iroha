@@ -92,6 +92,25 @@ pub struct PublicationV1 {
     pub content: [u8; 32],
 }
 
+/// A review of one missing hearing document after general standing expired.
+/// Both officers sign the same terms. Only the named author can publish.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::civic::PublicationReviewV1")]
+pub struct PublicationReviewV1 {
+    /// Previously accredited author. The original role and conflicts still apply.
+    pub author: AccountId,
+    /// Digest of the author's exact expired accreditation.
+    pub standing: [u8; 32],
+    /// Docket commitment before publication, including the case identifier.
+    pub record: [u8; 32],
+    /// The only item this review can admit.
+    pub item: PublicationV1,
+    /// Commitment to the independent, document-specific eligibility decision.
+    pub evidence: [u8; 32],
+    /// Inclusive last height for this publication.
+    pub valid_through: u64,
+}
+
 /// Permissible administrative steps.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::civic::PetitionStepV1")]
@@ -132,6 +151,10 @@ pub enum PetitionStepV1 {
     /// Record expiration of an unused support or appeal window.
     #[codec(index = 11)]
     Lapse,
+    /// Registrar proposes and auditor confirms one identical publication review.
+    /// Neither endorsement publishes the item or renews general standing.
+    #[codec(index = 12)]
+    ReviewPublication(Box<PublicationReviewV1>),
 }
 
 /// A petition step always names the business case.

@@ -1,5 +1,8 @@
 //! Quarter-close guidance. Every observation is a prior-close vintage.
-use super::{BASIS, Decode, Encode, RefusalV1, narrow, reserve_room, sum};
+use super::{
+    BASIS, CapitalV1, Decode, Encode, RefusalV1, ReserveStateV1, ReserveTermsV1, narrow,
+    reserve_room, sum,
+};
 
 /// Published quarter-close report in the units and basket of the signed annex.
 /// This is an immutable input. Corrections publish another version.
@@ -40,6 +43,10 @@ pub struct ObservationV1 {
     pub realizable: u64,
     /// Stressed requirement in that unit. An observed zero is admissible.
     pub required: u64,
+    /// Independently attested pool close in the facility denomination.
+    pub capital: CapitalV1,
+    /// Newly requested principal at this close, distinct from the unfilled queue.
+    pub fresh_exits: u64,
 }
 
 /// Frozen terms of the path rule. The no-reserve case is a separate selection.
@@ -76,6 +83,8 @@ pub struct PathPolicyV1 {
     pub coverage_target_bp: Option<u32>,
     /// Required executable depth before permitting a commitment.
     pub minimum_depth: u64,
+    /// Mandatory solvency and cash floors, including in a trial without an FX target.
+    pub reserves: ReserveTermsV1,
 }
 
 /// Hysteresis state carried between closes.
@@ -93,6 +102,8 @@ pub struct BrakeStateV1 {
 pub struct QuotaV1 {
     /// Next hysteresis state.
     pub state: BrakeStateV1,
+    /// Reserve result and consecutive close history retained for the next decision.
+    pub reserves: ReserveStateV1,
     /// Annual clamped level, rounded down for reporting only.
     pub annual: u64,
     /// Market factor at the committed precision.
@@ -184,10 +195,11 @@ impl PathPolicyV1 {
         {
             return Err(RefusalV1::InvalidTerms);
         }
-        Ok(())
+        self.reserves.validate()
     }
 
-    /// Validate the exact prior-close vintage and apply all four factors.
+    /// Validate the prior-close vintage and apply all five factors in one rounding.
+    /// Corrections use the preceding quarter's history, never their own earlier revision.
     /// The caller resolves the record by its authenticated evidence commitment.
     ///
     /// # Errors
@@ -198,6 +210,7 @@ impl PathPolicyV1 {
         period: u64,
         now: u64,
         previous: BrakeStateV1,
+        prior_reserves: Option<&ReserveStateV1>,
         observation: Option<&ObservationV1>,
     ) -> Result<QuotaV1, RefusalV1> {
         self.validate()?;
@@ -266,16 +279,29 @@ impl PathPolicyV1 {
                 BASIS
             }
         };
-        let factors = [factor(inflation), factor(loss), market_bp, coverage_bp]
-            .into_iter()
-            .map(u128::from)
-            .product::<u128>();
-        // A u64 times BASIS^5 could overflow u128. Split off the fractional
-        // annual unit, preserving the carry into the final division exactly.
-        let scaled = u128::from(annual) * factors + (annual_scaled % unit) * factors / unit;
+        let reserves = x
+            .capital
+            .close(self.reserves, x.quarter, x.fresh_exits, prior_reserves)?;
+        let factors = [
+            factor(inflation),
+            factor(loss),
+            market_bp,
+            coverage_bp,
+            reserves.result.credit_bp,
+        ]
+        .into_iter()
+        .map(u128::from)
+        .product::<u128>();
+        // Six fixed-point factors, including the path coefficient, can overflow
+        // u128 in one product. Divide the annual input into two limbs. After
+        // checking the annual amount fits u64 the high product is < 2^64 * 10^16.
+        // Dropping only a fraction of the final numerator preserves its floor.
+        let radix = unit * unit;
+        let scaled = (annual_scaled / radix) * factors + (annual_scaled % radix) * factors / radix;
         let budget = narrow(scaled / (4 * unit.pow(4)))?;
         Ok(QuotaV1 {
             state: BrakeStateV1 { inflation, loss },
+            reserves,
             annual,
             market_bp,
             coverage_bp,
@@ -318,6 +344,8 @@ pub struct DrawSlotV1 {
 }
 
 /// Check an entire ordered schedule under flat guidance before booking any slot.
+/// The first positive issue must absorb at least the carry outstanding at approval.
+/// A delayed start cannot claim credit for intervening budgets before they close.
 /// Returns cumulative *new* issuance to reserve against the gross ceiling.
 ///
 /// # Errors
@@ -331,10 +359,15 @@ pub fn project_schedule(
     if slots.is_empty() || slots.len() > 256 {
         return Err(RefusalV1::InvalidTerms);
     }
+    let initial_carry = carry;
     let mut requested = 0;
     for slot in slots {
         if let Some(cap) = slot.hard_cap {
             reserve_room(cap, slot.due, 0, slot.proposed)?;
+        }
+        if requested == 0 && slot.proposed > 0 {
+            // Existing commitments may have increased the projected overshoot.
+            carry = carry.max(initial_carry);
         }
         let close = quarter_close(carry, slot.due, budget)?;
         if slot.proposed > close.available {

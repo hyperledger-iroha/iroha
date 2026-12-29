@@ -1058,6 +1058,12 @@ admits `CreateEconomicAttempt` on the global root only with the selected G3 resu
 qualified binding ballot. Admission through the generic anonymous creator and timed OVN is closed.
 Candidate testing and runtime bootstrap confer no economic authority.
 
+The economic change set follows installation of anonymous Parliament. The release
+catalog compiles the economic handler against the selected Parliament owner's
+services, storage, events, permissions and callable interfaces. All four anonymous
+bindings must agree on that owner. The change installs the economic table and
+leaves the root's services profile unchanged.
+
 The [motion](../crates/iroha_data_model/src/governance/economics/authority.rs) binds the signed
 proposer, facility, precise mandate frame including quantitative annex, action, predecessor and
 separate public finding roots for Rules, Agenda, Interest, Review, Coordination, MPC, FMA and
@@ -1108,6 +1114,26 @@ the previous owner in that order, atomically. Suspension and resumption cannot c
 requirement. Once the last claim, civic balance and unpaid service duty end, a former funder can
 claim its own reserve without waiting for the successor's deadline. After expiry or termination
 any signer can trigger that same refund to the recorded owner.
+
+For an unreserved order, subscription and reservation both close at the earliest of the
+first scheduled draw, title expiry and selected quote expiry, inclusive. A missed deadline
+allows a keeper to trigger a refund even if the quote names a much later expiry.
+After full principal repayment either the producer or buyer can pay an earned fee from
+their own balance. A write-off or cancelled milestone cannot generate that fee.
+Subscription reserves space in the cumulative fee counter for the full quoted amount.
+An amendment preserves that price. Payment moves it from pending to earned, while
+cancellation or write-off frees the unused space. Replay reconstructs both amounts.
+The vault checks each debit in order with a 128-bit temporary balance and checks the
+64-bit limit again at settlement. This allows a matched payment through a full vault.
+Expiry and maturity must leave a later representable height for refunds and workout.
+
+The civic docket reserves room for each missing class of hearing material. A duplicate
+class or optional question cannot consume the last slot for a competing proposal,
+investigation, translation, original proposal or no-action alternative. A late observation
+of a valid sponsorship draw still records the allocation. Once the service window has
+closed it cannot create invitations or count absent responses. The campaign uses the
+last confirmed service eligibility, completed service count and validity date at cutoff.
+A subsequent renewal of petition standing cannot extend campaign eligibility.
 
 ## SCCP launch gate
 

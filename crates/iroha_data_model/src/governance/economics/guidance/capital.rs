@@ -222,9 +222,44 @@ pub struct ReserveTermsV1 {
     pub yellow_bp: u16,
 }
 
+impl ReserveTermsV1 {
+    /// Check the policy even when a distressed balance would bypass its buffers.
+    /// A zero Yellow allowance explicitly stops new lending in that regime.
+    ///
+    /// # Errors
+    /// Rejects empty recovery windows, an unreduced Yellow allowance and
+    /// thresholds outside the denomination's minor-unit range.
+    pub fn validate(&self) -> Result<(), RefusalV1> {
+        if self.recovery_closes == 0 || u64::from(self.yellow_bp) >= BASIS {
+            return Err(RefusalV1::InvalidTerms);
+        }
+        sum([self.junior_floor, self.junior_buffer])?;
+        sum([self.cash_floor, self.cash_buffer])?;
+        Ok(())
+    }
+
+    /// Least restrictive regime a completed run permits. A Yellow close
+    /// qualifies for minimum coverage only. Deterioration still applies at once.
+    pub(super) fn recovery_floor(
+        &self,
+        baseline: RegimeV1,
+        qualified: u32,
+        green: u32,
+    ) -> RegimeV1 {
+        if green >= self.recovery_closes {
+            RegimeV1::Green
+        } else if qualified >= self.recovery_closes {
+            baseline.min(RegimeV1::Yellow)
+        } else {
+            baseline
+        }
+    }
+}
+
 /// The closing balance sheet. All money is in XOR minor units.
 /// Phoenix certificates are never counted as reserve assets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::guidance::CapitalV1")]
 pub struct CapitalV1 {
     /// Cleared pool cash, excluding separately segregated escrow.
     pub cash: u64,
@@ -238,7 +273,7 @@ pub struct CapitalV1 {
     pub arrears: u64,
     /// Next coupon payable.
     pub coupon: u64,
-    /// Aggregate unfilled exit requests.
+    /// Aggregate unfilled senior exits, already included in `senior`.
     pub queued: u64,
     /// Dedicated callable first-loss funds outside the pool.
     pub protection: u64,
@@ -254,9 +289,11 @@ pub struct CapitalV1 {
 }
 
 /// Independent equity, liquidity and distribution measurements.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::guidance::CapitalResultV1")]
 pub struct CapitalResultV1 {
-    /// Signed marked equity after senior debt and arrears.
+    /// Signed marked equity after senior debt and arrears. An inconsistent
+    /// close recognizes at least the queued amount as debt.
     pub equity: i128,
     /// Immediate free cash after earmarks, arrears, coupon and queued claims.
     pub liquid: u64,
@@ -272,7 +309,136 @@ pub struct CapitalResultV1 {
     pub credit_bp: u64,
 }
 
+/// Derived close retained by the facility. Regime and recovery counters are
+/// computed from accepted observations, never supplied by the publisher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::guidance::ReserveStateV1")]
+pub struct ReserveStateV1 {
+    /// Quarter of the most recent accepted balance sheet.
+    pub quarter: u64,
+    /// Policy-constrained balances and lending allowance at the close.
+    pub result: CapitalResultV1,
+    terms: ReserveTermsV1,
+    capital: CapitalV1,
+    baseline: RegimeV1,
+    fresh: [u64; 4],
+    length: u8,
+    qualified: u32,
+    green: u32,
+}
+
+impl ReserveStateV1 {
+    /// Validate the retained rolling window and recompute the last assessment.
+    /// Historical continuity is established by replaying the ordered entries.
+    ///
+    /// # Errors
+    /// Refuses malformed windows, impossible recovery counts or a result
+    /// inconsistent with the retained measurements.
+    pub fn validate(&self) -> Result<(), RefusalV1> {
+        let n = usize::from(self.length);
+        if !(1..=self.fresh.len()).contains(&n)
+            || u64::from(self.length - 1) > self.quarter
+            || self.fresh[n..].iter().any(|&v| v != 0)
+            || self.green > self.qualified
+            || self.qualified > self.terms.recovery_closes
+            || u64::from(self.qualified.saturating_sub(1)) > self.quarter
+            || (n < self.fresh.len() && self.qualified > u32::from(self.length))
+            || (self.quarter == 0 && self.baseline != RegimeV1::Green)
+            || (self.quarter > 0 && n == 1 && self.baseline < RegimeV1::Red)
+        {
+            return Err(RefusalV1::Evidence);
+        }
+        let fresh = &self.fresh[..n];
+        let instant = self.capital.assess(self.terms, RegimeV1::Green, 0, fresh)?;
+        if (self.qualified > 0) != (instant.regime <= RegimeV1::Yellow)
+            || (self.green > 0) != (instant.regime == RegimeV1::Green)
+            || self.result != self.assessment(fresh)?
+        {
+            return Err(RefusalV1::Evidence);
+        }
+        Ok(())
+    }
+
+    fn assessment(&self, fresh: &[u64]) -> Result<CapitalResultV1, RefusalV1> {
+        let floor = self
+            .terms
+            .recovery_floor(self.baseline, self.qualified, self.green);
+        self.capital.assess(self.terms, floor, 0, fresh)
+    }
+}
+
 impl CapitalV1 {
+    /// Close a productive-credit quarter using the preceding accepted State.
+    /// A correction replaces the current observation by starting from the same
+    /// predecessor. A gap drops stale withdrawal history. A change in policy
+    /// restarts qualification without discarding consecutive exit measurements.
+    ///
+    /// # Errors
+    /// Rejects repeated or older quarters, invalid prior State, malformed terms
+    /// and unrepresentable obligations.
+    pub fn close(
+        &self,
+        terms: ReserveTermsV1,
+        quarter: u64,
+        fresh_exits: u64,
+        previous: Option<&ReserveStateV1>,
+    ) -> Result<ReserveStateV1, RefusalV1> {
+        terms.validate()?;
+        let mut fresh = [0; 4];
+        let mut length = 0u8;
+        let mut qualified = 0u32;
+        let mut green = 0u32;
+        let mut baseline = if quarter == 0 {
+            RegimeV1::Green
+        } else {
+            RegimeV1::Red
+        };
+        if let Some(old) = previous {
+            if old.quarter >= quarter {
+                return Err(RefusalV1::Stale);
+            }
+            old.validate()?;
+            baseline = old.result.regime.max(RegimeV1::Red);
+            if old.quarter.checked_add(1) == Some(quarter) {
+                fresh = old.fresh;
+                length = old.length;
+                if old.terms == terms {
+                    baseline = old.result.regime;
+                    qualified = old.qualified;
+                    green = old.green;
+                }
+            }
+        }
+        if usize::from(length) == fresh.len() {
+            fresh.rotate_left(1);
+            length -= 1;
+        }
+        fresh[usize::from(length)] = fresh_exits;
+        length += 1;
+        let recent = &fresh[..usize::from(length)];
+        let instant = self.assess(terms, RegimeV1::Green, 0, recent)?;
+        let count = |prior: u32, meets: bool| {
+            if meets {
+                prior.saturating_add(1).min(terms.recovery_closes)
+            } else {
+                0
+            }
+        };
+        let mut state = ReserveStateV1 {
+            quarter,
+            result: instant,
+            terms,
+            capital: *self,
+            baseline,
+            fresh,
+            length,
+            qualified: count(qualified, instant.regime <= RegimeV1::Yellow),
+            green: count(green, instant.regime == RegimeV1::Green),
+        };
+        state.result = state.assessment(recent)?;
+        Ok(state)
+    }
+
     /// Project eleven quarters of exits using one to four recent observations.
     /// Worsening is immediate. Improvements require a completed run of healthy
     /// closes, including the current close, supplied from prior State.
@@ -286,10 +452,8 @@ impl CapitalV1 {
         healthy_closes: u32,
         fresh: &[u64],
     ) -> Result<CapitalResultV1, RefusalV1> {
-        if self.earmarks > self.cash
-            || terms.recovery_closes == 0
-            || u64::from(terms.yellow_bp) >= BASIS
-        {
+        terms.validate()?;
+        if self.earmarks > self.cash {
             return Err(RefusalV1::InvalidTerms);
         }
         if fresh.is_empty() || fresh.len() > 4 {
@@ -297,14 +461,18 @@ impl CapitalV1 {
         }
         let forecast = mul_ceil(sum(fresh.iter().copied())?, 11, fresh.len() as u64)?;
         let projected_exits = sum([self.queued, forecast])?;
+        // Retain an inconsistent close as evidence of distress. Rejecting it
+        // outright could leave a preceding Green assessment in force. The
+        // queue is a subset of senior debt, so never sum the two balances.
         let equity = i128::from(self.cash - self.earmarks) + i128::from(self.marked)
-            - i128::from(self.senior)
+            - i128::from(self.senior.max(self.queued))
             - i128::from(self.arrears);
         let due = sum([self.earmarks, self.arrears, self.coupon, self.queued])?;
         let liquid = self.cash.saturating_sub(due);
         let candidate = if self.resolution || equity < 0 {
             RegimeV1::Black
         } else if !self.healthy
+            || self.queued > self.senior
             || self.import_gap != 0
             || self.cash < due
             || self.protection < terms.protection_floor
@@ -356,3 +524,6 @@ impl CapitalV1 {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

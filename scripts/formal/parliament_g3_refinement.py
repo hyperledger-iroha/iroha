@@ -26,6 +26,8 @@ SCCP = "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime
 ECONOMICS = "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/economics.rs"
 AUTHORITY = "crates/iroha_core/src/governance/economic_authority.rs"
 GUIDANCE = "crates/iroha_data_model/src/governance/economics/guidance.rs"
+QUOTA = "crates/iroha_data_model/src/governance/economics/guidance/quota.rs"
+CAPITAL = "crates/iroha_data_model/src/governance/economics/guidance/capital.rs"
 PAID_COST = "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs"
 BOOK = "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs"
 AUTHORITY_MODEL = "crates/iroha_data_model/src/governance/economics/authority.rs"
@@ -70,7 +72,7 @@ MODULES = {
     };""",),
     "crates/iroha_data_model/src/governance/mod.rs": ("pub mod anonymous_ballot;", "pub mod economics;"),
     "crates/iroha_data_model/src/governance/economics.rs": ("pub mod guidance;", "pub mod authority;"),
-    GUIDANCE: ("mod paid_cost;", "pub const BASIS: u64 = 10_000;"),
+    GUIDANCE: ("mod quota;", "mod capital;", "mod paid_cost;", "pub const BASIS: u64 = 10_000;"),
     "crates/iroha_core/src/smartcontracts/isi/mod.rs": ("pub mod producer_finance;",),
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs": ("mod book;",),
     "crates/iroha_data_model/src/governance/anonymous_ballot.rs": ("mod purpose;", "mod governance_certificate;"),
@@ -156,6 +158,12 @@ ITEMS = {
     "economic_successor": (BOOK, "Book", "pub(super) fn successor("),
     "economic_close": (BOOK, "Book", "pub(super) fn close_administration("),
     "economic_admits": (BOOK, "Book", "pub(super) fn admits("),
+    "economic_assess": (CAPITAL, "CapitalV1", "pub fn assess("),
+    "economic_quota": (QUOTA, "PathPolicyV1", "pub fn quota("),
+    "economic_guidance": (BOOK, "Book", "pub(super) fn guidance_period("),
+    "economic_quarter": (QUOTA, None, "pub fn quarter_close("),
+    "economic_projection": (QUOTA, None, "pub fn project_schedule("),
+    "economic_schedule": (BOOK, "Book", "fn schedule("),
     "economic_ceil": (GUIDANCE, None, "pub fn mul_ceil("),
     "economic_clear": (PAID_COST, "PaidBatchV1", "pub fn clear("),
     "economic_seal": (BOOK, "Book", "pub(super) fn seal_clearing("),
@@ -1265,6 +1273,391 @@ rule("economic_admits", """pub(super) fn admits(&self, height: u64) -> bool {
   decide (action ≠ .terminate ∧ action ≠ .suspend ∧ start ≤ height ∧ height ≤ review)
 
 """)
+rule("economic_assess", """pub fn assess(
+        &self,
+        terms: ReserveTermsV1,
+        previous: RegimeV1,
+        healthy_closes: u32,
+        fresh: &[u64],
+    ) -> Result<CapitalResultV1, RefusalV1> {
+        terms.validate()?;
+        if self.earmarks > self.cash {
+            return Err(RefusalV1::InvalidTerms);
+        }
+        if fresh.is_empty() || fresh.len() > 4 {
+            return Err(RefusalV1::Evidence);
+        }
+        let forecast = mul_ceil(sum(fresh.iter().copied())?, 11, fresh.len() as u64)?;
+        let projected_exits = sum([self.queued, forecast])?;
+        let equity = i128::from(self.cash - self.earmarks) + i128::from(self.marked)
+            - i128::from(self.senior.max(self.queued))
+            - i128::from(self.arrears);
+        let due = sum([self.earmarks, self.arrears, self.coupon, self.queued])?;
+        let liquid = self.cash.saturating_sub(due);
+        let candidate = if self.resolution || equity < 0 {
+            RegimeV1::Black
+        } else if !self.healthy
+            || self.queued > self.senior
+            || self.import_gap != 0
+            || self.cash < due
+            || self.protection < terms.protection_floor
+            || liquid < terms.cash_floor
+            || equity < i128::from(terms.junior_floor)
+        {
+            RegimeV1::Red
+        } else if liquid <= sum([terms.cash_floor, terms.cash_buffer])?
+            || equity <= i128::from(sum([terms.junior_floor, terms.junior_buffer])?)
+        {
+            RegimeV1::Yellow
+        } else {
+            RegimeV1::Green
+        };
+        let regime = if healthy_closes >= terms.recovery_closes {
+            candidate
+        } else {
+            candidate.max(previous)
+        };
+        let credit_bp = match regime {
+            RegimeV1::Green => BASIS,
+            RegimeV1::Yellow => u64::from(terms.yellow_bp),
+            RegimeV1::Red | RegimeV1::Black => 0,
+        };
+        let protected = sum([terms.junior_floor, self.coupon, projected_exits])?;
+        let equity_room = u128::try_from((equity - i128::from(protected)).max(0))
+            .map_err(|_| RefusalV1::Overflow)?;
+        let cash_room = liquid
+            .saturating_sub(terms.cash_floor)
+            .saturating_sub(forecast);
+        let headroom = mul_floor(
+            narrow(equity_room.min(u128::from(cash_room)))?,
+            credit_bp,
+            BASIS,
+        )?;
+        let distributable = if regime == RegimeV1::Green {
+            self.surplus.min(headroom)
+        } else {
+            0
+        };
+        Ok(CapitalResultV1 {
+            equity,
+            liquid,
+            projected_exits,
+            headroom,
+            distributable,
+            regime,
+            credit_bp,
+        })
+    }""", """/-- Projection of credit eligibility on successful checked balances.
+The previous severity (Green 0 through Black 3) and duration are supplied
+by the ordered history reducer. No forecast or surplus can offset a breach. -/
+structure EconomicCapital where
+  cash : Nat
+  earmarks : Nat
+  marked : Nat
+  senior : Nat
+  arrears : Nat
+  coupon : Nat
+  queued : Nat
+  protection : Nat
+  gap : Nat
+  healthy : Bool
+  resolution : Bool
+  juniorFloor : Nat
+  juniorBuffer : Nat
+  cashFloor : Nat
+  cashBuffer : Nat
+  protectionFloor : Nat
+  previous : Nat
+  healthyCloses : Nat
+  recoveryCloses : Nat
+  yellow : Nat
+
+def EconomicCapital.due (c : EconomicCapital) : Nat :=
+  c.earmarks + c.arrears + c.coupon + c.queued
+
+def EconomicCapital.equity (c : EconomicCapital) : Int :=
+  Int.ofNat (c.cash - c.earmarks) + c.marked - Int.ofNat (max c.senior c.queued) - c.arrears
+
+def rustEconomicSeverity (c : EconomicCapital) : Nat :=
+  let liquid := c.cash - c.due
+  if c.resolution ∨ c.equity < 0 then 3
+  else if !c.healthy ∨ c.queued > c.senior ∨ c.gap ≠ 0 ∨ c.cash < c.due ∨ c.protection < c.protectionFloor ∨
+      liquid < c.cashFloor ∨ c.equity < c.juniorFloor then 2
+  else if liquid ≤ c.cashFloor + c.cashBuffer ∨ c.equity ≤ c.juniorFloor + c.juniorBuffer then 1
+  else 0
+
+def rustEconomicCredit (c : EconomicCapital) : Nat :=
+  let severity := if c.healthyCloses ≥ c.recoveryCloses then rustEconomicSeverity c
+    else max (rustEconomicSeverity c) c.previous
+  if severity = 0 then 10000 else if severity = 1 then c.yellow else 0
+
+""")
+rule("economic_quota", """pub fn quota(
+        &self,
+        period: u64,
+        now: u64,
+        previous: BrakeStateV1,
+        prior_reserves: Option<&ReserveStateV1>,
+        observation: Option<&ObservationV1>,
+    ) -> Result<QuotaV1, RefusalV1> {
+        self.validate()?;
+        let x = observation.ok_or(RefusalV1::Evidence)?;
+        if x.publisher != self.publisher {
+            return Err(RefusalV1::Unauthorized);
+        }
+        if x.units != self.units {
+            return Err(RefusalV1::Currency);
+        }
+        if x.evidence == [0; 32]
+            || x.cash_basket == 0
+            || x.version == 0
+            || x.available_at >= x.expires_at
+        {
+            return Err(RefusalV1::Evidence);
+        }
+        if x.disputed {
+            return Err(RefusalV1::Conflict);
+        }
+        if x.quarter.checked_add(1) != Some(period) {
+            return Err(RefusalV1::Stale);
+        }
+        if x.available_at > now {
+            return Err(RefusalV1::Pending);
+        }
+        if now >= x.expires_at {
+            return Err(RefusalV1::Expired);
+        }
+        if x.depth < self.minimum_depth {
+            return Err(RefusalV1::Capacity);
+        }
+        let inflation = brake_active(
+            previous.inflation,
+            x.living_bp.into(),
+            self.living_ceiling_bp.into(),
+            self.band_bp,
+        ) || brake_active(
+            previous.inflation,
+            x.average_bp.into(),
+            self.average_ceiling_bp.into(),
+            self.band_bp,
+        );
+        let loss = brake_active(
+            previous.loss,
+            x.loss_bp.into(),
+            self.loss_ceiling_bp.into(),
+            self.band_bp,
+        );
+        let market_bp = market_factor(x.gap_bp, self.brake_start_bp, self.pause_bp)?;
+        let coverage_bp = coverage_factor(x.realizable, x.required, self.coverage_target_bp)?;
+        let output = u128::from(x.trailing);
+        let path =
+            u128::from(self.target.saturating_sub(x.trailing)) * u128::from(self.coefficient_bp);
+        let annual_scaled = path.clamp(
+            output * u128::from(self.floor_bp),
+            output * u128::from(self.cap_bp),
+        );
+        let unit = u128::from(BASIS);
+        let annual = narrow(annual_scaled / unit)?;
+        let factor = |active| {
+            if active {
+                BASIS - u64::from(self.cut_bp)
+            } else {
+                BASIS
+            }
+        };
+        let reserves = x
+            .capital
+            .close(self.reserves, x.quarter, x.fresh_exits, prior_reserves)?;
+        let factors = [
+            factor(inflation),
+            factor(loss),
+            market_bp,
+            coverage_bp,
+            reserves.result.credit_bp,
+        ]
+        .into_iter()
+        .map(u128::from)
+        .product::<u128>();
+        let radix = unit * unit;
+        let scaled = (annual_scaled / radix) * factors + (annual_scaled % radix) * factors / radix;
+        let budget = narrow(scaled / (4 * unit.pow(4)))?;
+        Ok(QuotaV1 {
+            state: BrakeStateV1 { inflation, loss },
+            reserves,
+            annual,
+            market_bp,
+            coverage_bp,
+            budget,
+        })
+    }""", """/-- The annual clamped path retains its basis-point denominator.
+The four path factors and checked capital close are input observations. -/
+structure EconomicQuota where
+  annualScaled : Nat
+  inflation : Nat
+  loss : Nat
+  market : Nat
+  coverage : Nat
+  capital : EconomicCapital
+
+def rustEconomicFactors (q : EconomicQuota) : Nat :=
+  q.inflation * q.loss * q.market * q.coverage * rustEconomicCredit q.capital
+
+def rustEconomicBudget (q : EconomicQuota) : Nat :=
+  let unit := 10000
+  let radix := unit * unit
+  let factors := rustEconomicFactors q
+  let scaled := (q.annualScaled / radix) * factors +
+    (q.annualScaled % radix) * factors / radix
+  scaled / (4 * unit ^ 4)
+
+""")
+rule("economic_guidance", """pub(super) fn guidance_period(&self, height: u64) -> Result<u64> {
+        let p = self.period(height)?;
+        let policy = self.terms.path.ok_or(R::Unauthorized)?;
+        let q = policy.quota(
+            p,
+            height,
+            self.prior_brakes,
+            self.prior_reserves.as_ref(),
+            self.vintage.as_ref(),
+        )?;
+        if q.budget != self.budget || q.state != self.brakes || Some(q.reserves) != self.reserves {
+            return Err(R::Stale);
+        }
+        if q.budget == 0 {
+            return Err(R::Limit);
+        }
+        Ok(p)
+    }""", """/-- Both reported outputs and the entire reserve history must match
+the last stored close, including the regime recovery counters. -/
+structure EconomicGuidance where
+  periodValid : Bool
+  policyPresent : Bool
+  quotaAccepted : Bool
+  quota : EconomicQuota
+  storedBudget : Nat
+  sameBrakes : Bool
+  sameReserves : Bool
+
+def EconomicGuidance.budget (g : EconomicGuidance) : Nat := rustEconomicBudget g.quota
+
+def rustEconomicGuidance (g : EconomicGuidance) : Bool :=
+  g.periodValid && g.policyPresent && g.quotaAccepted &&
+  g.budget == g.storedBudget && g.sameBrakes && g.sameReserves && g.budget != 0
+
+""")
+rule("economic_quarter", """pub fn quarter_close(carry: u64, due: u64, budget: u64) -> Result<QuarterCloseV1, RefusalV1> {
+    let due = u128::from(carry) + u128::from(due);
+    let budget = u128::from(budget);
+    Ok(QuarterCloseV1 {
+        carry: narrow(due.saturating_sub(budget))?,
+        available: narrow(budget.saturating_sub(due))?,
+    })
+}""", """/-- The sum of two u64 operands is exact in u128. -/
+def rustEconomicQuarter (carry due budget : Nat) : Option (Nat × Nat) :=
+  let owed := carry + due
+  if owed - budget ≤ u64Max then some (owed - budget, budget - owed) else none
+
+""")
+rule("economic_projection", """pub fn project_schedule(
+    mut carry: u64,
+    budget: u64,
+    slots: &[DrawSlotV1],
+) -> Result<u64, RefusalV1> {
+    if slots.is_empty() || slots.len() > 256 {
+        return Err(RefusalV1::InvalidTerms);
+    }
+    let initial_carry = carry;
+    let mut requested = 0;
+    for slot in slots {
+        if let Some(cap) = slot.hard_cap {
+            reserve_room(cap, slot.due, 0, slot.proposed)?;
+        }
+        if requested == 0 && slot.proposed > 0 {
+            carry = carry.max(initial_carry);
+        }
+        let close = quarter_close(carry, slot.due, budget)?;
+        if slot.proposed > close.available {
+            return Err(RefusalV1::Limit);
+        }
+        requested = sum([requested, slot.proposed])?;
+        carry = close.carry;
+    }
+    if requested == 0 {
+        return Err(RefusalV1::InvalidTerms);
+    }
+    Ok(requested)
+}""", """structure EconomicSlot where
+  due : Nat
+  proposed : Nat
+  cap : Option Nat
+
+def rustEconomicSlots (initial budget : Nat) : List EconomicSlot → Nat → Nat → Option Nat
+  | [], _, requested => if requested = 0 then none else some requested
+  | s :: more, carry, requested =>
+    if s.cap.any (fun cap => (rustEconomicRoom cap s.due 0 s.proposed).isNone) then none
+    else
+      let charged := if requested = 0 ∧ s.proposed > 0 then max carry initial else carry
+      match rustEconomicQuarter charged s.due budget with
+      | none => none
+      | some (over, room) =>
+        if s.proposed ≤ room ∧ requested + s.proposed ≤ u64Max then
+          rustEconomicSlots initial budget more over (requested + s.proposed)
+        else none
+
+def rustEconomicProjection (carry budget : Nat) (slots : List EconomicSlot) : Option Nat :=
+  if slots.isEmpty || slots.length > 256 then none
+  else rustEconomicSlots carry budget slots carry 0
+
+""")
+rule("economic_schedule", """fn schedule(&mut self, c: &CommitmentV1, height: u64) -> Result<()> {
+        let p = self.guidance_period(height)?;
+        let mut slots = Vec::new();
+        for claim in &c.schedule {
+            let period = self.period(claim.earliest)?;
+            let index = period.checked_sub(p).ok_or(R::Expired)?;
+            if index >= 256 {
+                return Err(R::Capacity);
+            }
+            while slots.len() <= index as usize {
+                let key = add(p, slots.len() as u64)?;
+                slots.push(DrawSlotV1 {
+                    due: self.scheduled.get(&key).copied().unwrap_or(0),
+                    proposed: 0,
+                    hard_cap: Some(self.terms.limits.period_issue),
+                });
+            }
+            let slot = &mut slots[index as usize];
+            slot.proposed = add(slot.proposed, sub(claim.amount, claim.junior)?)?;
+        }
+        let total = project_schedule(self.carry, self.budget, &slots)?;
+        if total != sub(c.principal, c.junior()?)? {
+            return Err(R::InvalidTerms);
+        }
+        for (i, slot) in slots.into_iter().enumerate() {
+            if slot.proposed != 0 {
+                self.scheduled
+                    .insert(add(p, i as u64)?, add(slot.due, slot.proposed)?);
+            }
+        }
+        Ok(())
+    }""", """/-- The two bounded map walks supply the dated obligations and
+apply the checked increments. A projection alone cannot authorize the reservation. -/
+structure EconomicSchedule where
+  guidance : EconomicGuidance
+  slotsChecked : Bool
+  carry : Nat
+  slots : List EconomicSlot
+  updated : Bool
+
+def EconomicSchedule.projected (s : EconomicSchedule) : Option Nat :=
+  rustEconomicProjection s.carry s.guidance.storedBudget s.slots
+
+def rustEconomicSchedule (s : EconomicSchedule) (senior : Nat) : Bool :=
+  rustEconomicGuidance s.guidance && s.slotsChecked &&
+  s.projected == some senior && s.updated
+
+""")
 rule("economic_ceil", """pub fn mul_ceil(amount: u64, numerator: u64, denominator: u64) -> Result<u64, RefusalV1> {
     if denominator == 0 {
         return Err(RefusalV1::InvalidTerms);
@@ -1357,15 +1750,20 @@ rule("economic_seal", """pub(super) fn seal_clearing(
             return Err(R::Duplicate);
         }
         let fills = batch.clear(&self.terms, height)?;
+        if self.terms.funding == FundingV1::Productive && fills.values().any(|&n| n != 0) {
+            self.guidance_period(height)?;
+        }
         self.clearing = Some(SealedClearing {
             batch: batch.clone(), fills,
         });
         Ok(())
     }""", """def rustEconomicSeal (b : EconomicBook) (action : EconomicAction)
     (batch : EconomicBatch) (review height signer auditor : Nat)
-    (alreadySealed : Bool) : Option Nat :=
+    (alreadySealed : Bool) (g : EconomicGuidance) : Option Nat :=
   if signer = auditor ∧ rustEconomicAdmits action batch.start review height ∧
-      rustEconomicReady b ∧ alreadySealed = false then rustEconomicClear batch height
+      rustEconomicReady b ∧ alreadySealed = false ∧
+      (b.productive → batch.rows.any (fun r => r.2 != 0) → rustEconomicGuidance g)
+  then rustEconomicClear batch height
   else none
 
 """)
@@ -1472,7 +1870,7 @@ structure EconomicReservation where
   junior : Nat
   protection : Nat
   funding : EconomicFunding
-  scheduled : Bool
+  schedule : EconomicSchedule
   clusterPrior : Nat
   clusterCountAfter : Nat
   clusterBoundedAfter : Bool
@@ -1497,7 +1895,8 @@ def rustEconomicReserve (b : EconomicBook) (s : EconomicReservation) : Bool :=
   rustEconomicAward s.award s.principal s.junior (some s.protection) && s.juniorSumChecked &&
   decide (s.junior ≤ s.principal ∧ s.protection ≤ s.principal - s.junior) &&
   (if s.funding = .productive then
-    s.scheduled && decide (copy.juniorUndrawn ≤ u64Max ∧ copy.reserved ≤ u64Max)
+    rustEconomicSchedule s.schedule (s.principal - s.junior) &&
+      decide (copy.juniorUndrawn ≤ u64Max ∧ copy.reserved ≤ u64Max)
    else decide (s.funding = .subscribed)) &&
   decide (copy.undrawn ≤ u64Max ∧ copy.atRisk ≤ u64Max ∧
           s.clusterPrior + s.principal ≤ u64Max ∧ s.clusterCountAfter ≤ 1024) &&

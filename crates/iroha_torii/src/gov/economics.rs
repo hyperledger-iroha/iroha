@@ -17,7 +17,8 @@ use iroha_data_model::{
     governance::economics::{
         RefusalV1, frame,
         reads::{
-            DocketV1, FacilityReadV1, OrderReadV1, ParticipationReadV1, PetitionReadV1,
+            CampaignBackingV1, DocketV1, FacilityReadV1, InvitationAssignmentV1, OrderReadV1,
+            OwnParticipationReadV1, OwnParticipationV1, ParticipationReadV1, PetitionReadV1,
             ReceiptReadV1,
         },
     },
@@ -161,9 +162,108 @@ pub(crate) async fn participation(
     let height = u64::try_from(view.height()).map_err(|_| unavailable(RefusalV1::Overflow))?;
     let report = civic
         .ok_or(RefusalV1::Closed)
-        .and_then(|state| state.participation_report());
+        .and_then(|state| state.participation_report_at(height));
     response(
         &ParticipationReadV1::project(*view.network_id(), height, id, report)
             .map_err(unavailable)?,
     )
+}
+
+fn invitation_assignment(
+    invitation: Option<(bool, bool)>,
+    advance: u64,
+) -> Result<Option<InvitationAssignmentV1>, RefusalV1> {
+    use InvitationAssignmentV1::{Advance, Alternate, Ordinary};
+    match invitation {
+        None => Ok(None),
+        Some((false, false)) => Ok(Some(Ordinary)),
+        Some((true, false)) if advance > 0 => Ok(Some(Advance(advance))),
+        Some((false, true)) => Ok(Some(Alternate)),
+        Some((true, _)) => Err(RefusalV1::Evidence),
+    }
+}
+
+/// Reveal only the verified caller's invitation and current experimental backing.
+pub(crate) async fn own_participation(
+    State(app): State<SharedAppState>,
+    Extension(verified): Extension<VerifiedCanonicalRequest>,
+    headers: HeaderMap,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    NoritoStringQuery(NoQueryV1 {}): NoritoStringQuery<NoQueryV1>,
+) -> Result<Response, Error> {
+    let endpoint = routes::GOV_ECONOMIC_OWN_PARTICIPATION
+        .path()
+        .trim_start_matches('/');
+    check_access(&app, &headers, Some(remote.ip()), endpoint).await?;
+    let id = parse_exact_lower_hex32_path("economic facility", &id)?;
+    let view = app.state.query_view();
+    let height = u64::try_from(view.height()).map_err(|_| unavailable(RefusalV1::Overflow))?;
+    let civic = producer_finance::civic_observation(view.world(), id).map_err(unavailable)?;
+    let assignment = if let Some(state) = civic
+        && let Some(terms) = &state.policy().experiment
+        && height < terms.erase_from
+    {
+        let invitation =
+            invitation_assignment(state.service_invitation(&verified.account), terms.advance)
+                .map_err(unavailable)?;
+        let backing = state
+            .proposed_registration(&verified.account, height)
+            .map(|row| CampaignBackingV1 {
+                principal: row.principal,
+                personal: row.personal,
+                withdraw_from: row.withdraw_from,
+            });
+        (invitation.is_some() || backing.is_some()).then_some(OwnParticipationV1 {
+            campaign: terms.campaign,
+            slot: terms.slot,
+            service_end: terms.service_end,
+            erase_from: terms.erase_from,
+            invitation,
+            backing,
+        })
+    } else {
+        None
+    };
+    response(
+        &OwnParticipationReadV1::project(
+            *view.network_id(),
+            height,
+            id,
+            verified.account,
+            assignment,
+        )
+        .map_err(unavailable)?,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_service_assignment_reports_only_the_selected_treatment() {
+        use InvitationAssignmentV1::{Advance, Alternate, Ordinary};
+        assert_eq!(invitation_assignment(None, 25), Ok(None));
+        assert_eq!(
+            invitation_assignment(Some((false, false)), 25),
+            Ok(Some(Ordinary))
+        );
+        assert_eq!(
+            invitation_assignment(Some((true, false)), 25),
+            Ok(Some(Advance(25)))
+        );
+        assert_eq!(
+            invitation_assignment(Some((false, true)), 25),
+            Ok(Some(Alternate))
+        );
+        assert_eq!(
+            invitation_assignment(Some((true, true)), 25),
+            Err(RefusalV1::Evidence)
+        );
+        assert_eq!(
+            invitation_assignment(Some((true, false)), 0),
+            Err(RefusalV1::Evidence)
+        );
+    }
 }

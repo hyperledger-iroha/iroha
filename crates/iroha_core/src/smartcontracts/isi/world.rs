@@ -3754,9 +3754,7 @@ pub mod isi {
             standalone_governance_state_contains_proposal_id_v1(proposal_id, state_transaction);
         if proposal.kind.fingerprint() != proposal_id
             || proposal.status != expected_status
-            || proposal
-                .first_release_exact_json_u64_invariant_error()
-                .is_some()
+            || proposal.storage_invariant_error().is_some()
             || proposal
                 .kind
                 .proposal_operator_v1()

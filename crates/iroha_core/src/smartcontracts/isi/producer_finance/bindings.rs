@@ -164,7 +164,7 @@ impl References {
 mod tests {
     use super::*;
     use crate::{
-        runtime::activate_additions_for_testing,
+        runtime::{activate_additions_for_testing, catalog::additions::PARLIAMENT_ANONYMOUS},
         state::{State, World},
     };
     use iroha_data_model::{
@@ -183,6 +183,7 @@ mod tests {
     #[test]
     fn independent_obligations_hold_until_last_discharge_and_fail_closed_on_corruption() {
         let world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+        activate_additions_for_testing(&world, PARLIAMENT_ANONYMOUS.module).unwrap();
         activate_additions_for_testing(&world, PARLIAMENT_ECONOMICS.module).unwrap();
         let state = State::new_for_testing(
             world,

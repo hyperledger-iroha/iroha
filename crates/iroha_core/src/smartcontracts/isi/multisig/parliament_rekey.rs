@@ -216,7 +216,10 @@ mod economic_tests {
     use super::*;
     use crate::{
         governance::economic_authority::tests::example,
-        runtime::{activate_additions_for_testing, catalog::additions::PARLIAMENT_ECONOMICS},
+        runtime::{
+            activate_additions_for_testing,
+            catalog::additions::{PARLIAMENT_ANONYMOUS, PARLIAMENT_ECONOMICS},
+        },
         state::{State, World},
     };
     use iroha_data_model::{
@@ -236,6 +239,7 @@ mod economic_tests {
             &proposal, &ALICE_ID
         ));
         let world = World::default();
+        activate_additions_for_testing(&world, PARLIAMENT_ANONYMOUS.module).unwrap();
         activate_additions_for_testing(&world, PARLIAMENT_ECONOMICS.module).unwrap();
         let state = State::new_for_testing(
             world,

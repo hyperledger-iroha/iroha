@@ -198,7 +198,8 @@ pub struct MandateV1 {
     pub annex: Id,
     /// First authorized block height.
     pub starts: u64,
-    /// Last authorized height for new work and issue.
+    /// Last authorized height for new work and issue. A later height must
+    /// remain representable for expiry and return of administration funds.
     pub expires: u64,
     /// Last admission height before mandatory review.
     pub review: u64,
@@ -256,6 +257,7 @@ impl MandateV1 {
             || self.starts == 0
             || self.starts > self.review
             || self.review > self.expires
+            || self.expires == u64::MAX
             || l.period == 0
             || l.term_days == 0
             || l.administration == 0

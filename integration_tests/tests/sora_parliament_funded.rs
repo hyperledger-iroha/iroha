@@ -11,7 +11,7 @@ use iroha::data_model::{
     },
     prelude::{
         AssetDefinition, AssetDefinitionId, AssetEscrowKind, AssetEscrowStatus, EscrowId,
-        FindAssetEscrowById, Quantity,
+        FindAssetDefinitionById, FindAssetEscrowById, Quantity,
     },
     transaction::{TransactionEntrypoint, error::TransactionRejectionReason},
 };
@@ -37,19 +37,117 @@ fn four_validator_i18_funded_samples_and_replayed_draw() -> Result<()> {
     }
 }
 
+async fn submit_sample(
+    network: &Network,
+    tip: &mut u64,
+    signer: &Client,
+    instruction: impl Into<InstructionBox>,
+) -> Result<()> {
+    let next = tip
+        .checked_add(EXECUTION_CARRIER_BLOCKS)
+        .ok_or_else(|| eyre!("sample transaction height overflow"))?;
+    submit_parliament_instructions(signer, [instruction]).await?;
+    enactment::observe_economic_height(network, next).await?;
+    *tip = next;
+    Ok(())
+}
+
+async fn reject_sample_draw(
+    network: &Network,
+    tip: &mut u64,
+    signer: &Client,
+    draw: DrawdownAssetLock,
+    message: &str,
+) -> Result<()> {
+    let height = tip
+        .checked_add(EXECUTION_CARRIER_BLOCKS)
+        .ok_or_else(|| eyre!("refused draw height overflow"))?;
+    let transaction = parliament_submission::prepare_parliament_transaction(signer, [draw]).await?;
+    transaction.verify_signature()?;
+    assert_eq!(transaction.authority(), signer.client().account());
+    let err = tokio::time::timeout(
+        OPERATION_TIMEOUT,
+        signer
+            .account_client()
+            .submit_transaction_and_wait(&transaction),
+    )
+    .await?
+    .expect_err("forbidden lock draw applied");
+    let failure = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<iroha::client::TransactionFinalityFailure>())
+        .ok_or_else(|| eyre!("expected committed draw refusal {message:?}, received {err:#}"))?;
+    failure.validate_for_hash(transaction.hash())?;
+    assert_eq!(failure.response().status.kind, "Rejected");
+    assert_eq!(failure.response().status.block_height, Some(height));
+    enactment::observe_economic_height(network, height).await?;
+    // A status observation alone cannot distinguish this from another
+    // rejection. Authenticate the sole input and its joined execution result.
+    let reason = InstructionExecutionError::InvariantViolation(message.to_owned().into());
+    let expected =
+        TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(reason));
+    let mut context = None;
+    for peer in network.peers() {
+        let (_, certified) = finality::certified_block(network, &peer.client(), height).await?;
+        assert_eq!(
+            *context.get_or_insert(certified.context_id()),
+            certified.context_id()
+        );
+        let block = certified.block();
+        let [TransactionEntrypoint::External(input)] = block.external_entrypoints_slice() else {
+            return Err(eyre!("expected the refused draw as the sole signed input"));
+        };
+        assert_eq!(input.encode_wire_v1()?, transaction.encode_wire_v1()?);
+        let (_, output) = block
+            .network_output_at(0)
+            .ok_or_else(|| eyre!("missing certified draw execution"))?;
+        assert_eq!(output.result.as_ref().err(), Some(&expected));
+    }
+    *tip = height;
+    Ok(())
+}
+
+async fn restart_sample(network: &Network, tip: u64) -> Result<()> {
+    let hash = exact_block(&network.client(), tip, network).await?.hash();
+    let layers = network.config_layers().collect::<Vec<_>>();
+    for peer in network.peers() {
+        assert!(peer.shutdown_if_started().await);
+        tokio::time::timeout(
+            network.peer_startup_timeout(),
+            peer.start_checked(layers.iter(), None),
+        )
+        .await??;
+        tokio::time::timeout(network.sync_timeout(), peer.once_block(tip)).await?;
+        observe_exact_height(&peer.client(), tip, "funded sample restart").await?;
+        assert_eq!(
+            exact_block(&peer.client(), tip, network).await?.hash(),
+            hash
+        );
+    }
+    Ok(())
+}
+
 async fn balances(
     network: &Network,
     asset: &AssetDefinitionId,
     expected: &[(&AccountId, u64)],
 ) -> Result<()> {
     let height = current_height(&network.client()).await?;
-    network.ensure_blocks(height).await?;
     let block = exact_block(&network.client(), height, network)
         .await?
         .hash();
     for peer in network.peers() {
         let client = peer.client();
         assert_eq!(exact_block(&client, height, network).await?.hash(), block);
+        // Lock custody remains in circulation. Only the separate fee asset
+        // may burn, including on rejected transactions.
+        let definition = asset.clone();
+        let observer = client.client().clone();
+        let supply = read_on_dedicated_thread(move || {
+            Ok(observer.query_single(FindAssetDefinitionById::new(definition))?)
+        })
+        .await?;
+        assert_eq!(supply.total_quantity(), &Quantity::from(3600_u64));
         for (party, n) in expected {
             let id = AssetId::of(asset.clone(), (*party).clone());
             let observer = client.client().clone();
@@ -72,8 +170,6 @@ async fn lock_balance(
     remaining: u64,
 ) -> Result<()> {
     let id = opened.escrow_id;
-    let height = current_height(&network.client()).await?;
-    network.ensure_blocks(height).await?;
     for peer in network.peers() {
         let client = peer.client();
         let observer = client.client().clone();
@@ -125,8 +221,10 @@ async fn samples() -> Result<()> {
         return Err(eyre!("missing funded sample parties"));
     };
     assert_eq!(boats.len(), 4);
-    let domain = DomainId::try_new("wonderland", "universal")?;
-    let asset = AssetDefinitionId::derive_from_components(domain.clone(), "sample_shell".parse()?);
+    // The global test asset has no owning domain. The derivation namespace
+    // supplies only its deterministic ID, as in the network genesis fixture.
+    let namespace = DomainId::try_new("wonderland", "universal")?;
+    let asset = AssetDefinitionId::derive_from_components(namespace, "sample_shell".parse()?);
     let mut builder = enactment::builder_with_signer_modes(
         NetworkBuilder::new()
             .with_peers(VALIDATOR_COUNT)
@@ -137,7 +235,7 @@ async fn samples() -> Result<()> {
         asset.clone(),
         "sample_shell".to_owned(),
         iroha_data_model::asset::AssetBalancePolicy::Global,
-        Some(domain),
+        None,
     )));
     let account = |a: &AccountId| AssetId::of(asset.clone(), a.clone());
     for (party, n) in [
@@ -156,10 +254,14 @@ async fn samples() -> Result<()> {
         .await?
         .ok_or_else(|| eyre!("four funded-sample validators are required"))?;
     assert_eq!(network.peers().len(), 4);
-    network.ensure_blocks(1).await?;
+    enactment::observe_economic_height(&network, 1).await?;
     let base = network.client();
     let signer = |party: &AccountId| client_for(&base, party, &keys);
-    enactment::fund_citizen_fees(&network, &base, &ids[..11]).await?;
+    let batches = enactment::fund_citizen_fees(&network, &base, &ids[..11]).await?;
+    let mut tip = 1_u64
+        .checked_add(batches)
+        .ok_or_else(|| eyre!("sample fee batch height overflow"))?;
+    enactment::observe_economic_height(&network, tip).await?;
     let opening = [
         (producer, 200),
         (lender, 800),
@@ -184,20 +286,18 @@ async fn samples() -> Result<()> {
     let principal = lock("article 18 samples and report", supplier, 800);
     let protection = lock("article 18 first loss", lender, 200);
     for (source, request, n) in [(underwriter, &protection, 200), (lender, &principal, 800)] {
-        submit_parliament_instructions(&signer(source), [request.clone()]).await?;
+        submit_sample(&network, &mut tip, &signer(source), request.clone()).await?;
         lock_balance(&network, source, request, AssetEscrowStatus::Locked, n).await?;
     }
     for (party, n) in [(producer, 200_u64)]
         .into_iter()
         .chain(boats.iter().map(|a| (a, 50)))
     {
-        submit_parliament_instructions(
+        submit_sample(
+            &network,
+            &mut tip,
             &signer(party),
-            [Transfer::asset_quantity(
-                account(party),
-                n,
-                supplier.clone(),
-            )],
+            Transfer::asset_quantity(account(party), n, supplier.clone()),
         )
         .await?;
     }
@@ -210,77 +310,48 @@ async fn samples() -> Result<()> {
         )
     };
     let reviewer = signer(inspector);
-    submit_parliament_instructions(&reviewer, [draw(500, 800)]).await?;
+    // A signed request from the beneficiary cannot replace the inspector's
+    // release, even when both request exactly the same valid draw.
+    assert_ne!(supplier, inspector);
+    reject_sample_draw(
+        &network,
+        &mut tip,
+        &signer(supplier),
+        draw(500, 800),
+        "only release authority may draw down lock",
+    )
+    .await?;
+    lock_balance(&network, lender, &principal, AssetEscrowStatus::Locked, 800).await?;
+    balances(&network, &asset, &[(supplier, 400)]).await?;
+    submit_sample(&network, &mut tip, &reviewer, draw(500, 800)).await?;
     lock_balance(&network, lender, &principal, AssetEscrowStatus::Locked, 300).await?;
     balances(&network, &asset, &[(supplier, 900)]).await?;
-    let tip = current_height(&base).await?;
-    let hash = exact_block(&base, tip, &network).await?.hash();
-    let layers = network.config_layers().collect::<Vec<_>>();
-    for peer in network.peers() {
-        assert!(peer.shutdown_if_started().await);
-        tokio::time::timeout(
-            network.peer_startup_timeout(),
-            peer.start_checked(layers.iter(), None),
-        )
-        .await??;
-        tokio::time::timeout(network.sync_timeout(), peer.once_block(tip)).await?;
-        assert_eq!(
-            exact_block(&peer.client(), tip, &network).await?.hash(),
-            hash
-        );
-    }
+    restart_sample(&network, tip).await?;
+    lock_balance(&network, lender, &principal, AssetEscrowStatus::Locked, 300).await?;
+    balances(&network, &asset, &[(supplier, 900)]).await?;
     // A fresh transaction with the old precondition must fail after recovery.
     // Use an otherwise affordable amount so only the stale balance forbids it.
-    let control = tick(&reviewer, "restored inspector admission control").await?;
-    let height = control
-        .checked_add(1)
-        .ok_or_else(|| eyre!("stale draw height overflow"))?;
-    let stale =
-        parliament_submission::prepare_parliament_transaction(&reviewer, [draw(100, 800)]).await?;
-    stale.verify_signature()?;
-    let err = tokio::time::timeout(
-        OPERATION_TIMEOUT,
-        reviewer
-            .account_client()
-            .submit_transaction_and_wait(&stale),
+    submit_sample(
+        &network,
+        &mut tip,
+        &reviewer,
+        Log::new(
+            Level::INFO,
+            "restored inspector admission control".to_owned(),
+        ),
     )
-    .await?
-    .expect_err("stale lock draw applied after restart");
-    let failure = err
-        .chain()
-        .find_map(|c| c.downcast_ref::<iroha::client::TransactionFinalityFailure>())
-        .ok_or_else(|| eyre!("expected committed stale-draw refusal {err:#}"))?;
-    failure.validate_for_hash(stale.hash())?;
-    assert_eq!(failure.response().status.kind, "Rejected");
-    assert_eq!(failure.response().status.block_height, Some(height));
-    network.ensure_blocks(height).await?;
-    // A status observation alone cannot distinguish this from another
-    // rejection. Authenticate the sole input and its joined execution result.
-    let mut context = None;
-    for peer in network.peers() {
-        let (_, certified) = finality::certified_block(&network, &peer.client(), height).await?;
-        assert_eq!(
-            *context.get_or_insert(certified.context_id()),
-            certified.context_id()
-        );
-        let block = certified.block();
-        let [TransactionEntrypoint::External(input)] = block.external_entrypoints_slice() else {
-            return Err(eyre!("expected the stale draw as the sole signed input"));
-        };
-        assert_eq!(input.encode_wire_v1()?, stale.encode_wire_v1()?);
-        let (_, output) = block
-            .network_output_at(0)
-            .ok_or_else(|| eyre!("missing certified stale draw execution"))?;
-        let reason = InstructionExecutionError::InvariantViolation(
-            "asset lock remaining amount changed since the drawdown was prepared".into(),
-        );
-        let expected =
-            TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(reason));
-        assert_eq!(output.result.as_ref().err(), Some(&expected));
-    }
+    .await?;
+    reject_sample_draw(
+        &network,
+        &mut tip,
+        &reviewer,
+        draw(100, 800),
+        "asset lock remaining amount changed since the drawdown was prepared",
+    )
+    .await?;
     lock_balance(&network, lender, &principal, AssetEscrowStatus::Locked, 300).await?;
     balances(&network, &asset, &[(supplier, 900)]).await?;
-    submit_parliament_instructions(&reviewer, [draw(300, 300)]).await?;
+    submit_sample(&network, &mut tip, &reviewer, draw(300, 300)).await?;
     lock_balance(
         &network,
         lender,
@@ -298,36 +369,27 @@ async fn samples() -> Result<()> {
     )
     .await?;
     balances(&network, &asset, &[(supplier, 1200)]).await?;
-    submit_parliament_instructions(
+    submit_sample(
+        &network,
+        &mut tip,
         &signer(customer),
-        [Transfer::asset_quantity(
-            account(customer),
-            2200_u64,
-            producer.clone(),
-        )],
+        Transfer::asset_quantity(account(customer), 2200_u64, producer.clone()),
     )
     .await?;
     for (to, n) in [(costs, 1200_u64), (lender, 800), (underwriter, 40)] {
-        submit_parliament_instructions(
+        submit_sample(
+            &network,
+            &mut tip,
             &signer(producer),
-            [Transfer::asset_quantity(account(producer), n, to.clone())],
+            Transfer::asset_quantity(account(producer), n, to.clone()),
         )
         .await?;
     }
-    submit_parliament_instructions(
-        &signer(underwriter),
-        [CancelAssetLock::new(
-            protection.escrow_id,
-            Quantity::from(200_u64),
-        )],
-    )
-    .await?;
-    lock_balance(
+    submit_sample(
         &network,
-        underwriter,
-        &protection,
-        AssetEscrowStatus::Cancelled,
-        0,
+        &mut tip,
+        &signer(underwriter),
+        CancelAssetLock::new(protection.escrow_id, Quantity::from(200_u64)),
     )
     .await?;
     let closing = [
@@ -339,12 +401,54 @@ async fn samples() -> Result<()> {
     ];
     assert_eq!(opening.iter().map(|(_, n)| *n).sum::<u64>(), 3600);
     assert_eq!(closing.iter().map(|(_, n)| *n).sum::<u64>(), 3600);
-    balances(&network, &asset, &closing).await?;
-    for peer in network.peers() {
-        for party in std::iter::once(customer).chain(boats) {
-            assert_asset_not_found(&peer.client(), &account(party), "spent sample balance").await?;
+    let verify_closed = async || -> Result<()> {
+        lock_balance(
+            &network,
+            lender,
+            &principal,
+            AssetEscrowStatus::DrawnDown,
+            0,
+        )
+        .await?;
+        lock_balance(
+            &network,
+            underwriter,
+            &protection,
+            AssetEscrowStatus::Cancelled,
+            0,
+        )
+        .await?;
+        balances(&network, &asset, &closing).await?;
+        for peer in network.peers() {
+            for party in std::iter::once(customer).chain(boats) {
+                assert_asset_not_found(&peer.client(), &account(party), "spent sample balance")
+                    .await?;
+            }
         }
-    }
+        Ok(())
+    };
+    verify_closed().await?;
+    restart_sample(&network, tip).await?;
+    verify_closed().await?;
+    // Sign a new transaction after restart to test the terminal lock itself,
+    // independently of transaction hash deduplication at admission.
+    reject_sample_draw(
+        &network,
+        &mut tip,
+        &reviewer,
+        draw(300, 300),
+        "only locked asset locks can be drawn down",
+    )
+    .await?;
+    verify_closed().await?;
+    // Obtain a successor certificate for the published World at closure.
+    tick(&base, "funded sample publication witness").await?;
+    let successor = tip
+        .checked_add(EXECUTION_CARRIER_BLOCKS)
+        .ok_or_else(|| eyre!("sample witness height overflow"))?;
+    enactment::observe_economic_height(&network, successor).await?;
+    balances(&network, &asset, &closing).await?;
+    enactment::retain_economic_history(&network, successor, enactment::Sample::Funded).await?;
     network.shutdown().await;
     Ok(())
 }

@@ -86,6 +86,7 @@ fn first_release_capabilities_expose_only_attempt_based_parliament() {
     assert!(capabilities.contains("/v1/gov/economics/facilities/{id}"));
     assert!(capabilities.contains("/v1/gov/economics/orders/{id}"));
     assert!(capabilities.contains("/v1/gov/economics/receipts/{id}"));
+    assert!(capabilities.contains("/v1/gov/economics/facilities/{id}/participation/me"));
     // Core refuses every standalone ZK ballot and tally, so their draft routes are not
     // advertised as supported.
     assert!(!capabilities.contains("/v1/gov/ballots/zk-v1"));

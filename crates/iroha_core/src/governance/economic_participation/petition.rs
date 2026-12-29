@@ -14,6 +14,9 @@ pub(super) struct Case {
     support: BTreeSet<Id>,
     endorsements: BTreeSet<AccountId>,
     docket: Vec<(AccountId, PublicationV1)>,
+    // One pending or confirmed exception for this exact docket. Any
+    // publication invalidates it, including a competing author's submission.
+    review: Option<(PublicationReviewV1, bool)>,
     available: bool,
 }
 
@@ -193,6 +196,7 @@ impl Case {
             support: BTreeSet::from([principal.subject]),
             endorsements: BTreeSet::new(),
             docket: Vec::new(),
+            review: None,
             available: false,
         })
     }
@@ -358,11 +362,67 @@ impl Case {
                     self.hear(state)?;
                 }
             }
+            Step::ReviewPublication(review) => {
+                if phase != Phase::Hearing {
+                    return Err(Error::Pending);
+                }
+                let registrar = signer == &p.registrar.account;
+                if !registrar {
+                    require(signer, &p.auditor.account)?;
+                }
+                let row = state
+                    .accreditation
+                    .get(&review.author)
+                    .ok_or(Error::Unauthorized)?;
+                if row.valid_through >= now || review.evidence == row.evidence {
+                    return Err(Error::InvalidTerms);
+                }
+                if now > review.valid_through {
+                    return Err(Error::Expired);
+                }
+                if review.standing != digest(row)? {
+                    return Err(Error::Stale);
+                }
+                self.check_review(state, &review)?;
+                if registrar {
+                    if self
+                        .review
+                        .as_ref()
+                        .is_some_and(|(prior, _)| prior == review.as_ref())
+                    {
+                        return Err(Error::Duplicate);
+                    }
+                    self.review = Some((*review, false));
+                } else {
+                    let (requested, confirmed) = self.review.as_mut().ok_or(Error::Pending)?;
+                    if *requested != *review {
+                        return Err(Error::Evidence);
+                    }
+                    if *confirmed {
+                        return Err(Error::Duplicate);
+                    }
+                    *confirmed = true;
+                }
+            }
             Step::Publish(item) => {
                 if phase != Phase::Hearing {
                     return Err(Error::Pending);
                 }
-                let row = state.accredited(signer)?;
+                let row = state.accreditation.get(signer).ok_or(Error::Unauthorized)?;
+                if now > row.valid_through {
+                    let Some((r, true)) = &self.review else {
+                        return Err(Error::Expired);
+                    };
+                    if &r.author != signer
+                        || r.item != item
+                        || now > r.valid_through
+                        || r.record != self.status.record
+                        || r.standing != digest(row)?
+                    {
+                        return Err(Error::Expired);
+                    }
+                    self.check_review(state, r)?;
+                }
                 if matches!(item.kind, MaterialKindV1::Competing)
                     && self.interests.contains(&row.holder.group)
                 {
@@ -409,19 +469,53 @@ impl Case {
     }
 
     fn complete(&self) -> bool {
+        self.missing_materials(None) == 0
+    }
+
+    // Recheck the exact role, mandatory material, translation references
+    // and remaining capacity. Time and current accreditation are checked
+    // when signing and using the review. Dormant approvals may expire.
+    fn check_review(&self, state: &CivicStateV1, r: &PublicationReviewV1) -> Result<()> {
+        let row = state
+            .accreditation
+            .get(&r.author)
+            .ok_or(Error::Unauthorized)?;
+        evidence(r.evidence)?;
+        evidence(r.standing)?;
+        if self.status.phase != Phase::Hearing || self.status.record != r.record {
+            return Err(Error::Stale);
+        }
+        if r.valid_through < self.status.received
+            || self.missing_materials(Some(r.item.kind)) >= self.missing_materials(None)
+        {
+            return Err(Error::InvalidTerms);
+        }
+        if r.item.kind == MaterialKindV1::Competing && self.interests.contains(&row.holder.group) {
+            return Err(Error::Conflict);
+        }
+        self.clone().publish(&r.author, r.item)
+    }
+
+    // An optional publication or a second item of one required kind must
+    // leave room for each still-missing kind. A translation may refer to
+    // any earlier entry, including a question or a competing proposal.
+    fn missing_materials(&self, candidate: Option<MaterialKindV1>) -> usize {
         use MaterialKindV1 as Kind;
-        [
+        let mut kinds = self
+            .docket
+            .iter()
+            .map(|(_, item)| item.kind)
+            .chain(candidate);
+        let missing = [
             Kind::Proposal,
             Kind::Competing,
             Kind::NoAction,
             Kind::Investigation,
         ]
-        .iter()
-        .all(|kind| self.docket.iter().any(|(_, item)| &item.kind == kind))
-            && self
-                .docket
-                .iter()
-                .any(|(_, item)| matches!(item.kind, Kind::Translation(_)))
+        .into_iter()
+        .filter(|required| !kinds.clone().any(|kind| kind == *required))
+        .count();
+        missing + usize::from(!kinds.any(|kind| matches!(kind, Kind::Translation(_))))
     }
 
     fn publish(&mut self, signer: &AccountId, item: PublicationV1) -> Result<()> {
@@ -442,6 +536,9 @@ impl Case {
             .any(|(_, prior)| prior.content == item.content)
         {
             return Err(Error::Duplicate);
+        }
+        if self.docket.len() + 1 + self.missing_materials(Some(item.kind)) > MAX_MATERIALS {
+            return Err(Error::Capacity);
         }
         match item.kind {
             Kind::Question => {
@@ -478,6 +575,7 @@ impl Case {
         }
         self.status.record = digest(&(self.status.record, signer.clone(), item))?;
         self.docket.push((signer.clone(), item));
+        self.review = None;
         self.available = false;
         Ok(())
     }
@@ -616,6 +714,9 @@ impl Case {
         }
         self.validate_clocks(state)?;
         self.validate_interests(state)?;
+        if let Some((review, _)) = &self.review {
+            self.check_review(state, review)?;
+        }
         let mut replay = self.clone();
         replay.status.record = *key;
         replay.status.unanswered = 0;

@@ -9,6 +9,7 @@ use overview::{fee_amount, format_headless_line, render_gas_trend, render_ui};
 mod ascii;
 mod etenraku;
 mod fetch;
+mod neon;
 #[cfg(any(
     target_os = "macos",
     target_os = "windows",
@@ -27,8 +28,8 @@ use ratatui::{
     Terminal,
     backend::CrosstermBackend,
     style::{Color, Modifier, Style},
-    text::Span,
-    widgets::{Block, Borders},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders},
 };
 use std::{
     collections::VecDeque,
@@ -161,8 +162,15 @@ async fn main() -> Result<()> {
 }
 fn normalize_endpoints(raws: &[String]) -> Result<Vec<String>> {
     let mut normalized = Vec::with_capacity(raws.len());
+    let mut seen = std::collections::BTreeSet::new();
     for raw in raws {
-        normalized.push(normalize_endpoint(raw)?);
+        let endpoint = normalize_endpoint(raw)?;
+        // Use the HTTP client's host and default-port normalization so one
+        // endpoint cannot inflate the fleet counts or repeat outage alerts.
+        if !seen.insert(reqwest::Url::parse(&endpoint)?) {
+            return Err(eyre!("duplicate Torii endpoint `{endpoint}`"));
+        }
+        normalized.push(endpoint);
     }
     Ok(normalized)
 }
@@ -220,7 +228,11 @@ struct MonitorTheme {
     background: Color,
     panel: Color,
     panel_alt: Color,
+    /// Every other panel row, like the gaps on a tube display.
+    scan_line: Color,
+    /// Plain borders fade from this color to `border_end` across the screen.
     border: Color,
+    border_end: Color,
     text: Color,
     muted: Color,
     title: Color,
@@ -234,20 +246,22 @@ struct MonitorTheme {
     selected_fg: Color,
 }
 const MONITOR_THEME: MonitorTheme = MonitorTheme {
-    background: Color::Rgb(5, 9, 18),
-    panel: Color::Rgb(10, 17, 30),
-    panel_alt: Color::Rgb(14, 24, 40),
-    border: Color::Rgb(54, 71, 92),
-    text: Color::Rgb(221, 230, 239),
-    muted: Color::Rgb(123, 139, 158),
-    title: Color::Rgb(247, 249, 251),
-    accent: Color::Rgb(94, 211, 255),
-    accent_alt: Color::Rgb(255, 184, 108),
-    healthy: Color::Rgb(69, 213, 155),
-    warning: Color::Rgb(247, 202, 99),
-    danger: Color::Rgb(255, 106, 122),
-    pending: Color::Rgb(137, 150, 166),
-    selected_bg: Color::Rgb(94, 211, 255),
+    background: Color::Rgb(7, 4, 18),
+    panel: Color::Rgb(14, 9, 32),
+    panel_alt: Color::Rgb(27, 15, 56),
+    scan_line: Color::Rgb(9, 5, 23),
+    border: Color::Rgb(0, 168, 214),
+    border_end: Color::Rgb(206, 44, 168),
+    text: Color::Rgb(216, 236, 255),
+    muted: Color::Rgb(150, 136, 204),
+    title: Color::Rgb(255, 255, 255),
+    accent: Color::Rgb(0, 240, 255),
+    accent_alt: Color::Rgb(255, 72, 196),
+    healthy: Color::Rgb(57, 255, 136),
+    warning: Color::Rgb(255, 212, 64),
+    danger: Color::Rgb(255, 82, 92),
+    pending: Color::Rgb(156, 144, 206),
+    selected_bg: Color::Rgb(0, 240, 255),
     selected_fg: Color::Black,
 };
 fn interactive_terminal(stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
@@ -335,6 +349,10 @@ async fn run_monitor_headless(
     mut fetcher: PeerFetcher,
     mut max_frames: Option<usize>,
 ) -> Result<()> {
+    // Keep one listener alive while writing frames and processing peer updates.
+    // Recreating it in select! can lose Ctrl+C between iterations.
+    let shutdown = signal::ctrl_c();
+    tokio::pin!(shutdown);
     // Count observations, not placeholder startup frames. Slow peers have a bounded wait.
     let initial = time::sleep(fetch::STATUS_HTTP_TIMEOUT + Duration::from_millis(250));
     tokio::pin!(initial);
@@ -345,7 +363,7 @@ async fn run_monitor_headless(
                 app.update_peer(update);
             }
             _ = &mut initial => break,
-            _ = signal::ctrl_c() => return Ok(()),
+            _ = &mut shutdown => return Ok(()),
         }
     }
     let mut ticker = time::interval(app.refresh);
@@ -358,14 +376,23 @@ async fn run_monitor_headless(
             }
             _ = ticker.tick() => {
                 app.advance_animation();
-                writeln!(io::stdout().lock(), "{}", format_headless_line(&app))?;
+                write_headless_frame(&mut app, io::stdout().lock())?;
                 if !consume_headless_frame(&mut max_frames) { break; }
             }
-            _ = signal::ctrl_c() => break,
+            _ = &mut shutdown => break,
         }
     }
     Ok(())
 }
+
+fn write_headless_frame(app: &mut AppState, mut output: impl Write) -> io::Result<()> {
+    writeln!(output, "{}", format_headless_line(app))?;
+    // Only the headless loop consumes the log. Keep all events pending until
+    // their frame has been written, including peers returning in the same tick.
+    app.events.clear();
+    Ok(())
+}
+
 fn consume_headless_frame(limit: &mut Option<usize>) -> bool {
     limit.as_mut().is_none_or(|remaining| {
         if *remaining == 0 {
@@ -575,15 +602,32 @@ impl AppState {
             .filter_map(|slot| slot.history.fresh_height(self.now, self.refresh))
             .max()
     }
-    fn quorum(&self) -> String {
-        let fresh = |slot: &PeerSlot| slot.history.fresh_height(self.now, self.refresh).is_some();
-        let Some((_, slot)) = self.selected_peer().filter(|(_, slot)| fresh(slot)) else {
-            return "Quorum unknown • no fresh status".into();
-        };
-        let Some(reference) = slot.round() else {
-            return "Quorum unknown • no round".into();
-        };
-        consensus::quorum(reference, self.fresh_rounds(), self.committee_size)
+    fn highest_round(&self) -> Option<(&consensus::Round, consensus::SignerReport)> {
+        if self.mixed_instances() {
+            return None;
+        }
+        let reference = self
+            .fresh_rounds()
+            .max_by_key(|r| (r.height, r.view, r.leader.is_some()))?;
+        Some((
+            reference,
+            consensus::quorum(reference, self.fresh_rounds(), self.committee_size),
+        ))
+    }
+    fn lane_rounds(&self) -> consensus::LaneRounds<'_> {
+        let mut rounds = consensus::LaneRounds::default();
+        if !self.mixed_instances() {
+            for peer in &self.peers {
+                if peer.history.fresh_height(self.now, self.refresh).is_some()
+                    && let Some(snapshot) = &peer.latest
+                {
+                    for lane in snapshot.details.lanes() {
+                        rounds.record(lane);
+                    }
+                }
+            }
+        }
+        rounds
     }
     fn advance_animation(&mut self) {
         self.now = Instant::now();
@@ -888,16 +932,27 @@ fn panel_style(foreground: Color) -> Style {
     Style::default().fg(foreground).bg(MONITOR_THEME.panel)
 }
 fn panel_block(title: impl Into<String>, border: Color) -> Block<'static> {
-    Block::default()
+    let line = Style::default().fg(border);
+    let title = Span::styled(
+        title.into(),
+        Style::default()
+            .fg(MONITOR_THEME.title)
+            .add_modifier(Modifier::BOLD),
+    );
+    let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(border))
-        .style(panel_style(MONITOR_THEME.text))
-        .title(Span::styled(
-            title.into(),
-            Style::default()
-                .fg(MONITOR_THEME.title)
-                .add_modifier(Modifier::BOLD),
-        ))
+        .border_type(BorderType::Double)
+        .border_style(line)
+        .style(panel_style(MONITOR_THEME.text));
+    if title.content.is_empty() {
+        return block;
+    }
+    // Plug the title into the frame. Callers fitting a title leave two columns.
+    block.title(Line::from(vec![
+        Span::styled("╡", line),
+        title,
+        Span::styled("╞", line),
+    ]))
 }
 fn event_color(severity: EventSeverity) -> Color {
     match severity {

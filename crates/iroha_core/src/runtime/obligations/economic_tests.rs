@@ -23,7 +23,7 @@ use crate::{
         },
         change_set::PublishedDefinitions,
     },
-    smartcontracts::isi::{Execute, producer_finance},
+    smartcontracts::{Execute, isi::producer_finance},
     state::{State, StateReadOnly, World, WorldReadOnly},
 };
 
@@ -58,6 +58,40 @@ fn fixture() -> State {
 
 fn header() -> BlockHeader {
     BlockHeader::new(std::num::NonZeroU64::new(1).unwrap(), None, None, 1000, 0)
+}
+
+#[test]
+fn economic_activation_uses_the_selected_result_owner_and_declares_its_tables() {
+    use iroha_data_model::runtime::definition::DefinitionDescriptorV1;
+
+    let world = World::default();
+    let module = PARLIAMENT_ECONOMICS.module;
+    let original = world.view().runtime_selection().clone();
+    assert!(activate_additions_for_testing(&world, module).is_err());
+    assert_eq!(world.view().runtime_selection(), &original);
+    activate_additions_for_testing(&world, PARLIAMENT_ANONYMOUS.module).unwrap();
+    let profile = world.view().runtime_selection().services_profile;
+    activate_additions_for_testing(&world, module).unwrap();
+    let selection = world.view().runtime_selection().clone();
+    assert_eq!(selection.services_profile, profile);
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let handler = binding(&selection, WIRE).unwrap().implementation;
+    let DefinitionDescriptorV1::Implementation(owner) = &catalog.definitions[&handler] else {
+        panic!("economic binding must select an implementation")
+    };
+    assert_eq!(owner.services_profile, profile);
+    for field in PARLIAMENT_ANONYMOUS
+        .storage
+        .iter()
+        .chain(PARLIAMENT_ECONOMICS.storage)
+    {
+        let storage = catalog.world_storage[field.field()];
+        assert!(selection.installed_storage.contains(&storage));
+        assert!(owner.reads.contains(&storage));
+        assert!(owner.writes.contains(&storage));
+    }
+    activate_additions_for_testing(&world, module).unwrap();
+    assert_eq!(world.view().runtime_selection(), &selection);
 }
 
 #[test]

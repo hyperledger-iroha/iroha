@@ -91,13 +91,27 @@ fn loan_funding(funding: FundingV1) -> Result<(), RefusalV1> {
 
 /// Validate mutable currency state at admission and at execution. The original receipt
 /// survives subsequent closure or asset retirement independently of the current registry.
-fn currency(world: &impl WorldReadOnly, mandate: &MandateV1) -> Checked<()> {
+fn currency(
+    world: &impl WorldReadOnly,
+    mandate: &MandateV1,
+    action: EconomicActionV1,
+) -> Checked<()> {
     loan_funding(mandate.funding).map_err(refused)?;
     if mandate.funding == FundingV1::Productive {
         if mandate.currency.scale != 9 {
             return Err(refused(RefusalV1::Currency));
         }
         crate::state::validate_network_xor_asset(world, &mandate.currency.asset)?;
+        // Parliament must be able to stop issuance even on a fixed-supply asset.
+        if !matches!(
+            action,
+            EconomicActionV1::Suspend | EconomicActionV1::Terminate
+        ) {
+            let definition = crate::state::stored_asset_definition(world, &mandate.currency.asset)
+                .map_err(|_| refused(RefusalV1::Currency))?;
+            producer_finance::require_productive_mintability(definition.mintable())
+                .map_err(refused)?;
+        }
     }
     Ok(())
 }
@@ -266,7 +280,7 @@ pub(crate) fn admit(
     if &mandate.root != state.network_id().as_bytes() || !head_matches(head, &mandate) {
         return Err(refused(RefusalV1::Stale));
     }
-    currency(&*state.world, &mandate)?;
+    currency(&*state.world, &mandate, proposal.motion.action)?;
     check_recusals(
         |id| producer_finance::transaction_mandate(&state.world, id),
         proposal,
@@ -532,7 +546,7 @@ pub(crate) fn enact(
     let mandate = validate_attempt(&*state.world, state.network_id(), attempt, proposal, |id| {
         producer_finance::transaction_mandate(&state.world, id)
     })?;
-    currency(&*state.world, &mandate)?;
+    currency(&*state.world, &mandate, proposal.motion.action)?;
     validate_approval(attempt, proposal)?;
     if !proposal.stage.final_stage() {
         return Ok(());

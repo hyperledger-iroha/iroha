@@ -63,7 +63,7 @@ pub struct CommitmentV1 {
     pub title_until: u64,
     /// Credit term measured by the agreed calendar.
     pub days: u32,
-    /// Last height for repayment.
+    /// Last on-time repayment height. Workout starts strictly after this height.
     pub due: u64,
     /// Producer's required existing contribution before any releases.
     pub own: u64,
@@ -118,6 +118,7 @@ impl CommitmentV1 {
             || self.days == 0
             || self.days > m.limits.term_days
             || self.due <= self.quote_until
+            || self.due == u64::MAX
             || self.quote_until < m.starts
             || self.title_until < self.quote_until
             || self.deposits.len() > 16
@@ -353,7 +354,8 @@ pub enum ActionV1 {
     Repay(u64),
     /// Pay earned fees after full repayment.
     PayFee,
-    /// Start an arrears workout after maturity.
+    /// Start an arrears workout after maturity. The original manager can file
+    /// it, as can the original custodian after expiry or extinguishment.
     Workout(Id),
     /// Apply the approved waterfall and realize a loss.
     WriteOff(RecoveryV1),
@@ -449,7 +451,8 @@ pub struct TotalsV1 {
     pub returned: u64,
     /// Earned compensation.
     pub fees: u64,
-    /// Unspent segregated custody including protection.
+    /// Unspent custody including protection and administration. Public
+    /// financial balances exclude the segregated civic escrow.
     pub custody: u64,
     /// Earmarked administrative funds within custody.
     pub administration: u64,
@@ -483,7 +486,8 @@ pub struct FacilityReceiptV1 {
     pub revision: u64,
     /// Resulting order state.
     pub stage: StageV1,
-    /// Public balances after the operation.
+    /// Financial receipts exclude civic escrow at this revision. Internal
+    /// civic receipts retain full custody and withhold these totals on reads.
     pub totals: TotalsV1,
     /// Nested canonical civic receipt, if applicable.
     pub civic: Option<Vec<u8>>,

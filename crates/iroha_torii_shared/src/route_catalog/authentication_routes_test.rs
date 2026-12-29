@@ -656,6 +656,7 @@ named_route_policy_test!(
                 runtime_governance::GOV_ECONOMIC_RECEIPT,
                 runtime_governance::GOV_ECONOMIC_PETITION,
                 runtime_governance::GOV_ECONOMIC_PARTICIPATION,
+                runtime_governance::GOV_ECONOMIC_OWN_PARTICIPATION,
                 runtime_governance::GOV_CITIZENSHIP_RELEASE,
                 runtime_governance::GOV_ESCROWS_LIST,
                 runtime_governance::GOV_ESCROW_GET,

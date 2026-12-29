@@ -1,6 +1,6 @@
-"""Read the funded SORA Parliament SDK goldens using the Python Norito implementation.
+"""Cross-check SORA Parliament funding and reserve frames with Python Norito.
 
-These descriptors cover only the three literal cases in the test. The live
+The descriptors cover the literal cases below. The live
 authority for admission, enactment and asset movements remains in Core.
 """
 import hashlib
@@ -36,6 +36,35 @@ REQUEST = fields(ID, ID, ID, ID, U64, U32)
 RECEIPT = fields(ID, ID, ID, ID, ID, U64, U64, U32, fields(*([U64] * 17)), NONE)
 
 
+# Independent Python producer for the signed guidance inputs. The Rust model
+# constructs its own equivalent values and compares the complete framed bytes.
+I32, U16, BOOL = codec.i32(), codec.u16(), codec.bool_()
+# Literal [u8; 32] fields use the derive's raw-byte path. The ID alias in
+# the funded records above uses the generic array codec with framed elements.
+COMMITMENT = codec.fixed_bytes(32)
+RESERVES = fields(*([U64] * 5), U32, U16)
+CAPITAL = fields(*([U64] * 10), BOOL, BOOL)
+POLICY = fields(
+    COMMITMENT, COMMITMENT, U64, U32, U32, U32, I32, I32, U32, U32, U16, U32, U32,
+    codec.option(U32, framed=True), U64, RESERVES,
+)
+CLOSE = fields(
+    COMMITMENT, COMMITMENT, COMMITMENT, U64, U64, U64, U64, BOOL, U64, U64, I32, I32, U32, I32,
+    U64, U64, U64, CAPITAL, U64,
+)
+GUIDANCE = (
+    ("path", "guidance::PathPolicyV1", POLICY, (
+        bytes([1])*32, bytes([2])*32, 1150, 10000, 100, 3000, 400, 200, 1000,
+        100, 5000, 200, 1000, 10000, 1, (100, 100, 100, 100, 100, 1, 5000),
+    )),
+    ("close", "guidance::ObservationV1", CLOSE, (
+        bytes([1])*32, bytes([2])*32, bytes([3])*32, 4, 1, 20, 30, False,
+        100, 1000, 400, 200, 1000, -200, 1, 100, 100,
+        (1400, 100, 300, 800, 10, 20, 20, 200, 0, 0, True, False), 0,
+    )),
+)
+
+
 def digest(frame):
     value = bytearray(hashlib.blake2b(frame, digest_size=32).digest())
     value[-1] |= 1
@@ -56,6 +85,12 @@ class ParliamentWire(unittest.TestCase):
             with self.assertRaises(NoritoError):
                 codec.decode(bytes(corrupted), adapter, schema=schema, layout=header.WireLayout.CURRENT)
         return decoded, digest(data)
+
+    def test_guidance_terms_and_close(self):
+        for case, name, adapter, expected in GUIDANCE:
+            with self.subTest(case=case):
+                actual, _ = self.read(case, name, adapter)
+                self.assertEqual(actual, expected)
 
     def test_funded_terms(self):
         m, _ = self.read("funded", "MandateV1", MANDATE)
@@ -80,4 +115,10 @@ class ParliamentWire(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--write-guidance"]:
+        for case, name, adapter, values in GUIDANCE:
+            wire = codec.encode(values, SchemaDescriptor.type_name(SCHEMA + name),
+                                adapter, flags=header.COMPACT_LEN)
+            (FIXTURES / f"parliament_{case}_v1.nrt").write_bytes(wire)
+    else:
+        unittest.main()

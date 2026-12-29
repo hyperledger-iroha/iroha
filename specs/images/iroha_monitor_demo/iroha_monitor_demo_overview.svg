@@ -1,53 +1,53 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="988" height="796" viewBox="0 0 988 796">
-  <rect width="100%" height="100%" fill="#050912" rx="6"/>
-  <g font-family="Menlo,Consolas,monospace" font-size="13" fill="#dde6ef" xml:space="preserve">
-    <text x="14" y="27" textLength="760" lengthAdjust="spacingAndGlyphs"> DEMO   Iroha Monitor   Tip 73   Fresh 4/4   At tip 4/4   Attention 0   22:14:20 UTC  ·  800 ms</text>
+  <rect width="100%" height="100%" fill="#070412" rx="6"/>
+  <g font-family="Menlo,Consolas,monospace" font-size="13" fill="#d8ecff" xml:space="preserve">
+    <text x="14" y="27" textLength="760" lengthAdjust="spacingAndGlyphs"> DEMO ▓▒░IROHA MONITOR  Tip 73   Fresh 4/4   At tip 4/4   Attention 0   22:14:20 UTC  ·  800 ms</text>
     <text x="14" y="43" textLength="496" lengthAdjust="spacingAndGlyphs"> [1] Overview   [2] Consensus   [3] Pipeline   [4] Data spaces</text>
-    <text x="14" y="59" textLength="960" lengthAdjust="spacingAndGlyphs">┌Peer Mesh  1-4/4  ·  health  ·  all───────────────────────────────────────────────────────────────────────────────────┐</text>
-    <text x="14" y="75" textLength="960" lengthAdjust="spacingAndGlyphs">│  Peer                             Height     Lag    Health   View  RTT ms  Queue   Gas      TPS      p95 ms  Sample  │</text>
-    <text x="14" y="91" textLength="960" lengthAdjust="spacingAndGlyphs">│› peer-1                           73         0      OK       0     5       1       151      4.00     98      0.0s    │</text>
-    <text x="14" y="107" textLength="960" lengthAdjust="spacingAndGlyphs">│  peer-2                           73         0      OK       0     6       1       151      4.00     99      0.0s    │</text>
-    <text x="14" y="123" textLength="960" lengthAdjust="spacingAndGlyphs">│  peer-3                           73         0      OK       0     7       1       151      4.00     100     0.0s    │</text>
-    <text x="14" y="139" textLength="960" lengthAdjust="spacingAndGlyphs">│  peer-4                           73         0      OK       0     8       1       151      4.00     101     0.0s    │</text>
-    <text x="14" y="155" textLength="960" lengthAdjust="spacingAndGlyphs">└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
-    <text x="14" y="171" textLength="960" lengthAdjust="spacingAndGlyphs">┌Selected Peer  ·  peer-1  ·  OK─────────────────────────────┐┌Alerts &amp; Activity  ·  UTC───────────────────────────────┐</text>
-    <text x="14" y="187" textLength="960" lengthAdjust="spacingAndGlyphs">│advancing                                                   ││22:13:20 OK   peer-4: telemetry online                  │</text>
-    <text x="14" y="203" textLength="960" lengthAdjust="spacingAndGlyphs">│stub://peer/1/4                                             ││22:13:20 OK   peer-3: telemetry online                  │</text>
-    <text x="14" y="219" textLength="960" lengthAdjust="spacingAndGlyphs">│Height 73   Lag 0   Sample age 0.0s                         ││22:13:20 OK   peer-2: telemetry online                  │</text>
-    <text x="14" y="235" textLength="960" lengthAdjust="spacingAndGlyphs">│Approved 584   Rejected 0   Queue 1                         ││22:13:20 OK   peer-1: telemetry online                  │</text>
-    <text x="14" y="251" textLength="960" lengthAdjust="spacingAndGlyphs">│TPS 4.00   Commit p95 98 ms   View changes 0                ││                                                        │</text>
-    <text x="14" y="267" textLength="960" lengthAdjust="spacingAndGlyphs">│Block gas 151   Fees 0.045   RTT 5 ms                       ││                                                        │</text>
-    <text x="14" y="283" textLength="960" lengthAdjust="spacingAndGlyphs">│Chain age 146s   Connections 3                              ││                                                        │</text>
-    <text x="14" y="299" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="315" textLength="960" lengthAdjust="spacingAndGlyphs">└────────────────────────────────────────────────────────────┘│                                                        │</text>
-    <text x="14" y="331" textLength="960" lengthAdjust="spacingAndGlyphs">┌Festival Signal─────────────────────────────────────────────┐│                                                        │</text>
-    <text x="14" y="347" textLength="960" lengthAdjust="spacingAndGlyphs">│              ☆         ✦              ✧        ☆           ││                                                        │</text>
-    <text x="14" y="363" textLength="960" lengthAdjust="spacingAndGlyphs">│     ✧                ✶            ☆         ✧              ││                                                        │</text>
-    <text x="14" y="379" textLength="960" lengthAdjust="spacingAndGlyphs">│                 _____________☆_____________                ││                                                        │</text>
-    <text x="14" y="395" textLength="960" lengthAdjust="spacingAndGlyphs">│      _________/      祭   |   |   祭      \_________       ││                                                        │</text>
-    <text x="14" y="411" textLength="960" lengthAdjust="spacingAndGlyphs">│       |  |    | |           |           | |    |  |        ││                                                        │</text>
-    <text x="14" y="427" textLength="960" lengthAdjust="spacingAndGlyphs">│       |  |    | |           |           | |    |  |        ││                                                        │</text>
-    <text x="14" y="443" textLength="960" lengthAdjust="spacingAndGlyphs">│       |  |====|=|===========+===========|=|====|  |        ││                                                        │</text>
-    <text x="14" y="459" textLength="960" lengthAdjust="spacingAndGlyphs">│         ||    ||             |             ||    ||        ││                                                        │</text>
-    <text x="14" y="475" textLength="960" lengthAdjust="spacingAndGlyphs">│                         /\             富士                ││                                                        │</text>
-    <text x="14" y="491" textLength="960" lengthAdjust="spacingAndGlyphs">│                ________/  \_______                         ││                                                        │</text>
-    <text x="14" y="507" textLength="960" lengthAdjust="spacingAndGlyphs">│               /                    \                       ││                                                        │</text>
-    <text x="14" y="523" textLength="960" lengthAdjust="spacingAndGlyphs">│~~~~ˉ˜~~~~~~˜~~ˉ~~~˜~~~~~~˜&lt;&gt;&lt;~~~˜~~~ˉ~~˜~~~~~~˜ˉ~~~~~˜~~~~ˉ││                                                        │</text>
-    <text x="14" y="539" textLength="960" lengthAdjust="spacingAndGlyphs">│~ˉ-~~、∽〰|~﹌﹋~ˉ~-~ˉ-~~、∽〰|~﹌﹋~ˉ~-~ˉ-~~、∽〰|~﹌﹋~ˉ~-││                                                        │</text>
-    <text x="14" y="555" textLength="960" lengthAdjust="spacingAndGlyphs">│~~ˉ~-≈~﹌|〜、∽-~ˉ-~~ˉ~-≈~﹌|〜、∽-~ˉ-~~ˉ~-≈~﹌|〜、∽-~ˉ-~~ˉ││                                                        │</text>
-    <text x="14" y="571" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="587" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="603" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="619" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="635" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="651" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="667" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="683" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="699" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="715" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="731" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="747" textLength="960" lengthAdjust="spacingAndGlyphs">│                                                            ││                                                        │</text>
-    <text x="14" y="763" textLength="960" lengthAdjust="spacingAndGlyphs">└────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────┘</text>
+    <text x="14" y="59" textLength="960" lengthAdjust="spacingAndGlyphs">╔╡Peer Mesh  1-4/4  ·  health  ·  all╞═════════════════════════════════════════════════════════════════════════════════╗</text>
+    <text x="14" y="75" textLength="960" lengthAdjust="spacingAndGlyphs">║  Peer                             Height     Lag    Health   View  RTT ms  Queue   Gas      TPS      p95 ms  Sample  ║</text>
+    <text x="14" y="91" textLength="960" lengthAdjust="spacingAndGlyphs">║› peer-1                           73         0      OK       0     5       1       151      4.00     98      0.0s    ║</text>
+    <text x="14" y="107" textLength="960" lengthAdjust="spacingAndGlyphs">║  peer-2                           73         0      OK       0     6       1       151      4.00     99      0.0s    ║</text>
+    <text x="14" y="123" textLength="960" lengthAdjust="spacingAndGlyphs">║  peer-3                           73         0      OK       0     7       1       151      4.00     100     0.0s    ║</text>
+    <text x="14" y="139" textLength="960" lengthAdjust="spacingAndGlyphs">║  peer-4                           73         0      OK       0     8       1       151      4.00     101     0.0s    ║</text>
+    <text x="14" y="155" textLength="960" lengthAdjust="spacingAndGlyphs">╚══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╝</text>
+    <text x="14" y="171" textLength="960" lengthAdjust="spacingAndGlyphs">╔╡Selected Peer  ·  peer-1  ·  OK╞═══════════════════════════╗╔╡Alerts &amp; Activity  ·  UTC╞═════════════════════════════╗</text>
+    <text x="14" y="187" textLength="960" lengthAdjust="spacingAndGlyphs">║advancing                                                   ║║22:13:20 OK   peer-4: telemetry online                  ║</text>
+    <text x="14" y="203" textLength="960" lengthAdjust="spacingAndGlyphs">║stub://peer/1/4                                             ║║22:13:20 OK   peer-3: telemetry online                  ║</text>
+    <text x="14" y="219" textLength="960" lengthAdjust="spacingAndGlyphs">║Height 73   Lag 0   Sample age 0.0s                         ║║22:13:20 OK   peer-2: telemetry online                  ║</text>
+    <text x="14" y="235" textLength="960" lengthAdjust="spacingAndGlyphs">║Approved 584   Rejected 0   Queue 1                         ║║22:13:20 OK   peer-1: telemetry online                  ║</text>
+    <text x="14" y="251" textLength="960" lengthAdjust="spacingAndGlyphs">║TPS 4.00   Commit p95 98 ms   View changes 0                ║║                                                        ║</text>
+    <text x="14" y="267" textLength="960" lengthAdjust="spacingAndGlyphs">║Block gas 151   Fees 0.045   RTT 5 ms                       ║║                                                        ║</text>
+    <text x="14" y="283" textLength="960" lengthAdjust="spacingAndGlyphs">║Chain age 146s   Connections 3                              ║║                                                        ║</text>
+    <text x="14" y="299" textLength="960" lengthAdjust="spacingAndGlyphs">║                                                            ║║                                                        ║</text>
+    <text x="14" y="315" textLength="960" lengthAdjust="spacingAndGlyphs">╚════════════════════════════════════════════════════════════╝║                                                        ║</text>
+    <text x="14" y="331" textLength="960" lengthAdjust="spacingAndGlyphs">╔╡Festival Signal╞═══════════════════════════════════════════╗║                                                        ║</text>
+    <text x="14" y="347" textLength="960" lengthAdjust="spacingAndGlyphs">║  ·                                           ·             ║║                                                        ║</text>
+    <text x="14" y="363" textLength="960" lengthAdjust="spacingAndGlyphs">║                      ·                                     ║║                                                        ║</text>
+    <text x="14" y="379" textLength="960" lengthAdjust="spacingAndGlyphs">║                         ·                            ✦     ║║                                                        ║</text>
+    <text x="14" y="395" textLength="960" lengthAdjust="spacingAndGlyphs">║    ·                                                       ║║                                                        ║</text>
+    <text x="14" y="411" textLength="960" lengthAdjust="spacingAndGlyphs">║                          ▄▄▄▄▄▄▄▄                          ║║                                                        ║</text>
+    <text x="14" y="427" textLength="960" lengthAdjust="spacingAndGlyphs">║                  ·   ▄██████████████▄                    · ║║                                                        ║</text>
+    <text x="14" y="443" textLength="960" lengthAdjust="spacingAndGlyphs">║                   ▄████████████████████▄          ·        ║║                                                        ║</text>
+    <text x="14" y="459" textLength="960" lengthAdjust="spacingAndGlyphs">║                  ████████████████████████                  ║║                                                        ║</text>
+    <text x="14" y="475" textLength="960" lengthAdjust="spacingAndGlyphs">║      ·         ▄█▀██▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄██▀█▄ ✦            · ║║                                                        ║</text>
+    <text x="14" y="491" textLength="960" lengthAdjust="spacingAndGlyphs">║                ████▀▀██▀▀▀▀▀▀▀▀▀▀▀▀██▀▀████                ║║                                                        ║</text>
+    <text x="14" y="507" textLength="960" lengthAdjust="spacingAndGlyphs">║     ▁▁▁       ██████████████祭██████████████     ╭──╮      ║║                                                        ║</text>
+    <text x="14" y="523" textLength="960" lengthAdjust="spacingAndGlyphs">║   ▁╱   ╲▁ ·   ▀▀▀▀▀▀▀██▀▀▀▀▀▀▀▀▀▀▀▀██▀▀▀▀▀▀▀     │越│ ✦    ║║                                                        ║</text>
+    <text x="14" y="539" textLength="960" lengthAdjust="spacingAndGlyphs">║ ▁╱       ╲▁   ██████████████████████████████     │天│      ║║                                                        ║</text>
+    <text x="14" y="555" textLength="960" lengthAdjust="spacingAndGlyphs">║╱    富士   ╲▁ ▀▀▀▀▀▀▀██▀▀▀▀▀▀▀▀▀▀▀▀██▀▀▀▀▀▀▀     │楽│      ║║                                                        ║</text>
+    <text x="14" y="571" textLength="960" lengthAdjust="spacingAndGlyphs">║              ╲▁████████████████████████████      ╰──╯      ║║                                                        ║</text>
+    <text x="14" y="587" textLength="960" lengthAdjust="spacingAndGlyphs">║━━━━&lt;&gt;&lt;━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━║║                                                        ║</text>
+    <text x="14" y="603" textLength="960" lengthAdjust="spacingAndGlyphs">║──╱───╱───╱───╱───╱───╱───╱───│───╲───╲───╲───╲───╲───╲───╲─║║                                                        ║</text>
+    <text x="14" y="619" textLength="960" lengthAdjust="spacingAndGlyphs">║╱────╱────╱────╱────╱────╱────│────╲────╲────╲────╲────╲────║║                                                        ║</text>
+    <text x="14" y="635" textLength="960" lengthAdjust="spacingAndGlyphs">║╱     ╱     ╱     ╱     ╱     │     ╲     ╲     ╲     ╲     ║║                                                        ║</text>
+    <text x="14" y="651" textLength="960" lengthAdjust="spacingAndGlyphs">║──╱──────╱──────╱──────╱──────│──────╲──────╲──────╲──────╲─║║                                                        ║</text>
+    <text x="14" y="667" textLength="960" lengthAdjust="spacingAndGlyphs">║   ╱        ╱        ╱        │        ╲        ╲        ╲  ║║                                                        ║</text>
+    <text x="14" y="683" textLength="960" lengthAdjust="spacingAndGlyphs">║╱─────────╱─────────╱─────────│─────────╲─────────╲─────────║║                                                        ║</text>
+    <text x="14" y="699" textLength="960" lengthAdjust="spacingAndGlyphs">║        ╱          ╱          │          ╲          ╲       ║║                                                        ║</text>
+    <text x="14" y="715" textLength="960" lengthAdjust="spacingAndGlyphs">║      ╱           ╱           │           ╲           ╲     ║║                                                        ║</text>
+    <text x="14" y="731" textLength="960" lengthAdjust="spacingAndGlyphs">║  ╱             ╱             │             ╲             ╲ ║║                                                        ║</text>
+    <text x="14" y="747" textLength="960" lengthAdjust="spacingAndGlyphs">║▄▄▃▂▂▁▁▁▁▁▁▂▂▃▄▄▅▆▇▇██████▇▇▆▅▄▄▃▂▂▁▁▁▁▁▁▂▂▃▄▄▅▆▇▇██████▇▇▆▅║║                                                        ║</text>
+    <text x="14" y="763" textLength="960" lengthAdjust="spacingAndGlyphs">╚════════════════════════════════════════════════════════════╝╚════════════════════════════════════════════════════════╝</text>
     <text x="14" y="779" textLength="688" lengthAdjust="spacingAndGlyphs"> q quit  m music off  ↑↓ peer  s sort:health  f:all  / search  x clear  PgUp/Dn scroll</text>
   </g>
 </svg>

@@ -35,6 +35,15 @@ fn mandate_validation_and_framing() {
 }
 
 #[test]
+fn mandate_requires_a_height_after_expiry() {
+    let mut m = sample_mandate();
+    m.expires = u64::MAX - 1;
+    assert_eq!(m.validate(), Ok(()));
+    m.expires = u64::MAX;
+    assert_eq!(m.validate(), Err(RefusalV1::InvalidTerms));
+}
+
+#[test]
 fn prefunding_receipt_is_bound_to_its_exact_request_and_terms() {
     let [(_, m), (_, request), (_, outcome)] = funded_vectors().unwrap();
     assert_eq!(

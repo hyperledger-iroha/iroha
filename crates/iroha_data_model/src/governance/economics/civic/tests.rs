@@ -69,7 +69,21 @@ fn commands_are_bounded_nominal_records() {
     for action in [
         CivicActionV1::Accredit(eligibility.clone()),
         CivicActionV1::Accept(eligibility.clone()),
-        CivicActionV1::Confirm(eligibility),
+        CivicActionV1::Confirm(eligibility.clone()),
+        CivicActionV1::Petition(PetitionCommandV1 {
+            case,
+            step: PetitionStepV1::ReviewPublication(Box::new(PublicationReviewV1 {
+                author: account(1),
+                standing: super::super::digest(&eligibility).unwrap(),
+                record: case,
+                item: PublicationV1 {
+                    kind: MaterialKindV1::Proposal,
+                    content: [74; 32],
+                },
+                evidence: [75; 32],
+                valid_through: 903,
+            })),
+        }),
         CivicActionV1::Subscribe(10_000),
         CivicActionV1::ReturnInvestigationFunds,
         CivicActionV1::Service(ServiceActionV1::Leave(true)),

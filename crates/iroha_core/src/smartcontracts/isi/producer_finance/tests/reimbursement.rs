@@ -45,6 +45,41 @@ fn batch(m: &mut MandateV1) -> (CommitmentV1, PaidBatchV1) {
 }
 
 #[test]
+fn g03_only_positive_productive_fills_need_a_current_close() {
+    let mut m = productive();
+    let (c, batch) = batch(&mut m);
+    let mut b = Book::new(&m).unwrap();
+    let admin = b.fund_administration(&m.manager).unwrap();
+    account_cash(&mut b, &admin).unwrap();
+    let before = b.clone();
+    assert_eq!(b.seal_clearing(&m.auditor, &batch, 11), Err(R::Evidence));
+    assert_eq!(before, b);
+
+    let mut x = observation(&m);
+    x.disputed = true;
+    b.observe(x, 12).unwrap();
+    let before = b.clone();
+    assert_eq!(b.seal_clearing(&m.auditor, &batch, 12), Err(R::Conflict));
+    assert_eq!(before, b);
+
+    // An excluded request remains publishable without claiming capacity.
+    let mut excluded = batch.clone();
+    excluded.applications[0].cost.purpose = CostPurposeV1::ExistingAsset;
+    let mut empty = b.clone();
+    empty.seal_clearing(&m.auditor, &excluded, 12).unwrap();
+    assert_eq!(empty.check_award(&c, 13, None), Err(R::Limit));
+    assert_eq!(empty.totals, b.totals);
+
+    x.version += 1;
+    x.disputed = false;
+    b.observe(x, 13).unwrap();
+    b.seal_clearing(&m.auditor, &batch, 13).unwrap();
+    assert_eq!(b.totals, before.totals);
+    b.reserve(&m, &c, 200, 20).unwrap();
+    assert_eq!((b.totals.undrawn, b.totals.reserved_issue), (800, 800));
+}
+
+#[test]
 fn g03_only_the_certified_recipient_can_claim_the_capped_share() {
     let mut m = sample_mandate();
     let (c, batch) = batch(&mut m);
@@ -124,6 +159,35 @@ fn g03_sealed_costs_reimburse_the_producer_and_never_pay_the_vendor_twice() {
                 journal::CivicStep::default(),
             )
             .unwrap();
+            if matches!(op.action, ActionV1::Subscribe) {
+                // The seal expires at 30 even though reservation is otherwise
+                // lawful through that height and both title and quote last longer.
+                let mut expired = b.clone();
+                let expiry = OperationV1 {
+                    operation: [250; 32],
+                    prior: op.prior + 1,
+                    action: ActionV1::Expire,
+                    ..op.clone()
+                };
+                let mut expire = |height| {
+                    apply_entry(
+                        &mut expired,
+                        &m,
+                        &actor(9),
+                        &expiry,
+                        p.order.clone(),
+                        height,
+                        journal::CivicStep::default(),
+                    )
+                };
+                assert!(matches!(expire(29), Err(R::Pending)));
+                let refund = expire(30).unwrap();
+                let held = if m.path.is_some() { 200 } else { 1000 };
+                assert_eq!(refund.cash, vec![Cash::Pay(actor(11), held)]);
+                assert_eq!(refund.order.unwrap().stage, StageV1::Closed);
+                assert_eq!(expired.live, 0);
+                assert_eq!(expired.totals.custody, m.limits.administration);
+            }
             let entry = Entry {
                 active: c.mandate,
                 observation: None,
@@ -159,6 +223,7 @@ fn g03_sealed_costs_reimburse_the_producer_and_never_pay_the_vendor_twice() {
         step(6, 11, ActionV1::Apply(c.clone()));
         let quote = QuoteV1 {
             application: digest(&c).unwrap(),
+            valid_until: 80,
             ..Pilot::new(m.clone()).quote()
         };
         step(11, 12, ActionV1::Quote(quote));

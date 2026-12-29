@@ -1,0 +1,636 @@
+//! Article 18 through selected native dispatch, asset custody and the World journal.
+//!
+//! Only a pre-chain component World is used. The fixture supplies an empty predecessor
+//! book, never a ballot, certificate or authorization. It cannot be admitted at startup.
+//! Each step publishes an isolated World overlay, without claiming block finality.
+
+use super::*;
+use crate::{
+    kura::Kura,
+    query::store::LiveQueryStore,
+    runtime::{activate_additions_for_testing, catalog::additions::PARLIAMENT_ANONYMOUS},
+    smartcontracts::isi::domain::monetary_test_support,
+    state::{State, StateBlock, World},
+    sumeragi::{lanes::routing, test_chain::crypto_fixture_policy},
+};
+use iroha_crypto::Hash;
+use iroha_data_model::{
+    Registrable,
+    account::Account,
+    asset::{Asset, AssetDefinition},
+    block::{BlockHeader, consensus::SumeragiRootScope},
+    domain::Domain,
+    isi::InstructionBox,
+    nexus::AxtAssetIncarnationV1,
+    parameter::{Parameter, system::SumeragiNposParameters},
+    query::error::FindError,
+    runtime::lifecycle::RuntimeRejectionV1,
+};
+use iroha_model_base::domain::DomainId;
+use iroha_primitives::numeric::NumericSpec;
+
+fn opening() -> BTreeMap<AccountId, u64> {
+    // The provider funds 200 of protection in both trials. Only the
+    // subscribed loan draws its remaining 800. All amounts are minor units.
+    [(1, 180), (6, 200), (7, 840), (11, 1_000)]
+        .into_iter()
+        .chain((13..=16).map(|i| (i, 50)))
+        .map(|(i, amount)| (actor(i), amount))
+        .collect()
+}
+
+// Use decimal parsing independent of the handler's integer-to-quantity conversion.
+fn units(n: u64, scale: u32) -> Quantity {
+    match scale {
+        0 => Quantity::from(n),
+        9 if n < 1_000_000_000 => format!("0.{n:09}").parse().unwrap(),
+        _ => panic!("unexpected Article 18 denomination"),
+    }
+}
+
+fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
+    let npos = SumeragiNposParameters::default();
+    let (name, domain) = if terms.funding == FundingV1::Productive {
+        // Take the actual network identity from its retained policy, never a
+        // similarly named shell. The manager is not the asset owner.
+        terms.currency = CurrencyV1 {
+            asset: npos.xor_asset_definition_id.clone(),
+            scale: 9,
+        };
+        ("XOR", None)
+    } else {
+        (
+            "Shell",
+            Some(DomainId::try_new("island", "universal").unwrap()),
+        )
+    };
+    let asset = &terms.currency.asset;
+    let issuer = actor(10);
+    let definition = AssetDefinition::new(
+        asset.clone(),
+        name,
+        NumericSpec::fractional(terms.currency.scale),
+        AssetBalancePolicy::Global,
+        domain.clone(),
+    )
+    .with_mintable(mintable)
+    .build(&issuer);
+    let mut world = World::with_assets(
+        domain.map(|d| Domain::new(d).build(&issuer)),
+        (1..=16).map(|i| Account::new(actor(i)).build(&actor(i))),
+        [definition],
+        opening().into_iter().map(|(owner, n)| {
+            Asset::new(
+                AssetId::new(asset.clone(), owner),
+                units(n, terms.currency.scale),
+            )
+        }),
+        [],
+    );
+    monetary_test_support::install(&mut world);
+    if terms.funding == FundingV1::Productive {
+        world
+            .set_parameter_for_testing(Parameter::Custom(npos.into_custom_parameter()))
+            .unwrap();
+        crate::state::validate_network_xor_asset(&world.view(), asset).unwrap();
+    }
+    world
+        .set_parameter_for_testing(crypto_fixture_policy().into_parameter().unwrap())
+        .unwrap();
+    world.axt_asset_incarnations.insert(
+        asset.clone(),
+        AxtAssetIncarnationV1::try_from_bytes(*Hash::new(name.as_bytes()).as_ref()).unwrap(),
+    );
+    {
+        let mut block = world.block();
+        block
+            .set_parameter_for_testing(routing::test_support::metadata(SumeragiRootScope::Global))
+            .unwrap();
+        block.commit();
+    }
+    let state = State::new_for_testing(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    terms.root = *state.network_id_ref().as_bytes();
+    {
+        let mut block = at(&state, 9);
+        let tx = block.transaction();
+        assert!(!installed(tx.world.runtime_selection()));
+        let op = facility_op(&terms, 200, 0, ActionV1::FundAdministration);
+        let input = ExecuteEconomicOperationV1::new(&op).unwrap().into();
+        assert_eq!(
+            crate::runtime::resolve_executing(&tx, &input),
+            Err(RuntimeRejectionV1::DefinitionInactive {
+                wire_id: ExecuteEconomicOperationV1::WIRE_ID.to_owned(),
+            }
+            .into())
+        );
+        assert!(tx.world.economic_records.is_empty());
+    }
+    activate_additions_for_testing(&state.world, PARLIAMENT_ANONYMOUS.module).unwrap();
+    activate_additions_for_testing(&state.world, PARLIAMENT_ECONOMICS.module).unwrap();
+    let mut block = at(&state, 9);
+    let mut tx = block.transaction();
+    assert!(installed(tx.world.runtime_selection()));
+    assert!(has_completion(&*tx.world));
+    assert!(!parliament_ballot_qualified_v1());
+    // Legal authority is deliberately absent. These three rows are solely the
+    // initial data needed by the servicing handler in this isolated transaction.
+    let id = terms.id().unwrap();
+    for (name, value) in [
+        (key("terms", id), encode(&terms).unwrap()),
+        (
+            key("book", terms.facility),
+            encode(&Book::new(&terms).unwrap()).unwrap(),
+        ),
+        (
+            key("custody", digest(&terms.custody()).unwrap()),
+            encode(&terms.facility).unwrap(),
+        ),
+    ] {
+        tx.world.economic_records.insert(name, value);
+    }
+    let (next, auth) = change(&terms, EconomicActionV1::Amend, 9);
+    assert_eq!(enact(&mut tx.world, &auth, &next), Err(R::Unauthorized));
+    assert_eq!(
+        transaction_head(&tx.world, terms.facility),
+        Ok(Some((1, id)))
+    );
+    assert!(authorization(&*tx.world, id).unwrap().is_none());
+    assert_eq!(
+        validate_restore(&*tx.world, tx.network_id()),
+        Err("economic State reconciliation failed (Unauthorized)".to_owned())
+    );
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+    (state, terms)
+}
+
+fn at(state: &State, height: u64) -> StateBlock<'_> {
+    let header = BlockHeader::new(
+        std::num::NonZeroU64::new(height).unwrap(),
+        state.view().latest_block_hash(),
+        None,
+        height * 1_000,
+        0,
+    );
+    state.block(header)
+}
+
+fn dispatch(state: &State, height: u64, signer: &AccountId, op: &OperationV1) -> Execution<()> {
+    let instruction: InstructionBox = ExecuteEconomicOperationV1::new(op).unwrap().into();
+    let mut block = at(state, height);
+    let mut tx = block.transaction_for_callback_testing();
+    instruction.execute(signer, &mut tx)?;
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+    Ok(())
+}
+
+fn check_balances(
+    world: &impl WorldReadOnly,
+    m: &MandateV1,
+    expected: &BTreeMap<AccountId, u64>,
+    totals: TotalsV1,
+) {
+    let amount = |n| units(n, m.currency.scale);
+    let supply = 2_420 + totals.issued - totals.retired;
+    assert_eq!(expected.values().sum::<u64>() + totals.custody, supply);
+    assert_eq!(
+        world
+            .asset_definition(&m.currency.asset)
+            .unwrap()
+            .total_quantity(),
+        &amount(supply)
+    );
+    for owner in (1..=16).map(actor).chain(std::iter::once(m.custody())) {
+        let n = if owner == m.custody() {
+            totals.custody
+        } else {
+            expected.get(&owner).copied().unwrap_or(0)
+        };
+        let id = AssetId::new(m.currency.asset.clone(), owner);
+        let balance: Option<Quantity> = world.assets().get(&id).map(|v| v.as_ref().clone());
+        assert_eq!(balance, (n != 0).then(|| amount(n)), "{id}");
+    }
+}
+
+fn facility_op(m: &MandateV1, n: u8, prior: u64, action: ActionV1) -> OperationV1 {
+    OperationV1 {
+        facility: m.facility,
+        mandate: m.id().unwrap(),
+        business: m.facility,
+        operation: [n; 32],
+        prior,
+        action,
+    }
+}
+
+#[test]
+fn i18_failed_transaction_returns_the_debit_and_discards_every_new_index() {
+    let (state, m) = fixture(sample_mandate(), Mintable::Not);
+    let fund = facility_op(&m, 200, 0, ActionV1::FundAdministration);
+    let instruction: InstructionBox = ExecuteEconomicOperationV1::new(&fund).unwrap().into();
+    assert_eq!(
+        dispatch(&state, 10, &actor(2), &fund),
+        Err(refusal(R::Unauthorized))
+    );
+    {
+        let mut block = at(&state, 10);
+        let mut tx = block.transaction_for_callback_testing();
+        instruction.clone().execute(&m.manager, &mut tx).unwrap();
+        assert!(has_live(&tx.world));
+        assert!(retained_account(&tx.world, &m.manager));
+        assert!(receipt(&*tx.world, fund.operation).unwrap().is_some());
+        let mut after = opening();
+        after.remove(&m.manager);
+        check_balances(
+            &*tx.world,
+            &m,
+            &after,
+            TotalsV1 {
+                custody: 180,
+                ..TotalsV1::default()
+            },
+        );
+        // Two instructions in one transaction. The second must fail even before
+        // publication of the first, and dropping the transaction rolls both back.
+        assert_eq!(
+            instruction.execute(&m.manager, &mut tx),
+            Err(refusal(R::Duplicate))
+        );
+        drop(tx);
+        // A sibling in the same block must observe the original accounts and
+        // balances even before the test discards the containing block.
+        let tx = block.transaction();
+        assert!(!has_live(&tx.world));
+        assert!(!retained_account(&tx.world, &m.manager));
+        assert!(tx.world.accounts().get(&m.custody()).is_none());
+        assert_eq!(tx.world.economic_records.len(), 3);
+        assert!(receipt(&*tx.world, fund.operation).unwrap().is_none());
+        check_balances(&*tx.world, &m, &opening(), TotalsV1::default());
+    }
+    dispatch(&state, 10, &m.manager, &fund).unwrap();
+    assert_eq!(
+        dispatch(&state, 11, &m.manager, &fund),
+        Err(refusal(R::Duplicate))
+    );
+}
+
+#[test]
+fn i18_unavailable_productive_mint_refuses_intake_but_preserves_refunds() {
+    for mode in [
+        Mintable::Not,
+        Mintable::Once,
+        Mintable::limited_from_u32(2).unwrap(),
+    ] {
+        let (state, m) = fixture(productive(), mode);
+        let fund = facility_op(&m, 200, 0, ActionV1::FundAdministration);
+        dispatch(&state, 10, &m.manager, &fund).unwrap();
+        let observe = facility_op(&m, 201, 1, ActionV1::Observe(observation(&m)));
+        dispatch(&state, 10, &m.publisher, &observe).unwrap();
+        let c = order(&m);
+        let mut apply = facility_op(&m, 202, 0, ActionV1::Apply(c.clone()));
+        apply.business = c.order;
+        assert_eq!(
+            dispatch(&state, 11, &c.producer, &apply),
+            Err(refusal(R::Currency))
+        );
+        {
+            let view = state.view();
+            let world = view.world();
+            assert!(receipt(world, apply.operation).unwrap().is_none());
+            assert!(order_status(world, c.order, 11).unwrap().is_none());
+            assert!(world.economic_records().get(&due_key(&c)).is_none());
+            assert_eq!(
+                world
+                    .asset_definition(&m.currency.asset)
+                    .unwrap()
+                    .mintable(),
+                mode
+            );
+        }
+        let refund = facility_op(&m, 203, 2, ActionV1::CloseAdministration);
+        dispatch(&state, m.expires + 1, &m.manager, &refund).unwrap();
+        let view = state.view();
+        let world = view.world();
+        let totals = receipt(world, refund.operation).unwrap().unwrap().totals;
+        assert_eq!(totals, TotalsV1::default());
+        check_balances(world, &m, &opening(), totals);
+    }
+}
+
+#[test]
+fn i18_selected_funded_lifecycle_matches_real_balances_and_replays_every_receipt() {
+    lifecycle(Trial::Subscribed);
+}
+
+#[test]
+fn i18_selected_productive_draws_issue_network_xor_and_repayment_retires_it() {
+    lifecycle(Trial::Repaid);
+}
+
+#[test]
+fn i18_selected_write_off_retires_only_protection_then_late_recoveries() {
+    lifecycle(Trial::Recovered);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trial {
+    Subscribed,
+    Repaid,
+    Recovered,
+}
+
+fn check_supply(
+    trial: Trial,
+    action: &ActionV1,
+    before: TotalsV1,
+    receipt: &FacilityReceiptV1,
+    supplier: &AccountId,
+    legs: &[Cash],
+) {
+    let t = receipt.totals;
+    if trial == Trial::Subscribed {
+        assert_eq!((t.issued, t.retired), (0, 0));
+        assert!(
+            !legs
+                .iter()
+                .any(|leg| matches!(leg, Cash::Issue(..) | Cash::Retire(_)))
+        );
+        return;
+    }
+    let (issued, retired) = match action {
+        ActionV1::Release(claim) => {
+            let n = if *claim == [10; 32] { 500 } else { 300 };
+            assert_eq!(legs, [Cash::Issue(supplier.clone(), n)]);
+            (before.issued + n, 0)
+        }
+        ActionV1::Repay(_) => {
+            assert_eq!(
+                legs,
+                [
+                    Cash::Lock(800),
+                    Cash::Retire(800),
+                    Cash::Pay(actor(11), 200)
+                ]
+            );
+            (800, 800)
+        }
+        ActionV1::WriteOff(_) => {
+            assert_eq!(receipt.stage, StageV1::Impaired);
+            assert_eq!(
+                (t.realized, t.recovered, t.outstanding, t.at_risk, t.fees),
+                (600, 0, 0, 0, 0)
+            );
+            (800, 200)
+        }
+        ActionV1::Recover { .. } => {
+            assert_eq!(legs, [Cash::Lock(300), Cash::Retire(300)]);
+            assert_eq!(
+                (t.realized, t.recovered, t.fees),
+                (600, before.recovered + 300, 0)
+            );
+            assert_eq!(
+                receipt.stage,
+                if t.recovered == 600 {
+                    StageV1::Closed
+                } else {
+                    StageV1::Impaired
+                }
+            );
+            (800, before.retired + 300)
+        }
+        _ => {
+            assert!(
+                !legs
+                    .iter()
+                    .any(|leg| matches!(leg, Cash::Issue(..) | Cash::Retire(_)))
+            );
+            (before.issued, before.retired)
+        }
+    };
+    assert_eq!((t.issued, t.retired), (issued, retired));
+}
+
+fn lifecycle(trial: Trial) {
+    let issued = trial != Trial::Subscribed;
+    let (state, m) = if issued {
+        fixture(productive(), Mintable::Infinitely)
+    } else {
+        fixture(sample_mandate(), Mintable::Not)
+    };
+    let mut pilot = Pilot::boats(m.clone());
+    pilot.release_all();
+    if trial == Trial::Recovered {
+        pilot.step(1, 151, ActionV1::Workout([1; 32])).unwrap();
+        pilot
+            .step(
+                3,
+                152,
+                ActionV1::WriteOff(RecoveryV1 {
+                    outstanding: 800,
+                    protected: 200,
+                    valuation: [2; 32],
+                }),
+            )
+            .unwrap();
+        let loss = [pilot.number; 32];
+        for h in [m.expires + 2, m.expires + 3] {
+            pilot
+                .step(7, h, ActionV1::Recover { loss, amount: 300 })
+                .unwrap();
+        }
+    } else {
+        pilot.step(7, 60, ActionV1::Repay(800)).unwrap();
+        pilot.step(7, 61, ActionV1::PayFee).unwrap();
+    }
+    let c = &pilot.loan.c;
+    let fund = facility_op(&m, 200, 0, ActionV1::FundAdministration);
+    let mut apply = facility_op(&m, 201, 0, ActionV1::Apply(c.clone()));
+    apply.business = c.order;
+    assert_eq!(
+        dispatch(&state, 10, &c.producer, &apply),
+        Err(refusal(R::Closed))
+    );
+    let mut stream = vec![(m.manager.clone(), 10, fund, vec![Cash::Lock(180)])];
+    if issued {
+        let observe = facility_op(&m, 203, 1, ActionV1::Observe(observation(&m)));
+        stream.push((m.publisher.clone(), 10, observe, vec![]));
+    }
+    stream.push((c.producer.clone(), 11, apply, vec![]));
+    for (signer, height, mut request, legs) in pilot.history {
+        // The isolated reducer starts after Apply. The State journal includes it.
+        request.prior += 1;
+        stream.push((signer, height, request, legs));
+    }
+    let close = facility_op(
+        &m,
+        202,
+        if issued { 2 } else { 1 },
+        ActionV1::CloseAdministration,
+    );
+    let end = m.expires + 4;
+    stream.push((
+        c.inspector.clone(),
+        end,
+        close.clone(),
+        vec![Cash::Pay(m.manager.clone(), 180)],
+    ));
+    let mut expected = opening();
+    let mut replay = journal::Replay::new(&m, 9).unwrap();
+    for (signer, height, op, legs) in stream {
+        if matches!(op.action, ActionV1::Repay(_)) {
+            // The producer is a lawful payer but spent its entire balance on
+            // materials. A failed asset debit must leave the same receipt ID free.
+            {
+                let mut block = at(&state, height);
+                let tx = block.transaction();
+                assert_eq!(prepare(&tx, &c.producer, &op).unwrap().cash, legs);
+            }
+            let empty = AssetId::new(m.currency.asset.clone(), c.producer.clone());
+            assert_eq!(
+                dispatch(&state, height, &c.producer, &op),
+                Err(Error::Find(FindError::Asset(empty.into())))
+            );
+            let view = state.view();
+            let world = view.world();
+            assert!(receipt(world, op.operation).unwrap().is_none());
+            assert_eq!(
+                read::<Book>(world, "book", m.facility).unwrap().as_ref(),
+                Some(&replay.book)
+            );
+            check_balances(world, &m, &expected, replay.book.totals);
+        }
+        if let ActionV1::Recover { loss, .. } = &op.action {
+            // The administrator's claim cannot be withdrawn at sunset while
+            // even one recovery remains open. A wrong loss ID or excess amount
+            // cannot debit this payer, consume a receipt or close the book.
+            assert_eq!(
+                dispatch(&state, height - 1, &m.manager, &close),
+                Err(refusal(R::Pending))
+            );
+            let mut bad = op.clone();
+            bad.action = if replay.book.totals.recovered == 0 {
+                ActionV1::Recover {
+                    loss: [199; 32],
+                    amount: 300,
+                }
+            } else {
+                ActionV1::Recover {
+                    loss: *loss,
+                    amount: 301,
+                }
+            };
+            assert_eq!(
+                dispatch(&state, height, &signer, &bad),
+                Err(refusal(R::Limit))
+            );
+            let view = state.view();
+            assert!(receipt(view.world(), close.operation).unwrap().is_none());
+            assert!(receipt(view.world(), op.operation).unwrap().is_none());
+            check_balances(view.world(), &m, &expected, replay.book.totals);
+        }
+        dispatch(&state, height, &signer, &op).unwrap();
+        let view = state.view();
+        let world = view.world();
+        let result = receipt(world, op.operation).unwrap().unwrap();
+        assert_eq!(result.request, digest(&op).unwrap());
+        assert_eq!((result.height, result.revision), (height, op.prior + 1));
+        let entry: Entry = decode(
+            world
+                .economic_records()
+                .get(&entry_key(m.facility, replay.book.entries + 1))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(entry.request, op);
+        assert_eq!(entry.signer, signer);
+        assert_eq!(entry.cash, legs);
+        check_supply(
+            trial,
+            &op.action,
+            replay.book.totals,
+            &result,
+            &c.supplier,
+            &legs,
+        );
+        if matches!(op.action, ActionV1::WriteOff(_)) {
+            assert_eq!(legs, [Cash::Retire(200)]);
+            let mut inflated = entry.clone();
+            inflated.cash = vec![Cash::Retire(800)];
+            assert_eq!(
+                replay.verify(world, state.network_id_ref(), &m, &inflated, &result),
+                Err(R::Evidence)
+            );
+        }
+        replay
+            .verify(world, state.network_id_ref(), &m, &entry, &result)
+            .unwrap();
+        assert_eq!(
+            read::<Book>(world, "book", m.facility).unwrap().as_ref(),
+            Some(&replay.book)
+        );
+        let mut accounts = restore::Reconciliation::default();
+        for order in replay.loans.values() {
+            accounts.include(order, &m).unwrap();
+        }
+        accounts.check(&replay.book).unwrap();
+        for leg in legs {
+            match leg {
+                Cash::Lock(n) => *expected.get_mut(&signer).unwrap() -= n,
+                Cash::Pay(to, n) | Cash::Issue(to, n) => *expected.entry(to).or_default() += n,
+                Cash::Retire(_) => (),
+            }
+        }
+        check_balances(world, &m, &expected, result.totals);
+    }
+    let view = state.view();
+    let world = view.world();
+    let status = order_status(world, c.order, end).unwrap().unwrap();
+    assert_eq!(status.stage, StageV1::Closed);
+    let fee = if trial == Trial::Recovered { 0 } else { 40 };
+    assert_eq!(
+        (status.fees_paid, status.outstanding, status.arrears),
+        (fee, 0, 0)
+    );
+    let (_, _, totals, _, exposure) = summary(world, m.facility).unwrap().unwrap();
+    assert_eq!(
+        (totals.released, totals.returned, totals.fees),
+        (800, if issued { 0 } else { 800 }, fee)
+    );
+    let gross = if issued { 800 } else { 0 };
+    let loss = if trial == Trial::Recovered { 600 } else { 0 };
+    assert_eq!((totals.issued, totals.retired), (gross, gross));
+    assert_eq!((totals.realized, totals.recovered), (loss, loss));
+    assert_eq!((status.lost, status.recovered), (loss, loss));
+    assert_eq!(
+        (exposure.live_orders, totals.administration, totals.custody),
+        (0, 0, 0)
+    );
+    check_balances(
+        world,
+        &m,
+        &BTreeMap::from([
+            (m.manager.clone(), 180),
+            (c.supplier.clone(), 1_200),
+            (c.buyer.clone(), if loss != 0 { 240 } else { 0 }),
+            (actor(11), if loss != 0 { 800 } else { 1_040 }),
+        ]),
+        totals,
+    );
+    let rows = world.economic_records();
+    assert!(rows.get(&due_key(c)).is_none());
+    assert!(rows.get(&"live".to_owned()).is_none());
+    assert!(
+        rows.get(&key("asset", digest(&m.currency.asset).unwrap()))
+            .is_none()
+    );
+    assert!(!rows.iter().any(|(name, _)| name.starts_with("party/")));
+    for name in encumbrances(c) {
+        assert_eq!(decode::<Id>(rows.get(&name).unwrap()).unwrap(), c.order);
+    }
+    assert!(validate_restore(world, state.network_id_ref()).is_err());
+}

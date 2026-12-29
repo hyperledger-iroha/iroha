@@ -12,7 +12,7 @@ fn officer(i: u8) -> OfficerV1 {
     }
 }
 
-fn setup() -> (MandateV1, CivicStateV1) {
+pub(super) fn setup() -> (MandateV1, CivicStateV1) {
     let mut m = sample_mandate();
     let mut reviewers = vec![officer(23), officer(24)];
     reviewers.sort_unstable_by(|a, b| a.account.cmp(&b.account));
@@ -58,6 +58,128 @@ fn administer(book: &mut Book, signer: &AccountId, action: ActionV1) -> Result<V
         op.prior = 0;
     }
     Ok(apply_entry(book, &m, signer, &op, None, 14, CivicStep::default())?.cash)
+}
+
+#[test]
+fn civic_cash_is_private_across_facility_heads_and_financial_receipts() {
+    let world = World::default();
+    let mut block = world.block();
+    let (m, mut civic) = setup();
+    let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+        iroha_crypto::Hash::prehashed(m.root),
+    ));
+    let mut replay = Replay::new(&m, 9).unwrap();
+    let mut book = Book::new(&m).unwrap();
+    let expected = TotalsV1 {
+        administration: m.limits.administration,
+        custody: m.limits.administration,
+        ..TotalsV1::default()
+    };
+    let command = |a: CivicActionV1| ActionV1::Civic(frame(&a).unwrap());
+    let terms = order(&m);
+    let mut application = request(&m, 0, ActionV1::Apply(terms.clone()));
+    application.business = terms.order;
+    let treasury = civic.policy().investigation_treasury.account.clone();
+    let after = m.review + 1;
+    // Two financial receipts bracket a single private deposit. The later
+    // refund restores gross custody without changing either public snapshot.
+    for (signer, height, op, escrow) in [
+        (
+            m.manager.clone(),
+            10,
+            request(&m, 0, ActionV1::FundAdministration),
+            0,
+        ),
+        (
+            treasury.clone(),
+            11,
+            request(&m, 1, command(CivicActionV1::FundInvestigations(30))),
+            30,
+        ),
+        (terms.producer, 12, application, 30),
+        (
+            treasury,
+            after,
+            request(&m, 2, command(CivicActionV1::ReturnInvestigationFunds)),
+            0,
+        ),
+    ] {
+        let had_service = civic.outstanding_obligations();
+        let outcome = if let ActionV1::Civic(bytes) = &op.action {
+            Some(
+                civic
+                    .apply(&signer, height, CivicActionV1::from_frame(bytes).unwrap())
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let observation = outcome.as_ref().map(|_| CivicObservationV1::default());
+        let accepted = apply_entry(
+            &mut book,
+            &m,
+            &signer,
+            &op,
+            None,
+            height,
+            CivicStep {
+                had_service,
+                outcome,
+            },
+        )
+        .unwrap();
+        let entry = Entry {
+            active: m.id().unwrap(),
+            signer,
+            request: op,
+            cash: accepted.cash,
+            observation,
+        };
+        let receipt = accepted.receipt;
+        if height == 12 {
+            let mut leaked = receipt.clone();
+            leaked.totals = book.totals;
+            assert_eq!(
+                replay.verify(&block, &network, &m, &entry, &leaked),
+                Err(R::Evidence)
+            );
+        }
+        replay
+            .verify(&block, &network, &m, &entry, &receipt)
+            .unwrap();
+        assert_eq!(replay.book, book);
+        assert_eq!(book.civic_balance, escrow);
+        assert_eq!(book.totals.custody, expected.custody + escrow);
+        if receipt.civic.is_some() {
+            assert_eq!(receipt.totals, book.totals);
+        }
+        block
+            .economic_records
+            .insert(key("book", m.facility), encode(&book).unwrap());
+        let head = reads::FacilityReadV1::project(
+            network,
+            height,
+            m.facility,
+            summary(&block, m.facility).unwrap(),
+        )
+        .unwrap()
+        .head
+        .unwrap();
+        assert_eq!(head.totals, expected);
+        let public =
+            reads::ReceiptReadV1::project(network, after, receipt.operation, Some(receipt))
+                .unwrap()
+                .receipt
+                .unwrap();
+        assert_eq!(public.totals, observation.is_none().then_some(expected));
+    }
+    for invalid in [1, book.totals.custody + 1] {
+        book.civic_balance = invalid;
+        block
+            .economic_records
+            .insert(key("book", m.facility), encode(&book).unwrap());
+        assert_eq!(summary(&block, m.facility), Err(R::Evidence));
+    }
 }
 
 #[test]

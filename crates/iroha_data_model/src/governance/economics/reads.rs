@@ -1,4 +1,4 @@
-//! Bounded public projections served to signed economic queries. An observation
+//! Bounded projections served to signed economic queries. An observation
 //! is not a certificate or an authorization to execute a transaction.
 
 use super::{
@@ -8,9 +8,10 @@ use super::{
     civic::{
         CivicReceiptV1, MAX_MATERIALS, ParticipationReportV1, PetitionStatusV1, PublicationV1,
     },
+    guidance::{BASIS, CapitalResultV1, RegimeV1},
     read_frame,
 };
-use crate::NetworkId;
+use crate::{NetworkId, account::AccountId};
 use norito::codec::{Decode, Encode};
 
 /// Committed review record. The public evidence references exclude the
@@ -87,7 +88,14 @@ impl ParticipationReadV1 {
         result: Result<ParticipationReportV1, RefusalV1>,
     ) -> Result<Self, RefusalV1> {
         let (report, refusal) = match result {
-            Ok(r) if r.prepaid.invited >= 2 && r.ordinary.invited >= 2 => (Some(r), None),
+            Ok(r)
+                if r.prepaid.invited >= 2
+                    && r.ordinary.invited >= 2
+                    && (r.alternate_paid.is_none()
+                        || u32::from(r.before_seal) + u32::from(r.after_seal) >= 2) =>
+            {
+                (Some(r), None)
+            }
             Ok(_) => return Err(RefusalV1::Evidence),
             Err(code @ (RefusalV1::Closed | RefusalV1::Pending | RefusalV1::Capacity)) => {
                 (None, Some(code))
@@ -102,6 +110,122 @@ impl ParticipationReadV1 {
             refusal,
         })
     }
+}
+
+/// The caller's assigned arrangement, independent of a response or payment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::InvitationAssignmentV1")]
+pub enum InvitationAssignmentV1 {
+    /// Reimbursement after attendance.
+    #[codec(index = 0)]
+    Ordinary,
+    /// Assigned advance in minor units. This does not report a balance due.
+    #[codec(index = 1)]
+    Advance(u64),
+    /// Invited as a substitute.
+    #[codec(index = 2)]
+    Alternate,
+}
+
+/// Current experimental backing. No citizenship or voting rights are conveyed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::CampaignBackingV1")]
+pub struct CampaignBackingV1 {
+    /// Backed amount in the facility's minor units.
+    pub principal: u64,
+    /// Whether personal funding has replaced the pool.
+    pub personal: bool,
+    /// Earliest return to the owner, subject to independently held obligations.
+    pub withdraw_from: u64,
+}
+
+/// Only the verified caller's campaign assignments, without a roster or claims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::OwnParticipationV1")]
+pub struct OwnParticipationV1 {
+    /// Governed campaign commitment.
+    pub campaign: Id,
+    /// Exact allocation pulse and start of any backed tenure.
+    pub slot: u64,
+    /// Last service claim height, inclusive.
+    pub service_end: u64,
+    /// First height withholding this individual record.
+    pub erase_from: u64,
+    /// Original or replacement invitation, even if already answered.
+    pub invitation: Option<InvitationAssignmentV1>,
+    /// Current backing, independent of any invitation.
+    pub backing: Option<CampaignBackingV1>,
+}
+
+/// Private response bound to the signing account, never a caller-supplied subject.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::OwnParticipationReadV1")]
+pub struct OwnParticipationReadV1 {
+    /// Observed network.
+    pub network: NetworkId,
+    /// Committed height of the view.
+    pub height: u64,
+    /// Requested facility.
+    pub facility: Id,
+    /// Verified account of the signed request.
+    pub account: AccountId,
+    /// Absent for an unassigned caller, unknown facility or withheld record.
+    pub assignment: Option<OwnParticipationV1>,
+}
+
+impl OwnParticipationReadV1 {
+    /// Withhold personal records at the committed cutoff, including when no
+    /// subsequent civic action has purged the underlying service rows.
+    ///
+    /// # Errors
+    /// Rejects inconsistent assignments, clocks or principal amounts.
+    pub fn project(
+        network: NetworkId,
+        height: u64,
+        facility: Id,
+        account: AccountId,
+        assignment: Option<OwnParticipationV1>,
+    ) -> Result<Self, RefusalV1> {
+        let assignment = assignment.filter(|row| height < row.erase_from);
+        if let Some(row) = assignment
+            && (row.campaign == [0; 32]
+                || row.slot == 0
+                || row.slot > height
+                || row.slot >= row.service_end
+                || row.service_end >= row.erase_from
+                || (row.invitation.is_none() && row.backing.is_none())
+                || row.invitation == Some(InvitationAssignmentV1::Advance(0))
+                || row.backing.is_some_and(|b| {
+                    b.principal == 0
+                        || b.withdraw_from <= row.slot
+                        || (!b.personal && b.withdraw_from <= height)
+                }))
+        {
+            return Err(RefusalV1::Evidence);
+        }
+        Ok(Self {
+            network,
+            height,
+            facility,
+            account,
+            assignment,
+        })
+    }
+}
+
+/// Aggregate reserve measurements from a single accepted close.
+/// No individual exit, institution or protected claim is published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::ReserveReadV1")]
+pub struct ReserveReadV1 {
+    /// Computed capital, liquidity and new-credit restriction.
+    pub assessment: CapitalResultV1,
+    /// Unfilled withdrawals, included in projected exits.
+    pub queued: u64,
+    /// Unmet stressed import need.
+    pub import_gap: u64,
+    /// Independent first-loss funds outside the pool.
+    pub protection: u64,
 }
 
 /// Last committed guidance vintage. The schedule can contain protected draws
@@ -121,6 +245,32 @@ pub struct GuidanceV1 {
     pub carry: u64,
     /// Braked guidance for the next quarter, before paying down carry.
     pub budget: u64,
+    /// A disputed or unusably shallow vintage has no accepted capital result.
+    pub reserves: Option<ReserveReadV1>,
+}
+
+impl GuidanceV1 {
+    fn consistent(self) -> bool {
+        if self.version == 0 || self.expires_at == 0 {
+            return false;
+        }
+        let Some(row) = self.reserves else {
+            return self.budget == 0;
+        };
+        let a = row.assessment;
+        !self.disputed
+            && a.projected_exits >= row.queued
+            && a.distributable <= a.headroom
+            && (a.regime == RegimeV1::Green || a.distributable == 0)
+            && (a.credit_bp != 0 || (self.budget == 0 && a.headroom == 0))
+            && (a.equity >= 0 || a.regime == RegimeV1::Black)
+            && (row.import_gap == 0 || a.regime >= RegimeV1::Red)
+            && match a.regime {
+                RegimeV1::Green => a.credit_bp == BASIS,
+                RegimeV1::Yellow => a.credit_bp < BASIS,
+                RegimeV1::Red | RegimeV1::Black => a.credit_bp == 0,
+            }
+    }
 }
 
 /// Public quantities independent of borrowers and other individual identities.
@@ -136,7 +286,8 @@ pub struct ExposureV1 {
     pub guidance: Option<GuidanceV1>,
 }
 
-/// Internal inputs for the redacted public facility projection.
+/// Internal inputs for the public projection, with civic escrow already
+/// deducted from custody at the observed revision.
 pub type FacilitySummaryV1 = (MandateV1, EconomicActionV1, TotalsV1, u64, ExposureV1);
 
 /// Public facility amounts and legal authority at one committed revision.
@@ -165,7 +316,7 @@ pub struct FacilityHeadV1 {
     pub limits: LimitsV1,
     /// Quantitative annex digest.
     pub annex: Id,
-    /// Actual, reserved and historical balances.
+    /// Actual, reserved and historical financial balances excluding civic escrow.
     pub totals: TotalsV1,
     /// Facility operation revision.
     pub revision: u64,
@@ -246,7 +397,7 @@ impl FacilityHeadV1 {
             || self
                 .exposure
                 .guidance
-                .is_some_and(|g| g.version == 0 || g.expires_at == 0 || g.disputed && g.budget != 0)
+                .is_some_and(|g| self.funding != FundingV1::Productive || !g.consistent())
             || self.totals.junior_recovered > self.totals.junior_lost
             || self.totals.junior_lost > self.totals.junior_released
         {
@@ -456,8 +607,8 @@ pub struct PublicReceiptV1 {
     pub revision: u64,
     /// Order state after execution.
     pub stage: StageV1,
-    /// Balances after financial execution. Civic receipts omit the intermediate
-    /// custody balance so consecutive receipts cannot reveal a service payment.
+    /// Balances after financial execution, excluding civic escrow at that
+    /// revision. Civic receipts omit balances altogether.
     pub totals: Option<TotalsV1>,
     /// Public remedy status including appeal clocks, when applicable.
     pub petition: Option<PetitionStatusV1>,
@@ -539,6 +690,45 @@ mod tests {
     use iroha_crypto::{Hash, HashOf};
 
     #[test]
+    fn own_participation_is_bound_to_the_signer_and_withheld_at_erasure() {
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([19; 32]),
+        ));
+        let m = sample_mandate();
+        let row = OwnParticipationV1 {
+            campaign: [7; 32],
+            slot: 10,
+            service_end: 20,
+            erase_from: 25,
+            invitation: Some(InvitationAssignmentV1::Advance(20)),
+            backing: Some(CampaignBackingV1 {
+                principal: 500,
+                personal: false,
+                withdraw_from: 30,
+            }),
+        };
+        let project = |at, row| {
+            OwnParticipationReadV1::project(network, at, m.facility, m.manager.clone(), row)
+        };
+        let current = project(24, Some(row)).unwrap();
+        assert_eq!(current.account, m.manager);
+        assert_eq!(current.assignment, Some(row));
+        assert_eq!(
+            read_frame::<OwnParticipationReadV1>(&frame(&current).unwrap()),
+            Ok(current)
+        );
+        assert_eq!(project(25, Some(row)), project(25, None));
+        assert_eq!(project(9, Some(row)), Err(RefusalV1::Evidence));
+        let mut invalid = row;
+        invalid.backing.as_mut().unwrap().withdraw_from = 24;
+        assert_eq!(project(24, Some(invalid)), Err(RefusalV1::Evidence));
+        invalid.backing.as_mut().unwrap().personal = true;
+        assert!(project(24, Some(invalid)).is_ok());
+        invalid.invitation = Some(InvitationAssignmentV1::Advance(0));
+        assert_eq!(project(24, Some(invalid)), Err(RefusalV1::Evidence));
+    }
+
+    #[test]
     fn civic_drafts_bind_the_facility_and_current_revision() {
         use crate::governance::economics::{ActionV1, civic::CivicActionV1};
         let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
@@ -602,6 +792,7 @@ mod tests {
                 version: 2,
                 expires_at: 300,
                 disputed: true,
+                reserves: None,
                 carry: 125,
                 budget: 0,
             }),
@@ -637,7 +828,33 @@ mod tests {
         h.totals.returned = 11;
         h.exposure.guidance.as_mut().unwrap().budget = 100;
         assert_eq!(h.validate_exposure(), Err(RefusalV1::Evidence));
-        h.exposure.guidance.as_mut().unwrap().budget = 0;
+        let mut g = h.exposure.guidance.unwrap();
+        g.budget = 0;
+        g.reserves = Some(ReserveReadV1 {
+            queued: 4,
+            protection: 5,
+            import_gap: 1,
+            assessment: CapitalResultV1 {
+                equity: -1,
+                liquid: 2,
+                projected_exits: 4,
+                headroom: 0,
+                distributable: 0,
+                regime: RegimeV1::Black,
+                credit_bp: 0,
+            },
+        });
+        assert!(!g.consistent());
+        g.disputed = false;
+        assert!(g.consistent());
+        assert_eq!(read_frame::<GuidanceV1>(&frame(&g).unwrap()), Ok(g));
+        let mut altered = g;
+        altered.reserves.as_mut().unwrap().assessment.credit_bp = BASIS;
+        assert!(!altered.consistent());
+        altered = g;
+        altered.reserves.as_mut().unwrap().queued += 1;
+        assert!(!altered.consistent());
+        h.exposure.guidance = Some(g);
         h.totals.junior_recovered = 15;
         assert_eq!(h.validate_exposure(), Err(RefusalV1::Evidence));
         h.totals.reserved_issue = u64::MAX;
@@ -733,6 +950,19 @@ mod tests {
         assert_eq!(
             read_frame::<ParticipationReadV1>(&frame(&public).unwrap()),
             Ok(public)
+        );
+        totals.before_seal = 1;
+        totals.alternate_paid = Some(0);
+        assert_eq!(project(Ok(totals)), Err(RefusalV1::Evidence));
+        totals.after_seal = 1;
+        let zero = project(Ok(totals)).unwrap();
+        assert_eq!(
+            read_frame::<ParticipationReadV1>(&frame(&zero).unwrap())
+                .unwrap()
+                .report
+                .unwrap()
+                .alternate_paid,
+            Some(0)
         );
         let observation = PetitionReadV1 {
             network,

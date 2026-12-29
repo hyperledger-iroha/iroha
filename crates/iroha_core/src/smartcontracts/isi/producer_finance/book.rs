@@ -2,8 +2,8 @@
 //! transaction publishes the copy only after all authorization and cash legs succeed.
 use super::*;
 use guidance::{
-    BrakeStateV1, DrawSlotV1, ObservationV1, project_schedule, quarter_close, reserve_room,
-    uncovered,
+    BrakeStateV1, DrawSlotV1, ObservationV1, ReserveStateV1, project_schedule, quarter_close,
+    reserve_room, uncovered,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
@@ -16,6 +16,9 @@ pub(super) struct Book {
     // Termination closes prior draw authority permanently, including after transfer.
     pub(super) extinguished_through: u64,
     pub(super) totals: TotalsV1,
+    // Capacity for contractual fees, including subscribed orders awaiting
+    // reservation. This is neither fee income nor a claim on custody.
+    pub(super) pending_fees: u64,
     pub(super) live: u64,
     pub(super) administrator: Option<AccountId>,
     // A funded owner agreed to the existing mandate. Replacement terms
@@ -33,6 +36,10 @@ pub(super) struct Book {
     vintage: Option<ObservationV1>,
     brakes: BrakeStateV1,
     prior_brakes: BrakeStateV1,
+    // Revisions always recompute from the last independently closed quarter.
+    // No count supplied by a publisher can advance the recovery clock.
+    prior_reserves: Option<ReserveStateV1>,
+    reserves: Option<ReserveStateV1>,
     carry: u64,
     budget: u64,
 }
@@ -62,6 +69,9 @@ impl Book {
             return Err(R::Duplicate);
         }
         let fills = batch.clear(&self.terms, height)?;
+        if self.terms.funding == FundingV1::Productive && fills.values().any(|&n| n != 0) {
+            self.guidance_period(height)?;
+        }
         self.clearing = Some(SealedClearing {
             batch: batch.clone(),
             fills,
@@ -124,6 +134,7 @@ impl Book {
             entries: 0,
             extinguished_through: 0,
             totals: TotalsV1::default(),
+            pending_fees: 0,
             live: 0,
             administrator: None,
             renewal_required: false,
@@ -135,6 +146,8 @@ impl Book {
             vintage: None,
             brakes: off,
             prior_brakes: off,
+            prior_reserves: None,
+            reserves: None,
             carry: 0,
             budget: 0,
         })
@@ -282,6 +295,12 @@ impl Book {
                 version: x.version,
                 expires_at: x.expires_at,
                 disputed: x.disputed,
+                reserves: self.reserves.map(|s| reads::ReserveReadV1 {
+                    assessment: s.result,
+                    queued: x.capital.queued,
+                    protection: x.capital.protection,
+                    import_gap: x.capital.import_gap,
+                }),
                 carry: self.carry,
                 budget: self.budget,
             }),
@@ -317,6 +336,13 @@ impl Book {
     }
 
     pub(super) fn observe(&mut self, x: ObservationV1, height: u64) -> Result<()> {
+        let mut next = self.clone();
+        next.apply_close(x, height)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn apply_close(&mut self, x: ObservationV1, height: u64) -> Result<()> {
         let policy = self.terms.path.ok_or(R::Unauthorized)?;
         let period = self.period(height)?;
         if x.quarter.checked_add(1) != Some(period)
@@ -347,6 +373,7 @@ impl Book {
                 self.drawn.retain(|p, _| *p > x.quarter);
                 self.scheduled.retain(|p, _| *p > x.quarter);
                 self.prior_brakes = self.brakes;
+                self.prior_reserves = self.reserves.or(self.prior_reserves);
             }
         }
         // A disputed critical vintage deliberately closes admission. Do not
@@ -354,21 +381,47 @@ impl Book {
         self.vintage = Some(x);
         if x.disputed || x.depth < policy.minimum_depth {
             self.budget = 0;
+            self.reserves = None;
+            self.brakes = self.prior_brakes;
         } else {
-            let q = policy.quota(period, height, self.prior_brakes, Some(&x))?;
+            let q = policy.quota(
+                period,
+                height,
+                self.prior_brakes,
+                self.prior_reserves.as_ref(),
+                Some(&x),
+            )?;
+            self.reserves = Some(q.reserves);
             self.brakes = q.state;
             self.budget = q.budget;
         }
         Ok(())
     }
 
-    fn schedule(&mut self, c: &CommitmentV1, height: u64) -> Result<()> {
+    /// Revalidate the current productive close before making a new commitment.
+    /// Only reservation consumes dated capacity. Servicing an accepted draw
+    /// continues under its original terms, even if the close is disputed.
+    pub(super) fn guidance_period(&self, height: u64) -> Result<u64> {
         let p = self.period(height)?;
         let policy = self.terms.path.ok_or(R::Unauthorized)?;
-        let q = policy.quota(p, height, self.prior_brakes, self.vintage.as_ref())?;
-        if q.budget != self.budget || q.state != self.brakes {
+        let q = policy.quota(
+            p,
+            height,
+            self.prior_brakes,
+            self.prior_reserves.as_ref(),
+            self.vintage.as_ref(),
+        )?;
+        if q.budget != self.budget || q.state != self.brakes || Some(q.reserves) != self.reserves {
             return Err(R::Stale);
         }
+        if q.budget == 0 {
+            return Err(R::Limit);
+        }
+        Ok(p)
+    }
+
+    fn schedule(&mut self, c: &CommitmentV1, height: u64) -> Result<()> {
+        let p = self.guidance_period(height)?;
         let mut slots = Vec::new();
         for claim in &c.schedule {
             let period = self.period(claim.earliest)?;
@@ -387,7 +440,7 @@ impl Book {
             let slot = &mut slots[index as usize];
             slot.proposed = add(slot.proposed, sub(claim.amount, claim.junior)?)?;
         }
-        let total = project_schedule(self.carry, q.budget, &slots)?;
+        let total = project_schedule(self.carry, self.budget, &slots)?;
         if total != sub(c.principal, c.junior()?)? {
             return Err(R::InvalidTerms);
         }

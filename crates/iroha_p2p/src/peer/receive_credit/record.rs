@@ -70,16 +70,18 @@ fn compressed_limit(plaintext: usize) -> Option<usize> {
 fn has_repetition(frame: &[u8]) -> bool {
     const { assert!(GOSSIP_ZSTD_LIMITS[0] >= 4 * 1024) };
     let mut table = [0_u32; 256];
-    let mut hits = 0;
+    let mut hits = 0_usize;
     for stripe in frame.chunks_exact(frame.len() / 4).take(4) {
-        for &word in stripe[..1024].as_chunks::<4>().0 {
-            let word = u32::from_le_bytes(word);
-            let slot = (word.wrapping_mul(0x9e37_79b1) >> 24) as usize;
-            if core::mem::replace(&mut table[slot], word) == word {
-                hits += 1;
-                if hits == 32 {
-                    return true;
-                }
+        // Keep table updates in order. The hit count can only increase,
+        // so checking it every eight words gives the same decision.
+        for group in stripe[..1024].as_chunks::<32>().0 {
+            for &word in group.as_chunks::<4>().0 {
+                let word = u32::from_le_bytes(word);
+                let slot = (word.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+                hits += usize::from(core::mem::replace(&mut table[slot], word) == word);
+            }
+            if hits >= 32 {
+                return true;
             }
         }
     }
@@ -922,6 +924,29 @@ mod gossip_tests {
     use crate::network::message::Topic;
     use iroha_crypto::encryption::ChaCha20Poly1305 as Cipher;
     use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn repetition_threshold_counts_exact_matches_across_stripes() {
+        for length in [4096, 65_827, GOSSIP_ZSTD_LIMITS[1] as usize] {
+            let mut frame = vec![0_u8; length];
+            let stride = length / 4;
+            // Distinct nonzero words collide in the table without matching.
+            for (index, stripe) in frame.chunks_exact_mut(stride).take(4).enumerate() {
+                for (i, word) in stripe[..1024].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *word = u32::try_from(index * 256 + i + 1).unwrap().to_le_bytes();
+                }
+            }
+            assert!(!has_repetition(&frame));
+            // Eight adjacent repeats per stripe, then a ninth in the last
+            // stripe. Hits 32 and 33 land in the same eight-word group.
+            for hit in 0..33 {
+                let stripe = (hit / 8).min(3);
+                let start = stripe * stride + (hit - stripe * 8) * 4;
+                frame.copy_within(start..start + 4, start + 4);
+                assert_eq!(has_repetition(&frame), hit + 1 >= 32, "{length} {hit}");
+            }
+        }
+    }
 
     fn prepared(payload: &Vec<u8>, topic: Topic) -> (Header, PreparedRecord, Vec<u8>) {
         prepared_on_path(payload, topic, GossipPath::Unknown)

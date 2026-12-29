@@ -97,6 +97,7 @@ pub(super) struct PeerSlot {
     pub last_height: Option<u64>,
     pub outage: Option<Instant>,
     lag_since: Option<Instant>,
+    reconnecting_lanes: bool,
     starting_lanes: BTreeMap<[u8; 32], Instant>,
     reported: PeerHealth,
     reported_since: Option<Instant>,
@@ -124,6 +125,7 @@ impl PeerSlot {
             last_height: None,
             outage: None,
             lag_since: None,
+            reconnecting_lanes: false,
             starting_lanes: BTreeMap::new(),
             reported: PeerHealth::Pending,
             reported_since: None,
@@ -171,20 +173,25 @@ impl PeerSlot {
         events: &mut VecDeque<EventEntry>,
         show_gas: bool,
     ) {
-        // The two signed GETs and the runner's asynchronous startup can straddle
-        // activation. Give each newly activated incarnation time to publish a
-        // round. Never let a later height restart the timer on a missing driver.
+        // A returning peer can expose restored lane records before its drivers
+        // publish their first rounds. Only a transport outage opens this window.
+        // A failed signed read alone must not excuse a missing local instance.
+        if self.health == PeerHealth::Offline {
+            self.reconnecting_lanes = true;
+            self.starting_lanes.clear();
+        }
         if let (Some(global), Some(lanes)) = (&sample.details.global, &mut sample.details.lanes) {
-            // An incomplete poll cannot establish that an incarnation disappeared.
+            // Consume the window on the first complete pair of consensus reads.
+            // Partial polls and advancing heights never reset an existing timer.
+            let reconnected = std::mem::take(&mut self.reconnecting_lanes);
             let previous = std::mem::take(&mut self.starting_lanes);
             for lane in lanes {
                 if lane.instance.is_some() || global.applied_height < lane.active_from {
                     continue;
                 }
-                let since = previous
-                    .get(&lane.incarnation)
-                    .copied()
-                    .or_else(|| (global.applied_height == lane.active_from).then_some(now));
+                let since = previous.get(&lane.incarnation).copied().or_else(|| {
+                    (reconnected || global.applied_height == lane.active_from).then_some(now)
+                });
                 if let Some(since) = since {
                     self.starting_lanes.insert(lane.incarnation, since);
                     lane.starting = now.saturating_duration_since(since) < Duration::from_secs(5);
@@ -227,8 +234,7 @@ impl PeerSlot {
         let before = self.latest.as_ref().and_then(PeerSnapshot::primary_notice);
         let after = sample.primary_notice();
         if before != after {
-            // The headless frame shows the latest event. A routine capability
-            // announcement on the first good poll must not hide recovery.
+            // Keep routine capability announcements out of the recovery burst.
             if let Some(alert) =
                 after.filter(|notice| !recovering || notice.level != NoticeLevel::Info)
             {

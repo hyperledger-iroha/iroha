@@ -39,7 +39,7 @@ impl Offer {
             gossip_tail_min: record::GOSSIP_TAIL_MIN,
             classes: Class::ALL.map(Class::wire_code),
             counts: pool.counts.map(|n| n as u64),
-            primary_bytes: std::array::from_fn(|i| pool.class_bytes[i].max_bytes as u64),
+            primary_bytes: std::array::from_fn(|i| pool.class_bytes[i].limit as u64),
             private_bytes: pool.fallback.map(|n| n as u64),
             maximum: pool.max_plaintext.map(|n| n as u64),
             pool_identity: pool.geometry,
@@ -394,10 +394,7 @@ mod tests {
             ),
             "refusal must return the owner without completing or dropping its ACK"
         );
-        assert!(matches!(
-            retained.message.as_ref(),
-            Some(Fixture::Payload(99))
-        ));
+        assert!(matches!(&retained.message, Fixture::Payload(99)));
         assert!(stream.can_enqueue(Class::Payload));
         drop(retained);
         assert!(

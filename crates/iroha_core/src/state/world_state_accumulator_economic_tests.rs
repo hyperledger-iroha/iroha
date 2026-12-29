@@ -2,7 +2,10 @@
 
 use super::WorldStateAccumulator;
 use crate::{
-    runtime::{activate_additions_for_testing, catalog::additions::PARLIAMENT_ECONOMICS},
+    runtime::{
+        activate_additions_for_testing,
+        catalog::additions::{PARLIAMENT_ANONYMOUS, PARLIAMENT_ECONOMICS},
+    },
     state::{World, WorldReadOnly},
 };
 use iroha_data_model::governance::economics::{frame, sample_mandate};
@@ -10,6 +13,7 @@ use iroha_data_model::governance::economics::{frame, sample_mandate};
 #[test]
 fn economic_rows_are_authenticated_in_forward_cold_and_reverse_world_capture() {
     let world = World::default();
+    activate_additions_for_testing(&world, PARLIAMENT_ANONYMOUS.module).unwrap();
     activate_additions_for_testing(&world, PARLIAMENT_ECONOMICS.module).unwrap();
     let mut block = world.block();
     let selection = block.runtime_selection().clone();

@@ -285,6 +285,10 @@ These checks do not establish row membership, authority or readiness for cutover
   assign 20 distinct IDs. An unsigned successor envelope takes a fresh signature.
   A source frame is checked only with its assigned installed codec. The five-network
   SCCP selector also applies in contract manifests, triggers and Parliament actions.
+  The candidate Parliament attempt instruction and proposal table share the
+  expanded `ProposalKind` schema. Its `EconomicMandate` variant belongs to the
+  qualified anonymous attempt flow. The ordinary table refuses it on insertion
+  and restore, and the ordinary attempt creator requires an admitted table row.
   A signed service report cannot attest a later revision, process or observation.
   A committee certificate cannot be recast as a suite-tagged certificate.
   The installed sponsor staging instruction accepts exactly six selector variants.

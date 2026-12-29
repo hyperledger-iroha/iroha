@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 4141,
+  "proved": 4144,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -2647,6 +2647,20 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Account.Code.Finalize.paired_requires_receipts",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (k : Iroha.Isi.Account.Code.Artifact) (d : Iroha.Isi.Account.Code.Descriptor)\n  (w t : Iroha.World Iroha.Isi.Account.Code.State),\n  (Iroha.Isi.Account.Code.Finalize.exec a k d).run w = Except.ok ((), t) →\n    w.fam.runtime.DistinctHosts →\n      w.fam.verify.advertisedHash (Iroha.Isi.Account.Code.Finalize.finalized w.fam a k d) =\n          some (w.fam.runtime.abiHash Iroha.Isi.Account.Code.Profile.axtPair) →\n        w.fam.runtime.receipts = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.Account.finalize_upload_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -2745,6 +2759,12 @@
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn resolve_artifact(",
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn activates(",
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn is_selected(",
+    "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn resolve_selected(",
+    "crates/ivm_abi/src/profile.rs::pub const IMPLEMENTED:",
+    "crates/ivm_abi/src/profile.rs::pub fn of_abi_hash(",
+    "crates/ivm_abi/src/profile.rs::pub fn declared(",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub fn selected(",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub(super) fn selected_in(",
     "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
     "crates/ivm_artifact_admission/src/lib.rs::fn verify_contract_artifact_owned("
@@ -2811,6 +2831,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ (who : Iroha.AccountId) (k : Iroha.Isi.Account.Code.Artifact) (b : Iroha.Isi.Account.Code.Bytes)\n  (w t : Iroha.World Iroha.Isi.Account.Code.State),\n  (Iroha.Isi.Account.Code.RegisterBytes.exec who k b).run w = Except.ok ((), t) → t.fam.c10Marked = w.fam.c10Marked",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Account.Code.RegisterBytes.paired_requires_receipts",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (who : Iroha.AccountId) (k : Iroha.Isi.Account.Code.Artifact) (b : Iroha.Isi.Account.Code.Bytes)\n  (w t : Iroha.World Iroha.Isi.Account.Code.State),\n  (Iroha.Isi.Account.Code.RegisterBytes.exec who k b).run w = Except.ok ((), t) →\n    w.fam.runtime.DistinctHosts →\n      w.fam.verify.advertisedHash b = some (w.fam.runtime.abiHash Iroha.Isi.Account.Code.Profile.axtPair) →\n        w.fam.runtime.receipts = true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -19186,6 +19220,7 @@
     "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs::impl PaidBatchV1",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn clearing_key(",
     "crates/iroha_data_model/src/governance/economics/order.rs::impl CommitmentV1",
+    "crates/iroha_data_model/src/governance/economics.rs::impl MandateV1",
     "crates/iroha_data_model/src/governance/economics/order.rs::pub struct ClaimV1",
     "crates/iroha_data_model/src/governance/economics/order.rs::pub struct CommitmentV1",
     "crates/iroha_data_model/src/governance/economics/guidance/settlement.rs::impl SettlementTermsV1",
@@ -19209,10 +19244,16 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::impl References",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn verify(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::fn replay(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::impl Reconciliation",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::fn check(world:",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl VerifiedMovement",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::impl Book",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn require_productive_mintability(",
+    "crates/iroha_data_model/src/governance/economics/guidance/capital.rs::impl CapitalV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/capital.rs::impl ReserveStateV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/capital.rs::impl ReserveTermsV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/quota.rs::impl PathPolicyV1",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_economic_movement(",
     "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn ensure_custody_account(",
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::pub(crate) fn create_economic_attempt(",
@@ -19364,7 +19405,7 @@
      "id": "Iroha.Isi.Governance.Economics.seal_checked",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.sealClearing m x host).run w =\n      Except.ok ((), w') →\n    have b := (host w Iroha.Isi.Governance.Economics.Action.sealClearing m x).batch;\n    x.actor = m.auditor ∧\n      ¬b.policy ∈ w.fam.seals ∧\n        (List.map b.fill b.rows).sum ≤ b.backed ∧ w'.fam.seals = b.policy :: w.fam.seals ∧ w'.ledger = w.ledger",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.sealClearing m x host).run w =\n      Except.ok ((), w') →\n    have b := (host w Iroha.Isi.Governance.Economics.Action.sealClearing m x).batch;\n    x.actor = m.auditor ∧\n      ¬b.policy ∈ w.fam.seals ∧\n        (List.map b.fill b.rows).sum ≤ b.backed ∧\n          w'.fam.seals = b.policy :: w.fam.seals ∧\n            w'.ledger = w.ledger ∧\n              (m.productive = true →\n                (b.rows.any fun r ↦ b.fill r != 0) = true →\n                  (host w Iroha.Isi.Governance.Economics.Action.sealClearing m x).guidanceReady = true)",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -19457,6 +19498,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {a : Iroha.Isi.Governance.Economics.Action} {m : Iroha.Isi.Governance.Economics.Terms}\n  {x : Iroha.Isi.Governance.Economics.Request} {host : Iroha.Isi.Governance.Economics.Host}\n  {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec a m x host).run w = Except.ok ((), w') →\n    a ≠ Iroha.Isi.Governance.Economics.Action.createEconomicAttempt →\n      ∀ {a' : Iroha.Isi.Governance.Economics.Action} {m' : Iroha.Isi.Governance.Economics.Terms}\n        {x' : Iroha.Isi.Governance.Economics.Request} {host' : Iroha.Isi.Governance.Economics.Host}\n        {w'' : Iroha.World Iroha.Isi.Governance.Economics.State},\n        a' ≠ Iroha.Isi.Governance.Economics.Action.createEconomicAttempt →\n          x'.operation = x.operation → (Iroha.Isi.Governance.Economics.exec a' m' x' host').run w' ≠ Except.ok ((), w'')",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.paid_fee_preserves_custody",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.payFee m x host).run w =\n      Except.ok ((), w') →\n    w'.fam.custody = w.fam.custody",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -25343,7 +25397,8 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeDeployContract",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_governance_deploy_contract_input(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_certificate_only_proposal_status_v1(",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn standalone_governance_state_contains_proposal_id_v1("
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn standalone_governance_state_contains_proposal_id_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn storage_invariant_error("
    ],
    "obligations": [
     {
@@ -25851,7 +25906,8 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeValidationFeePayoutLifecycle",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_payout_lane_has_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validation_fee_policy_registry(",
-    "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal("
+    "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn storage_invariant_error("
    ],
    "obligations": [
     {
@@ -25953,7 +26009,8 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeValidationFeePolicy",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_validation_fee_policy_proposal(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validation_fee_policy_registry(",
-    "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal("
+    "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn storage_invariant_error("
    ],
    "obligations": [
     {
@@ -56942,6 +56999,7 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_sorafs_provider_governance_proposer(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_certificate_only_proposal_status_v1(",
     "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn storage_invariant_error(",
     "crates/iroha_data_model/src/isi/sorafs.rs::impl SorafsProviderGovernanceActionV1 {"
    ],
    "obligations": [

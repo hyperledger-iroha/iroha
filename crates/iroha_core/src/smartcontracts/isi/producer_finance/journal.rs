@@ -142,7 +142,13 @@ pub(super) fn apply_entry(
         height: h,
         revision,
         stage,
-        totals: b.totals,
+        // Bind the balance at this exact revision. The current civic escrow
+        // may have changed by the time a financial receipt is read.
+        totals: if civic.is_some() {
+            b.totals
+        } else {
+            financial_totals(b)?
+        },
         civic,
     };
     b.entries = add(b.entries, 1)?;

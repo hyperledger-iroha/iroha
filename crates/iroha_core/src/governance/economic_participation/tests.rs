@@ -91,10 +91,15 @@ fn rules() -> CivicPolicyV1 {
     }
 }
 
-fn accredit(s: &mut CivicStateV1, row: AccreditationV1) {
-    s.apply(&account(1), 1, Act::Accredit(row.clone())).unwrap();
-    s.apply(&row.holder.account, 1, Act::Accept(row.clone()))
+fn accept_review(s: &mut CivicStateV1, height: u64, row: &AccreditationV1) {
+    s.apply(&account(1), height, Act::Accredit(row.clone()))
         .unwrap();
+    s.apply(&row.holder.account, height, Act::Accept(row.clone()))
+        .unwrap();
+}
+
+fn accredit(s: &mut CivicStateV1, row: AccreditationV1) {
+    accept_review(s, 1, &row);
     s.apply(&account(2), 1, Act::Confirm(row)).unwrap();
 }
 
@@ -211,6 +216,105 @@ fn investigation_cash_cannot_escape_the_last_appeal_window() {
         Act::FundInvestigations(1),
         Error::Expired,
     );
+}
+
+#[test]
+fn i01_i17_late_hearing_reviews_one_missing_document_without_renewing_standing() {
+    use MaterialKindV1 as Kind;
+    let (mut s, case) = setup_case(true, None);
+    let step = |step| petition(case, step);
+    s.apply(&account(10), 3, step(Step::File(Box::new(filing()))))
+        .unwrap();
+    s.apply(&account(16), 4, step(Step::Support)).unwrap();
+    let reason = [77; 32];
+    s.apply(&account(11), 9, step(Step::Appeal(reason)))
+        .unwrap();
+    let order = step(Step::OrderHearing(digest(&(case, reason)).unwrap()));
+    s.apply(&account(4), 1501, order.clone()).unwrap();
+    s.apply(&account(5), 1501, order).unwrap();
+    let review = |r| step(Step::ReviewPublication(Box::new(r)));
+    let draft = |s: &CivicStateV1, id, kind, n| {
+        let author = account(id);
+        let standing = digest(&s.accreditation[&author]).unwrap();
+        PublicationReviewV1 {
+            author,
+            standing,
+            record: s.petition_status(case).unwrap().record,
+            item: PublicationV1 {
+                kind,
+                content: [n; 32],
+            },
+            evidence: [91; 32],
+            valid_through: 1502,
+        }
+    };
+    for (id, kind, error) in [
+        (11, Kind::Question, Error::InvalidTerms),
+        (11, Kind::Competing, Error::Conflict),
+        (12, Kind::Investigation, Error::Unauthorized),
+        (15, Kind::Proposal, Error::Unauthorized),
+        (17, Kind::Translation([99; 32]), Error::Evidence),
+    ] {
+        let r = draft(&s, id, kind, 1);
+        refuse(&mut s, &account(1), 1501, review(r), error);
+    }
+    for (id, kind, n) in [
+        (11, Kind::Proposal, 1),
+        (17, Kind::Competing, 2),
+        (12, Kind::NoAction, 3),
+        (11, Kind::Translation([1; 32]), 4),
+        (14, Kind::Investigation, 5),
+    ] {
+        let r = draft(&s, id, kind, n);
+        let publish = step(Step::Publish(r.item));
+        let request = review(r.clone());
+        refuse(
+            &mut s,
+            &account(3),
+            1501,
+            request.clone(),
+            Error::Unauthorized,
+        );
+        refuse(&mut s, &account(2), 1501, request.clone(), Error::Pending);
+        let mut stale = r.clone();
+        stale.standing[0] ^= 1;
+        refuse(&mut s, &account(1), 1501, review(stale), Error::Stale);
+        s.apply(&account(1), 1501, request.clone()).unwrap();
+        refuse(&mut s, &r.author, 1501, publish.clone(), Error::Expired);
+        let mut changed = r.clone();
+        changed.evidence[0] ^= 1;
+        refuse(&mut s, &account(2), 1501, review(changed), Error::Evidence);
+        s = restart(&s);
+        s.apply(&account(2), 1501, request.clone()).unwrap();
+        refuse(&mut s, &account(2), 1501, request.clone(), Error::Duplicate);
+        refuse(&mut s, &r.author, 1503, publish.clone(), Error::Expired);
+        refuse(&mut s, &account(18), 1501, publish.clone(), Error::Expired);
+        let mut other = r.item;
+        other.content[0] ^= 1;
+        refuse(
+            &mut s,
+            &r.author,
+            1501,
+            step(Step::Publish(other)),
+            Error::Expired,
+        );
+        s = restart(&s);
+        let receipt = s.apply(&r.author, 1501, publish.clone()).unwrap();
+        assert_eq!(receipt.transfer, None);
+        assert_eq!(s.accredited(&r.author), Err(Error::Expired));
+        refuse(&mut s, &r.author, 1501, publish, Error::Expired);
+        refuse(&mut s, &account(1), 1501, request, Error::Stale);
+    }
+    let record = s.petition_status(case).unwrap().record;
+    assert_eq!(s.escrow_balance(), Ok(30));
+    s.apply(&account(2), 1502, step(Step::AttestAvailable(record)))
+        .unwrap();
+    let mut s = restart(&s);
+    let paid = s
+        .apply(&account(2), 1502, step(Step::Close(record)))
+        .unwrap();
+    assert_eq!(paid.transfer, Some(transfer(&account(7), &account(14), 30)));
+    assert_eq!(restart(&s).escrow_balance(), Ok(0));
 }
 
 #[test]
@@ -360,6 +464,79 @@ fn i01_i06_i08_outsider_can_compel_an_independent_funded_hearing_not_an_award() 
         Error::Closed,
     );
     restart(&s);
+}
+
+#[test]
+fn optional_publications_cannot_block_a_complete_funded_hearing() {
+    use MaterialKindV1 as Kind;
+
+    let (mut s, case) = setup_case(true, None);
+    let step = |step| petition(case, step);
+    s.apply(&account(10), 3, step(Step::File(Box::new(filing()))))
+        .unwrap();
+    s.apply(&account(16), 4, step(Step::Support)).unwrap();
+    s.apply(&account(3), 5, step(Step::Hear)).unwrap();
+    let publish = |kind, id| {
+        step(Step::Publish(PublicationV1 {
+            kind,
+            content: [id; 32],
+        }))
+    };
+    let author = account(18);
+    let optional = u8::try_from(MAX_MATERIALS - 5).unwrap();
+    for id in 1..=optional {
+        s.apply(&author, 6, publish(Kind::Question, id)).unwrap();
+    }
+    for kind in [Kind::Question, Kind::Dissent, Kind::Response([1; 32])] {
+        refuse(&mut s, &author, 6, publish(kind, 99), Error::Capacity);
+    }
+    s.apply(&account(11), 6, publish(Kind::Proposal, 100))
+        .unwrap();
+    refuse(
+        &mut s,
+        &account(11),
+        6,
+        publish(Kind::Proposal, 101),
+        Error::Capacity,
+    );
+    let mut s = restart(&s);
+    for (signer, kind, id) in [
+        (17, Kind::Competing, 101),
+        (12, Kind::NoAction, 102),
+        (14, Kind::Investigation, 103),
+    ] {
+        s.apply(&account(signer), 7, publish(kind, id)).unwrap();
+    }
+    refuse(
+        &mut s,
+        &author,
+        7,
+        publish(Kind::Translation([200; 32]), 104),
+        Error::Evidence,
+    );
+    let old = s.petition_status(case).unwrap().record;
+    refuse(
+        &mut s,
+        &account(2),
+        7,
+        step(Step::AttestAvailable(old)),
+        Error::Evidence,
+    );
+    s.apply(&author, 7, publish(Kind::Translation([101; 32]), 104))
+        .unwrap();
+    assert_eq!(s.publications(case).unwrap().len(), MAX_MATERIALS);
+    let record = s.petition_status(case).unwrap().record;
+    s.apply(&account(2), 7, step(Step::AttestAvailable(record)))
+        .unwrap();
+    let receipt = s.apply(&account(2), 8, step(Step::Close(record))).unwrap();
+    assert_eq!(
+        receipt.transfer,
+        Some(transfer(&account(7), &account(14), 30))
+    );
+    let status = receipt.petition.unwrap();
+    assert_eq!(status.phase, Phase::Closed);
+    assert_eq!(status.unanswered, u16::from(optional));
+    assert_eq!(restart(&s).escrow_balance(), Ok(0));
 }
 
 #[test]
@@ -610,7 +787,7 @@ fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure
         Error::Pending,
     );
     refuse(&mut s, &sponsor, 12, Act::Subscribe(10_000), Error::Closed);
-    assert_eq!(s.draw(&network(), 20, [4; 32]), Err(Error::Stale));
+    assert_eq!(s.draw(&network(), 20, [4; 32], 20), Err(Error::Stale));
     let mut restarted = restart(&s);
     let observed = CivicObservationV1 {
         pulse: Some((19, [4; 32])),
@@ -624,11 +801,11 @@ fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure
     restarted
         .replay_verified(&network(), 19, &observed)
         .unwrap();
-    s.draw(&network(), 19, [4; 32]).unwrap();
+    s.draw(&network(), 19, [4; 32], 19).unwrap();
     for candidate in [&mut s, &mut restarted] {
         candidate.apply(&sponsor, 19, Act::RecordDraw).unwrap();
         assert_eq!(
-            candidate.draw(&network(), 19, [5; 32]),
+            candidate.draw(&network(), 19, [5; 32], 19),
             Err(Error::Duplicate)
         );
         refuse(candidate, &sponsor, 19, Act::RecordDraw, Error::Duplicate);
@@ -720,10 +897,78 @@ fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure
 }
 
 #[test]
+fn late_pulse_observation_never_invents_service_invitations_on_replay() {
+    let mut initial = CivicStateV1::new(rules()).unwrap();
+    let sponsor = account(10);
+    accredit(&mut initial, authorization(10));
+    let volunteers: Vec<_> = (20..24)
+        .map(|i| {
+            accredit(&mut initial, authorization(i));
+            account(i)
+        })
+        .collect();
+    let terms = initial.policy.experiment.unwrap();
+    initial
+        .apply(&sponsor, 2, Act::Service(Service::Fund))
+        .unwrap();
+    initial
+        .apply(&sponsor, 2, Act::Subscribe(terms.registration_floor))
+        .unwrap();
+    for member in &volunteers {
+        initial
+            .apply(member, 3, Act::Service(Service::Enroll))
+            .unwrap();
+    }
+    initial
+        .apply(&volunteers[0], 3, Act::ApplyForBacking)
+        .unwrap();
+    let seed = [9; 32];
+    let observation = CivicObservationV1 {
+        pulse: Some((terms.slot, seed)),
+        holds: None,
+    };
+    for height in [terms.service_end, terms.service_end + 1, terms.erase_from] {
+        let mut live = initial.clone();
+        let mut replay = restart(&initial);
+        live.draw(&network(), terms.slot, seed, height).unwrap();
+        replay
+            .replay_verified(&network(), height, &observation)
+            .unwrap();
+        for state in [&mut live, &mut replay] {
+            state.apply(&sponsor, height, Act::RecordDraw).unwrap();
+            assert!(state.backed(&volunteers[0]));
+            for member in &volunteers {
+                assert_eq!(
+                    state.service_invitation(member).is_some(),
+                    height == terms.service_end
+                );
+            }
+            let refund = state
+                .apply(
+                    &sponsor,
+                    height.max(terms.service_end + 1),
+                    Act::Service(Service::Refund),
+                )
+                .unwrap();
+            assert_eq!(refund.transfer.unwrap().amount, terms.prefunding().unwrap());
+            let report = restart(state).participation_report_at(state.height);
+            if height == terms.service_end {
+                let report = report.unwrap();
+                assert_eq!((report.prepaid.invited, report.ordinary.invited), (2, 2));
+            } else {
+                assert_eq!(report, Err(Error::Capacity));
+            }
+        }
+        assert_eq!(live, replay);
+    }
+}
+
+#[test]
 fn c2_last_boat_replacement_never_changes_the_original_denominator() {
     for (rule, leave_early) in [
         (PanelRuleV1::Binding, true),
         (PanelRuleV1::Binding, false),
+        (PanelRuleV1::AdvisoryWithReplacement, true),
         (PanelRuleV1::AdvisoryWithReplacement, false),
     ] {
         let mut policy = rules();
@@ -744,7 +989,7 @@ fn c2_last_boat_replacement_never_changes_the_original_denominator() {
         for member in &volunteers {
             s.apply(member, 3, tx(Service::Enroll)).unwrap();
         }
-        s.draw(&network(), 19, [9; 32]).unwrap();
+        s.draw(&network(), 19, [9; 32], 19).unwrap();
         let mut original = Vec::new();
         for person in &volunteers {
             if let Some((prepaid, false)) = s.service_invitation(person) {
@@ -771,7 +1016,7 @@ fn c2_last_boat_replacement_never_changes_the_original_denominator() {
         }
         refuse(&mut s, &funder, 20, tx(Service::Seal), Error::Pending);
         let mut s = restart(&s);
-        assert_eq!(s.participation_report(), Err(Error::Pending));
+        assert_eq!(s.participation_report_at(20), Err(Error::Pending));
         s.apply(&funder, 21, tx(Service::Seal)).unwrap();
         refuse(&mut s, &funder, 21, tx(Service::Seal), Error::Duplicate);
         for person in &original {
@@ -796,30 +1041,61 @@ fn c2_last_boat_replacement_never_changes_the_original_denominator() {
             s.apply(person, 22, tx(Service::Reimburse)).unwrap();
             refuse(&mut s, person, 22, tx(Service::Reimburse), Error::Closed);
         }
+        // Pay a real replacement while keeping the original denominator.
+        // In the advisory experiment that replacement can also leave.
+        let advisory = rule == PanelRuleV1::AdvisoryWithReplacement;
+        let mut alternate_cost = 0;
+        let mut prior = None;
+        for _ in 0..(usize::from(leave_early) + usize::from(advisory)) {
+            let member = volunteers
+                .iter()
+                .find(|id| s.service_invitation(id) == Some((false, true)) && prior != Some(*id))
+                .unwrap();
+            prior = Some(member);
+            if !leave_early || alternate_cost > 0 {
+                s.apply(member, 22, tx(Service::Available)).unwrap();
+            }
+            s.apply(&account(2), 22, tx(Service::Attend(member.clone())))
+                .unwrap();
+            let cost = s.apply(member, 22, tx(Service::Reimburse)).unwrap();
+            alternate_cost += cost.transfer.unwrap().amount;
+            if leave_early && advisory && alternate_cost == 22 {
+                s.apply(member, 22, tx(Service::Leave(false))).unwrap();
+            }
+        }
         let substitutes = volunteers
             .iter()
             .filter(|id| s.service_invitation(id) == Some((false, true)))
             .count();
         assert_eq!(
             substitutes,
-            usize::from(leave_early || rule == PanelRuleV1::AdvisoryWithReplacement)
+            usize::from(leave_early) + usize::from(advisory)
         );
+        // No civic action is needed between the last attendance at 22 and
+        // the first publishable observation at 32. Claims remain open at 31.
+        let quiet = restart(&s);
+        assert_eq!(quiet.participation_report_at(21), Err(Error::Stale));
+        assert_eq!(quiet.participation_report_at(31), Err(Error::Pending));
+        let published = quiet.participation_report_at(32).unwrap();
+        assert_eq!(quiet, s);
         let balance = s.escrow_balance().unwrap();
         let refund = s.apply(&funder, 32, tx(Service::Refund)).unwrap();
         assert_eq!(
             refund.transfer,
             Some(transfer(&account(7), &funder, balance))
         );
-        let totals = s.participation_report().unwrap();
+        let totals = s.participation_report_at(32).unwrap();
+        assert_eq!(published, totals);
         assert_eq!((totals.prepaid.invited, totals.ordinary.invited), (2, 2));
         assert_eq!(totals.prepaid.completed + totals.ordinary.completed, 3);
         assert_eq!(totals.prepaid.unanswered + totals.ordinary.unanswered, 1);
-        assert_eq!(totals.prepaid.paid + totals.ordinary.paid + balance, 132);
-        assert_eq!(totals.before_seal, u16::from(leave_early));
         assert_eq!(
-            totals.after_seal,
-            u16::from(!leave_early && rule == PanelRuleV1::AdvisoryWithReplacement)
+            totals.prepaid.paid + totals.ordinary.paid + balance + alternate_cost,
+            132
         );
+        assert_eq!(totals.alternate_paid, (substitutes >= 2).then_some(44));
+        assert_eq!(totals.before_seal, u16::from(leave_early));
+        assert_eq!(totals.after_seal, u16::from(advisory));
         assert_eq!(s.escrow_balance(), Ok(0));
         refuse(&mut s, &funder, 33, tx(Service::Purge), Error::Pending);
         s.apply(&funder, 34, tx(Service::Purge)).unwrap();
@@ -828,8 +1104,182 @@ fn c2_last_boat_replacement_never_changes_the_original_denominator() {
                 .iter()
                 .all(|person| s.service_invitation(person).is_none())
         );
-        assert_eq!(restart(&s).participation_report(), Ok(totals));
+        assert_eq!(restart(&s).participation_report_at(34), Ok(totals));
     }
+}
+
+#[test]
+fn cutoff_freezes_eligibility_even_if_general_standing_is_renewed() {
+    use iroha_data_model::governance::types::{GovernanceAttemptId, ParliamentBody};
+
+    let mut s = CivicStateV1::new(rules()).unwrap();
+    let mut voter = authorization(12);
+    voter.completed_services = 1;
+    voter.valid_through = 25;
+    let mut novice = authorization(13);
+    novice.completed_services = 1;
+    for row in [
+        authorization(11),
+        voter.clone(),
+        novice.clone(),
+        authorization(14),
+    ] {
+        accredit(&mut s, row);
+    }
+    s.apply(&account(11), 2, Act::Subscribe(20_000)).unwrap();
+    for id in [12, 13] {
+        s.apply(&account(id), 3, Act::ApplyForBacking).unwrap();
+    }
+    voter.completed_services = 2;
+    voter.evidence = [70; 32];
+    novice.completed_services = 2;
+    novice.evidence = [71; 32];
+    for row in [&voter, &novice] {
+        accept_review(&mut s, 9, row);
+    }
+    // The effective time is the independent confirmation, even if both
+    // enrollees signed identical corrections before the inclusive cutoff.
+    s.apply(&account(2), 10, Act::Confirm(voter.clone()))
+        .unwrap();
+    refuse(&mut s, &account(2), 11, Act::Confirm(novice), Error::Closed);
+    s.apply(&account(13), 11, Act::CancelReview(account(13)))
+        .unwrap();
+    for correction in [
+        AccreditationV1 {
+            service_eligible: false,
+            evidence: [72; 32],
+            ..voter.clone()
+        },
+        AccreditationV1 {
+            valid_through: 24,
+            evidence: [73; 32],
+            ..voter.clone()
+        },
+    ] {
+        accept_review(&mut s, 11, &correction);
+        refuse(
+            &mut s,
+            &account(2),
+            11,
+            Act::Confirm(correction),
+            Error::Closed,
+        );
+        s.apply(&account(12), 11, Act::CancelReview(account(12)))
+            .unwrap();
+    }
+    // The cutoff does not block unrelated corrections or general renewals.
+    let mut outside = authorization(14);
+    outside.service_eligible = false;
+    outside.evidence = [74; 32];
+    accept_review(&mut s, 12, &outside);
+    s.apply(&account(2), 12, Act::Confirm(outside)).unwrap();
+    let renewed = AccreditationV1 {
+        valid_through: 900,
+        evidence: [75; 32],
+        delegate: Some((account(14), [76; 32])),
+        ..voter.clone()
+    };
+    accept_review(&mut s, 12, &renewed);
+    s.apply(&account(2), 12, Act::Confirm(renewed.clone()))
+        .unwrap();
+    let mut s = restart(&s);
+    s.draw(&network(), 19, [4; 32], 19).unwrap();
+    s.apply(&account(11), 19, Act::RecordDraw).unwrap();
+    let electorate = |state: &CivicStateV1, height| {
+        state
+            .proposed_electorate(
+                GovernanceAttemptId::new([80; 32]),
+                ParliamentBody::ReviewPanel,
+                height,
+            )
+            .unwrap()
+    };
+    let snapshot = electorate(&s, 25);
+    assert_eq!(snapshot.candidates, [account(12)]);
+    let late = AccreditationV1 {
+        completed_services: 1,
+        evidence: [77; 32],
+        ..renewed.clone()
+    };
+    accept_review(&mut s, 20, &late);
+    refuse(&mut s, &account(2), 20, Act::Confirm(late), Error::Closed);
+    assert_eq!(electorate(&restart(&s), 25), snapshot);
+    s.apply(&account(12), 26, Act::CancelReview(account(12)))
+        .unwrap();
+    assert_eq!(s.accredited(&account(12)), Ok(&renewed));
+    assert!(electorate(&restart(&s), 26).candidates.is_empty());
+    let mut tampered = s;
+    tampered
+        .accreditation
+        .get_mut(&account(13))
+        .unwrap()
+        .completed_services = 2;
+    assert_eq!(tampered.validate(), Err(Error::Evidence));
+}
+
+#[test]
+fn corrected_ineligible_applicants_cannot_enter_either_draw_by_renewing_late() {
+    let mut s = CivicStateV1::new(rules()).unwrap();
+    for id in [10, 20, 21, 22, 23, 24, 25] {
+        accredit(&mut s, authorization(id));
+    }
+    s.apply(&account(10), 2, Act::Service(Service::Fund))
+        .unwrap();
+    s.apply(&account(10), 2, Act::Subscribe(60_000)).unwrap();
+    for id in 20..=25 {
+        if id != 22 {
+            s.apply(&account(id), 3, Act::ApplyForBacking).unwrap();
+        }
+        s.apply(&account(id), 3, Act::Service(Service::Enroll))
+            .unwrap();
+    }
+    for row in [
+        AccreditationV1 {
+            service_eligible: false,
+            evidence: [31; 32],
+            ..authorization(20)
+        },
+        AccreditationV1 {
+            valid_through: 18,
+            evidence: [32; 32],
+            ..authorization(21)
+        },
+    ] {
+        accept_review(&mut s, 10, &row);
+        s.apply(&account(2), 10, Act::Confirm(row)).unwrap();
+    }
+    let renewal = authorization(21);
+    accept_review(&mut s, 11, &renewal);
+    s.apply(&account(2), 11, Act::Confirm(renewal)).unwrap();
+    let service_only = AccreditationV1 {
+        service_eligible: false,
+        evidence: [33; 32],
+        ..authorization(22)
+    };
+    accept_review(&mut s, 11, &service_only);
+    refuse(
+        &mut s,
+        &account(2),
+        11,
+        Act::Confirm(service_only.clone()),
+        Error::Closed,
+    );
+    let mut s = restart(&s);
+    s.draw(&network(), 19, [4; 32], 19).unwrap();
+    s.apply(&account(10), 19, Act::RecordDraw).unwrap();
+    for id in 20..=25 {
+        assert_eq!(s.backed(&account(id)), id >= 23);
+        assert_eq!(s.service_invitation(&account(id)).is_some(), id >= 22);
+    }
+    // A service-only volunteer may correct general standing once the trial
+    // ends. Its old invitations and their denominators remain unchanged.
+    s.apply(&account(2), 32, Act::Confirm(service_only))
+        .unwrap();
+    let prior = s.participation_report_at(32).unwrap();
+    assert_eq!((prior.prepaid.invited, prior.ordinary.invited), (2, 2));
+    s.apply(&account(10), 34, Act::Service(Service::Purge))
+        .unwrap();
+    assert_eq!(restart(&s).participation_report_at(34), Ok(prior));
 }
 
 #[test]
@@ -855,7 +1305,7 @@ fn proposed_sortition_freezes_distinct_registration_and_election_decisions() {
         s.proposed_electorate(attempt, body, 20),
         Err(Error::Pending)
     );
-    s.draw(&network(), 19, [4; 32]).unwrap();
+    s.draw(&network(), 19, [4; 32], 19).unwrap();
     s.apply(&sponsor, 19, Act::RecordDraw).unwrap();
     assert!(s.proposed_registration(&sponsor, 19).is_none());
     let backed = s.proposed_registration(&applicant, 19).unwrap();
