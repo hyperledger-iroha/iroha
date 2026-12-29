@@ -46,6 +46,14 @@ sys.modules[_DOCS_SPEC.name] = KOTODAMA_DOCS
 _DOCS_SPEC.loader.exec_module(KOTODAMA_DOCS)
 DEFAULT_MANIFEST = ROOT / "ci" / "rust_lanes.toml"
 CHECK_NAMES = ("clippy", "build", "test", "doc")
+# The deepest signed-body test holds Deploy's native resource guard while 64
+# genuine two-minute intervals expire. Give it an independent hosted job.
+DEPLOY_HISTORY = "managed::stream_token_custody::body_history::"
+DEPLOY_DEEP = DEPLOY_HISTORY + "deep_history_tests::"
+DEPLOY_CAMPAIGN = DEPLOY_DEEP + (
+    "sixty_four_genuine_bodies_bound_retained_visits_and_refuse_oldest_material_substitution"
+)
+DEPLOY_SLICES = {"ordinary": "node-deploy", "history": "node-deploy-history", "deep": "node-deploy-deep"}
 LANE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 # Keep execution ownership intact while fitting its four checks into hosted jobs.
 EXECUTION_JOB_GROUPS = {
@@ -138,16 +146,37 @@ class LaneManifest:
         }
 
 
-def _binary_free_jobs(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Route execution and Core to host-provisioned swap after binary routing."""
+def _job(lane: str, packages: Sequence[str], **options: Any) -> dict[str, Any]:
+    """Format a selected group of packages for a GitHub Actions matrix."""
+    return {"lane": lane, "packages": ",".join(packages), "package_count": len(packages), **options}
+
+
+def _binary_free_jobs(
+    lanes: Mapping[str, Sequence[str]], *, hosted_tests: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Route hosted jobs after binary routing, preserving isolated compile ownership."""
     standard, swap = [], []
-    for row in rows:
-        packages = row["packages"].split(",")
-        if row["lane"] != "execution":
-            if "iroha_core" in packages:
-                swap.append({**row, "compile_unit_budget": False})
+    node_packages = ""
+    for lane, packages in lanes.items():
+        node = hosted_tests and lane == "node"
+        if node and "iroha_deploy" in packages:
+            swap.extend(
+                _job(name, ("iroha_deploy",), compile_unit_budget=False, deploy_slice=part)
+                for part, name in DEPLOY_SLICES.items()
+            )
+            packages = [name for name in packages if name != "iroha_deploy"]
+        if not packages:
+            continue
+        if node and "iroha_core" in packages:
+            # After splitting Deploy, archive the remaining node group exactly once.
+            node_packages = ",".join(packages)
+            continue
+        if lane != "execution":
+            # The CLI library's offline OpenSSH probe uses the host-provisioned container.
+            if "iroha_core" in packages or (lane == "node" and "iroha_cli_lib" in packages):
+                swap.append(_job(lane, packages, compile_unit_budget=False))
             else:
-                standard.append(row)
+                standard.append(_job(lane, packages))
             continue
         groups: dict[str, list[str]] = {}
         for package in packages:
@@ -158,12 +187,9 @@ def _binary_free_jobs(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]],
         # If that owner is absent, one of the selected jobs still enforces the guard.
         budget_job = "execution-model" if "execution-model" in groups else next(iter(groups))
         for job, members in groups.items():
-            swap.append({
-                "lane": "execution-privacy" if "iroha_core_privacy" in members else job,
-                "packages": ",".join(members), "package_count": len(members),
-                "compile_unit_budget": job == budget_job,
-            })
-    return standard, swap
+            name = "execution-privacy" if "iroha_core_privacy" in members else job
+            swap.append(_job(name, members, compile_unit_budget=job == budget_job))
+    return standard, swap, node_packages
 
 
 @dataclass(frozen=True)
@@ -213,7 +239,8 @@ class Classification:
                         "packages": ",".join(selected),
                         "package_count": len(selected),
                     })
-        standard, swap = _binary_free_jobs(matrices["binary_free"])
+        binary_free = {row["lane"]: row["packages"].split(",") for row in matrices["binary_free"]}
+        standard, swap, node_packages = _binary_free_jobs(binary_free, hosted_tests=True)
         privacy = [row for row in swap if row["lane"] == "execution-privacy"]
         swap = [row for row in swap if row["lane"] != "execution-privacy"]
         return {
@@ -237,6 +264,8 @@ class Classification:
             "swap_matrix": {"include": swap},
             "has_standard_rust": bool(standard),
             "has_swap_rust": bool(swap),
+            "has_node_rust": bool(node_packages),
+            "node_packages": node_packages,
             "has_privacy_rust": bool(privacy),
             "privacy_packages": privacy[0]["packages"] if privacy else "",
             "privacy_compile_unit_budget": any(row["compile_unit_budget"] for row in privacy),
@@ -1039,6 +1068,44 @@ def commands_for_checks(
     return commands
 
 
+def _libtest_list(command: Sequence[str], filters: Sequence[str], root: Path) -> set[str]:
+    """Require a complete libtest listing, including an explicit count for zero ignored tests."""
+    result = _run([*command, "--", "--list", *filters], cwd=root)
+    lines = [line for line in result.stdout.splitlines() if line]
+    summary = re.fullmatch(r"(\d+) tests?, 0 benchmarks?", lines[-1]) if lines else None
+    names = [line.removesuffix(": test") for line in lines[:-1] if line.endswith(": test")]
+    if (not summary or len(names) != len(lines) - 1 or len(names) != int(summary[1])
+            or len(set(names)) != len(names) or "" in names):
+        raise ClassificationError("missing or inconsistent libtest listing")
+    return set(names)
+
+
+def _deploy_test_command(command: list[str], part: str, root: Path, dry_run: bool) -> list[str]:
+    """Check the actual libtest selection before running this part of the package."""
+    filters = {
+        "ordinary": ["--skip", DEPLOY_HISTORY],
+        "history": [DEPLOY_HISTORY, "--skip", DEPLOY_DEEP],
+        "deep": [DEPLOY_DEEP],
+    }[part]
+    if not dry_run:
+        complete = _libtest_list([*command, "--lib"], [], root)
+        ignored = _libtest_list([*command, "--lib"], ["--ignored"], root)
+        history = {name for name in complete if DEPLOY_HISTORY in name}
+        deep = {name for name in history if DEPLOY_DEEP in name}
+        expected = {"ordinary": complete - history, "history": history - deep, "deep": deep}
+        if DEPLOY_CAMPAIGN not in deep - ignored or not ignored <= complete:
+            raise ClassificationError("missing or ignored Deploy deep history campaign")
+        selected = _libtest_list([*command, "--lib"], filters, root)
+        if selected != expected[part] or not selected - ignored:
+            raise ClassificationError(f"empty or inconsistent Deploy {part} selection")
+        print(f"Deploy {part}: {len(selected - ignored)} of {len(complete - ignored)} runnable library tests",
+              flush=True)
+    # Keep integration targets and doctests in the ordinary package run.
+    targets = [] if part == "ordinary" else ["--lib"]
+    output = ["--nocapture"] if part == "deep" else []
+    return [*command, *targets, "--", *filters, *output]
+
+
 def run_checks(
     packages: Sequence[str],
     checks: Sequence[str],
@@ -1047,9 +1114,18 @@ def run_checks(
     dry_run: bool = False,
     workspace: bool = False,
     local: bool = False,
+    deploy_slice: str | None = None,
 ) -> None:
     """Execute locked checks, optionally reusing the local incremental build lane."""
 
+    if deploy_slice:
+        if (deploy_slice not in DEPLOY_SLICES or tuple(packages) != ("iroha_deploy",)
+                or tuple(checks) != CHECK_NAMES or workspace or local):
+            raise ClassificationError("Deploy slices require only iroha_deploy and all hosted checks")
+        if deploy_slice != "ordinary":
+            checks = ("test",)
+    elif deploy_slice == "" and "iroha_deploy" in packages:
+        raise ClassificationError("missing Deploy slice in hosted matrix")
     inventory = workspace_check_features(root)
     if workspace:
         packages = tuple(sorted(inventory))
@@ -1060,6 +1136,8 @@ def run_checks(
         print("No affected Rust packages; Cargo validation is not required.")
         return
     for command in commands:
+        if deploy_slice and command[1] == "test":
+            command = _deploy_test_command(command, deploy_slice, root, dry_run)
         if local:
             command = [
                 str(root / "scripts" / "cargo_fast.sh"),
@@ -1098,11 +1176,12 @@ def _write_github_output(path: Path, result: Classification) -> None:
             f"matrix={json.dumps(document['matrix'], separators=(',', ':'))}\n"
             f"package_count={len(result.impacted_packages)}\n"
         )
-        for key in ("has_binary_free_rust", "has_standard_rust", "has_swap_rust", "has_privacy_rust",
+        for key in ("has_binary_free_rust", "has_standard_rust", "has_swap_rust", "has_node_rust", "has_privacy_rust",
                     "privacy_compile_unit_budget", "has_binary_rust", "has_binaries"):
             handle.write(f"{key}={str(document[key]).lower()}\n")
         for key in ("binary_free_matrix", "standard_matrix", "swap_matrix", "binary_matrix"):
             handle.write(f"{key}={json.dumps(document[key], separators=(',', ':'))}\n")
+        handle.write(f"node_packages={document['node_packages']}\n")
         handle.write(f"privacy_packages={document['privacy_packages']}\n")
         handle.write(f"binaries={','.join(result.binaries)}\n")
         for name, selected in result.consumers.items():
@@ -1267,6 +1346,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--local", action="store_true",
         help="use cargo_fast with stable development metadata and incremental reuse",
     )
+    run.add_argument(
+        "--deploy-slice", choices=("", *DEPLOY_SLICES),
+        help="hosted Deploy test partition, empty for other swap lanes",
+    )
     binaries = subparsers.add_parser(
         "build-binaries", help="build selected binaries with their declared feature isolation"
     )
@@ -1310,6 +1393,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 workspace=args.workspace,
                 local=args.local,
+                **({} if args.deploy_slice is None else {"deploy_slice": args.deploy_slice}),
             )
         elif args.command == "build-binaries":
             build_binaries(_parse_packages(args.binaries), args.output_dir)

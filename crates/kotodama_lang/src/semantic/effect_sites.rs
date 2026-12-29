@@ -26,12 +26,19 @@ pub(super) struct EffectSites {
 }
 
 /// Record effect and call sites for one typed function body.
-pub(super) fn effect_sites(context: &SemanticContext, body: &TypedBlock) -> EffectSites {
-    let mut sites = EffectSites {
-        effect: first_effect_site(context, body),
-        calls: BTreeMap::new(),
-    };
-    collect_call_sites(context, body, &mut sites.calls);
+pub(super) fn effect_sites(
+    context: &SemanticContext,
+    body: &TypedBlock,
+    direct_effects: FunctionEffects,
+    calls: &IndexSet<String>,
+) -> EffectSites {
+    let mut sites = EffectSites::default();
+    if direct_effects.forbids_view() {
+        sites.effect = first_effect_site(context, body);
+    }
+    if !calls.is_empty() {
+        collect_call_sites(context, body, &mut sites.calls);
+    }
     sites
 }
 
@@ -185,6 +192,13 @@ fn view_violation_chain(
     summaries: &HashMap<String, FunctionSummary>,
     effects: &HashMap<String, FunctionEffects>,
 ) -> Option<Vec<String>> {
+    if !effects
+        .get(root)
+        .copied()
+        .is_some_and(FunctionEffects::forbids_view)
+    {
+        return None;
+    }
     let mut visited = HashSet::new();
     let mut queue = std::collections::VecDeque::from([vec![root.to_owned()]]);
     while let Some(path) = queue.pop_front() {
@@ -233,8 +247,8 @@ pub(super) fn permission_failures(
     context: &SemanticContext,
     items: &[TypedItem],
 ) -> Vec<SemanticFailure> {
-    let summaries = context.function_summaries.borrow().clone();
-    let effects = compute_transitive_effects(&summaries);
+    let summaries = context.function_summaries.borrow();
+    let effects = std::cell::OnceCell::new();
     let mut failures = Vec::new();
     for func in items.iter().map(|item| match item {
         TypedItem::Function(func) => func,
@@ -243,7 +257,11 @@ pub(super) fn permission_failures(
             break;
         }
         if func.modifiers.kind == FunctionKind::View
-            && let Some(chain) = view_violation_chain(&func.name, &summaries, &effects)
+            && let Some(chain) = view_violation_chain(
+                &func.name,
+                &summaries,
+                effects.get_or_init(|| compute_transitive_effects(&summaries)),
+            )
         {
             let offender = chain.last().expect("chains are never empty");
             let effect_kind = summaries

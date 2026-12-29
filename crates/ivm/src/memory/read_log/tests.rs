@@ -227,7 +227,7 @@ fn abandoned_growth_snapshot_unwind_and_final_borrowers_release_exactly_once() {
 #[test]
 fn diagnostic_refusal_preserves_rows_capacity_and_caller_output() {
     use crate::{Memory, execution_memory_recorder::DiagnosticMemoryAccessRecorder};
-    for funded in [false, true] {
+    for (funded, prior_rows) in [(false, 3), (false, 4), (true, 3), (true, 4)] {
         let budget = AllocationBudget::new(64 * 1024 * 1024);
         let mut memory = if funded {
             Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &budget).unwrap()
@@ -235,7 +235,7 @@ fn diagnostic_refusal_preserves_rows_capacity_and_caller_output() {
             Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap()
         };
         memory.attach_access_logs();
-        for _ in 0..4 {
+        for _ in 0..prior_rows {
             memory.load_u8(Memory::OUTPUT_START).unwrap();
         }
         let recorder = DiagnosticMemoryAccessRecorder::try_new(0, &budget).unwrap();
@@ -258,7 +258,10 @@ fn diagnostic_refusal_preserves_rows_capacity_and_caller_output() {
             memory.access_logs.as_ref().unwrap().reads.lock().as_ptr(),
             pointer
         );
-        assert_eq!(memory.access_logs.as_ref().unwrap().reads.lock().len(), 4);
+        assert_eq!(
+            memory.access_logs.as_ref().unwrap().reads.lock().len(),
+            prior_rows
+        );
         assert_eq!(
             memory.access_logs.as_ref().unwrap().reads.lock().capacity(),
             4
@@ -269,7 +272,15 @@ fn diagnostic_refusal_preserves_rows_capacity_and_caller_output() {
             .load_bytes(Memory::OUTPUT_START, &mut output)
             .unwrap();
         assert_eq!(output, [0; 2]);
-        assert_eq!(memory.access_logs.as_ref().unwrap().reads.lock().len(), 5);
+        let rows = memory.try_read_log_snapshot().unwrap();
+        assert_eq!(rows.len(), prior_rows + 1);
+        assert_eq!(
+            rows.last(),
+            Some(&AccessRange {
+                addr: Memory::OUTPUT_START,
+                len: 2
+            })
+        );
     }
 }
 

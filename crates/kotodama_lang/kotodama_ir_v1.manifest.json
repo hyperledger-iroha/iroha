@@ -270,7 +270,6 @@
     "\"compiler-owned ListError schema encodes\"",
     "\"constant `{value}` is outside the signed 64-bit range required by this host boundary\"",
     "\"constant `{value}` is outside the unsigned 64-bit range required by this host boundary\"",
-    "\"constructed a positional call\"",
     "\"copy block\"",
     "\"decimal literal reached lowering with non-decimal type {}\"",
     "\"direct builtin {} has no syscall in the canonical registry\"",
@@ -318,6 +317,7 @@
     "\"internal error: event emission requires its ordinal and typed record\"",
     "\"internal error: event payload differs from its canonical value schema\"",
     "\"internal error: invalid List layout\"",
+    "\"internal error: invalid List literal slot\"",
     "\"internal error: invalid propagation return layout\"",
     "\"internal error: lazy sum method `{target}` has an invalid argument order\"",
     "\"internal error: loop product word count mismatch\"",
@@ -413,6 +413,7 @@
     "direct_syscall_lowering_is_exhaustively_registry_driven_and_fail_closed",
     "lower_simple_function",
     "mixed_calls_evaluate_in_source_order_and_permute_only_temp_references",
+    "nested_named_calls_keep_their_captured_operands_in_separate_scopes",
     "named_list_intrinsic_evaluates_source_order_before_abi_slots",
     "named_quantity_intrinsic_evaluates_dynamic_arguments_in_source_order",
     "require_lowers_declared_error_code_into_abort_ir",
@@ -428,6 +429,8 @@
     "propagation_reallocates_failure_when_the_success_layout_changes",
     "typed_query_page_lowers_to_one_host_call_and_two_typed_handles",
     "native_json_lowers_to_one_schema_bound_build_and_one_word_table",
+    "data_refs_retain_canonical_decimal_text_across_the_host_word_boundary",
+    "list_stores_keep_leaf_handles_and_flatten_even_single_field_products",
     "list_layout_flattens_nested_sum_handles_to_one_word",
     "list_len_and_enumerate_materialize_source_int_values",
     "list_get_converts_an_arbitrary_width_index_only_after_bounds_proof",
@@ -520,6 +523,7 @@
     "direct_syscall_lowering_is_exhaustively_registry_driven_and_fail_closed",
     "lower_simple_function",
     "mixed_calls_evaluate_in_source_order_and_permute_only_temp_references",
+    "nested_named_calls_keep_their_captured_operands_in_separate_scopes",
     "named_list_intrinsic_evaluates_source_order_before_abi_slots",
     "named_quantity_intrinsic_evaluates_dynamic_arguments_in_source_order",
     "require_lowers_declared_error_code_into_abort_ir",
@@ -537,6 +541,8 @@
     "propagation_reallocates_failure_when_the_success_layout_changes",
     "typed_query_page_lowers_to_one_host_call_and_two_typed_handles",
     "native_json_lowers_to_one_schema_bound_build_and_one_word_table",
+    "data_refs_retain_canonical_decimal_text_across_the_host_word_boundary",
+    "list_stores_keep_leaf_handles_and_flatten_even_single_field_products",
     "list_layout_flattens_nested_sum_handles_to_one_word",
     "list_len_and_enumerate_materialize_source_int_values",
     "list_get_converts_an_arbitrary_width_index_only_after_bounds_proof",
@@ -1015,7 +1021,7 @@
     {
       "name": "emit_store64_imm",
       "sha256": "a24a5988a8ca824547c1a56a87a12b0a01747334a249178178833312393c9c59",
-      "calls": 11
+      "calls": 12
     },
     {
       "name": "emit_tuple_get",
@@ -1238,6 +1244,11 @@
       "emit_list_index_is_present",
       "emit_binary",
       "emit_binary(ctx,BinaryOp::And,non_negative,below_len)"
+    ],
+    [
+      "lower_list_literal",
+      "emit_store64_imm",
+      "emit_store64_imm(ctx,list,offset,value)"
     ],
     [
       "lower_list_comprehension",
@@ -1837,7 +1848,7 @@
     [
       "lower_expr",
       "emit_data_ref_into",
-      "emit_data_ref_into(ctx,t,kind,n.to_string())"
+      "emit_data_ref_into(ctx,t,kind,literal)"
     ],
     [
       "lower_expr",
@@ -1958,7 +1969,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 440779,
-    "sha256": "c6b35ffe3d742a5b1abfd2cae003f8fe480be9b2dea456756e8fd95077173c72"
+    "bytes": 446647,
+    "sha256": "4a0b7fd1ca5690a17a74ede0a485d4b04b33a80c8c42758ba83107c3ef66893b"
   }
 }

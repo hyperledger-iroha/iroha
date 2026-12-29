@@ -354,6 +354,8 @@ jobs:
       binary_free_matrix: ${{ steps.classify.outputs.binary_free_matrix }}
       has_standard_rust: ${{ steps.classify.outputs.has_standard_rust }}
       has_swap_rust: ${{ steps.classify.outputs.has_swap_rust }}
+      has_node_rust: ${{ steps.classify.outputs.has_node_rust }}
+      node_packages: ${{ steps.classify.outputs.node_packages }}
       has_privacy_rust: ${{ steps.classify.outputs.has_privacy_rust }}
       privacy_packages: ${{ steps.classify.outputs.privacy_packages }}
       privacy_compile_unit_budget: ${{ steps.classify.outputs.privacy_compile_unit_budget }}
@@ -384,7 +386,7 @@ jobs:
         run: |
           python3 -I -S scripts/check_build_efficiency_provenance.py
           python3 scripts/rust_ci.py validate
-          python3 -m pytest -q pytests/scripts/rust_ci_test.py scripts/tests/hosted_build_swap_test.py
+          python3 -m pytest -q pytests/scripts/rust_ci_test.py scripts/tests/hosted_build_swap_test.py scripts/tests/node_test_archives_test.py
       - name: Classify the PR reverse-dependency closure
         id: classify
         env:
@@ -599,14 +601,14 @@ jobs:
     needs: [rust_changes, ci_image]
     runs-on: ubuntu-24.04
     # The complete node and KAGEMUSHA suites can exceed four hours on a cold runner.
-    timeout-minutes: ${{ (matrix.lane == 'node' || matrix.lane == 'execution-kagemusha') && 360 || 240 }}
+    timeout-minutes: ${{ (startsWith(matrix.lane, 'node') || matrix.lane == 'execution-kagemusha') && 360 || 240 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.rust_changes.outputs.swap_matrix) }}
     steps:
       # The container, swap file and the node test binaries share one disk.
       - name: Free space for the Rust node build
-        if: matrix.lane == 'node'
+        if: startsWith(matrix.lane, 'node')
         shell: bash
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
@@ -630,6 +632,7 @@ jobs:
       - uses: ./.github/actions/start-core-test-container
         with:
           image: ${{ needs.ci_image.outputs.image }}
+          openssh-client: ${{ contains(format(',{0},', matrix.packages), ',iroha_cli_lib,') }}
       - name: Enforce data-model compile-unit budget
         if: matrix.compile_unit_budget
         run: >-
@@ -651,12 +654,16 @@ jobs:
           name: compile-units-${{ matrix.lane }}
           path: target/ci/iroha-data-model-compile-units.json
           if-no-files-found: error
-      - name: Install OpenSSH for the CLI configuration-only probe
-        if: matrix.lane == 'node' && contains(format(',{0},', matrix.packages), ',iroha_cli_lib,')
+      - name: Prepare a private node fixture directory
+        if: startsWith(matrix.lane, 'node')
         shell: bash
         run: |
-          docker exec -i --user 0 --workdir / iroha-core-tests bash -s < ci/install_arch_openssh.sh
-          docker exec iroha-core-tests /usr/bin/ssh -V
+          set -euo pipefail
+          # The site binding loader verifies every ancestor, including the
+          # temp root. Use a short path for the broker's Unix sockets.
+          docker exec --user 0 --workdir / iroha-core-tests \
+            install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp
+          docker exec iroha-core-tests test -w /iroha-tmp
       - name: Run locked affected checks
         env:
           IROHA_CLI_DIR: ${{ github.workspace }}/test
@@ -664,10 +671,13 @@ jobs:
           docker exec --env CARGO_BUILD_WARNINGS=deny
           --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE
           --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
+          --env RUST_MIN_STACK=33554432
+          --env TMPDIR="${{ startsWith(matrix.lane, 'node') && '/iroha-tmp' || '/tmp' }}"
           iroha-core-tests
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
+          --deploy-slice "${{ matrix.deploy_slice }}"
       - name: Test the ballot proofs on the CPU's AES and carry-less multiplication
         if: matrix.lane == 'execution-ballot'
         shell: bash
@@ -678,6 +688,14 @@ jobs:
             cargo test --locked --no-fail-fast -p iroha_zkp_vole -p iroha_parliament_ballot_proof \
             -p iroha_parliament_ballot --features \
             iroha_zkp_vole/accel,iroha_parliament_ballot_proof/accel,iroha_parliament_ballot/accel
+
+  rust_node:
+    if: needs.rust_changes.outputs.has_node_rust == 'true'
+    needs: [rust_changes, ci_image]
+    uses: ./.github/workflows/rust_node_tests.yml
+    with:
+      packages: ${{ needs.rust_changes.outputs.node_packages }}
+      image: ${{ needs.ci_image.outputs.image }}
 
   rust_privacy:
     if: needs.rust_changes.outputs.has_privacy_rust == 'true'
@@ -704,6 +722,8 @@ jobs:
       # These packages own real networks; parallel harness tests exhaust the
       # bounded network-permit queue before queued scenarios can start.
       RUST_TEST_THREADS: "1"
+      # Debug builds of the four-peer fixtures exceed libtest's default thread stack.
+      RUST_MIN_STACK: "33554432"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -771,7 +791,7 @@ jobs:
   rust_required:
     name: Required affected Rust validation
     if: always()
-    needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_privacy, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]
+    needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_node, rust_privacy, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate dynamic Rust lane results
@@ -783,6 +803,8 @@ jobs:
           STANDARD_SELECTED: ${{ needs.rust_changes.outputs.has_standard_rust }}
           SWAP_RESULT: ${{ needs.rust_affected_swap.result }}
           SWAP_SELECTED: ${{ needs.rust_changes.outputs.has_swap_rust }}
+          NODE_RESULT: ${{ needs.rust_node.result }}
+          NODE_SELECTED: ${{ needs.rust_changes.outputs.has_node_rust }}
           PRIVACY_RESULT: ${{ needs.rust_privacy.result }}
           PRIVACY_SELECTED: ${{ needs.rust_changes.outputs.has_privacy_rust }}
           NETWORK_RESULT: ${{ needs.rust_network.result }}
@@ -808,12 +830,13 @@ jobs:
             esac
           }
           pool_selected=false
-          if [[ "$STANDARD_SELECTED" == true || "$SWAP_SELECTED" == true || "$PRIVACY_SELECTED" == true ]]; then
+          if [[ "$STANDARD_SELECTED" == true || "$SWAP_SELECTED" == true || "$NODE_SELECTED" == true || "$PRIVACY_SELECTED" == true ]]; then
             pool_selected=true
           fi
           test "$BINARY_FREE_SELECTED" = "$pool_selected"
           check_result "$STANDARD_SELECTED" "$STANDARD_RESULT"
           check_result "$SWAP_SELECTED" "$SWAP_RESULT"
+          check_result "$NODE_SELECTED" "$NODE_RESULT"
           check_result "$PRIVACY_SELECTED" "$PRIVACY_RESULT"
           check_result "$NETWORK_SELECTED" "$NETWORK_RESULT"
           check_result "$BUILD_SELECTED" "$BUILD_RESULT"

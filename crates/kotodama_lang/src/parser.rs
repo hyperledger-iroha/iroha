@@ -5870,10 +5870,12 @@ impl<'a> CstAstLowerer<'a> {
             .with_help("use a smaller non-negative integer literal")
     }
     fn peek(&self, kind: TokenKind) -> bool {
-        self.tokens.get(self.pos).map(|t| t.kind.clone()) == Some(kind)
+        self.peek_n(0, kind)
     }
     fn peek_n(&self, offset: usize, kind: TokenKind) -> bool {
-        self.tokens.get(self.pos + offset).map(|t| t.kind.clone()) == Some(kind)
+        self.tokens
+            .get(self.pos + offset)
+            .is_some_and(|token| token.kind == kind)
     }
     fn peek_ident_n(&self, offset: usize, name: &str) -> bool {
         matches!(
@@ -6640,6 +6642,23 @@ fn retired_trigger_alias_replacement(name: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use iroha_model_base::domain::DomainId;
+    #[test]
+    fn token_lookahead_compares_payloads_without_consuming_input() {
+        let source = SourceFile::new(SourceId(0), "lookahead.ko", r#"subject "payload";"#);
+        let tokens = crate::lexer::lex(source.text()).expect("lookahead tokens");
+        let mut lowerer = CstAstLowerer::new(&tokens, &source, true, FrontendBudget::v1());
+        assert!(lowerer.peek(TokenKind::Ident("subject".into())));
+        assert!(!lowerer.peek(TokenKind::Ident("payload".into())));
+        assert!(lowerer.peek_n(1, TokenKind::String("payload".into())));
+        assert!(!lowerer.peek_n(1, TokenKind::String("subject".into())));
+        assert!(lowerer.peek_n(2, TokenKind::Semicolon));
+        assert!(lowerer.peek_n(3, TokenKind::EOF));
+        assert!(!lowerer.peek_n(4, TokenKind::EOF));
+        assert_eq!(lowerer.pos, 0);
+        lowerer.bump();
+        assert!(lowerer.peek(TokenKind::String("payload".into())));
+    }
+
     #[test]
     fn mismatched_closers_preserve_all_parser_depth_views() {
         let depth = crate::source::MAX_NESTING_DEPTH - 1;
