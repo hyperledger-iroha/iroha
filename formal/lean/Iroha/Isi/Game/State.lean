@@ -126,6 +126,8 @@ structure EntryPolicy where
 /-- Block context. -/
 structure Ctx (A : Type) where
   height : Nat
+  /-- Creation time of the block in Unix milliseconds. -/
+  time : Nat
   network : Nat
   crypto : Crypto
   kernel : Kernel A
@@ -183,13 +185,50 @@ def Crypto.joint (c : Crypto) (profile : Nat) (players : List Participant) (sigs
     | some g, some p => decide (g.slot = i) && c.signed profile p.key g.sig h
     | _, _ => false
 
-/-- `next_deadline`. -/
-def Ctx.deadline {A : Type} (ctx : Ctx A) (blocks : Nat) : Option Nat :=
-  if ctx.height + blocks ≤ u64Max then some (ctx.height + blocks) else none
+/-- `next_deadline`: a phase that ends by height alone. -/
+def Ctx.deadline {A : Type} (ctx : Ctx A) (blocks : Nat) : Option Deadline :=
+  if ctx.height + blocks ≤ u64Max then some ⟨ctx.height + blocks, 0⟩ else none
 
-theorem Ctx.deadline_eq {A : Type} {ctx : Ctx A} {blocks d : Nat} :
-    ctx.deadline blocks = some d ↔ ctx.height + blocks ≤ u64Max ∧ d = ctx.height + blocks := by
+theorem Ctx.deadline_eq {A : Type} {ctx : Ctx A} {blocks : Nat} {d : Deadline} :
+    ctx.deadline blocks = some d ↔
+      ctx.height + blocks ≤ u64Max ∧ d = ⟨ctx.height + blocks, 0⟩ := by
   unfold Ctx.deadline; split <;> simp [*, eq_comm]
+
+/-- `open_window`: a dispute phase. It has a minimum time once the Stock release is selected. The
+original session row has no field for one. -/
+def Ctx.window {A : Type} (ctx : Ctx A) (blocks ms : Nat) : Option Deadline :=
+  if ctx.policy.stock = .dormant then ctx.deadline blocks
+  else if ctx.height + blocks ≤ u64Max ∧ ctx.time + ms ≤ u64Max then
+    some ⟨ctx.height + blocks, ctx.time + ms⟩
+  else none
+
+/-- `input_window`. -/
+def Ctx.inputWindow {A : Type} (ctx : Ctx A) : Option Deadline := ctx.window 15 90000
+/-- `checkpoint_window`. -/
+def Ctx.checkpointWindow {A : Type} (ctx : Ctx A) : Option Deadline := ctx.window 30 180000
+
+/-- `deadline_passed`: the height and any minimum time have both passed. -/
+def Ctx.passed {A : Type} (ctx : Ctx A) (d : Deadline) : Bool :=
+  decide (d.height < ctx.height) && (d.time == 0 || decide (d.time < ctx.time))
+
+theorem Ctx.passed_iff {A : Type} {ctx : Ctx A} {d : Deadline} :
+    ctx.passed d = true ↔ d.height < ctx.height ∧ (d.time = 0 ∨ d.time < ctx.time) := by
+  simp [Ctx.passed]
+
+/-- Blocks alone never end a dispute phase. A later block passes the window only when at least the
+minimum time and the block count separate it from the block that opened the phase. -/
+theorem Ctx.window_minimum {A B : Type} {ctx : Ctx A} {later : Ctx B} {blocks ms : Nat}
+    {d : Deadline} (selected : ctx.policy.stock ≠ .dormant) (positive : 0 < ms)
+    (opened : ctx.window blocks ms = some d) (passed : later.passed d = true) :
+    ctx.height + blocks < later.height ∧ ctx.time + ms < later.time := by
+  unfold Ctx.window at opened
+  rw [if_neg selected] at opened
+  split at opened
+  · cases opened
+    have h := Ctx.passed_iff.1 passed
+    simp only at h
+    omega
+  · cases opened
 
 /-- Program of this family. -/
 abbrev P (A : Type) (α : Type) := Prog (State A) α

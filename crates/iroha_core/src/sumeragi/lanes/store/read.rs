@@ -15,7 +15,10 @@ use crate::sumeragi::{
     availability_schedule::AvailabilitySchedule,
     body_read::{BodyReadError, BodyReadJob, BodyReadPoll},
     driver::SharedCrypto,
-    lanes::record::{LaneRecord, LaneRecordDecode, LaneRecordError, PreparedLaneWrite},
+    lanes::{
+        original::LaneFrameFormat,
+        record::{LaneRecord, LaneRecordDecode, LaneRecordError, PreparedLaneWrite},
+    },
 };
 
 pub(super) fn record_error(error: LaneRecordError) -> Attempt<io::Error> {
@@ -50,8 +53,16 @@ pub(in crate::sumeragi) struct ReadRecord {
     state: RecordState,
     budget: AllocationBudget,
     custody: Option<super::LaneReadCustody>,
+    format: LaneFrameFormat,
 }
 impl ReadRecord {
+    /// Read this frame in the encoding its height selected. Without this call the current
+    /// encoding is required, so a caller that forgets the boundary is refused.
+    #[must_use]
+    pub(in crate::sumeragi) fn with_format(mut self, format: LaneFrameFormat) -> Self {
+        self.format = format;
+        self
+    }
     pub(in crate::sumeragi) fn open(path: &Path, budget: AllocationBudget) -> io::Result<Self> {
         let state = ArtifactRead::open(path, MAX_FRAME_FILE_BYTES)?
             .map_or(RecordState::Absent, RecordState::Reading);
@@ -59,6 +70,7 @@ impl ReadRecord {
             state,
             budget,
             custody: None,
+            format: LaneFrameFormat::Current,
         })
     }
     /// The enclosing ancestry/frame job retains this original directory through
@@ -74,9 +86,10 @@ impl ReadRecord {
             state,
             budget,
             custody: None,
+            format: LaneFrameFormat::Current,
         })
     }
-    fn open_in(
+    pub(super) fn open_in(
         custody: super::LaneReadCustody,
         name: &str,
         budget: AllocationBudget,
@@ -89,6 +102,7 @@ impl ReadRecord {
             state,
             budget,
             custody: Some(custody),
+            format: LaneFrameFormat::Current,
         })
     }
     fn revalidate_custody(&self) -> io::Result<()> {
@@ -112,7 +126,10 @@ impl ReadRecord {
                     return Ok(RecordPoll::Absent);
                 }
                 RecordState::Reading(read) => match read.complete(budget) {
-                    Ok(raw) => self.state = RecordState::Decoding(LaneRecordDecode::new(raw)),
+                    Ok(raw) => {
+                        self.state =
+                            RecordState::Decoding(LaneRecordDecode::with_format(raw, self.format));
+                    }
                     Err((read, error)) => {
                         self.state = RecordState::Reading(read);
                         return match error {
@@ -161,12 +178,13 @@ impl LaneBodyRead {
         source: AvailabilitySource,
         custody: super::LaneReadCustody,
         name: &str,
+        format: LaneFrameFormat,
         budget: AllocationBudget,
         crypto: SharedCrypto,
     ) -> io::Result<Self> {
         Ok(Self {
             source,
-            read: ReadRecord::open_in(custody, name, budget.clone())?,
+            read: ReadRecord::open_in(custody, name, budget.clone())?.with_format(format),
             record: None,
             budget,
             crypto,
@@ -280,11 +298,12 @@ impl RestoreFrame {
         } else if !matches!(read.state, RecordState::Absent) {
             return Err(invalid("lane frame has no pinned first frame"));
         }
+        let format = LaneFrameFormat::at(schedule.lane_cut_tip(), height);
         Ok(Self {
             history,
             height,
             custody: None,
-            state: RestoreState::Reading(read),
+            state: RestoreState::Reading(read.with_format(format)),
             schedule,
             crypto,
         })
@@ -308,6 +327,7 @@ impl RestoreFrame {
                 state,
                 budget,
                 custody: None,
+                format: LaneFrameFormat::at(schedule.lane_cut_tip(), height),
             }),
             custody: Some(custody),
             schedule,
@@ -428,6 +448,9 @@ pub(super) fn certified_source(
         .verify_commit_qc(qc, Some(header))
     {
         return Err(invalid("original lane commit certificate does not verify").into());
+    }
+    if let Some(cut) = schedule.lane_cut_tip() {
+        cut.join(header, qc)?;
     }
     AvailabilitySource::new(instance, height, qc.block_hash, config)
         .map_err(|error| invalid(format!("lane recovery source: {error:?}")).into())

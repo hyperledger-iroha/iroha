@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "8d4f534dd793b1db1f1eeb2f545b35bdc6661ab8827701f04c772a7339361c8f"
+    "54accfdcd7312e27c541fb431516f7b252033517c72013991308bf98a83e7e52"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -470,6 +470,31 @@ def trusted_release_surface_paths(repo: Path) -> tuple[Path, ...]:
             ":(top,literal)formal/lean/lake-manifest.json",
             ":(top,literal)formal/lean/lean-toolchain",
             ":(top,literal)formal/lean/lean-toolchain.sha256",
+            # FastPQ and the data model embed these files from outside their
+            # packages. Also bind the direct four-validator acceptance cases,
+            # their harness roots and the helpers used to observe finality.
+            ":(top,literal)artifacts/poseidon/constants.ron",
+            # External production dependencies and embedded acceptance inputs.
+            ":(top,glob)experiments/kagemusha-spartan/src/**",
+            ":(top,literal)experiments/kagemusha-spartan/fixtures/credential-source-vectors.txt",
+            ":(top,literal)examples/hello/hello.ko",
+            ":(top,literal)fixtures/kotodama/entrypoint_argument_record_v1.json",
+            ":(top,literal)fixtures/sorafs_manifest/por/challenge_v1.to",
+            ":(top,literal)fixtures/sorafs_manifest/por/proof_v1.to",
+            ":(top,literal)fixtures/sorafs_manifest/provider_admission/envelope_v1.to",
+            ":(top,glob)fixtures/oracle/**",
+            # The harness embeds the override list to strip inherited peer settings.
+            ":(top,literal)crates/iroha_config/src/parameters/user.rs",
+            ":(top,glob)crates/iroha_test_network/**",
+            ":(top,glob)integration_tests/src/**",
+            ":(top,literal)integration_tests/tests/core_api.rs",
+            ":(top,literal)integration_tests/tests/contracts.rs",
+            ":(top,glob)integration_tests/tests/contracts/**",
+            ":(top,literal)integration_tests/tests/sumeragi.rs",
+            ":(top,literal)integration_tests/tests/nexus/atomic_private_settlement_transport.rs",
+            ":(top,glob)integration_tests/tests/support/**",
+            ":(top,literal)integration_tests/tests/kagemusha_network_setup.rs",
+            ":(top,glob)integration_tests/tests/kagemusha_network_setup/**",
             ":(top,literal)integration_tests/tests/threshold_escrow.rs",
             ":(top,glob)integration_tests/tests/threshold_escrow/**",
             ":(top,glob)configs/soranexus/taira/**",

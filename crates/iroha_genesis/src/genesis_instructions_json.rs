@@ -11,8 +11,8 @@ use iroha_data_model::{
     domain::NewDomain,
     isi::{
         ActivatePublicLaneValidator, CustomInstruction, Grant, GrantBox, InstructionBox, Mint,
-        MintBox, Register, RegisterPublicLaneValidator, SetAssetDefinitionAlias, SetParameter,
-        Transfer, TransferBox, Unregister, UnregisterBox,
+        MintBox, Register, RegisterPublicLaneValidator, Revoke, RevokeBox, SetAssetDefinitionAlias,
+        SetParameter, Transfer, TransferBox, Unregister, UnregisterBox,
         alias_setup::EnsureAlias,
         governance::RegisterCitizen,
         nexus::{
@@ -103,7 +103,8 @@ fn value_to_instruction(value: Value) -> Result<InstructionBox, json::Error> {
                     "Mint" => try_decode_mint(inner.clone())?,
                     "Transfer" => try_decode_transfer(inner.clone())?,
                     "SetParameter" => try_decode_set_parameter(inner.clone())?,
-                    "Grant" => try_decode_grant(inner.clone())?,
+                    "Grant" => try_decode_permission(inner.clone(), PermissionAction::Grant)?,
+                    "Revoke" => try_decode_permission(inner.clone(), PermissionAction::Revoke)?,
                     "SetAssetDefinitionAlias" => {
                         try_decode_set_asset_definition_alias(inner.clone())?
                     }
@@ -368,7 +369,16 @@ fn try_decode_set_parameter(inner: Value) -> Result<Option<InstructionBox>, json
     let parameter: Parameter = norito::json::value::from_value(parameter_value)?;
     Ok(Some(InstructionBox::from(SetParameter::new(parameter))))
 }
-fn try_decode_grant(inner: Value) -> Result<Option<InstructionBox>, json::Error> {
+/// Both account permission instructions use the same strict destination and payload grammar.
+enum PermissionAction {
+    Grant,
+    Revoke,
+}
+
+fn try_decode_permission(
+    inner: Value,
+    action: PermissionAction,
+) -> Result<Option<InstructionBox>, json::Error> {
     let variants = match inner {
         Value::Object(map) => map,
         _ => return Ok(None),
@@ -380,18 +390,20 @@ fn try_decode_grant(inner: Value) -> Result<Option<InstructionBox>, json::Error>
     if variant != "Permission" {
         return Ok(None);
     }
+    let (kind, destination_label) = match action {
+        PermissionAction::Grant => ("Grant", "grant destination account"),
+        PermissionAction::Revoke => ("Revoke", "revoke destination account"),
+    };
     let mut fields = match payload {
         Value::Object(map) => map,
         other => {
             return Err(json::Error::Message(format!(
-                "expected object for Grant::Permission fields, found {other:?}"
+                "expected object for {kind}::Permission fields, found {other:?}"
             )));
         }
     };
-    let destination: AccountId = parse_account_id(
-        &take_string(&mut fields, "destination")?,
-        "grant destination account",
-    )?;
+    let destination =
+        parse_account_id(&take_string(&mut fields, "destination")?, destination_label)?;
     let object_value = fields
         .remove("object")
         .ok_or_else(|| json::Error::missing_field("object"))?;
@@ -418,7 +430,14 @@ fn try_decode_grant(inner: Value) -> Result<Option<InstructionBox>, json::Error>
         .or_insert(Value::Null);
     ensure_only_keys(&permission_fields, &["name", "payload"])?;
     let permission: Permission = norito::json::value::from_value(Value::Object(permission_fields))?;
-    let instruction = InstructionBox::from(Grant::account_permission(permission, destination));
+    let instruction = match action {
+        PermissionAction::Grant => {
+            InstructionBox::from(Grant::account_permission(permission, destination))
+        }
+        PermissionAction::Revoke => {
+            InstructionBox::from(Revoke::account_permission(permission, destination))
+        }
+    };
     Ok(Some(instruction))
 }
 fn try_decode_set_asset_definition_alias(
@@ -952,18 +971,30 @@ fn instruction_to_value(instruction: &InstructionBox) -> Option<Value> {
         outer.insert("RegisterCitizen".to_string(), Value::Object(fields));
         return Some(Value::Object(outer));
     }
-    if let Some(grant) = instruction.as_any().downcast_ref::<GrantBox>() {
-        return match grant {
-            GrantBox::Permission(grant_perm) => {
-                let permission = norito::json::value::to_value(grant_perm.object()).ok()?;
-                let mut fields = Map::new();
-                fields.insert("object".to_string(), permission);
-                let destination = account_literal(grant_perm.destination())?;
-                fields.insert("destination".to_string(), Value::String(destination));
-                Some(wrap("Grant", "Permission", Value::Object(fields)))
-            }
-            _ => None,
-        };
+    let any = instruction.as_any();
+    let account_permission = match (
+        any.downcast_ref::<GrantBox>(),
+        any.downcast_ref::<RevokeBox>(),
+    ) {
+        (Some(GrantBox::Permission(grant)), _) => {
+            Some(("Grant", grant.object(), grant.destination()))
+        }
+        (_, Some(RevokeBox::Permission(revoke))) => {
+            Some(("Revoke", revoke.object(), revoke.destination()))
+        }
+        _ => None,
+    };
+    if let Some((kind, object, account)) = account_permission {
+        let mut fields = Map::new();
+        fields.insert(
+            "object".to_string(),
+            norito::json::value::to_value(object).ok()?,
+        );
+        fields.insert(
+            "destination".to_string(),
+            Value::String(account_literal(account)?),
+        );
+        return Some(wrap(kind, "Permission", Value::Object(fields)));
     }
     if let Some(register) = instruction
         .as_any()

@@ -2721,6 +2721,7 @@ fn initial_executor_defers_a_nested_tolerant_refusal_at_every_ceiling() {
                     InstructionExecutionProfile::Bench,
                     None,
                     None,
+                    None,
                 )
             });
             assert!(

@@ -119,6 +119,8 @@ successors! {
         "iroha.private_settlement.register_atomic_prepare.v1" => "iroha.private_settlement.certified.register_atomic_private_settlement_prepare.v1", false;
     network::RegisterBox => super::RegisterBox,
         "iroha.register" => "iroha.register.scoped_filters.v1", false;
+    super::installed_sponsor::StageFeeSponsorProgramRevision => super::nexus::StageFeeSponsorProgramRevision,
+        "nexus::StageFeeSponsorProgramRevision" => "iroha.nexus.stage_fee_sponsor_program_revision.v1", false;
     cloud::AdvanceSoracloudRollout => super::soracloud::AdvanceSoracloudRollout,
         "soracloud::AdvanceSoracloudRollout" => "iroha.soracloud.observed.advance_soracloud_rollout.v1", false;
     cloud::ClearSoracloudInrouReplicaRuntimeState => super::soracloud::ClearSoracloudInrouReplicaRuntimeState,
@@ -145,7 +147,7 @@ mod tests {
             "/../../specs/runtime_baseline_instruction_layouts.tsv"
         ));
         let mut targets = String::new();
-        assert_eq!(LAYOUTS.len(), 19);
+        assert_eq!(LAYOUTS.len(), 20);
         assert!(LAYOUTS.windows(2).all(|w| w[0].installed < w[1].installed));
         for pair in LAYOUTS {
             let (source, target) = (pair.layouts)();

@@ -1811,6 +1811,22 @@ fn trap_origins_distinguish_rejections_traps_invariants_and_deferrals() {
         kind(VmTrapKind::NotImplemented).origins(),
         [SyscallTrap, HostInvariant]
     );
+    for (name, path) in [
+        (
+            "NotImplemented",
+            "crates/iroha_core/src/smartcontracts/ivm/host/oracle_reading.rs",
+        ),
+        ("DecodeError", "crates/ivm/src/oracle.rs"),
+        ("OutOfGas", "crates/ivm/src/oracle.rs"),
+    ] {
+        let origins: Vec<_> = variant(name)
+            .producers()
+            .into_iter()
+            .filter(|producer| producer.path == path)
+            .map(|producer| producer.origin)
+            .collect();
+        assert_eq!(origins, [SyscallTrap], "{path} constructs {name}");
+    }
     assert_eq!(
         kind(VmTrapKind::GasCostOverflow).origins(),
         [InitializationTrap, InterpreterTrap, SyscallTrap]

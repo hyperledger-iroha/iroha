@@ -632,14 +632,17 @@ async fn start_network_under_relay(
     network.ensure_blocks(1).await?;
     Ok(())
 }
-async fn wait_for_full_peer_connectivity(network: &Network, wait_timeout: Duration) -> Result<()> {
-    let expected = u64::try_from(network.peers().len().saturating_sub(1))
-        .expect("test-network peer count should fit into u64");
+// Genesis on disk can precede Torii readiness. Check the live status of each peer
+// in the connected group before quoting a fee, excluding any suspended peers.
+async fn wait_for_relay_group(peers: &[NetworkPeer], wait_timeout: Duration) -> Result<()> {
+    eyre::ensure!(!peers.is_empty(), "relay group must include the submitter");
+    let expected =
+        u64::try_from(peers.len() - 1).expect("test-network peer count should fit into u64");
     let deadline = Instant::now() + wait_timeout;
     loop {
         let mut all_ready = true;
-        let mut snapshot = Vec::with_capacity(network.peers().len());
-        for peer in network.peers() {
+        let mut snapshot = Vec::with_capacity(peers.len());
+        for peer in peers {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 all_ready = false;
@@ -648,8 +651,13 @@ async fn wait_for_full_peer_connectivity(network: &Network, wait_timeout: Durati
             }
             match timeout(remaining.min(Duration::from_secs(5)), peer.status()).await {
                 Ok(Ok(status)) => {
-                    all_ready &= status.peers >= expected;
-                    snapshot.push(format!("{}: peers={}", peer.mnemonic(), status.peers));
+                    all_ready &= status.blocks >= 1 && status.peers >= expected;
+                    snapshot.push(format!(
+                        "{}: blocks={}, peers={}",
+                        peer.mnemonic(),
+                        status.blocks,
+                        status.peers
+                    ));
                 }
                 Ok(Err(err)) => {
                     all_ready = false;
@@ -661,17 +669,17 @@ async fn wait_for_full_peer_connectivity(network: &Network, wait_timeout: Durati
                 }
             }
         }
-        if all_ready && snapshot.len() == network.peers().len() {
+        if all_ready && snapshot.len() == peers.len() {
             iroha_logger::info!(
                 expected_remote_peers = expected,
                 snapshot = ?snapshot,
-                "relay network reached full peer connectivity"
+                "relay group is ready"
             );
             return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(eyre!(
-                "relay network did not reach {expected} remote peers on every node within {wait_timeout:?}; last snapshot: [{}]",
+                "relay group did not reach genesis and {expected} remote peers per node within {wait_timeout:?}; last snapshot: [{}]",
                 snapshot.join(", ")
             ));
         }
@@ -758,20 +766,13 @@ async fn network_starts_with_relay() -> Result<()> {
     {
         return Ok(());
     }
+    wait_for_relay_group(network.peers(), network.peer_startup_timeout()).await?;
     let client = network
         .peers()
         .iter()
         .min_by(|left, right| left.id().cmp(&right.id()))
         .expect("relay network should have at least one peer")
         .client();
-    if sandbox::handle_result(
-        network.ensure_blocks(1).await,
-        stringify!(network_starts_with_relay),
-    )?
-    .is_none()
-    {
-        return Ok(());
-    }
     run_on_dedicated_thread(move || {
         client.submit(
             Log::new(Level::INFO, "relay started".to_owned()),
@@ -812,6 +813,8 @@ async fn network_doesnt_start_without_relay_being_started() -> Result<()> {
     {
         return Ok(());
     }
+    // With no relay the submitting peer must serve HTTP without any P2P links.
+    wait_for_relay_group(&network.peers()[..1], network.sync_timeout()).await?;
     let client = network.client();
     // Admission must complete while finality is deliberately unavailable.
     // The unchanged bounded block wait below checks the partition itself.
@@ -885,6 +888,8 @@ async fn suspending_works() -> Result<()> {
     {
         return Ok(());
     }
+    let active = &network.peers()[..N_PEERS - 1];
+    wait_for_relay_group(active, sync_timeout).await?;
     let client = network.client();
     run_on_dedicated_thread(move || {
         client.submit(
@@ -896,10 +901,7 @@ async fn suspending_works() -> Result<()> {
     // all peers except the last one should get the non-empty block
     timeout(
         sync_timeout,
-        once_blocks_sync(
-            network.peers().iter().take(N_PEERS - 1),
-            BlockHeight::predicate_non_empty(2),
-        ),
+        once_blocks_sync(active.iter(), BlockHeight::predicate_non_empty(2)),
     )
     .await??;
     if timeout(
@@ -961,7 +963,7 @@ async fn block_after_genesis_is_synced() -> Result<()> {
     }
     // Startup can observe genesis on disk before Torii accepts requests. Establish
     // the connected baseline before partitioning the peers and quoting the fee.
-    wait_for_full_peer_connectivity(&network, sync_timeout).await?;
+    wait_for_relay_group(network.peers(), sync_timeout).await?;
     for peer in network.peers() {
         relay.suspend(&peer.id()).activate();
     }
@@ -1068,8 +1070,8 @@ impl UnstableNetwork {
         if sandbox::handle_result(start_result, "unstable_network::run")?.is_none() {
             return Ok(());
         }
-        wait_for_full_peer_connectivity(
-            &network,
+        wait_for_relay_group(
+            network.peers(),
             scaled_timeout(network.sync_timeout(), network.peers().len()),
         )
         .await?;

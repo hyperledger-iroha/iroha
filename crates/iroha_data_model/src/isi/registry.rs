@@ -514,9 +514,6 @@ mod tests {
         let mut installed = BASELINE_LAYOUTS.lines();
         let mut changes = crate::isi::layout_successors::LAYOUTS.iter().peekable();
         let mut targets = String::new();
-        // Authenticate the governed target inventory independently of the
-        // fresh-genesis fee selector layout. Neither capture is a decoder.
-        let mut governed = String::new();
         for row in compiled.lines() {
             let (wire_id, layout) = row.split_once('\t').expect("instruction layout");
             let (id, original) = installed
@@ -533,17 +530,6 @@ mod tests {
                     "expected the first-release layout for {id}"
                 );
                 writeln!(targets, "{}\t{layout}", pair.successor).unwrap();
-                writeln!(governed, "{row}").unwrap();
-                continue;
-            }
-            writeln!(governed, "{id}\t{original}").unwrap();
-            if id == "nexus::StageFeeSponsorProgramRevision" {
-                // Fresh genesis includes the PrivatePayment and BeneficiaryLimit
-                // selectors. An installed network needs a new governed wire ID.
-                assert_eq!(
-                    layout, "9af3b91b2302443cec2b107ff171b7cd9efeef19b7d1f94d59ddf73a42883513",
-                    "unexpected first-release fee sponsor selector layout"
-                );
                 continue;
             }
             assert_eq!(
@@ -559,11 +545,6 @@ mod tests {
         assert_eq!(
             targets,
             include_str!("../../../../specs/runtime_successor_instruction_layouts.tsv")
-        );
-        assert_eq!(
-            hex::encode(Sha256::digest(governed.as_bytes())),
-            "751c0e302b3b9ed9f43589898165b096fa29b7dd977baccc01574ddf21268b75",
-            "governed instruction inventory changed"
         );
         assert_eq!(
             hex::encode(Sha256::digest(compiled.as_bytes())),

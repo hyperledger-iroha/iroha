@@ -7,17 +7,18 @@ namespace Iroha.Isi.Game
 variable {caller : AccountId} {entryPolicy : EntryPolicy}
 variable {A : Type} {c : Crypto} {net : Nat} {k : Kernel A}
 
-theorem settle_sound {route : SessionRoute} {h id : Nat} {p : Proof} {o : Outcome} {w w' : World (State A)}
+theorem settle_sound {route : SessionRoute} {h time id : Nat} {p : Proof} {o : Outcome}
+    {w w' : World (State A)}
     (hk : k.Clean c net) (hS : Sound c net w)
-    (hr : (settle ⟨h, net, c, k, caller, entryPolicy⟩ route id p o).run w = .ok ((), w')) : Sound c net w' := by
+    (hr : (settle ⟨h, time, net, c, k, caller, entryPolicy⟩ route id p o).run w = .ok ((), w')) : Sound c net w' := by
   obtain ⟨s, t, m, hs, hg, hp, _, rfl⟩ := settle_ok.1 hr
   have hs' := rooted_lookup hS hs
   have hph : s.phase.closed = false := by
     simp only [settleGuards, List.cons_append, List.nil_append, passed_cons, Bool.or_eq_true,
       beq_iff_eq] at hg
     rcases hg.2.2.1 with (x | x) | x <;> rw [x] <;> rfl
-  have tb := withReceipt_tables ⟨h, net, c, k, caller, entryPolicy⟩ w.fam p
-  have hS' : Sound c net { w with fam := withReceipt ⟨h, net, c, k, caller, entryPolicy⟩ w.fam p } :=
+  have tb := withReceipt_tables ⟨h, time, net, c, k, caller, entryPolicy⟩ w.fam p
+  have hS' : Sound c net { w with fam := withReceipt ⟨h, time, net, c, k, caller, entryPolicy⟩ w.fam p } :=
     hS.same_tables tb.1 tb.2.1 rfl
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩ :=
     hp.sound hk hS' (by show (withReceipt _ w.fam p).sessions s.id = _; rw [tb.1]; exact hs') hph
@@ -31,9 +32,9 @@ theorem settle_sound {route : SessionRoute} {h id : Nat} {p : Proof} {o : Outcom
   · intro j u hu hj
     exact h10 j u (by show (withReceipt _ w.fam p).sessions j = _; rw [tb.1]; exact hu) hj
 
-theorem expire_sound {h id : Nat} {w w' : World (State A)}
+theorem expire_sound {h time id : Nat} {w w' : World (State A)}
     (hk : k.Clean c net) (hS : Sound c net w)
-    (hr : (expire ⟨h, net, c, k, caller, entryPolicy⟩ id).run w = .ok ((), w')) : Sound c net w' := by
+    (hr : (expire ⟨h, time, net, c, k, caller, entryPolicy⟩ id).run w = .ok ((), w')) : Sound c net w' := by
   obtain ⟨s, t, m, hs, hg, hp, _, _, rfl⟩ := expire_ok.1 hr
   have hs' := rooted_lookup hS hs
   have hph : s.phase.closed = false := by
@@ -61,9 +62,9 @@ theorem expire_sound {h id : Nat} {w w' : World (State A)}
   show _ = t.players.length * t.stake
   rw [h7, h6]; exact h8.2.1
 
-theorem claim_sound {h : Nat} {who : AccountId} {a : ClaimArgs} {w w' : World (State A)}
+theorem claim_sound {h time : Nat} {who : AccountId} {a : ClaimArgs} {w w' : World (State A)}
     (hk : k.Clean c net) (hS : Sound c net w)
-    (hr : (claim ⟨h, net, c, k, caller, entryPolicy⟩ who a).run w = .ok ((), w')) : Sound c net w' := by
+    (hr : (claim ⟨h, time, net, c, k, caller, entryPolicy⟩ who a).run w = .ok ((), w')) : Sound c net w' := by
   obtain ⟨s, p, cl, hs, _, hcl, hph, _, hcust, _, hq, hle⟩ := claim_authority hr
   obtain ⟨s', m, hs', _, hm, _, rfl⟩ := claim_ok.1 hr
   rw [hs] at hs'; cases hs'
@@ -104,27 +105,28 @@ theorem claim_sound {h : Nat} {who : AccountId} {a : ClaimArgs} {w w' : World (S
     subst hy
     exact fun e => hj (hS.custody_distinct hu hs' e.symm)
 
-/-- One successful instruction of the family, at any height and committed entry policy. -/
+/-- One successful instruction of the family, at any height, block time and committed entry
+policy. -/
 inductive Step (c : Crypto) (net : Nat) (k : Kernel A) : World (State A) → World (State A) → Prop
-  | openS {w v} (h who policy a) : (openSession ⟨h, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
-  | join {w v} (h who policy a) : (joinSession ⟨h, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
-  | item {w v} (h who policy a) : (stakeItem ⟨h, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
-  | start {w v} (h who policy id) : (start ⟨h, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
-  | checkpoint {w v} (h who policy a) :
-      (commitCheckpoint ⟨h, net, c, k, who, policy⟩ a).run w = .ok ((), v) → Step c net k w v
-  | challenge {w v} (h who policy id e s g) :
-      (challenge ⟨h, net, c, k, who, policy⟩ id e s g).run w = .ok ((), v) → Step c net k w v
-  | commit {w v} (h who policy a) : (commitInputs ⟨h, net, c, k, who, policy⟩ a).run w = .ok ((), v) → Step c net k w v
-  | reveal {w v} (h who policy a) : (reveal ⟨h, net, c, k, who, policy⟩ a).run w = .ok ((), v) → Step c net k w v
-  | deadline {w v} (h who policy id) :
-      (advanceDeadline ⟨h, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
-  | settle {w v} (h who policy route id p o) :
-      (settle ⟨h, net, c, k, who, policy⟩ route id p o).run w = .ok ((), v) → Step c net k w v
-  | expire {w v} (h who policy id) : (expire ⟨h, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
-  | claim {w v} (h who policy a) : (claim ⟨h, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
-  | profile {w v} (h who policy id) :
-      (registerProfile ⟨h, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
-  | verify {w v} (h who policy p) : (verifyProof ⟨h, net, c, k, who, policy⟩ p).run w = .ok ((), v) → Step c net k w v
+  | openS {w v time} (h who policy a) : (openSession ⟨h, time, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
+  | join {w v time} (h who policy a) : (joinSession ⟨h, time, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
+  | item {w v time} (h who policy a) : (stakeItem ⟨h, time, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
+  | start {w v time} (h who policy id) : (start ⟨h, time, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
+  | checkpoint {w v time} (h who policy a) :
+      (commitCheckpoint ⟨h, time, net, c, k, who, policy⟩ a).run w = .ok ((), v) → Step c net k w v
+  | challenge {w v time} (h who policy id e s g) :
+      (challenge ⟨h, time, net, c, k, who, policy⟩ id e s g).run w = .ok ((), v) → Step c net k w v
+  | commit {w v time} (h who policy a) : (commitInputs ⟨h, time, net, c, k, who, policy⟩ a).run w = .ok ((), v) → Step c net k w v
+  | reveal {w v time} (h who policy a) : (reveal ⟨h, time, net, c, k, who, policy⟩ a).run w = .ok ((), v) → Step c net k w v
+  | deadline {w v time} (h who policy id) :
+      (advanceDeadline ⟨h, time, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
+  | settle {w v time} (h who policy route id p o) :
+      (settle ⟨h, time, net, c, k, who, policy⟩ route id p o).run w = .ok ((), v) → Step c net k w v
+  | expire {w v time} (h who policy id) : (expire ⟨h, time, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
+  | claim {w v time} (h who policy a) : (claim ⟨h, time, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
+  | profile {w v time} (h who policy id) :
+      (registerProfile ⟨h, time, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
+  | verify {w v time} (h who policy p) : (verifyProof ⟨h, time, net, c, k, who, policy⟩ p).run w = .ok ((), v) → Step c net k w v
 
 inductive Reachable (c : Crypto) (net : Nat) (k : Kernel A) (w : World (State A)) :
     World (State A) → Prop

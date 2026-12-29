@@ -73,6 +73,30 @@ fn target_pointer<V: StateReadOnly + ?Sized>(
 }
 
 #[test]
+fn amx_terminal_starts_at_the_audited_parent_and_funds_the_native_suffix() {
+    use crate::state::native_execution_tip::taira_fixture::AdoptedTairaStore;
+    let store = AdoptedTairaStore::new(3, 3);
+    let archived = store.last_archived();
+    let view = store.state().view();
+    let budget = view.execution_budget();
+    for target in [archived + 1, archived + 3] {
+        let context = decoder(&budget);
+        let mut start = AmxChainInitialization::new(&view).unwrap();
+        let mut reader = context.with(|| start.complete()).unwrap();
+        assert!(matches!(
+            context.with(|| reader.certified_terminal_amx(archived)),
+            Err(ExecutionAttemptError::Rejected(ChainReadError::Archived { height })) if height == archived
+        ));
+        let receipt = context
+            .with(|| reader.certified_terminal_amx(target))
+            .unwrap();
+        assert!(receipt.belongs_to(&budget));
+        assert_eq!(receipt.block_hash(), store.hash(target));
+        assert_eq!(receipt.result(), store.suffix(target).result);
+    }
+}
+
+#[test]
 fn terminal_amx_portable_join_retains_funded_parent_and_exact_native_successor() {
     std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
@@ -99,7 +123,7 @@ fn terminal_amx_portable_join_retains_funded_parent_and_exact_native_successor()
                 Err(ExecutionAttemptError::Deferred(ref cause))
                     if matches!(cause.allocation_refusal(), Some(AllocationRefusal::Capacity { .. }))
             ));
-            let join = reader.terminal.as_mut().unwrap().portable.as_mut().unwrap();
+            let join = reader.terminal.as_mut().unwrap().join.as_mut().unwrap();
             let parent = join.parent.as_mut_slice()[0].borrowed();
             let PrefixAuthority::Funded(authority) = parent.authority else {
                 panic!("portable predecessor must retain a paid authority");
@@ -115,7 +139,7 @@ fn terminal_amx_portable_join_retains_funded_parent_and_exact_native_successor()
             assert!(terminal.belongs_to(&budget));
             assert_eq!(terminal.block_hash(), fixture.source.committed(3).block_hash());
             assert!(SharedSignedBlock::ptr_eq(terminal.block(), &target));
-            let join = reader.terminal.as_mut().unwrap().portable.as_mut().unwrap();
+            let join = reader.terminal.as_mut().unwrap().join.as_mut().unwrap();
             let parent = join.parent.as_mut_slice()[0].borrowed();
             assert!(std::ptr::eq(authority_ptr, parent.authority.material()));
             assert!(reader.prefix.lock().is_none());
@@ -616,7 +640,7 @@ fn terminal_late_result_slot(gap: bool, cancel: bool) {
     reader.terminal = Some(TerminalSelection {
         target,
         gap: original_gap,
-        portable: None,
+        join: None,
         height: 3,
         delivered: false,
         budget: budget.clone(),

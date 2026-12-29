@@ -1120,6 +1120,59 @@ seiyaku OuterCaller {
 include!("host/core_query_execution_tests.rs");
 include!("host/query_account_filter_tests.rs");
 include!("host/core_query_pagination_tests.rs");
+
+/// Compare the direct fixture queue with a complete Oracle SCALL on the same State.
+/// SubscriptionBudget prices canonical JSON bytes separately from fixed writes,
+/// optional transfer, trigger removal and optional renewal.
+fn check_subscription_scall<QS: QueryStateAccess + Default>(
+    host: &mut CoreHostImpl<'_, '_, QS>,
+    number: u32,
+    direct: u64,
+    fixed: u64,
+) {
+    use iroha_data_model::isi::SetKeyValueBox;
+
+    let expected = std::mem::take(&mut host.queued);
+    let mut writes = 0;
+    let mut charge = fixed;
+    for instruction in QueuedEffect::instructions(&expected) {
+        if let Some(SetKeyValueBox::Nft(write)) =
+            instruction.as_any().downcast_ref::<SetKeyValueBox>()
+        {
+            let bytes = u64::try_from(write.value.get().len()).unwrap();
+            assert!(bytes <= 1_048_576);
+            charge += bytes;
+            writes += 1;
+        }
+    }
+    assert_eq!(
+        writes,
+        if number == ivm_sys::SYSCALL_SUBSCRIPTION_BILL {
+            2
+        } else {
+            1
+        }
+    );
+    assert_eq!(charge, direct);
+    assert!(charge <= 2_097_860);
+
+    let mut baseline = oracle_gas_tests::probe(None);
+    let initial = baseline.remaining_gas();
+    baseline.run().unwrap();
+    let frame = initial - baseline.remaining_gas();
+    let opcode = ivm::gas::cost_of(encoding::wide::encode_scall(number)).unwrap();
+    let mut vm = oracle_gas_tests::probe(Some(number));
+    let before = vm.remaining_gas();
+    vm.run_with_host(host).unwrap();
+    assert_eq!(before - vm.remaining_gas(), frame + opcode + charge);
+    assert_eq!(vm.syscall_reserved_gas(), 0);
+    assert_eq!(host.queued.len(), expected.len());
+    for (actual, prior) in host.queued.iter().zip(&expected) {
+        assert_eq!(actual.authority, prior.authority);
+        assert_eq!(actual.instruction().unwrap(), prior.instruction().unwrap());
+    }
+}
+
 #[test]
 fn subscription_bill_fixed_plan_transfers_and_reschedules() {
     check_fixed_subscription_bill(BTreeMap::new());
@@ -1429,6 +1482,12 @@ fn check_fixed_subscription_bill(usage_accumulated: BTreeMap<Name, Quantity>) {
             1
         );
     }
+    check_subscription_scall(
+        &mut host,
+        ivm_sys::SYSCALL_SUBSCRIPTION_BILL,
+        gas,
+        278 + 180 + 250,
+    );
 }
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -1631,6 +1690,12 @@ fn subscription_usage_recording_and_billing_use_nominal_quantities() {
             .and_then(QueuedEffect::instruction),
         Some(&expected_invoice_set)
     );
+    check_subscription_scall(
+        &mut billing_host,
+        ivm_sys::SYSCALL_SUBSCRIPTION_BILL,
+        billing_gas,
+        278 + 180 + 250,
+    );
     let delta = SubscriptionUsageDelta {
         subscription_nft_id: nft_id.clone(),
         unit_key: unit_key.clone(),
@@ -1671,6 +1736,12 @@ fn subscription_usage_recording_and_billing_use_nominal_quantities() {
         gas
     );
     assert_eq!(host.queued, vec![expected_set]);
+    check_subscription_scall(
+        &mut host,
+        ivm_sys::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
+        gas,
+        64,
+    );
 }
 #[test]
 fn subscription_plan_metadata_rejects_negative_usage_unit_price() {
@@ -1934,6 +2005,12 @@ fn subscription_bill_failed_reschedules_and_records_invoice() {
                 .expect("completed fixture gas quote"),
         );
     assert_eq!(gas, expected_gas);
+    check_subscription_scall(
+        &mut host,
+        ivm_sys::SYSCALL_SUBSCRIPTION_BILL,
+        gas,
+        278 + 250,
+    );
 }
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -2110,6 +2187,7 @@ fn subscription_bill_suspends_after_max_failures() {
                 .expect("completed fixture gas quote"),
         );
     assert_eq!(gas, expected_gas);
+    check_subscription_scall(&mut host, ivm_sys::SYSCALL_SUBSCRIPTION_BILL, gas, 278);
 }
 #[test]
 fn queue_instructions_accumulates_gas_and_enqueues() {
@@ -5382,6 +5460,7 @@ include!("host/x509_attachment_tests.rs");
 include!("host/nested_return_funding_tests.rs");
 include!("host/nested_call_gas_tests.rs");
 include!("host/nested_profile_tests.rs");
+include!("host/nested_retired_code_tests.rs");
 #[test]
 fn dispatched_call_contract_spends_reserved_gas_and_returns_output() {
     let authority: AccountId = fixture_account("alice");

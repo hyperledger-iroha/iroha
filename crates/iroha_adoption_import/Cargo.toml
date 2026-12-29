@@ -16,6 +16,8 @@ workspace = true
 
 [features]
 adoption-tools = []
+# Only the seat signer links the node's configuration reader.
+seat-sign = ["adoption-tools", "dep:iroha_config", "dep:iroha_config_base", "dep:rustix"]
 # Only the offline successor builder links the full native execution engine.
 native-successor = [
   "adoption-tools",
@@ -25,6 +27,27 @@ native-successor = [
   "dep:ivm_abi",
   "dep:ivm_artifact_admission",
 ]
+# Only the separate program that makes A+1 and A+2 links the source at A. The node never does.
+cut-run = [
+    "native-successor", "dep:iroha_config", "dep:iroha_config_base", "dep:iroha_futures",
+    "dep:iroha_p2p", "dep:rustix", "dep:tempfile", "dep:tokio", "dep:tracing-subscriber",
+    "iroha_core/taira-cut", "rustix/fs",
+]
+
+[[bin]]
+name = "taira-checkpoint-check"
+path = "src/bin/taira-checkpoint-check.rs"
+required-features = ["adoption-tools"]
+
+[[bin]]
+name = "taira-cut-run"
+path = "src/bin/taira-cut-run.rs"
+required-features = ["cut-run"]
+
+[[bin]]
+name = "taira-cut-transactions"
+path = "src/bin/taira-cut-transactions.rs"
+required-features = ["native-successor"]
 
 [[bin]]
 name = "taira-observe-boundary"
@@ -52,6 +75,11 @@ path = "src/bin/taira-review-runtime.rs"
 required-features = ["native-successor"]
 
 [[bin]]
+name = "taira-seat-sign"
+path = "src/bin/taira-seat-sign.rs"
+required-features = ["seat-sign"]
+
+[[bin]]
 name = "taira-verify-history"
 path = "src/bin/taira-verify-history.rs"
 required-features = ["adoption-tools"]
@@ -64,13 +92,17 @@ required-features = ["adoption-tools"]
 [dependencies]
 base64 = { workspace = true, features = ["alloc"], optional = true }
 iroha_claim_issuer = { workspace = true }
+iroha_config = { workspace = true, optional = true }
+iroha_config_base = { workspace = true, optional = true }
 iroha_core = { workspace = true, default-features = false, features = [
   "node",
   "simd",
 ], optional = true }
 iroha_core_privacy = { workspace = true, default-features = false, optional = true }
 iroha_fs = { workspace = true }
+iroha_futures = { workspace = true, optional = true }
 iroha_model_base = { workspace = true }
+iroha_p2p = { workspace = true, optional = true }
 norito = { workspace = true, default-features = false, features = [
   "base-codec",
 ] }
@@ -85,7 +117,11 @@ ivm_abi = { workspace = true, optional = true }
 ivm_artifact_admission = { path = "../ivm_artifact_admission", optional = true }
 hex = { workspace = true }
 sha2 = { version = "0.11.1", default-features = false }
+rustix = { version = "1.1.4", features = ["mm", "process"], optional = true }
+tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"], optional = true }
+tracing-subscriber = { workspace = true, features = ["fmt"], optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

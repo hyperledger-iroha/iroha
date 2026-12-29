@@ -12,7 +12,7 @@
 use super::*;
 use iroha_allocation::{AllocationBudget, AllocationRefusal, AllocationReservation, ChargedBuffer};
 use iroha_data_model::block::SharedSignedBlock;
-use portable_resume::{PortableParent, PortableReader};
+use sealed_parent::{AuthorityOwner, SealedParent};
 
 /// A single verified terminal target and its independently prepaid schedule.
 /// The original archive job can outlive the borrowed chain and its predecessor.
@@ -231,11 +231,11 @@ impl<'kura> OriginalReceipt<'kura> {
     }
 }
 
-// An omitted checkpoint lends only the verified parent predicates. A refusal at
-// the first native carrier keeps the authority and the exact schedule envelope.
-struct PortableJoin {
+// An authenticated checkpoint or archive lends only the verified parent predicates.
+// A refusal at the first native carrier keeps the authority and schedule envelope.
+struct SealedJoin {
     identity: Hash,
-    parent: ChargedBuffer<PortableParent>,
+    parent: ChargedBuffer<SealedParent>,
     schedules: AllocationReservation,
 }
 
@@ -244,31 +244,48 @@ struct PortableJoin {
 pub(super) struct TerminalSelection<'kura> {
     target: OriginalReceipt<'kura>,
     gap: Option<OriginalReceipt<'kura>>,
-    portable: Option<PortableJoin>,
+    join: Option<SealedJoin>,
     height: u64,
     delivered: bool,
     budget: AllocationBudget,
 }
 impl<'kura> TerminalSelection<'kura> {
-    /// Rewalk the durable proof on every retry. The real successor is the target
-    /// or the first gap, never a second independently decoded H+1 receipt.
+    /// Rewalk a portable proof on every retry, or use the original audited archive.
+    /// The first native successor is the target or the first gap, decoded only once.
     #[inline(never)]
-    fn resume_portable<V: StateReadOnly + ?Sized>(
+    fn resume_sealed<V: StateReadOnly + ?Sized>(
         &mut self,
         cursor: &mut Option<VerifiedPrefix>,
+        archived: Option<&TairaRoot>,
         context: &PrefixVerifierContext,
         view: &'kura V,
         #[cfg(test)] probe: &parking_lot::Mutex<Option<TerminalProbe<'kura>>>,
     ) -> Result<Option<AmxTerminalReceipt>, ExecutionAttemptError<ChainReadError>> {
+        enum Source<'a> {
+            Portable(&'a iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1),
+            Archived(&'a TairaRoot),
+        }
         // Keep the sealed checkpoint's large return slot off the ordinary
         // signed-genesis path. Both candidates come from this exact State cut.
-        let sealed = ChainSource::State(view)
-            .portable_checkpoint(self.height)?
-            .ok_or(ChainReadError::NotInView {
-                height: self.height,
-            })?;
-        let height = sealed.successor_header().height;
-        let identity = portable_resume::portable_proof_source(&sealed);
+        let sealed;
+        let (source, height, identity) = if let Some(root) = archived {
+            (
+                Source::Archived(root),
+                root.first_current(),
+                taira_proof_source(root),
+            )
+        } else {
+            sealed = ChainSource::State(view)
+                .portable_checkpoint(self.height)?
+                .ok_or(ChainReadError::NotInView {
+                    height: self.height,
+                })?;
+            (
+                Source::Portable(&sealed),
+                sealed.successor_header().height,
+                portable_proof_source(&sealed),
+            )
+        };
         if height > self.height {
             return Err(ChainReadError::NotInView {
                 height: self.height,
@@ -276,9 +293,9 @@ impl<'kura> TerminalSelection<'kura> {
             .into());
         }
         let budget = &self.budget;
-        if self.portable.is_none() {
+        if self.join.is_none() {
             let bytes = schedule_custody::retained_schedule_bytes()
-                .and_then(|n| n.checked_add(core::mem::size_of::<PortableParent>()))
+                .and_then(|n| n.checked_add(core::mem::size_of::<SealedParent>()))
                 .ok_or_else(|| {
                     ExecutionAttemptError::Deferred(AllocationRefusal::DemandOverflow.into())
                 })?;
@@ -286,13 +303,13 @@ impl<'kura> TerminalSelection<'kura> {
                 .try_reserve_bytes(bytes)
                 .map_err(|error| ExecutionAttemptError::Deferred(error.into()))?;
             let parent = prepaid_verification_slot(&mut schedules)?;
-            self.portable = Some(PortableJoin {
+            self.join = Some(SealedJoin {
                 identity,
                 parent,
                 schedules,
             });
         }
-        let join = self.portable.as_mut().expect("original portable parent");
+        let join = self.join.as_mut().expect("original sealed parent");
         if join.identity != identity {
             return Err(ChainReadError::HeaderMismatch { height }.into());
         }
@@ -302,12 +319,16 @@ impl<'kura> TerminalSelection<'kura> {
             ));
         }
         if join.parent.as_slice().is_empty() {
-            join.parent.push_reserved(PortableParent::from_sealed(
-                &sealed,
-                context.instance,
-                context.root_scope,
-                PortableReader::Amx(budget),
-            )?);
+            let owner = AuthorityOwner::Funded(budget);
+            join.parent.push_reserved(match source {
+                Source::Portable(proof) => portable_resume::portable_parent(
+                    proof,
+                    context.instance,
+                    context.root_scope,
+                    owner,
+                )?,
+                Source::Archived(root) => root.parent(owner)?,
+            });
         }
         let parent = &mut join.parent.as_mut_slice()[0];
         let terminal = height == self.height;
@@ -317,13 +338,18 @@ impl<'kura> TerminalSelection<'kura> {
             if self.gap.is_none() {
                 self.gap = Some(OriginalReceipt::new(view, height, budget)?);
             }
-            self.gap.as_mut().expect("original portable successor")
+            self.gap.as_mut().expect("original native successor")
         };
         original.decode_from(height, &mut parent.borrowed(), budget)?;
-        if original.borrowed().header() != Some(sealed.successor_header())
-            || original.borrowed().certified_result() != sealed.successor_result()
-        {
-            return Err(ChainReadError::HeaderMismatch { height }.into());
+        match source {
+            Source::Portable(proof) => {
+                if original.borrowed().header() != Some(proof.successor_header())
+                    || original.borrowed().certified_result() != proof.successor_result()
+                {
+                    return Err(ChainReadError::HeaderMismatch { height }.into());
+                }
+            }
+            Source::Archived(root) => root.check_first(original.borrowed())?,
         }
         #[cfg(test)]
         if terminal && let Some(observe) = probe.lock().take() {
@@ -500,6 +526,7 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
         let ChainSource::State(view) = &self.source else {
             return Err(ChainReadError::NotInView { height }.into());
         };
+        self.root.require_current(height)?;
         let view = *view;
         if !budget.same_pool(&view.execution_budget()) {
             return Err(ChainReadError::NotInView { height }.into());
@@ -512,7 +539,7 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
             self.terminal = Some(TerminalSelection {
                 target: OriginalReceipt::new(view, height, budget)?,
                 gap: None,
-                portable: None,
+                join: None,
                 height,
                 delivered: false,
                 budget: budget.clone(),
@@ -537,9 +564,13 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
             // Terminal readers cannot borrow shared ordinary prefixes. In particular
             // an omitted H must never enter the ordinary unfunded H+1 reader.
             let terminal = self.terminal.as_mut().expect("original terminal selection");
-            if height > GENESIS_HEIGHT && view.kura().checkpoint_prefix_height().is_some() {
-                if let Some(receipt) = terminal.resume_portable(
+            let archived = self.root.archived();
+            if archived.is_some()
+                || (height > GENESIS_HEIGHT && view.kura().checkpoint_prefix_height().is_some())
+            {
+                if let Some(receipt) = terminal.resume_sealed(
                     &mut cursor,
+                    archived,
                     &context,
                     view,
                     #[cfg(test)]
@@ -547,7 +578,7 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
                 )? {
                     return Ok(receipt);
                 }
-            } else if terminal.portable.is_some() {
+            } else if terminal.join.is_some() {
                 return Err(ChainReadError::NotInView { height }.into());
             } else {
                 self.install_genesis_prefix(&mut cursor)?;

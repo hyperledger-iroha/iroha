@@ -317,12 +317,20 @@ fn admit_genesis_root(
 /// checked successor fields are retained instead.
 pub struct QueryCertifiedChain<'v> {
     pub(super) source: ChainSource<'v, StateView<'v>>,
-    pub(super) genesis_epoch: ValidatorEpochContextV1,
+    pub(super) root: QueryRoot,
     pub(super) instance: Hash32,
     pub(super) root_scope: SumeragiRootScope,
     pub(super) prefix: parking_lot::Mutex<Option<QueryPrefix>>,
     pub(super) proof_source_genesis: Option<(u64, Hash)>,
     pub(super) query_cache: parking_lot::Mutex<Option<QueryCacheOwner>>,
+}
+
+/// The authenticated start of one query cursor. No block body is retained.
+pub(super) enum QueryRoot {
+    /// Epoch of a signed genesis in the current block format.
+    Signed(ValidatorEpochContextV1),
+    /// The audited end of the original Taira archive.
+    Archived(TairaRoot),
 }
 
 pub(super) struct QueryPrefix {
@@ -333,6 +341,9 @@ pub(super) struct QueryPrefix {
     pub(super) validation: EpochValidationScope,
     pub(super) proof_source: Option<Hash>,
     pub(super) portable_successor: Option<(u64, Hash32, Hash32)>,
+    // The commissioned first current block of a cursor that starts at the Taira archive.
+    // The cursor passes that height at most once, so the pin needs no reset.
+    pub(super) taira_successor: Option<(u64, HashOf<IrohaHeader>, Hash32)>,
 }
 impl QueryPrefix {
     fn check_portable_successor(&self, original: &CommittedBlock) -> Result<(), ChainReadError> {
@@ -343,6 +354,12 @@ impl QueryPrefix {
             return Err(ChainReadError::HeaderMismatch {
                 height: original.height(),
             });
+        }
+        if let Some((height, block_hash, result)) = self.taira_successor
+            && original.height() == height
+            && (original.block_hash() != block_hash || original.result() != result)
+        {
+            return Err(ChainReadError::HeaderMismatch { height });
         }
         Ok(())
     }
@@ -374,6 +391,18 @@ impl<'v> QueryCertifiedChain<'v> {
             budget: budget.clone(),
             maximum_wire_bytes,
         };
+        if let Some(root) = source.taira_root()? {
+            let context = root.context();
+            return Ok(Self {
+                source,
+                root: QueryRoot::Archived(root),
+                instance: context.instance,
+                root_scope: context.root_scope,
+                prefix: parking_lot::Mutex::new(None),
+                proof_source_genesis: None,
+                query_cache: parking_lot::Mutex::new(None),
+            });
+        }
         let genesis = source.block(GENESIS_HEIGHT)?;
         admit_genesis_root(&genesis, chain_id)?;
         let (genesis_epoch, instance, root_scope) =
@@ -385,7 +414,7 @@ impl<'v> QueryCertifiedChain<'v> {
         drop(genesis);
         Ok(Self {
             source,
-            genesis_epoch,
+            root: QueryRoot::Signed(genesis_epoch),
             instance,
             root_scope,
             prefix: parking_lot::Mutex::new(None),
@@ -444,6 +473,14 @@ impl<'v> QueryCertifiedChain<'v> {
         PrefixVerifierContext {
             instance: self.instance,
             root_scope: self.root_scope,
+        }
+    }
+
+    /// The archived root of this reader, if its cursor starts at one.
+    pub(crate) fn taira_root(&self) -> Option<&TairaRoot> {
+        match &self.root {
+            QueryRoot::Signed(_) => None,
+            QueryRoot::Archived(root) => Some(root),
         }
     }
 
@@ -538,10 +575,13 @@ impl VerifiedAuthority {
 
 impl QueryCertifiedChain<'_> {
     /// Stage original checked DATA, retire its decoded body, then run the shared
-    /// parent/QC/availability kernel. The callback receives no unchecked authority.
+    /// parent/QC/availability kernel. An exact completed singleton can lend its
+    /// original verdict. In that case the reader does not advance, and the caller
+    /// must rejoin the returned source fence instead of the cursor's earlier cut.
     pub(crate) fn with_verified_source<R, E>(
         &self,
         height: u64,
+        exact: Option<&iroha_allocation::ChargedShared<PrefixCheckpoint>>,
         progress: &mut impl FnMut() -> Result<(), E>,
         workspace: &FinalityDecodeWorkspace,
         finish: impl FnOnce(
@@ -550,11 +590,15 @@ impl QueryCertifiedChain<'_> {
             &[iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1],
             QcVerification,
         ) -> Result<R, E>,
-    ) -> Result<R, E>
+    ) -> Result<(R, Option<Hash>), E>
     where
         E: From<ExecutionAttemptError<ChainReadError>>,
     {
         progress()?;
+        if let Some(root) = self.taira_root() {
+            root.require_current(height)
+                .map_err(ExecutionAttemptError::from)?;
+        }
         let target = workspace.target_context()?;
         let scope = QueryWireScope::begin();
         let (block, raw) = target.with(|| self.original(height, scope))?;
@@ -576,7 +620,10 @@ impl QueryCertifiedChain<'_> {
                     &target,
                     || match self.portable_query_prefix(height)? {
                         Some(portable) => Ok(portable),
-                        None => self.genesis_prefix_query(),
+                        None => match &self.root {
+                            QueryRoot::Archived(root) => self.taira_query_prefix(root),
+                            QueryRoot::Signed(epoch) => self.genesis_prefix_query(epoch),
+                        },
                     },
                 )?);
         }
@@ -604,10 +651,43 @@ impl QueryCertifiedChain<'_> {
         crate::sumeragi::finality::FinalityDecodeWorkspace::note_target_cost(&target);
         progress()?;
         let wire = (raw.len() as u64, Hash::new(raw.as_slice()));
+        let retained = exact.and_then(|point| self.retained_singleton(point, &committed, wire));
         let mut staged = StagedQueryFrame::new(committed, payload, Some(raw), wire, self.budget())?;
         // Decoded target graph is gone; only explicitly bounded metadata and exact
         // frame-pool DATA remain. This counter is never reset or granted to a peer.
         drop(target);
+        if let Some((verification, digest)) = retained
+            && let Some(mut observed) = prefix.proof_source
+        {
+            // Thinning can leave many heights between two retained points.
+            // Each fresh canonical acquisition still checks the original header
+            // against this State's hash at that height. Fold the complete local
+            // certificate bytes, even though they are absent from the header hash.
+            for at in prefix.tip.height.saturating_add(1)..height {
+                progress()?;
+                let (length, hash) = workspace.stage(|| {
+                    let (_block, raw) = self.original(at, QueryWireScope::begin())?;
+                    Ok::<_, E>((raw.len() as u64, Hash::new(raw.as_slice())))
+                })?;
+                observed = proof_source_append(observed, at, length, hash);
+            }
+            progress()?;
+            // An alternative quorum anywhere in the gap needs its own ordinary
+            // native walk. Never issue the retained verdict for a different cut.
+            if proof_source_append(observed, height, wire.0, wire.1) == digest {
+                return workspace.stage(|| {
+                    let _header = staged.frame.reconstruct_header()?;
+                    progress()?;
+                    let result = finish(
+                        staged.raw.take().expect("original target frame"),
+                        staged.frame.source_header(),
+                        &staged.frame.schedule().current.committee,
+                        verification,
+                    )?;
+                    Ok((result, Some(digest)))
+                });
+            }
+        }
         let context = self.context();
         while prefix
             .tip
@@ -700,7 +780,7 @@ impl QueryCertifiedChain<'_> {
                 prefix.authority = prepared.authority;
                 prefix.proof_source = prepared.proof_source;
                 prefix.portable_successor = None;
-                return Ok(result);
+                return Ok((result, None));
             };
             progress()?;
             finish(
@@ -709,10 +789,14 @@ impl QueryCertifiedChain<'_> {
                 &staged.frame.schedule().current.committee,
                 certificate.verification,
             )
+            .map(|result| (result, None))
         })
     }
 
-    fn genesis_prefix_query(&self) -> Result<QueryPrefix, ExecutionAttemptError<ChainReadError>> {
+    fn genesis_prefix_query(
+        &self,
+        epoch: &ValidatorEpochContextV1,
+    ) -> Result<QueryPrefix, ExecutionAttemptError<ChainReadError>> {
         let mut validation = EpochValidationScope::new();
         let (genesis, raw) = self.original(GENESIS_HEIGHT, None)?;
         let tip = read_frame_with_validation(
@@ -721,15 +805,15 @@ impl QueryCertifiedChain<'_> {
             self.root_scope,
             &mut validation,
         )?;
-        admit_epoch_clone(&self.genesis_epoch, GENESIS_HEIGHT)?;
+        admit_epoch_clone(epoch, GENESIS_HEIGHT)?;
         let (schedule, authority) = {
             let mut cache = self.query_cache.lock();
             let reservation = cache
                 .as_mut()
-                .and_then(|owner| owner.reserve_authority(&self.genesis_epoch));
+                .and_then(|owner| owner.reserve_authority(epoch));
             genesis_prefix_authority_query(
                 &tip,
-                self.genesis_epoch.clone(),
+                epoch.clone(),
                 &mut validation,
                 cache.as_mut(),
                 reservation,
@@ -751,6 +835,7 @@ impl QueryCertifiedChain<'_> {
             validation,
             proof_source,
             portable_successor: None,
+            taira_successor: None,
         })
     }
 }

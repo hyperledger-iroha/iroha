@@ -544,6 +544,11 @@ impl<T: message::ClassifyTopic> ReliableActorPending<T> {
         }
         None
     }
+    /// Inspect actual ownership, not the round-robin ring which may
+    /// still contain entries for sources that have already drained.
+    pub(super) fn has_source(&self, source: &ActorProgressSource) -> bool {
+        self.by_source.contains_key(source)
+    }
     /// Number of sources currently retaining items.
     pub(super) fn source_count(&self) -> usize {
         self.by_source.len()

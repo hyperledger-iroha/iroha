@@ -1141,6 +1141,9 @@ fn seat_parliament_seats_a_generated_network_once() {
         1
     );
     let mut expected = genesis.effective_parameters().unwrap();
+    for parameter in parliament_parameters(expected.sumeragi().block_cadence_ms().get()).unwrap() {
+        expected.set_parameter(Parameter::Custom(parameter));
+    }
     expected.set_parameter(Parameter::Custom(
         sccp_operator::custom_parameter(&proposer).unwrap(),
     ));
@@ -1366,6 +1369,9 @@ fn seat_parliament_founds_referenda_and_a_court_within_the_canonical_genesis() {
         FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS
     );
     let mut expected = before.effective_parameters().unwrap();
+    for parameter in parliament_parameters(expected.sumeragi().block_cadence_ms().get()).unwrap() {
+        expected.set_parameter(Parameter::Custom(parameter));
+    }
     for parameter in [
         sccp_operator::custom_parameter(&account(93)).unwrap(),
         combined_foundation(),
@@ -1447,6 +1453,52 @@ fn seat_parliament_founds_referenda_and_a_court_within_the_canonical_genesis() {
 }
 
 #[test]
+fn taira_windows_and_capacity_follow_the_generated_genesis_cadence() {
+    for (cadence, attempts, per_block) in [(1_000, 4, 3), (4_000, 3, 7), (5_000, 2, 7)] {
+        let [ballot, lifecycle, runtime] = parliament_parameters(cadence).unwrap();
+        let ballot = ParliamentBallotParametersV1::from_custom_parameter(&ballot).unwrap();
+        let lifecycle = ParliamentLifecycleParametersV1::from_custom_parameter(&lifecycle).unwrap();
+        let runtime = RuntimeUpgradePolicyV1::from_custom_parameter(&runtime).unwrap();
+        assert_eq!(
+            ballot.validate(cadence).unwrap().ballots_per_block,
+            per_block
+        );
+        assert_eq!(ballot.max_nonterminal_attempts, attempts);
+        assert_eq!(ballot.vote_notice_ms, 60_000);
+        assert_eq!(ballot.casting_window_ms, 1_800_000);
+        assert_eq!(lifecycle.lifecycle.public_finding_window_ms, 1_800_000);
+        assert_eq!(lifecycle.lifecycle.enactment_delay_ms, 0);
+        for notice in [runtime.activation, runtime.disable] {
+            assert_eq!(notice.ms, 1_800_000);
+            assert_eq!(notice.blocks, 1);
+            assert_eq!(notice.approval_cushion_ms, 0);
+        }
+    }
+    assert!(parliament_parameters(20_000).is_err());
+}
+
+#[test]
+fn plain_seating_commits_timing_without_selecting_a_founding_recipe() {
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
+    let manifest = generated_genesis(Vec::new());
+    let mut doc = json::to_value(&manifest).unwrap();
+    assert_eq!(
+        seat_genesis_parameters(&manifest, &mut doc, None, false).unwrap(),
+        None
+    );
+    let seated: iroha_genesis::RawGenesisTransaction =
+        json::value::from_value(doc.clone()).unwrap();
+    let mut expected = manifest.effective_parameters().unwrap();
+    for parameter in parliament_parameters(expected.sumeragi().block_cadence_ms().get()).unwrap() {
+        expected.set_parameter(Parameter::Custom(parameter));
+    }
+    assert_eq!(seated.effective_parameters().unwrap(), expected);
+    let unchanged = doc.clone();
+    seat_genesis_parameters(&seated, &mut doc, None, false).unwrap();
+    assert_eq!(doc, unchanged);
+}
+
+#[test]
 fn a_seating_selects_one_founding_recipe_for_what_the_network_needs() {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
     let generated = json::to_value(&generated_genesis(Vec::new())).unwrap();
@@ -1455,7 +1507,7 @@ fn a_seating_selects_one_founding_recipe_for_what_the_network_needs() {
     };
     let seat = |document: &Value, operator: Option<AccountId>, referenda: bool| {
         let mut seated = document.clone();
-        seat_sccp_operator(&parse(document), &mut seated, operator, referenda).map(|_| seated)
+        seat_genesis_parameters(&parse(document), &mut seated, operator, referenda).map(|_| seated)
     };
     let recipes = [
         sccp_foundation(),
@@ -1562,7 +1614,7 @@ fn a_genesis_with_referenda_needs_custody_that_no_published_key_controls() {
     let with_referenda = |instructions: Vec<InstructionBox>| {
         let manifest = generated_genesis(instructions);
         let mut document = json::to_value(&manifest).unwrap();
-        seat_sccp_operator(&manifest, &mut document, None, true).unwrap();
+        seat_genesis_parameters(&manifest, &mut document, None, true).unwrap();
         json::value::from_value::<iroha_genesis::RawGenesisTransaction>(document).unwrap()
     };
     let asset: InstructionBox = Register::asset_definition(AssetDefinition::new(
@@ -1814,14 +1866,9 @@ fn sccp_operator_seating_preserves_an_existing_genesis_selection() {
     let manifest = generated_genesis(vec![sccp_genesis_instruction([42; 32]).unwrap()]);
     let mut doc = json::to_value(&manifest).unwrap();
     let original = doc.clone();
-    assert_eq!(
-        seat_sccp_operator(&manifest, &mut doc, None, false).unwrap(),
-        None
-    );
-    assert_eq!(doc, original);
     let operator = account(91);
     assert_eq!(
-        seat_sccp_operator(&manifest, &mut doc, Some(operator.clone()), false).unwrap(),
+        seat_genesis_parameters(&manifest, &mut doc, Some(operator.clone()), false).unwrap(),
         Some(operator.clone())
     );
     let seated: iroha_genesis::RawGenesisTransaction =
@@ -1832,11 +1879,11 @@ fn sccp_operator_seating_preserves_an_existing_genesis_selection() {
     let with_operator = doc.clone();
     for request in [None, Some(operator.clone())] {
         assert_eq!(
-            seat_sccp_operator(&seated, &mut doc, request, false).unwrap(),
+            seat_genesis_parameters(&seated, &mut doc, request, false).unwrap(),
             Some(operator.clone())
         );
     }
-    assert!(seat_sccp_operator(&seated, &mut doc, Some(account(92)), false).is_err());
+    assert!(seat_genesis_parameters(&seated, &mut doc, Some(account(92)), false).is_err());
     assert_eq!(doc, with_operator);
 
     // An operator without the founding selection gains it. Another selection is refused.
@@ -1858,7 +1905,7 @@ fn sccp_operator_seating_preserves_an_existing_genesis_selection() {
     };
     let (genesis, mut doc) = manifest_with(sccp_operator::custom_parameter(&operator).unwrap());
     assert_eq!(
-        seat_sccp_operator(&genesis, &mut doc, None, false).unwrap(),
+        seat_genesis_parameters(&genesis, &mut doc, None, false).unwrap(),
         Some(operator.clone())
     );
     assert_eq!(doc, with_operator);
@@ -1868,7 +1915,17 @@ fn sccp_operator_seating_preserves_an_existing_genesis_selection() {
     );
     let (genesis, mut doc) = manifest_with(other);
     let unchanged = doc.clone();
-    assert!(seat_sccp_operator(&genesis, &mut doc, Some(operator), false).is_err());
+    assert!(seat_genesis_parameters(&genesis, &mut doc, Some(operator), false).is_err());
+    assert_eq!(doc, unchanged);
+
+    let (genesis, mut doc) = manifest_with(
+        RuntimeUpgradePolicyV1::default()
+            .to_custom_parameter()
+            .unwrap(),
+    );
+    let unchanged = doc.clone();
+    let error = seat_genesis_parameters(&genesis, &mut doc, None, false).unwrap_err();
+    assert!(error.to_string().contains("runtime_upgrade_policy_v1"));
     assert_eq!(doc, unchanged);
 }
 

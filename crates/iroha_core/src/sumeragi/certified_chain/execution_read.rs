@@ -124,6 +124,7 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
     fn authenticated_genesis_execution(
         &self,
     ) -> Result<AuthenticatedExecutionBlock, ExecutionAttemptError<ChainReadError>> {
+        self.root.require_current(GENESIS_HEIGHT)?;
         let mut prefix = CertifiedPrefix::new(
             self.source.chain_id(),
             *self.source.network_id(),
@@ -246,6 +247,10 @@ fn admit_source(
 /// Every source length is admitted before body I/O and canonical decode. A genesis request
 /// must include the actual H2 successor; a signed genesis body alone cannot authenticate Rg.
 ///
+/// On a store adopted from the original Taira network the prefix begins at the first current
+/// block, which its audited archive authorizes. Only blocks from there count against the limits,
+/// and a request inside the archive returns [`ChainReadError::Archived`].
+///
 /// # Errors
 /// Zero/insufficient allowances, unavailable or substituted history, invalid canonical frames
 /// or native certificates. No partial execution authority escapes on failure.
@@ -260,6 +265,9 @@ pub fn read_authenticated_execution(
 ) -> Result<NativeExecutionRead, NativeExecutionReadError> {
     if height == 0 {
         return Err(ChainReadError::NotCommitted { height }.into());
+    }
+    if let Some(root) = archived_root(kura, chain_id, &network, hashes, budget)? {
+        return read_execution_after_archive(kura, &root, hashes, height, limits, budget);
     }
     let end = height.max(GENESIS_HEIGHT + 1);
     admit_source(
@@ -317,6 +325,89 @@ pub fn read_authenticated_execution(
         }
     }
     unreachable!("the admitted prefix always includes H2")
+}
+
+fn archived_root(
+    kura: &Kura,
+    chain_id: &ChainId,
+    network: &NetworkId,
+    hashes: &dyn crate::state::BlockHashRead,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<Option<TairaRoot>, NativeExecutionReadError> {
+    taira_prefix::checked_root(
+        kura,
+        chain_id,
+        network,
+        &|index| hashes.hash_at(index),
+        budget,
+    )
+    .map_err(Into::into)
+}
+
+/// Bounds of one read over an archived root: its first height and its number of source blocks.
+fn bound_after_archive(
+    root: &TairaRoot,
+    height: u64,
+    hashes: &dyn crate::state::BlockHashRead,
+    limits: NativeExecutionReadLimits,
+) -> Result<(u64, u64), NativeExecutionReadError> {
+    root.require_current(height)?;
+    let first = root.first_current();
+    let count = height - root.last_archived();
+    admit_source(
+        NativeExecutionReadResource::SourceBlocks,
+        count,
+        limits.max_source_blocks,
+    )?;
+    if usize::try_from(height)
+        .ok()
+        .is_none_or(|height| height > hashes.hash_count())
+    {
+        return Err(ChainReadError::NotCommitted { height }.into());
+    }
+    Ok((first, count))
+}
+
+// The ordinary loop above with the archived parent in place of signed genesis and its H2.
+fn read_execution_after_archive(
+    kura: &Kura,
+    root: &TairaRoot,
+    hashes: &dyn crate::state::BlockHashRead,
+    height: u64,
+    limits: NativeExecutionReadLimits,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<NativeExecutionRead, NativeExecutionReadError> {
+    let (first, source_blocks) = bound_after_archive(root, height, hashes, limits)?;
+    let mut total = 0_u64;
+    let mut prefix: Option<iroha_allocation::ChargedBuffer<CertifiedPrefix>> = None;
+    for current in first..=height {
+        let expected = *usize::try_from(current - 1)
+            .ok()
+            .and_then(|index| hashes.hash_at(index))
+            .ok_or(ChainReadError::NotCommitted { height: current })?;
+        let (block, wire, next) =
+            read_admitted_execution_frame(kura, current, expected, height, limits, total, budget)?;
+        total = next;
+        let at_end = current == height;
+        let authority = if let Some(prefix) = prefix.as_mut() {
+            advance_execution_read_prefix(&mut prefix.as_mut_slice()[0], block, height, at_end)?
+        } else {
+            let (joined, certified) = CertifiedPrefix::from_taira(root, block, budget)?;
+            prefix = Some(joined);
+            at_end
+                .then(|| certified.into_authenticated_execution())
+                .transpose()?
+        };
+        if let Some(authority) = authority {
+            return Ok(NativeExecutionRead {
+                authority,
+                wire,
+                source_blocks,
+                source_wire_bytes: total,
+            });
+        }
+    }
+    unreachable!("the bounded prefix includes its requested height")
 }
 
 // The same acquisition kernel owns raw backing, shell and prepared decoder for
@@ -506,6 +597,10 @@ pub struct NativeExecutionReadAttempt<'source> {
     kura: &'source Kura,
     chain_id: &'source ChainId,
     network: NetworkId,
+    // The audited Taira archive replaces signed genesis on the original network.
+    root: Option<TairaRoot>,
+    first: u64,
+    source_blocks: u64,
     height: u64,
     end: u64,
     current: u64,
@@ -535,25 +630,35 @@ impl<'source> NativeExecutionReadAttempt<'source> {
         if height == 0 {
             return Err(ChainReadError::NotCommitted { height }.into());
         }
-        let end = height.max(GENESIS_HEIGHT + 1);
-        admit_source(
-            NativeExecutionReadResource::SourceBlocks,
-            end,
-            limits.max_source_blocks,
-        )?;
-        if usize::try_from(end)
-            .ok()
-            .is_none_or(|end| end > hashes.hash_count())
-        {
-            return Err(ChainReadError::NotCommitted { height: end }.into());
-        }
+        let root = archived_root(kura, chain_id, &network, hashes, budget)?;
+        let (first, end, source_blocks) = if let Some(root) = &root {
+            let (first, count) = bound_after_archive(root, height, hashes, limits)?;
+            (first, height, count)
+        } else {
+            let end = height.max(GENESIS_HEIGHT + 1);
+            admit_source(
+                NativeExecutionReadResource::SourceBlocks,
+                end,
+                limits.max_source_blocks,
+            )?;
+            if usize::try_from(end)
+                .ok()
+                .is_none_or(|end| end > hashes.hash_count())
+            {
+                return Err(ChainReadError::NotCommitted { height: end }.into());
+            }
+            (GENESIS_HEIGHT, end, end)
+        };
         Ok(Self {
             kura,
             chain_id,
             network,
+            root,
+            first,
+            source_blocks,
             height,
             end,
-            current: GENESIS_HEIGHT,
+            current: first,
             total: 0,
             limits,
             budget: budget.clone(),
@@ -574,7 +679,7 @@ impl<'source> NativeExecutionReadAttempt<'source> {
     // The caller checks the same State and journal binding. Never
     // overwrite an in-flight owner. H1's prefix already includes H2.
     pub(crate) fn inherit_prefix(&mut self, previous: Self) {
-        if self.current == GENESIS_HEIGHT
+        if self.current == self.first
             && self.pending.is_none()
             && previous.completed
             && previous.height == previous.end
@@ -627,7 +732,23 @@ impl<'source> NativeExecutionReadAttempt<'source> {
                 .into());
             }
             let block = original.read_block(self.kura, &self.budget)?;
-            if self.current == GENESIS_HEIGHT {
+            if let (Some(root), true) = (&self.root, self.current == self.first) {
+                let (prefix, certified) = CertifiedPrefix::from_taira(root, block, &self.budget)?;
+                self.prefix = Some(prefix);
+                if self.current == self.end {
+                    let authority = certified.into_authenticated_execution()?;
+                    let wire = original.take_wire();
+                    self.total = original.next;
+                    self.pending = None;
+                    self.completed = true;
+                    return Ok(Some(NativeExecutionRead {
+                        authority,
+                        wire,
+                        source_blocks: self.source_blocks,
+                        source_wire_bytes: self.total,
+                    }));
+                }
+            } else if self.current == GENESIS_HEIGHT {
                 prepare_execution_read_prefix_backing(
                     &mut self.prefix,
                     &mut self.prefix_charge,
@@ -672,7 +793,7 @@ impl<'source> NativeExecutionReadAttempt<'source> {
                     return Ok(Some(NativeExecutionRead {
                         authority,
                         wire,
-                        source_blocks: self.end,
+                        source_blocks: self.source_blocks,
                         source_wire_bytes: self.total,
                     }));
                 }

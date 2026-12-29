@@ -28,6 +28,7 @@ pub struct PrefixCheckpoint {
     height: u64,
     block_hash: HashOf<IrohaHeader>,
     wire: (u64, Hash),
+    verification: QcVerification,
     schedule: schedule::RetainedConsensusSchedule,
     authority: ChargedShared<RetainedQueryAuthority>,
     proof_source: Hash,
@@ -99,6 +100,22 @@ impl FinalityPrefixCheckpoints {
         at.checked_sub(1)
             .map(|index| entries.as_slice()[index].clone())
     }
+    /// Find the exact completed frame in this State's funded ladder.
+    pub(crate) fn exact(
+        &self,
+        height: u64,
+        budget: &AllocationBudget,
+    ) -> Option<ChargedShared<PrefixCheckpoint>> {
+        let entries = self.entries.lock();
+        let entries = entries
+            .as_ref()
+            .filter(|entries| entries.belongs_to(budget))?;
+        let at = entries
+            .as_slice()
+            .binary_search_by_key(&height, |entry| entry.height)
+            .ok()?;
+        Some(entries.as_slice()[at].clone())
+    }
     /// Retire the changed retained frame and every later point.
     pub(crate) fn forget_from(&self, height: u64, budget: &AllocationBudget) {
         budget.with_deferred_refund_notifications(|_| {
@@ -165,10 +182,15 @@ impl FinalityPrefixCheckpoints {
     }
 }
 
-// Same earliest tie and newest-preserving policy, without allocating eviction scratch.
+// Keep the newest completed prefix and its nearest predecessor. Otherwise
+// warming a new tip can evict its immediate parent and make the first HTTP
+// proof repeat a whole ladder step. Thin older points by the same smallest
+// span and earliest tie, without changing the State-funded capacity.
 fn densest_index<T>(entries: &[T], height: impl Fn(&T) -> u64) -> Option<usize> {
+    let predecessor = entries.len().checked_sub(2)?;
     let mut densest = None;
-    for index in 0..entries.len().saturating_sub(1) {
+    // A two-entry input has room to protect only its last point.
+    for index in 0..predecessor.max(1) {
         let previous = index.checked_sub(1).map_or(0, |at| height(&entries[at]));
         let span = height(&entries[index + 1]) - previous;
         if densest.is_none_or(|(smallest, _)| span < smallest) {
@@ -212,28 +234,46 @@ impl QueryCertifiedChain<'_> {
             .as_mut()
             .and_then(QueryCacheOwner::take_refusal)
     }
+    fn owns_checkpoint(&self, checkpoint: &ChargedShared<PrefixCheckpoint>) -> bool {
+        self.proof_source_genesis.is_some()
+            && checkpoint.height > GENESIS_HEIGHT
+            && checkpoint.instance == self.instance
+            && checkpoint.root_scope == self.root_scope
+            && self.query_cache.lock().as_ref().is_some_and(|owner| {
+                checkpoint.belongs_to(&owner.budget)
+                    && PrefixCheckpoint::belongs_to(checkpoint, &owner.budget)
+            })
+    }
+
+    // Only a completed native walk, after the original raw-source join, can
+    // export this receipt. The caller still has to rejoin the entire current
+    // source range through this exact digest before releasing the projection.
+    pub(super) fn retained_singleton(
+        &self,
+        checkpoint: &ChargedShared<PrefixCheckpoint>,
+        target: &CommittedBlock,
+        wire: (u64, Hash),
+    ) -> Option<(QcVerification, Hash)> {
+        if !self.owns_checkpoint(checkpoint)
+            || checkpoint.height != target.height()
+            || checkpoint.block_hash != target.block_hash()
+            || checkpoint.wire != wire
+            || checkpoint.verification != QcVerification::Verified
+        {
+            return None;
+        }
+        let authority = PrefixAuthority::Retained(checkpoint.authority.clone());
+        (&target.commitment().schedule.current == authority.material())
+            .then_some((checkpoint.verification, checkpoint.proof_source))
+    }
+
     pub(crate) fn resume_proof_prefix(
         &self,
         checkpoint: &ChargedShared<PrefixCheckpoint>,
         scope: Option<QueryWireScope>,
     ) -> Result<bool, ExecutionAttemptError<ChainReadError>> {
-        if self.proof_source_genesis.is_none()
-            || checkpoint.height <= GENESIS_HEIGHT
-            || checkpoint.instance != self.instance
-            || checkpoint.root_scope != self.root_scope
-        {
+        if !self.owns_checkpoint(checkpoint) {
             return Ok(false);
-        }
-        {
-            let owner = self.query_cache.lock();
-            let Some(owner) = owner.as_ref() else {
-                return Ok(false);
-            };
-            if !checkpoint.belongs_to(&owner.budget)
-                || !PrefixCheckpoint::belongs_to(checkpoint, &owner.budget)
-            {
-                return Ok(false);
-            }
         }
         let mut cursor = self.prefix.lock();
         if cursor.is_some() {
@@ -266,14 +306,18 @@ impl QueryCertifiedChain<'_> {
             validation,
             proof_source: Some(checkpoint.proof_source),
             portable_successor: None,
+            // A checkpoint retains a canonical frame, so on an adopted network it is at A+1 or
+            // later and its prefix already matched the commissioned first current block.
+            taira_successor: None,
         });
         Ok(true)
     }
     pub(crate) fn proof_prefix_checkpoint(
         &self,
         parent_source: Hash,
+        verification: QcVerification,
     ) -> Result<Option<ChargedShared<PrefixCheckpoint>>, ExecutionDeferred> {
-        if self.proof_source_genesis.is_none() {
+        if self.proof_source_genesis.is_none() || verification != QcVerification::Verified {
             return Ok(None);
         }
         let budget = {
@@ -316,6 +360,7 @@ impl QueryCertifiedChain<'_> {
             height,
             block_hash: prefix.tip.iroha_hash,
             wire,
+            verification,
             schedule,
             authority,
             proof_source,
@@ -373,6 +418,19 @@ mod tests {
             let even = walked.div_ceil(MAX_CHECKPOINTS as u64);
             assert!(widest <= 2 * even, "walked {walked}: widest gap {widest}");
         }
+    }
+
+    #[test]
+    fn eviction_preserves_the_predecessor_on_a_long_sequential_ladder() {
+        let tip = 22_613;
+        let entries = ladder(1..=tip);
+        assert_eq!(entries.len(), MAX_CHECKPOINTS);
+        assert_eq!(&entries[entries.len() - 2..], &[tip - 1, tip]);
+        // A later historical fill also cannot evict either point at the tip.
+        let mut sparse: Vec<_> = (1..=254).map(|height| height * 80).collect();
+        sparse.extend([tip - 100, tip - 1, tip]);
+        let at = densest_index(&sparse, |height| *height).unwrap();
+        assert!(at < sparse.len() - 2);
     }
 
     #[test]

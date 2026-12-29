@@ -512,9 +512,10 @@ const LOCALNET_BLOCK_CADENCE: Duration = Duration::from_millis(333);
 // Sumeragi default, used only when the builder is explicitly told to keep it.
 const DEFAULT_BLOCK_CADENCE: Duration =
     Duration::from_millis(iroha_config::parameters::defaults::sumeragi::BLOCK_CADENCE_MS);
-// Leave time inside the outer join deadline to reap the child and finish its log tasks.
-const PEER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-const PEER_GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(18);
+// Validators drain workers concurrently during a full committee restart. Leave
+// time inside the outer join deadline to reap the child and finish its log tasks.
+const PEER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+const PEER_GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(45);
 const PEER_FORCED_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const STORAGE_LISTING_LIMIT: usize = 8;

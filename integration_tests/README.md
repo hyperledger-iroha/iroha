@@ -61,9 +61,16 @@ This crate hosts cross-component tests for Iroha.
   Two callers prepare at different peers and sign their own drafts with a shared
   creation time 7.5 seconds ahead, within this fixture's signed 10-second clock
   drift bound. Every validator must acknowledge the same ordered pair before
-  that time. The test requires both hashes in one certified block and checks
-  that every peer reports the sum at the same contract address and map key.
+  that time. Each round requires both hashes in one certified block. First the
+  direct and helper calls add 3 and 5 to key 7. Then they add 11 and 13 to
+  separate keys 8 and 9 in a later block. All four peers must report 8 at
+  key 7 after both rounds and the two independent results after the second.
   A transport batch alone cannot guarantee inclusion in one block.
+  `scripts/qualify_kotodama.py` checks the counter rounds, paid calls and
+  escrow replay in each originating test’s captured output. It also checks
+  process exits separately for the commit, restart, leader replacement and
+  delayed observer tests. The final list of passed tests cannot supply a
+  missing observation.
   The Kotodama/IVM V1 release gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test core_api contracts::contract_v1_executes_and_survives_four_peer_native_finality_restart -- --exact --nocapture --test-threads=1`.
   It authenticates the signed NPoS/mandatory-DA genesis contract, requires

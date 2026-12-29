@@ -673,10 +673,45 @@ fn configured_digest_execution(cfg: &Fastpq) -> fastpq_prover::Result<DigestExec
         details: "required FASTPQ digest device support is not compiled".into(),
     })
 }
+// One background worker per active generation. Keep the configured host Rayon
+// stack within the daemon's blocking-worker limits for native replay and proof work.
+fn build_producer_pool() -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    use iroha_config::parameters::defaults::concurrency;
+    let stack = ivm::parallel::thread_stack_size().clamp(
+        concurrency::TOKIO_STACK_BYTES_MIN,
+        concurrency::TOKIO_STACK_BYTES_MAX,
+    );
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .stack_size(stack)
+        .thread_name(|_| "fastpq-producer".to_owned())
+        .build()
+}
+
+// Enter from the lane's blocking task. A failed thread allocation leaves
+// the producer untouched for its next ordinary tick. Synchronous install
+// joins nested work and propagates unwinding to the existing task boundary.
+fn install_producer_turn(
+    pool: &mut Option<rayon::ThreadPool>,
+    build: impl FnOnce() -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>,
+    turn: impl FnOnce() + Send,
+) -> Result<(), rayon::ThreadPoolBuildError> {
+    let active = match pool {
+        Some(active) => active,
+        None => pool.insert(build()?),
+    };
+    let runtime = tokio::runtime::Handle::current();
+    active.install(move || {
+        let _context = runtime.enter();
+        turn();
+    });
+    Ok(())
+}
+
 fn spawn_worker(
     mut rx: mpsc::Receiver<WorkRequest>,
     ready: Arc<AtomicBool>,
-    mut producer: Option<producer::WorkerProducer>,
+    producer: Option<producer::WorkerProducer>,
     generation_lease: Arc<FastpqLaneGenerationLease>,
     shutdown: ShutdownSignal,
     external_shutdown: Option<ShutdownSignal>,
@@ -733,6 +768,7 @@ fn spawn_worker(
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval
         });
+        let mut producer = producer.map(|worker| (worker, None));
         loop {
             let turn = tokio::select! {
                 request = rx.recv() => request.map(Turn::Request),
@@ -751,7 +787,7 @@ fn spawn_worker(
             let request = match turn {
                 Turn::Request(request) => request,
                 Turn::Produce => {
-                    let Some(mut original) = producer.take() else {
+                    let Some((mut original, mut pool)) = producer.take() else {
                         break;
                     };
                     let engine = Arc::clone(&engine);
@@ -761,18 +797,24 @@ fn spawn_worker(
                     let mut task = tokio::task::spawn_blocking(move || {
                         let generation = lease.generation;
                         let _lease = lease;
-                        original.attempt(
-                            &engine,
-                            generation,
-                            &produce_shutdown,
-                            produce_external.as_ref(),
-                        );
-                        original
+                        if let Err(error) =
+                            install_producer_turn(&mut pool, build_producer_pool, || {
+                                original.attempt(
+                                    &engine,
+                                    generation,
+                                    &produce_shutdown,
+                                    produce_external.as_ref(),
+                                );
+                            })
+                        {
+                            warn!(%error, "FASTPQ producer worker unavailable; retrying on next tick");
+                        }
+                        (original, pool)
                     });
                     let stopped = tokio::select! {
                         result = &mut task => {
                             match result {
-                                Ok(original) => producer = Some(original),
+                                Ok(worker) => producer = Some(worker),
                                 Err(error) => { warn!(?error, "FASTPQ producer task failed; disk work remains unresolved"); break; }
                             }
                             false
@@ -996,6 +1038,145 @@ mod tests {
     use iroha_test_samples::{ALICE_ID, BOB_ID};
     use std::{sync::atomic::AtomicBool, time::Duration};
     static LANE_REGISTRY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    #[tokio::test]
+    async fn producer_pool_reuses_one_named_thread_and_scopes_nested_work() {
+        tokio::task::spawn_blocking(|| {
+            let caller = std::thread::current().id();
+            let mut pool = None;
+            let mut worker = None;
+            install_producer_turn(&mut pool, build_producer_pool, || {
+                let thread = std::thread::current();
+                assert_eq!(thread.name(), Some("fastpq-producer"));
+                assert_ne!(thread.id(), caller);
+                assert_eq!(rayon::current_num_threads(), 1);
+                assert!(tokio::runtime::Handle::try_current().is_ok());
+                let (left, right) = rayon::join(
+                    || std::thread::current().id(),
+                    || std::thread::current().id(),
+                );
+                assert_eq!((left, right), (thread.id(), thread.id()));
+                worker = Some(thread.id());
+            })
+            .unwrap();
+            install_producer_turn(
+                &mut pool,
+                || panic!("a later turn must reuse the admitted worker"),
+                || assert_eq!(Some(std::thread::current().id()), worker),
+            )
+            .unwrap();
+            assert_eq!(std::thread::current().id(), caller);
+            assert!(pool.as_ref().unwrap().current_thread_index().is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn producer_pool_spawn_refusal_retains_turn_for_retry() {
+        tokio::task::spawn_blocking(|| {
+            let mut pool = None;
+            let mut pending = Some(7);
+            let result = install_producer_turn(
+                &mut pool,
+                || {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(1)
+                        .spawn_handler(|_| Err(std::io::Error::other("controlled thread refusal")))
+                        .build()
+                },
+                || pending = None,
+            );
+            assert!(result.is_err());
+            assert!(pool.is_none());
+            assert_eq!(pending, Some(7));
+            install_producer_turn(&mut pool, build_producer_pool, || {
+                assert_eq!(pending.take(), Some(7));
+            })
+            .unwrap();
+            assert!(pending.is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn producer_pool_propagates_turn_panic_to_blocking_task() {
+        let task = tokio::task::spawn_blocking(|| {
+            let mut pool = None;
+            install_producer_turn(&mut pool, build_producer_pool, || {
+                panic!("controlled producer panic")
+            })
+            .unwrap();
+        });
+        assert!(task.await.unwrap_err().is_panic());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn producer_pool_idle_native_source_retries_on_the_same_worker() {
+        struct Observe(tokio::sync::mpsc::Sender<(std::thread::ThreadId, bool)>);
+        impl FastpqProofEngine for Observe {
+            fn limits(&self) -> (ProvingLimits, ExecutionEffectVerificationLimits) {
+                (
+                    ProvingLimits::default(),
+                    ExecutionEffectVerificationLimits::default(),
+                )
+            }
+            fn prove(
+                &self,
+                _: &SourceExecutionEffectStatement<'_>,
+                _: ExpectedExecutionEffects<'_>,
+                _: &AllocationBudget,
+                _: &mut AllocationReservation,
+            ) -> Result<FastpqProofOutput, ProvingError> {
+                let thread = std::thread::current();
+                let isolated =
+                    thread.name() == Some("fastpq-producer") && rayon::current_num_threads() == 1;
+                let _ = self.0.try_send((thread.id(), isolated));
+                Err(ProvingError::Busy)
+            }
+        }
+        let (chain, source) = crate::fastpq::finalized_source::test_fixture::original_source(
+            Quantity::from(100_u32),
+            &[3],
+        );
+        drop(source);
+        // Match the existing final-tip retry fixture's original source capacity.
+        chain
+            .state()
+            .ivm_execution_budget()
+            .set_limit_bytes(2 * 1024 * 1024 * 1024);
+        let policy = iroha_config::parameters::actual::FastpqProducer {
+            poll_interval: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let (_requests, receiver) = mpsc::channel(1);
+        let (observer, mut calls) = mpsc::channel(2);
+        let shutdown = ShutdownSignal::new();
+        let task = spawn_worker(
+            receiver,
+            Arc::new(AtomicBool::new(false)),
+            Some(producer::WorkerProducer::new(
+                Arc::clone(chain.state()),
+                policy,
+                None,
+            )),
+            Arc::new(FastpqLaneGenerationLease { generation: 0 }),
+            shutdown.clone(),
+            None,
+            move || Some(Arc::new(Observe(observer))),
+        );
+        let observed = tokio::time::timeout(Duration::from_secs(30), async {
+            (calls.recv().await, calls.recv().await)
+        })
+        .await;
+        shutdown.send();
+        task.await.unwrap();
+        let (first, second) = observed.unwrap();
+        assert!(matches!(first, Some((_, true))));
+        assert_eq!(first, second);
+        assert_eq!(chain.height(), 2);
+    }
+
     fn gpu_execution_cpu_poseidon_config() -> Fastpq {
         Fastpq {
             producer: iroha_config::parameters::actual::FastpqProducer::default(),

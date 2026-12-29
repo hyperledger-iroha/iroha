@@ -16,6 +16,9 @@ mod membership_storage;
 mod native_sidecar_transaction;
 mod runtime_boundary;
 mod sidecar_index_extents;
+pub mod taira_append;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub(crate) mod taira_fixture;
 mod taira_history;
 use crate::telemetry::StateTelemetry;
 use crate::{
@@ -93,6 +96,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub use taira_history::TairaArchiveV1;
+#[cfg(feature = "taira-cut")]
+pub use taira_history::TairaCutPinsV1;
 impl From<CommittedBlock> for iroha_data_model::block::SharedSignedBlock {
     fn from(value: CommittedBlock) -> Self {
         value.into_shared()
@@ -877,7 +882,11 @@ impl Kura {
     }
 
     #[cfg(test)]
-    fn mark_transaction_entrypoint_index_incomplete(&self, height: usize, chain_len: usize) {
+    pub(crate) fn mark_transaction_entrypoint_index_incomplete(
+        &self,
+        height: usize,
+        chain_len: usize,
+    ) {
         let Some(height) = NonZeroUsize::new(height) else {
             return;
         };
@@ -5142,6 +5151,8 @@ impl Kura {
         let mut previous = None;
         let mut genesis_wire = None;
         let mut archived_parent = None;
+        // Chain readers: digests of the proofs this scan verifies. See `AuditRecord`.
+        let mut audit_record = taira_history::AuditRecord::default();
         let first_current = archive
             .as_ref()
             .and_then(|source| source.boundary.last_archived.checked_add(1));
@@ -5163,21 +5174,22 @@ impl Kura {
                     }
                     if height == 1 {
                         genesis_wire = Some(Hash::new(bytes));
+                        audit_record.retain(&proof)?;
                     } else if height == source.boundary.last_archived {
                         let genesis =
                             genesis_wire.ok_or(Error::CanonicalBlockWireMismatch { height: 1 })?;
-                        archived_parent = Some(source.capture_parent(
-                            walk,
-                            &proof,
-                            [genesis, Hash::new(bytes)],
-                        )?);
+                        let parent =
+                            source.capture_parent(walk, &proof, [genesis, Hash::new(bytes)])?;
+                        archived_parent =
+                            Some(std::mem::take(&mut audit_record).finish(parent, &proof)?);
                     } else {
-                        walk.advance(&proof)
-                            .map_err(|error| taira_history::proof_failure(height, error))?;
+                        audit_record.advance(walk, &proof)?;
                     }
-                    // Historical proofs grant no current transaction locators.
+                    // Historical proofs grant no current transaction locators. No transaction of
+                    // this height can be searched, so the index is complete without it: it
+                    // starts at `first_readable_height`.
                     if let Some(index) = index {
-                        index.incomplete_heights.insert(index_height);
+                        index.indexed_heights.insert(index_height);
                     }
                 } else if let Some(bytes) = bytes {
                     // The decoder compares the complete canonical encoding to these bytes as it
@@ -5383,6 +5395,53 @@ impl Kura {
             return None;
         }
         cached
+    }
+    /// First height whose transactions this release can read.
+    ///
+    /// It is 1, except on the original Taira network after its governed cut. There it is the
+    /// height after the last archived block. It comes only from the signed boundary that every
+    /// node shares, because the same history walk serves queries made during block execution.
+    /// Until the start installs the checkpoint of the cut it is 1 there too. No State exists then.
+    #[must_use]
+    pub fn first_readable_height(&self) -> NonZeroUsize {
+        self.taira_encoding_boundary()
+            .and_then(|boundary| usize::try_from(boundary.last_archived).ok()?.checked_add(1))
+            .and_then(NonZeroUsize::new)
+            .unwrap_or(NonZeroUsize::MIN)
+    }
+    /// Refuse a height that only the predecessor release can decode, before any read.
+    ///
+    /// On-chain queries use the same walks, so the answer must be the same on every node: the
+    /// limit and the text come only from [`Self::first_readable_height`]. The refusal is final.
+    /// It is not an unavailable body, which a caller would ask for again.
+    ///
+    /// # Errors
+    /// Rejects a height at or before the last archived block of the original Taira network.
+    pub fn require_readable(
+        &self,
+        height: NonZeroUsize,
+    ) -> Result<(), iroha_data_model::query::error::QueryExecutionFail> {
+        let readable = self.first_readable_height();
+        if height >= readable {
+            return Ok(());
+        }
+        Err(
+            iroha_data_model::query::error::QueryExecutionFail::Conversion(format!(
+                "block {height} was committed before the cut and is archived; history starts at block {readable}"
+            )),
+        )
+    }
+    /// Install the transaction index that the strict startup scan of the durable journal builds.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
+    pub(crate) fn index_durable_journal_for_testing(&self) -> Result<()> {
+        let mut store = self.block_store.lock();
+        store.taira_history.clone_from(&self.taira_history);
+        let count = usize::try_from(store.read_hashes_count()?)?;
+        let hashes = store.read_block_hashes(0, count)?;
+        let mut index = TransactionEntrypointIndex::complete_empty();
+        Self::validate_committed_block_prefix(&mut store, &hashes, Some(&mut index))?;
+        *self.transaction_entrypoint_index.lock() = index;
+        Ok(())
     }
     /// Resolve block heights containing the given transaction entrypoint hash.
     ///

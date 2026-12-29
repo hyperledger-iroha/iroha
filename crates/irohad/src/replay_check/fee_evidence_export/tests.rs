@@ -5,9 +5,12 @@ use crate::replay_check::tests::{replay_certified_fixture, store_config, tree};
 use clap::Parser as _;
 use iroha_core::{
     query::native_receipts::{fee_evidence_window_proof, fee_evidence_window_proof_bounded},
+    sumeragi::certified_chain::AdoptedTairaStore,
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
 use iroha_data_model::fee_evidence::{FeeEvidenceChainVerifierV1, FeeEvidenceWindowProofV1};
+
+use iroha_data_model::sumeragi_finality::{SumeragiFinalityVerifier, pq::TAIRA_CHAIN_ID_V1};
 
 /// Sorted names of the direct children, including directories.
 fn entries(directory: &Path) -> Vec<String> {
@@ -332,4 +335,69 @@ fn one_replay_exports_consecutive_windows_of_one_anchor_in_order() {
         entries(&output),
         ["manifest.json", "proof-2.nrt", "proof.nrt"]
     );
+}
+
+/// The original Taira network has no decodable genesis, so its opening checkpoint starts at the
+/// audited archive. The adopted State stands in for a matched replay. It executed no block, so
+/// this test ends at the anchor and exports no fee window.
+#[test]
+fn the_original_taira_network_opens_its_anchor_above_the_archive() {
+    let store = AdoptedTairaStore::new(3, 3);
+    store.use_fixture_committee_for_checkpoints();
+    let cut = store.last_archived();
+    let report = ReplayCheckReport {
+        start: ReplayCheckStart::Snapshot(cut + 1),
+        replayed_to: cut + 3,
+        outcome: ReplayCheckOutcome::Matched,
+    };
+    let source = MatchedReplay {
+        state: store.state().as_ref(),
+        report: &report,
+        tip_height: cut + 3,
+        genesis_hash: store.hash(1),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let parent = iroha_fs::PrivateDirectory::open_or_create(root.join("private")).unwrap();
+    let export = |opening: u64, closing: u64| {
+        Options {
+            fee_evidence_anchor_range: Some((opening, closing)),
+            ..Options::default()
+        }
+        .export(
+            &source,
+            &parent,
+            &parent.path().join(format!("anchor-{opening}")),
+        )
+    };
+    export(cut + 1, cut + 3).unwrap();
+    let bytes = std::fs::read(
+        parent
+            .path()
+            .join(format!("anchor-{}/trust-anchor.nrt", cut + 1)),
+    )
+    .unwrap();
+    let anchor: FeeEvidenceTrustAnchorV1 = norito::decode_canonical(&bytes).unwrap();
+    assert_eq!(anchor.network_id.as_genesis_hash(), &store.hash(1));
+    assert_eq!(anchor.opening_height(), cut + 1);
+    assert_eq!(anchor.opening_block_hash(), store.hash(cut + 1));
+    assert_eq!(anchor.closing_block_hash, store.hash(cut + 3));
+    let (mut verifier, _) = SumeragiFinalityVerifier::from_trusted_checkpoint_at_boundary(
+        &anchor.opening_checkpoint,
+        &anchor.network_id,
+        TAIRA_CHAIN_ID_V1,
+        store.kura().taira_encoding_boundary(),
+    )
+    .unwrap();
+    let view = store.state().view();
+    for height in cut + 2..=cut + 3 {
+        verifier
+            .verify(&build_proof(&view, height).unwrap())
+            .unwrap();
+    }
+    // An archived block opens no window.
+    for opening in 2..=cut {
+        let error = export(opening, cut + 2).err().unwrap();
+        assert!(error.contains("is not above"), "{error}");
+    }
 }

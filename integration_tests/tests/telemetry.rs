@@ -134,6 +134,7 @@ fn global_applied(snapshot: &MetricsReader) -> eyre::Result<bool> {
     Ok(height >= 2.0)
 }
 
+// Bound each HTTP read by the shared deadline and return one complete scrape.
 async fn wait_for_metrics<F, Fut>(
     deadline: Instant,
     ready: fn(&MetricsReader) -> eyre::Result<bool>,
@@ -179,7 +180,7 @@ async fn genesis_requires_all_domain_gauges_in_one_scrape() -> eyre::Result<()> 
         genesis_scrape(0, &[]),
         genesis_scrape(8, &GENESIS_ACCOUNT_KEYS[..2]),
         genesis_scrape(8, &GENESIS_ACCOUNT_KEYS[2..]),
-        genesis_scrape(8, GENESIS_ACCOUNT_KEYS),
+        format!("{}marker 4\n", genesis_scrape(8, GENESIS_ACCOUNT_KEYS)),
     ]
     .into_iter();
     let snapshot = wait_for_metrics(start + Duration::from_secs(1), genesis_ready, || {
@@ -188,6 +189,7 @@ async fn genesis_requires_all_domain_gauges_in_one_scrape() -> eyre::Result<()> 
     .await?;
     assert_eq!(samples.len(), 0);
     assert_eq!(Instant::now() - start, Duration::from_millis(300));
+    assert!(snapshot.get("marker") >= 4.0);
     assert!(genesis_ready(&snapshot)?);
     Ok(())
 }
@@ -198,6 +200,7 @@ async fn cold_genesis_never_masks_invalid_metrics_or_extends_the_deadline() {
     let deadline = start + Duration::from_millis(50);
     for invalid in [
         genesis_scrape(7, &[]),
+        genesis_scrape(0, &[]).replace("domains 0", "domains NaN"),
         genesis_scrape(0, &[]).replace("tx_amount_count", "other_count"),
         format!("{}{} 1\n", genesis_scrape(0, &[]), GENESIS_ACCOUNT_KEYS[0]),
     ] {
@@ -288,7 +291,7 @@ async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
     else {
         return Ok(());
     };
-    // misc_measurements (genesis metrics) before submitting extra transactions
+    // Check the signed genesis allocations before submitting any transactions.
     let http_client = reqwest::Client::builder()
         .timeout(integration_tests::http::request_timeout())
         .redirect(reqwest::redirect::Policy::none())

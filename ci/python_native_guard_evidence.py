@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import stat
 import sys
 import xml.etree.ElementTree as ET
@@ -97,6 +98,34 @@ def inspect_tests(raw: bytes, test_exit: int) -> dict:
             "passed": test_exit == 0 and faults == 0 and names == collections.Counter(EXPECTED)}
 
 
+def retain_dependencies(args: argparse.Namespace) -> dict:
+    """Recheck the pre-test pin and copy exactly the two siblings it authenticates."""
+    if args.venv != Path(sys.prefix):
+        raise ValueError("evidence interpreter differs from the installed private venv")
+    # The isolated interpreter excludes the script directory. Load the adjacent
+    # verifier by its exact path without exposing any checkout packages.
+    verifier = runpy.run_path(str(canonical(Path(__file__).with_name("verify_privacy_python_wheel.py"))))
+    try:
+        pin, wheels = verifier["dependency_wheels"](
+            args.root, args.private_dir / "dependencies", install=False,
+        )
+    except verifier["VerificationError"] as error:
+        raise ValueError(f"installed dependency verification failed: {error}") from error
+    if pin != args.dependency_pin:
+        raise ValueError("retained dependencies differ from the original installed pin")
+    labels = {"norito": "norito", "iroha_torii_client": "torii"}
+    if len(wheels) != len(labels) or {wheel.owner.package for wheel in wheels} != set(labels):
+        raise ValueError("incomplete verified dependency inventory")
+    files = {}
+    for wheel in wheels:
+        label = labels[wheel.owner.package]
+        row = copy_original(wheel.path, args.output / f"{label}.whl", verifier["MAX_WHEEL_BYTES"])
+        if row["original_seal"] != wheel.seal.render():
+            raise ValueError("retained dependency wheel changed from the authenticated original")
+        files[label + "_wheel"] = row
+    return files
+
+
 def retain(args: argparse.Namespace) -> dict:
     """Preserve caller-verified originals and a truthful test result outside cleanup."""
     root = canonical(args.root)
@@ -129,6 +158,7 @@ def retain(args: argparse.Namespace) -> dict:
         files[label] = copy_original(source, args.output / name, maximum)
     if files["native_wheel"]["original_seal"] != args.native_wheel_seal or files["sdk_wheel"]["original_seal"] != args.sdk_wheel_seal:
         raise ValueError("retained wheel changed from the caller's authenticated original")
+    files.update(retain_dependencies(args))
     manifest = json.loads((args.output / "artifact-manifest.json").read_bytes())
     if manifest.get("sdk") != "python" or manifest.get("artifact_sha256") != files["native"]["sha256"]:
         raise ValueError("retained installed native differs from the verified manifest")
@@ -136,7 +166,8 @@ def retain(args: argparse.Namespace) -> dict:
         raise ValueError("retained manifest differs from the original source pin")
     tests = inspect_tests((args.output / "tests.xml").read_bytes(), args.test_exit)
     record = {"schema": SCHEMA, "scope": "Caller-verified release-guard file and test evidence; not standalone build, release or deployment authority.",
-              "source_pin": source_pin, "files": files, "tests": tests,
+              "source_pin": source_pin, "dependency_pin": args.dependency_pin,
+              "files": files, "tests": tests,
               "tools": {key: os.environ.get(key) for key in TOOL_FIELDS},
               "python": {"path": str(Path(sys.executable).resolve()), "version": sys.version},
               "guard_cleanup_exit_not_observed": True, "passed": tests["passed"]}
@@ -159,7 +190,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("root", "output", "private-dir", "venv", "native", "native-wheel", "sdk-wheel", "manifest", "tests", "cargo-audit"):
         parser.add_argument("--" + name, required=True, type=Path)
-    for name in ("native-wheel-seal", "sdk-wheel-seal", "source-pin"):
+    for name in ("native-wheel-seal", "sdk-wheel-seal", "source-pin", "dependency-pin"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--test-exit", required=True, type=int)
     args = parser.parse_args()

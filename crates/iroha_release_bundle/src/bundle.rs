@@ -55,11 +55,17 @@ pub(crate) fn native_identity(identity: FileIdentity) -> NativeIdentity {
 }
 
 pub(crate) fn stream_digest(mut reader: impl Read, maximum: u64) -> io::Result<(String, u64)> {
+    // Each sealed read revalidates the entire inventory before and after I/O.
+    // Amortize those checks across large binaries without retaining their contents.
+    const CHUNK: usize = 4 * 1024 * 1024;
     let mut hash = Sha256::new();
     let mut length = 0_u64;
-    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; CHUNK];
     loop {
-        let count = reader.read(&mut buffer)?;
+        // Probe at most one byte beyond the ceiling, including on an exact fit.
+        let remaining = (maximum - length).saturating_add(1);
+        let limit = remaining.min(CHUNK as u64) as usize;
+        let count = reader.read(&mut buffer[..limit])?;
         if count == 0 {
             break;
         }

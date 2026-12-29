@@ -629,6 +629,25 @@ fn assert_snapshot_rejected(state: &State, signed: &SignedTransaction) {
     );
 }
 
+// Keep the large State block and transaction out of the async HTTP test frame.
+#[inline(never)]
+fn write_concurrent_subscription_metadata(state: &State, id: &NftId, key: Name, value: IrohaJson) {
+    let height = u64::try_from(state.view().height()).unwrap() + 1;
+    let mut block = state.block(BlockHeader::new(
+        NonZeroU64::new(height).unwrap(),
+        None,
+        None,
+        0,
+        0,
+    ));
+    let mut tx = block.transaction();
+    SetKeyValue::nft(id.clone(), key, value)
+        .execute(&BOB_ID, &mut tx)
+        .unwrap();
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+}
+
 #[tokio::test]
 async fn subscription_signed_pause_cannot_overwrite_usage_or_invoice_at_same_revision() {
     for update_invoice in [false, true] {
@@ -658,20 +677,7 @@ async fn subscription_signed_pause_cannot_overwrite_usage_or_invoice_at_same_rev
         };
         let key: Name = key.parse().unwrap();
         current.insert(key.clone(), value.clone());
-        let height = u64::try_from(state.view().height()).unwrap() + 1;
-        let mut block = state.block(BlockHeader::new(
-            NonZeroU64::new(height).unwrap(),
-            None,
-            None,
-            0,
-            0,
-        ));
-        let mut tx = block.transaction();
-        SetKeyValue::nft(id.clone(), key.clone(), value)
-            .execute(&BOB_ID, &mut tx)
-            .unwrap();
-        tx.apply();
-        block.commit_world_overlay_for_testing().unwrap();
+        write_concurrent_subscription_metadata(state, id, key, value);
 
         let trigger = billing_action(&harness);
         assert_snapshot_rejected(state, &stale);

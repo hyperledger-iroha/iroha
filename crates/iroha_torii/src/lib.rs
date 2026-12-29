@@ -26398,10 +26398,33 @@ async fn finite_finality_response(
         grant
     };
     history_producer::HistoryProducerOwner::validate_finality_inheritance(&admission)?;
-    let admission = match acquire_finite_finality_memory(&app, admission, queue_deadline).await {
-        Ok(admission) => admission,
-        Err(response) => return Ok(response),
-    };
+    let (admission, foreground, notice_headers) =
+        if matches!(selection, finality_interval::Selection::Single(_))
+            && admission.fanout_memory.is_none()
+            && !app.query_queue_timeout.is_zero()
+        {
+            // An opt-in reader may wait for the next publication before booking
+            // the native working set. Waiting and admission share one deadline.
+            match finality_interval::admit_single(
+                &app,
+                selection,
+                &headers,
+                format,
+                deadline,
+                queue_deadline,
+                admission,
+            )
+            .await
+            {
+                Ok((admission, foreground)) => (admission, foreground, None),
+                Err(response) => return Ok(response),
+            }
+        } else {
+            match acquire_finite_finality_memory(&app, admission, queue_deadline).await {
+                Ok(admission) => (admission, None, Some(&headers)),
+                Err(response) => return Ok(response),
+            }
+        };
     // Tokio may poll an immediately ready acquisition after the timer fired.
     // Never hand a late admission to the physical producer.
     if tokio::time::Instant::now() >= route_deadline {
@@ -26416,7 +26439,8 @@ async fn finite_finality_response(
     }
     #[cfg(not(feature = "telemetry"))]
     let _ = principal;
-    let prepared = finality_interval::prepare(
+    let prepared = finality_interval::prepare_for_request(
+        notice_headers,
         Arc::clone(&app.state),
         selection,
         format,
@@ -26425,6 +26449,9 @@ async fn finite_finality_response(
         deadline,
     )
     .await?;
+    // Preparation has completed. The response continues to own its original
+    // egress reservation. A notice cannot free it or authorize another read.
+    drop(foreground);
     enforce_proof_egress(
         app.as_ref(),
         &headers,
@@ -35269,6 +35296,18 @@ async fn handler_ledger_headers(
         Some(from) => from.min(current_height),
         None => current_height,
     };
+    // The original Taira network has blocks that only its predecessor release can decode. A page
+    // that names only such heights is refused by name; a longer page ends above them and says so.
+    if let Some(height) = usize::try_from(start_height)
+        .ok()
+        .and_then(NonZeroUsize::new)
+    {
+        app.state
+            .kura()
+            .require_readable(height)
+            .map_err(|error| Error::Query(iroha_data_model::ValidationFail::QueryFailed(error)))?;
+    }
+    let first_height = routing::history_start_height(&app.state);
     let limit = window
         .limit
         .filter(|&lim| lim > 0)
@@ -35280,7 +35319,7 @@ async fn handler_ledger_headers(
         .with_frame_pool(app.endpoint_execution.budget());
     let mut headers: Vec<BlockHeader> = Vec::new();
     let mut height = start_height;
-    while height >= 1 && headers.len() < limit {
+    while height >= first_height && headers.len() < limit {
         if height > usize::MAX as u64 {
             return Err(conversion_error(
                 "block height exceeds host pointer width".to_owned(),
@@ -35299,8 +35338,8 @@ async fn handler_ledger_headers(
         height -= 1;
     }
     drop(state_view);
-    match format {
-        ResponseFormat::Norito => Ok(NoritoBody(headers).into_response()),
+    let response = match format {
+        ResponseFormat::Norito => NoritoBody(headers).into_response(),
         ResponseFormat::Json => {
             let body = norito::json::to_json_pretty(&headers).map_err(|err| {
                 Error::Query(iroha_data_model::ValidationFail::InternalError(
@@ -35312,9 +35351,10 @@ async fn handler_ledger_headers(
                 axum::http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
             );
-            Ok(resp)
+            resp
         }
-    }
+    };
+    Ok(routing::with_history_start(&app.state, response))
 }
 fn finalized_block_wire_internal_error(message: impl Into<String>) -> Error {
     Error::Query(iroha_data_model::ValidationFail::InternalError(

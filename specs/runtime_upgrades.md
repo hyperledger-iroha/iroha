@@ -120,12 +120,9 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   wire ID in order. The foundation catalog binds all 410 instructions, including
   `soracloud::SetSoracloudRuntimeState`. The service handler checks the caller's
   authority before accepting a report.
-  For fresh genesis, 19 payloads use the [reviewed target layouts](runtime_successor_instruction_layouts.tsv).
-  The test authenticates that inventory separately. Fresh genesis also pins
-  `nexus::StageFeeSponsorProgramRevision` with the `PrivatePayment` and
-  `BeneficiaryLimit` selectors. It checks all 390 unchanged layouts and
-  the digest of all 410 compiled registrations. The fee selector change has
-  no installed-network successor and cannot reinterpret a live wire ID. `RegisterAtomicPrivateSettlementPrepareV1`
+  For fresh genesis, 20 payloads use the [reviewed target layouts](runtime_successor_instruction_layouts.tsv).
+  The test checks those layouts, all 390 unchanged layouts and the digest of all
+  410 strict registrations. `RegisterAtomicPrivateSettlementPrepareV1`
   and `FinalizeAtomicPrivateSettlementV1` carry suite-tagged quorum signatures through their
   phase certificates. The [storage evidence](runtime_pq_genesis_storage_layouts.md) covers
   the corresponding staged locks and receipts. These pins cannot change an installed selection.
@@ -255,7 +252,7 @@ guards for the installed registry and State remain mandatory.
 The [installed source preflight](../crates/iroha_core/src/runtime/migration/installed.rs)
 binds to one State view. It checks closure, release support and exact published
 descriptors before inspecting authenticated bytes supplied by the caller.
-Each of the 19 retained instruction frames must match its original interface
+Each of the 20 retained instruction frames must match its original interface
 and wire ID. A successor envelope cannot substitute for one of those frames.
 
 The [SCCP projection](../crates/iroha_data_model/src/isi/installed_sccp/storage.rs)
@@ -264,10 +261,10 @@ route's ID and genesis-derived escrow and each light client's chain and paramete
 The installed selector accepts the TON testnet XOR route and refuses the new KUSD
 profile. Both codecs must reproduce the exact source bytes.
 
-For the seven other tables, [retained row inspection](../crates/iroha_core/src/runtime/layout_upgrade/preflight.rs)
+For the eight other tables, [retained row inspection](../crates/iroha_core/src/runtime/layout_upgrade/preflight.rs)
 requires the exact selected baseline storage ID and bare compact V1 leaves.
-It checks the source and successor types for the owned trigger action, contract manifest
-and governance proposal. Manifest inspection and copy require the artifact key's
+It checks the source and successor types for the owned trigger action, contract manifest,
+sponsor revision and governance proposal. Manifest inspection and copy require the artifact key's
 code hash and the presence of the ABI hash. Artifact verification remains with
 the contract owner. Proposal inspection, copy and mirroring check the typed
 content fingerprint against the key, the numeric and operator invariants of
@@ -285,18 +282,23 @@ World registry. Inspection, copy and mirroring use the same compact leaves.
 These checks do not establish row membership, authority or readiness for cutover.
 
 - [Instruction pairs](../crates/iroha_data_model/src/isi/layout_successors.rs)
-  assign 19 distinct IDs. An unsigned successor envelope takes a fresh signature.
+  assign 20 distinct IDs. An unsigned successor envelope takes a fresh signature.
   A source frame is checked only with its assigned installed codec. The five-network
   SCCP selector also applies in contract manifests, triggers and Parliament actions.
   A signed service report cannot attest a later revision, process or observation.
   A committee certificate cannot be recast as a suite-tagged certificate.
+  The installed sponsor staging instruction accepts exactly six selector variants.
+  Private payment terms and individual fee limits require the successor on a
+  retained root. Rebinding the program handler cannot change its wire format.
+  Sponsor copy and mirror require the program and nonzero revision in each key
+  to match its value. Both preserve the installed bytes. No selector is dropped.
 - [Runtime drafts](../crates/iroha_core/src/runtime/layout_upgrade/definitions.rs)
   use the selected root, lifecycle, published definitions and migration records.
   The universal root requires SORA Parliament. A separately signed permissioned
   data space root requires its own administrator service. Neither draft confers
   authority or changes notice, qualification, attestation or activation rules.
-- Start installs 27 empty tables and their ordered migration programs. The 16
-  changed keys and 13 changed values include two tables with both positions changed.
+- Start installs 28 empty tables and their ordered migration programs. The 16
+  changed keys and 14 changed values include two tables with both positions changed.
   Copy and mirror take bare compact V1 State leaves and the authenticated
   source network. They reject transport frames, a route under another
   network's escrow, invalid light-client parameters and noncanonical replica
@@ -340,13 +342,13 @@ transaction or establish that every row was present.
 The [successor instruction](runtime_successor_instruction_layouts.tsv) and
 [storage](runtime_successor_storage_layouts.tsv) evidence files are test inputs.
 They neither change the frozen captures nor authorize transitions. The candidate
-covers 29 of the [37 storage positions changed for fresh genesis](runtime_pq_genesis_storage_layouts.md).
-For 28 of those positions the governed target and fresh State have the same
+covers 30 of the [37 storage positions changed for fresh genesis](runtime_pq_genesis_storage_layouts.md).
+For 29 of those positions the governed target and fresh State have the same
 structural digest. The exception is the settlement receipt value. Its governed
 record distinguishes an installed signed frame from a newly issued receipt.
 The [layout test](../crates/iroha_core/src/state/authority_registry/storage_layout.rs)
 checks this distinction against both inventories.
-The eight fee sponsorship, staking, epoch and AMX positions are outside this migration. Before
+The seven staking, epoch and AMX positions are outside this migration. Before
 declaring live support, bind the typed codecs to both the dispatch and State owners, including
 snapshot restoration and historical replay, and qualify the entire composition.
 

@@ -915,6 +915,11 @@ fn qualification_records() -> (PreparedCandidate, Vec<Value>) {
         Value::String("attempts/000001".into()),
     );
     set(&mut result, "timings_seconds", norito::json!({}));
+    set(
+        &mut result,
+        "resolved_features_sha256",
+        Value::String("e".repeat(64)),
+    );
     let checks = norito::json!({
         "request": request,
         "passed": true,
@@ -1094,6 +1099,74 @@ fn dispatcher_transition_requires_complete_qualified_transfer_producer_join() {
     let mut wrong = c.clone();
     wrong.executable.sha256 = "0".repeat(64);
     assert!(admission::qualification::validate_records(&wrong, &records).is_err());
+}
+/// Change only the build record of a complete valid import and return the refusal.
+fn refused_result(change: impl FnOnce(&mut Value)) -> String {
+    let (candidate, mut records) = qualification_records();
+    admission::qualification::validate_records(&candidate, &records).unwrap();
+    change(&mut records[0]);
+    admission::qualification::validate_records(&candidate, &records)
+        .unwrap_err()
+        .to_string()
+}
+#[test]
+fn dispatcher_transition_refuses_a_release_without_its_feature_list_digest() {
+    let refusal = refused_result(|result| {
+        result
+            .as_object_mut()
+            .unwrap()
+            .remove("resolved_features_sha256")
+            .unwrap();
+    });
+    assert!(
+        refusal.contains("producer record field set differs"),
+        "{refusal}"
+    );
+}
+#[test]
+fn dispatcher_transition_refuses_a_release_with_any_further_field() {
+    for field in [
+        "unknown",
+        "resolved_features",
+        "seat_signer_command",
+        "seat_signer_features_sha256",
+    ] {
+        let refusal = refused_result(|result| set(result, field, Value::String("e".repeat(64))));
+        assert!(
+            refusal.contains("producer record field set differs"),
+            "{field}: {refusal}"
+        );
+    }
+}
+#[test]
+fn dispatcher_transition_refuses_a_malformed_feature_list_digest() {
+    for digest in [
+        String::new(),
+        "e".repeat(63),
+        "e".repeat(65),
+        "E".repeat(64),
+        "g".repeat(64),
+        format!("{}\n", "e".repeat(63)),
+    ] {
+        let refusal = refused_result(|result| {
+            set(
+                result,
+                "resolved_features_sha256",
+                Value::String(digest.clone()),
+            );
+        });
+        assert!(
+            refusal.contains("compiled feature list digest is not lowercase SHA-256"),
+            "{digest:?}: {refusal}"
+        );
+    }
+    for value in [Value::Null, norito::json!((1)), norito::json!([])] {
+        let refusal = refused_result(|result| set(result, "resolved_features_sha256", value));
+        assert!(
+            refusal.contains("missing string resolved_features_sha256"),
+            "{refusal}"
+        );
+    }
 }
 #[test]
 fn dispatcher_transition_requires_every_release_binary_in_order_from_its_package() {

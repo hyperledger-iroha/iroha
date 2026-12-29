@@ -269,11 +269,13 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor_public_pin_admission_tests.rs",
         "executor_opaque_monetary_tests.rs",
         "executor_runtime_obligation_profile_tests.rs",
+        "executor_stock_race_fee_tests.rs",
         "executor/root_scope/tests/amx_approvals.rs",
         "executor/root_scope/tests/amx_roles.rs",
         "executor/root_scope/tests/contract_permissions.rs",
         "executor/root_scope/tests/role_removal.rs",
         "executor/root_scope/tests/runtime_history.rs",
+        "executor/root_scope/tests/transfer_controls.rs",
         "executor/root_scope/tests/decode_refusal.rs",
         "executor/root_scope/tests/multisig_calls.rs",
         # Executor dispatch calls this State-owned unwind/restoration scope.

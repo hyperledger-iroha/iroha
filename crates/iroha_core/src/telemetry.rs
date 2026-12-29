@@ -4433,6 +4433,8 @@ enum Message {
         entered: oneshot::Sender<usize>,
         resume: oneshot::Receiver<()>,
     },
+    #[cfg(test)]
+    TestInspectStatusReads { reply: oneshot::Sender<Vec<usize>> },
     #[cfg(feature = "telemetry")]
     Status {
         build: iroha_torii_shared::status::BuildStatus,
@@ -5493,10 +5495,13 @@ struct Actor {
     last_sync_hash: Option<HashOf<BlockHeader>>,
     /// Original local history refusal retained independently of an HTTP waiter's lifetime.
     status_read_refusal: Option<(NonZeroUsize, crate::execution_attempt::ExecutionDeferred)>,
-    /// Creation time from the actor's first verified journal chunk.
+    /// Genesis time from the first verified journal chunk or the signed archive origin.
     genesis_creation_time: Option<Duration>,
     #[cfg(test)]
     status_chunk_barrier: Option<(oneshot::Sender<usize>, oneshot::Receiver<()>)>,
+    /// Every height whose block this actor asked Kura for, in order.
+    #[cfg(test)]
+    status_reads: Vec<usize>,
     last_online_peers: BTreeSet<PeerId>,
     online_peers: watch::Receiver<OnlinePeers>,
     local_peer_id: PeerId,
@@ -5536,6 +5541,10 @@ impl Actor {
                                 .map(|(_, original)| original),
                         );
                         let _ = reply.send(());
+                    }
+                    #[cfg(test)]
+                    Message::TestInspectStatusReads { reply } => {
+                        let _ = reply.send(self.status_reads.clone());
                     }
                     #[cfg(test)]
                     Message::TestBarrier { entered, resume } => {
@@ -5696,8 +5705,8 @@ impl Actor {
             self.genesis_creation_time.is_some() && self.last_sync_block == target.height;
         self.classify_status_target(&target).await?;
         if target.height > 0 {
-            // The verified prefix already contains genesis. A second cold Kura
-            // read could demand another allocation after classification.
+            // Classification already captured the genesis timestamp from
+            // the verified prefix or its authenticated archive origin.
             let timestamp = self
                 .genesis_creation_time
                 .ok_or(StatusSnapshotError::MissingBlock)?;
@@ -6225,6 +6234,8 @@ pub fn start(
                     genesis_creation_time: None,
                     #[cfg(test)]
                     status_chunk_barrier: None,
+                    #[cfg(test)]
+                    status_reads: Vec::new(),
                     last_online_peers: BTreeSet::new(),
                     last_reported_block,
                     online_peers,
@@ -9353,6 +9364,10 @@ mod tests {
     mod classified_status_tests {
         use super::*;
         include!("telemetry/classified_status_tests.rs");
+    }
+    mod adopted_status_tests {
+        use super::*;
+        include!("telemetry/adopted_status_tests.rs");
     }
     impl SystemUnderTest {
         fn new() -> Self {

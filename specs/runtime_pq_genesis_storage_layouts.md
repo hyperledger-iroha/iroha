@@ -14,7 +14,7 @@ against the separate evidence file. A changed key must belong to a recorded
 | World position | Change in its recursive schema |
 | --- | --- |
 | `consensus_schedule` | A ready slot holds the epoch context. Its authorization now admits `BeaconEpochBindingV1::PqV1`. |
-| `fee_sponsor_program_revisions` | The revision value admits the `PrivatePayment` and `BeneficiaryLimit` rule selectors. The key and the program record retain their original layouts. |
+| `fee_sponsor_program_revisions` | `FeeSponsorRuleSelector` adds `PrivatePayment` and `BeneficiaryLimit`. Only the revision value changes. Retained revisions require a [separate governed storage definition](runtime_successor_storage_layouts.tsv). |
 | `private_dataspaces` | The registration's initial epoch reaches the same beacon binding. |
 | `private_settlement_receipts`, `private_settlement_staged_locks` | Prepare and Commit phase certificates carry a quorum signature tagged with the committee's signature suite. |
 | `public_lane_stake_shares` | Bonded and pending unbonding principal carry lots keyed by the first liable height. |

@@ -25,18 +25,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "historical/closed.rs"]
 mod closed;
 
-// SHA-256 of each complete retained snapshot.data, already recomputed by the
-// native reader. The two images have the same sealed change-set history.
-const CUTS: [(u64, &str); 2] = [
-    (
-        22_429,
-        "e112b59ffd09e37c5b6b3adb8db67672dbf7f437d772292a02f3eebc06908a21",
-    ),
-    (
-        22_436,
-        "8e8b2b52ed9133cee76a90f5bb80015226a9c17cf53c0dc7fc5bc99ec1e38289",
-    ),
-];
+// First cut after all five decisions. The digests of both complete fields decide whether a
+// source is acceptable, see `closed::check_source`. The height never does.
+const EARLIEST: u64 = 22_436;
 
 // Original four-seat Parliament plan independently checked by the archive
 // reader in scripts/taira_parliament_archive/rules.rs.
@@ -255,19 +246,6 @@ fn checked_history(
     })
 }
 
-fn pinned(
-    raw: &str,
-    selection: &str,
-    height: u64,
-    snapshot: [u8; 32],
-    committee: &[PublicKey],
-) -> Checked<Verified> {
-    if !CUTS.contains(&(height, hex::encode(snapshot).as_str())) {
-        return Err(1230);
-    }
-    verify_schedules(raw, selection, height, committee)
-}
-
 fn verify_schedules(
     raw: &str,
     selection: &str,
@@ -305,23 +283,19 @@ pub(in super::super) fn retained_journal(
     height: u64,
     committee: &[PublicKey],
 ) -> Checked<String> {
-    if height < CUTS[1].0 {
-        return Err(1260);
-    }
-    closed::check_fields(raw, selection, committee)?;
+    closed::check_source(raw, selection, height, committee)?;
     let history = verify_schedules(raw, selection, height, committee)?;
-    let original = closed::seal(raw, &history)?;
-    Ok(original.journal)
+    closed::journal(&history)
 }
 
 pub(in super::super) fn verify(
     raw: &str,
     selection: &str,
     height: u64,
-    snapshot: [u8; 32],
     committee: &[PublicKey],
 ) -> Checked<()> {
-    pinned(raw, selection, height, snapshot, committee).map(drop)
+    closed::check_source(raw, selection, height, committee)?;
+    verify_schedules(raw, selection, height, committee).map(drop)
 }
 
 /// Original donor storage, non-executable index and the terminal native
@@ -362,7 +336,8 @@ impl ClosedHistory<'_> {
 }
 
 /// The caller authenticates the complete source snapshot before extracting
-/// these fields. Only the cut with independently pinned field bytes is indexed.
+/// these fields. Only a cut with the independently pinned field bytes is indexed. The index
+/// names the actual source height and snapshot.
 pub(in super::super) fn project<'a>(
     raw: &'a str,
     selection: &str,
@@ -370,9 +345,9 @@ pub(in super::super) fn project<'a>(
     snapshot: [u8; 32],
     committee: &[PublicKey],
 ) -> Checked<ClosedHistory<'a>> {
-    closed::check_source(raw, selection, height, snapshot, committee)?;
-    let history = pinned(raw, selection, height, snapshot, committee)?;
-    closed::seal(raw, &history)
+    closed::check_source(raw, selection, height, committee)?;
+    let history = verify_schedules(raw, selection, height, committee)?;
+    closed::seal(raw, &history, height, snapshot)
 }
 
 #[cfg(test)]
@@ -529,12 +504,15 @@ mod tests {
         );
         assert!(super::super::verify(&raw, &selection, 60, &committee).is_err());
         assert_eq!(
-            verify(&raw, &selection, 22_436, [0; 32], &committee),
-            Err(1230)
+            verify(&raw, &selection, EARLIEST - 1, &committee),
+            Err(1260)
         );
-        for (height, pin) in CUTS {
-            let pin = hex::decode(pin).unwrap().try_into().unwrap();
-            assert_eq!(verify(&raw, &selection, height, pin, &committee), Err(1238));
+        for height in [EARLIEST, EARLIEST + 72] {
+            assert_eq!(verify(&raw, &selection, height, &committee), Err(1261));
+            assert_eq!(
+                verify_schedules(&raw, &selection, height, &committee).err(),
+                Some(1238)
+            );
         }
         assert!(
             checked_history(

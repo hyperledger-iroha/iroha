@@ -361,6 +361,38 @@ pub fn committed_policy(
     network: NetworkId,
     height: u64,
 ) -> Result<CommittedLifecyclePolicy, String> {
+    policy_with(world, network, height, taira_migration::read)
+}
+
+/// [`committed_policy`] for a converted Taira World whose receipt nobody signed. Everything
+/// except the four signatures of that receipt is checked by the same code.
+///
+/// # Errors
+/// Refuses everything that [`committed_policy`] refuses, except for missing signatures.
+///
+/// TODO: delete with the feature `taira-cut` after the adoption.
+#[cfg(all(feature = "taira-cut", any(test, feature = "iroha-core-tests")))]
+pub(crate) fn committed_policy_with_unsigned_receipt_for_tests(
+    world: &impl WorldReadOnly,
+    network: NetworkId,
+    height: u64,
+) -> Result<CommittedLifecyclePolicy, String> {
+    let receipt = taira_migration::read_with_unsigned_receipt_for_tests;
+    policy_with(world, network, height, receipt)
+}
+
+/// [`committed_policy`] with the reader of the Taira receipt.
+fn policy_with<W: WorldReadOnly>(
+    world: &W,
+    network: NetworkId,
+    height: u64,
+    receipt: impl FnOnce(
+        &W,
+        NetworkId,
+        u64,
+        &ReleaseCatalog,
+    ) -> Result<Option<taira_migration::Retained>, String>,
+) -> Result<CommittedLifecyclePolicy, String> {
     let catalog = release_catalog().map_err(|error| error.to_string())?;
     // This existing read-only public API returns diagnostic text. The private foundation
     // reader preserves original local refusals; execution must not use this string as rejection.
@@ -368,7 +400,7 @@ pub fn committed_policy(
     let selected = world.runtime_selection();
     let selection = selected.id().map_err(|error| error.to_string())?;
     let active = trigger_lifecycle_enabled(selected).map_err(|error| error.to_string())?;
-    let migration = taira_migration::read(world, network, height, catalog)?;
+    let migration = receipt(world, network, height, catalog)?;
     if migration.is_some()
         && (foundation.root != RootScopeV1::Universal
             || foundation.selection != catalog.baseline_id
@@ -397,10 +429,11 @@ pub fn committed_policy(
             matches!(record.status, ChangeSetStatusV1::Activated(_))
                 && record.change_set.successor == cursor
         });
-        if taira_migration::target(network, cursor) {
-            let edge = migration
-                .as_ref()
-                .ok_or("missing Taira runtime migration receipt")?;
+        // Without its receipt, a migrated selection has no recorded activation and
+        // is refused below like any other unexplained selection.
+        if let Some(edge) = &migration
+            && cursor == edge.successor
+        {
             if foundation.root != RootScopeV1::Universal || candidates.next().is_some() {
                 return Err("conflicting Taira runtime migration provenance".into());
             }

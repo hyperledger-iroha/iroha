@@ -8,6 +8,11 @@ use iroha_data_model::sumeragi_finality::{
     taira_history::{TairaEncodingBoundaryV1, TairaOriginV1},
 };
 
+mod policy_sections;
+pub(crate) mod seat;
+mod seat_config;
+pub(crate) mod signing_records;
+
 const LOCAL_TAIRA: &str = "taira-local.norito";
 pub(super) const PINS: &str = "taira-pins.norito";
 type Seats = Vec<(PublicKey, PublicKey)>;
@@ -25,6 +30,10 @@ pub(super) type TairaPins = (
     Seats,
 );
 
+// Chain, successor enrollment and the BLS-normal key that this seat votes with
+// through H. The daemon accepts either node key and no other.
+type LocalTaira = (String, Enrollment, PublicKey);
+
 fn validate(local: &Enrollment) -> io::Result<()> {
     if local.network_id.as_bytes() != &TAIRA_NETWORK_ID_V1
         || !is_mldsa(&local.validator)
@@ -36,16 +45,38 @@ fn validate(local: &Enrollment) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn enroll(cwd: &Path, local: Enrollment) -> io::Result<()> {
-    validate(&local)?;
-    let encoded = encode(&(TAIRA_CHAIN_ID_V1.to_owned(), local.clone()), 8192)?;
-    initialize(cwd, &local, LOCAL_TAIRA, &encoded)
+fn validate_predecessor(local: &Enrollment, predecessor: &PublicKey) -> io::Result<()> {
+    if predecessor.try_algorithm().ok() != Some(Algorithm::BlsNormal)
+        || predecessor == &local.genesis_authority
+    {
+        return Err(refused("expected the seat's BLS-normal validator key"));
+    }
+    Ok(())
+}
+
+fn encode_enrollment(local: &Enrollment, predecessor: &PublicKey) -> io::Result<Vec<u8>> {
+    validate(local)?;
+    validate_predecessor(local, predecessor)?;
+    let enrollment: LocalTaira = (
+        TAIRA_CHAIN_ID_V1.to_owned(),
+        local.clone(),
+        predecessor.clone(),
+    );
+    encode(&enrollment, 8192)
 }
 
 pub(super) fn load_enrollment(
     root: &PrivateDirectory,
     custody: &PrivateDirectory,
 ) -> io::Result<(Enrollment, bool)> {
+    load(root, custody).map(|(local, predecessor)| (local, predecessor.is_some()))
+}
+
+// The BLS-normal key is present only in the original Taira profile.
+fn load(
+    root: &PrivateDirectory,
+    custody: &PrivateDirectory,
+) -> io::Result<(Enrollment, Option<PublicKey>)> {
     match (
         custody.read_optional(LOCAL, 8192)?,
         custody.read_optional(LOCAL_TAIRA, 8192)?,
@@ -53,15 +84,16 @@ pub(super) fn load_enrollment(
         (Some(bytes), None) if root.read_optional(PINS, 1)?.is_none() => {
             let local = decode(&bytes)?;
             validate_local(&local)?;
-            Ok((local, false))
+            Ok((local, None))
         }
         (None, Some(bytes)) if root.read_optional("pins.norito", 1)?.is_none() => {
-            let (chain, local): (String, Enrollment) = decode(&bytes)?;
+            let (chain, local, predecessor): LocalTaira = decode(&bytes)?;
             if chain != TAIRA_CHAIN_ID_V1 {
                 return Err(refused("unexpected Taira enrollment chain"));
             }
             validate(&local)?;
-            Ok((local, true))
+            validate_predecessor(&local, &predecessor)?;
+            Ok((local, Some(predecessor)))
         }
         _ => Err(refused("missing or conflicting PQ commissioning profiles")),
     }
@@ -203,54 +235,5 @@ mod tests {
         assert!(verify(&recovered, &local, wrong, encoding).is_err());
         recovered.proof.committee.swap(0, 1);
         assert!(verify(&recovered, &local, pins, encoding).is_err());
-    }
-
-    #[test]
-    fn enrollment_is_local_to_original_taira_and_refuses_mode_confusion() -> io::Result<()> {
-        let home = tempfile::tempdir()?;
-        let mut local = Enrollment {
-            network_id:
-                "hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774"
-                    .parse()
-                    .unwrap(),
-            genesis_authority: public(13, Algorithm::Ed25519),
-            validator: public(19, Algorithm::MlDsa),
-            replicas: 3,
-            retain_public_stock: false,
-        };
-        assert!(super::super::enroll(home.path(), local.clone()).is_err());
-        let mut wrong = local.clone();
-        wrong.network_id = NetworkId::from_genesis_hash(
-            iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"other chain")),
-        );
-        assert!(enroll(home.path(), wrong).is_err());
-        let mut wrong = local.clone();
-        wrong.validator = local.genesis_authority.clone();
-        assert!(enroll(home.path(), wrong).is_err());
-        enroll(home.path(), local.clone())?;
-        assert!(enroll(home.path(), local.clone()).is_err());
-        let root = OwnerDirectory::open(home.path())?.open_private_child(ROOT)?;
-        let custody = root.open_child("custody")?;
-        let (recovered, migration) = load_enrollment(&root, &custody)?;
-        assert!(migration);
-        assert_eq!(recovered.validator, local.validator);
-        assert!(history(home.path()).is_err());
-        let staged = root.create_child("taira-history")?;
-        assert_eq!(
-            history(home.path())?.unwrap().identity()?,
-            staged.identity()?
-        );
-        let (validator, execution): (PublicKey, PublicKey) =
-            decode(&root.open_child("export")?.read(ENROLLMENT, 8192)?)?;
-        assert_eq!(validator, local.validator);
-        assert_ne!(validator, execution);
-        assert!(is_mldsa(&execution));
-        root.write_atomic("pins.norito", &[1], PublishMode::CreateNew)?;
-        assert!(load_enrollment(&root, &custody).is_err());
-        local.genesis_authority = public(12, Algorithm::MlDsa);
-        assert!(validate_local(&local).is_ok());
-        custody.write_atomic(LOCAL, &encode(&local, 8192)?, PublishMode::CreateNew)?;
-        assert!(load_enrollment(&root, &custody).is_err());
-        Ok(())
     }
 }

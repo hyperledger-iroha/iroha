@@ -25,6 +25,142 @@ sys.modules[SPEC.name] = seal
 SPEC.loader.exec_module(seal)
 
 
+class NoritoBridgeExternalSourceTests(unittest.TestCase):
+    # The metadata closure includes bridge dev dependencies. Custom-build and
+    # include! inputs outside their package directories need exact names.
+    owners = {
+        "crates/iroha_core": ("crates/build-support/macos_debug_link.rs",),
+        "crates/fastpq_prover": ("artifacts/poseidon/constants.ron",),
+        "crates/iroha_data_model": (
+            "fixtures/oracle/connector_request_price_xor_usd.json",
+            "fixtures/oracle/connector_request_social_follow.json",
+            "fixtures/oracle/feed_config_price_xor_usd.json",
+            "fixtures/oracle/feed_config_social_follow.json",
+            "fixtures/oracle/feed_event_price_xor_usd.json",
+            "fixtures/oracle/feed_event_social_follow.json",
+            "fixtures/oracle/observation_price_xor_usd.json",
+            "fixtures/oracle/observation_social_follow.json",
+            "fixtures/oracle/report_price_xor_usd.json",
+            "fixtures/oracle/report_social_follow.json",
+        ),
+        "crates/iroha_sccp": ("scripts/contract_tooling/artifact-lock.json",),
+    }
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.lock = self.root / "Cargo.lock"
+        self.lock.write_bytes(b"version = 4\n")
+        (self.root / "IrohaSwift").mkdir()
+        (self.root / "IrohaSwift/Package.resolved").write_bytes(b"{}")
+        for files in self.owners.values():
+            for relative in files:
+                path = self.root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+        # Model Git omitting every explicit input, as for policy-ignored paths.
+        for patcher in (
+            mock.patch.object(seal, "local_dependency_roots", return_value=set(self.owners)),
+            mock.patch.object(seal, "source_seal_tools", return_value=(None,) * 4),
+            mock.patch.object(seal, "source_seal_environment", return_value={}),
+            mock.patch.object(seal, "run", return_value=b""),
+            mock.patch.object(seal, "source_commit", return_value="a" * 40),
+            mock.patch.dict(os.environ, {}, clear=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_external_names_are_selected_by_their_owner_only(self) -> None:
+        workflow = (SCRIPT.parents[1] / ".github/workflows/mobile_sdk_artifacts.yml").read_text()
+        for package, files in self.owners.items():
+            with mock.patch.object(seal, "local_dependency_roots", return_value={package}):
+                for platform in ("apple", "android", "android-armv7-diagnostic"):
+                    inputs = seal.seal_inputs(self.root, platform, self.lock)
+                    for name in files:
+                        self.assertIn(name, inputs)
+                        self.assertIn(f'      - "{name}"\n', workflow)
+                        self.assertNotIn(str(Path(name).parent), inputs)
+                    for other in self.owners.keys() - {package}:
+                        self.assertTrue(set(self.owners[other]).isdisjoint(inputs))
+
+    def test_external_bytes_change_both_platform_snapshots(self) -> None:
+        for platform in ("apple", "android"):
+            saved = self.root / "start.json"
+            saved.write_bytes(seal.snapshot_bytes(self.root, platform, self.lock))
+            for files in self.owners.values():
+                for relative in files:
+                    with self.subTest(platform=platform, relative=relative):
+                        path = self.root / relative
+                        data = path.read_bytes()
+                        self.assertEqual(seal._read_public_source_bytes(self.root, relative), data)
+                        path.write_bytes(data + b" ")
+                        with self.assertRaisesRegex(RuntimeError, "source changed after"):
+                            seal.verify_snapshot(self.root, platform, saved, self.lock)
+                        path.write_bytes(data)
+            seal.verify_snapshot(self.root, platform, saved, self.lock)
+
+    def test_external_inputs_refuse_missing_nonregular_and_aliases(self) -> None:
+        original = seal.seal_inputs(self.root, "apple", self.lock)
+        for files in self.owners.values():
+            for relative in files:
+                with self.subTest(relative=relative):
+                    path = self.root / relative
+                    path.unlink()
+                    with self.assertRaisesRegex(RuntimeError, "required package input"):
+                        seal.seal_inputs(self.root, "android", self.lock)
+                    with self.assertRaisesRegex(RuntimeError, "required package input"):
+                        seal.listed_files(self.root, original, self.lock)
+                    path.mkdir()
+                    with self.assertRaisesRegex(RuntimeError, "not a regular file"):
+                        seal.seal_inputs(self.root, "apple", self.lock)
+                    path.rmdir()
+                    path.symlink_to(self.lock)
+                    with self.assertRaisesRegex(RuntimeError, "symlinked"):
+                        seal.seal_inputs(self.root, "android", self.lock)
+                    path.unlink()
+                    path.write_bytes(b"original")
+                    parent = path.parent.rename(self.root / "moved")
+                    path.parent.symlink_to(parent, target_is_directory=True)
+                    with mock.patch.object(seal.os, "open") as opened:
+                        with self.assertRaisesRegex(RuntimeError, "symlinked"):
+                            seal._read_public_source_bytes(self.root, relative)
+                        opened.assert_not_called()
+                    path.parent.unlink()
+                    parent.rename(path.parent)
+
+
+    def test_external_names_match_the_include_sites(self) -> None:
+        root = SCRIPT.parents[1]
+        expected = {
+            "crates/iroha_core": "build.rs",
+            "crates/fastpq_prover": "src/poseidon_manifest.rs",
+            "crates/iroha_data_model": "src/oracle/mod.rs",
+            "crates/iroha_sccp": "src/v1/evm_abi/deployment.rs",
+        }
+        self.assertEqual(self.owners, seal.PACKAGE_EXTERNAL_INPUTS)
+        for package, relative in expected.items():
+            code = (root / package / relative).read_text()
+            for name in self.owners[package]:
+                self.assertIn("../" + name.removeprefix("crates/"), code)
+        kits, _ = (root / "crates/iroha_data_model/src/oracle/mod.rs").read_text().split(
+            "#[cfg(test)]\nmod tests", 1
+        )
+        self.assertEqual(set(re.findall(r'"(?:\.\./)+(fixtures/oracle/[^"]+)"', kits)),
+                         set(self.owners["crates/iroha_data_model"]))
+
+    def test_only_the_exact_public_constants_path_is_admitted(self) -> None:
+        self.assertNotIn(".ron", seal._PUBLIC_SOURCE_SUFFIXES)
+        for name in ("artifacts/poseidon/other.ron", "artifacts/poseidon/constants.ron.bak",
+                     "artifacts/poseidon/constants.json", "artifacts/poseidon/constants.ron/key.rs",
+                     "artifacts/Poseidon/constants.ron", "private/artifacts/poseidon/constants.ron",
+                     "artifacts/poseidon/constants.ron.key", "other/artifacts/poseidon/constants.ron"):
+            with self.subTest(name=name), mock.patch.object(seal.os, "open") as opened:
+                with self.assertRaisesRegex(RuntimeError, "prohibited material or operational"):
+                    seal._read_public_source_bytes(self.root, name)
+                opened.assert_not_called()
+
+
 class NoritoBridgeWorkspaceGraphTests(unittest.TestCase):
     def test_only_mobile_payment_owner_links_bridge_to_payment_engine(self) -> None:
         # Use Cargo's resolved package names, including renamed and target-specific edges.
@@ -788,8 +924,8 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
                     self.assertTrue(self.public_role_original(source))
 
     def test_public_required_roles_are_exact_without_suffix_widening(self) -> None:
-        self.assertEqual(len(self.public_role_inputs()), 111)
-        self.assertEqual(len(seal._REVIEWED_PUBLIC_SOURCE_FOLDER_INPUTS), 9)
+        self.assertEqual(len(self.public_role_inputs()), 112)
+        self.assertEqual(len(seal._REVIEWED_PUBLIC_SOURCE_FOLDER_INPUTS), 10)
         self.assertEqual(len(seal._REVIEWED_PUBLIC_FIXTURE_INPUTS), 52)
         self.assertEqual(len(seal._REVIEWED_PUBLIC_NONOPERATIONAL_FIXTURE_PINS), 6)
         for relative in self.public_role_inputs():

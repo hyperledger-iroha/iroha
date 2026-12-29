@@ -163,9 +163,10 @@ class IndexedMetadataSourceTest(unittest.TestCase):
         self.assert_rejected(self.source.replace("IVM::new(gas_limit)", "IVM::new(0)", 1))
 
     def test_unrelated_quiet_fixture_call_does_not_change_metadata_contract(self) -> None:
-        anchor = "let mut vm = quiet_vm(100);"
+        anchor = "    fn quiet_vm(gas_limit: u64) -> IVM {"
         self.assertEqual(self.source.count(anchor), 1)
-        check_source(self.source.replace(anchor, anchor + " let _other = quiet_vm(1);", 1))
+        unrelated = "    #[test]\n    fn unrelated_vm_test() { let _vm = quiet_vm(100); }\n"
+        check_source(self.source.replace(anchor, unrelated + anchor, 1))
 
     def test_whitespace_growth_preserves_metadata_contract(self) -> None:
         check_source(self.source + "\n" * 20_000)

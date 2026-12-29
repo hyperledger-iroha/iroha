@@ -12188,7 +12188,9 @@ pub mod tests {
             default_world.parameters.view().get().root_fees(),
             Some(&defaults)
         );
-        // The transfer-equivalent schedule prices bytes and metered work.
+        // The public schedule charges payload bytes and metered gas. Native
+        // instructions contribute gas without a separate instruction charge.
+        assert_eq!(defaults.base_fee, Quantity::zero());
         assert_ne!(defaults.per_byte_fee, Quantity::zero());
         assert_eq!(defaults.per_instruction_fee, Quantity::zero());
         assert_ne!(defaults.per_gas_unit_fee, Quantity::zero());

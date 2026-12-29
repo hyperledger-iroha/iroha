@@ -49,14 +49,18 @@ pub enum TransitionError {
 /// Historical minimums through H and obligations still live for H + 1.
 /// Each value is an inclusive last height. They are requirements to check
 /// against actual stake custody, never synthetic validator registrations.
+/// An account that was only chosen for a later committee, and is not in the
+/// committee of H + 1, has no duty here.
 #[derive(
     Clone, Debug, PartialEq, Eq, Default, norito::Encode, norito::Decode, norito::NoritoSchema,
 )]
 #[norito_schema(name = "iroha_adoption_import::TairaSeatObligationsV1")]
 pub struct SeatObligations {
-    /// Longest commitment made to each current or historical seat.
+    /// Longest commitment made to each seat of a committee that served or serves next.
+    /// The committee check of `iroha_core` uses the same word for more: there a member that
+    /// was only chosen counts too, and only a registration that exists is compared with it.
     pub historical: BTreeMap<PublicKey, u64>,
-    /// Seats needed by the next committee or a still-pending preparation.
+    /// Seats of the next committee. A still-pending preparation can only extend them.
     pub live: BTreeMap<PublicKey, u64>,
 }
 
@@ -124,6 +128,12 @@ impl Progress {
     pub(crate) fn advance(&mut self, anchor: &TairaSourceAnchorV1) -> Result<(), TransitionError> {
         let commitment = anchor.commitment();
         npos(&commitment.schedule)?;
+        // A test can name the committee that it signed A with. No release contains this.
+        #[cfg(all(test, feature = "native-successor"))]
+        {
+            let held = self.schedule.clone();
+            self.schedule = TairaHistoryV1::test_window_before_archived(held, commitment);
+        }
         self.schedule = self
             .schedule
             .advanced(&commitment.schedule)
@@ -177,7 +187,6 @@ impl Progress {
             {
                 return Err(TransitionError::Election);
             }
-            include(&mut self.historical, &frozen.committee, frozen.last_height);
         }
         let outcome = boundary.next.authorization;
         match (outcome.decision, self.preparations.get_mut(&outcome.epoch)) {
@@ -297,7 +306,8 @@ impl TransitionConsensus {
         &self.state.preparations
     }
 
-    /// Include every retained incumbent, next-height seat and pending frozen liability.
+    /// Include every seat that served and every next-height seat. A pending frozen election
+    /// extends the duty of a next-height seat and gives no duty to any other account.
     ///
     /// # Errors
     /// Refuses unresolved past elections or a preparation incompatible with the incumbent.
@@ -324,7 +334,13 @@ impl TransitionConsensus {
             next.epoch
                 .validate_preparation(frozen)
                 .map_err(|_| TransitionError::Election)?;
-            include(&mut obligations.live, &frozen.committee, frozen.last_height);
+            // Any account with a small stake can be chosen. Without an office its registration
+            // ends with the cut, so only a member of the next committee keeps a duty.
+            for member in &frozen.committee {
+                if let Some(until) = obligations.live.get_mut(member.validator.public_key()) {
+                    *until = (*until).max(frozen.last_height);
+                }
+            }
         }
         for (member, until) in &obligations.live {
             let historical = obligations.historical.entry(member.clone()).or_default();

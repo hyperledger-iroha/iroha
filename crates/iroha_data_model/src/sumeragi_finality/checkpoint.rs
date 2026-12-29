@@ -3,7 +3,14 @@
 //! Importing this DTO is an explicit trust-root operation. Its selected genesis and schedule
 //! commitments must be authenticated outside the response being verified (for example, by an
 //! operator-selected local checkpoint). A peer response must never become its own checkpoint.
+//!
+//! A checkpoint of the original Taira network starts above its last archived block. This
+//! release cannot decode the genesis of that network, so the import authenticates its bytes.
+//! That import has its own entry, which also needs the encoding boundary that the caller pins.
 use super::*;
+
+mod taira;
+pub use taira::TairaCheckpointSummaryV1;
 
 /// The original failure stage of a consumed prefix advance and bounded checkpoint export.
 ///
@@ -71,6 +78,10 @@ impl CheckpointDecision {
 /// decision freezing a pending election. Private fields prevent accidental construction from an unverified
 /// proof; decoding still yields an untrusted DTO. Independent local selection authenticates its
 /// genesis, chain label and retained schedule commitments before `from_trusted_checkpoint`.
+///
+/// `genesis_wire` is the signed resultless genesis block. Only for the original Taira network
+/// it is a canonical root frame instead, with the public proof of height 1 and the last
+/// archived decision. That network has no checkpoint at or below its last archived height.
 #[derive(
     Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema, iroha_schema::IntoSchema,
 )]
@@ -124,7 +135,8 @@ impl SumeragiFinalityCheckpoint {
         proofs: &[SumeragiFinalityProof],
         scope: CertifiedResultScope,
     ) -> Result<Self, FinalityReadError> {
-        self.validate_bounds()?;
+        let base = self.window_base()?;
+        self.validate_bounds_from(base, None)?;
         let tip = proofs
             .last()
             .ok_or_else(|| FinalityError("native decision data is empty".into()))?;
@@ -169,7 +181,7 @@ impl SumeragiFinalityCheckpoint {
             decisions,
             tip: tip.clone(),
         };
-        value.validate_bounds()?;
+        value.validate_bounds_from(base, None)?;
         Ok(value)
     }
 
@@ -177,6 +189,8 @@ impl SumeragiFinalityCheckpoint {
     ///
     /// # Errors
     /// Malformed bounds or encoding failure; this does not authenticate decoded trust roots.
+    /// On the original Taira network this decodes the root again, and a local resource refusal
+    /// has only its text here. Treat no refusal of this call as a verdict about a remote proof.
     pub fn encode_canonical(&self) -> Result<Vec<u8>, FinalityError> {
         if norito::core::decode_limits_active() {
             // An enclosing owner keeps the original independent scopes and charges.
@@ -222,7 +236,8 @@ impl SumeragiFinalityCheckpoint {
             norito::canonical_decode_limits(bytes.len()),
         )
         .map_err(FinalityReadError::from)?;
-        value.validate_bounds_with_validation(validation)?;
+        let base = value.window_base()?;
+        value.validate_bounds_from(base, validation)?;
         Ok(value)
     }
     fn validate_bounds(&self) -> Result<(), FinalityError> {
@@ -231,6 +246,17 @@ impl SumeragiFinalityCheckpoint {
 
     fn validate_bounds_with_validation(
         &self,
+        validation: Option<&mut EpochValidationScope>,
+    ) -> Result<(), FinalityError> {
+        let base = self.window_base().map_err(malformed)?;
+        self.validate_bounds_from(base, validation)
+    }
+
+    // `base` is the first height that a decision window can hold: 1 on every ordinary network,
+    // and the last archived height on the original Taira network.
+    fn validate_bounds_from(
+        &self,
+        base: u64,
         mut validation: Option<&mut EpochValidationScope>,
     ) -> Result<(), FinalityError> {
         need(
@@ -256,14 +282,23 @@ impl SumeragiFinalityCheckpoint {
                 && self.tip.committee.len() <= iroha_sumeragi::types::MAX_COMMITTEE_SIZE,
             "checkpoint tip committee exceeds bound",
         )?;
-        let recent = self.height().min(3) as usize;
+        let above_archive = base > 1;
+        need(
+            !above_archive || self.height() > base,
+            "checkpoint of the original Taira network is not above its last archived block",
+        )?;
+        let recent = window_len(self.height(), base);
+        // Below height three no ordinary network has an earlier election. The window above an
+        // archive can be shorter than three and still need one from the archive.
+        let may_need_selection = recent == 3 || (above_archive && recent == 2);
         need(
             self.height() > 0
                 && self.height() < u64::MAX
-                && (self.decisions.len() == recent || (recent == 3 && self.decisions.len() == 4)),
+                && (self.decisions.len() == recent
+                    || (may_need_selection && self.decisions.len() == recent + 1)),
             "checkpoint requires an extensible tip and two predecessor commitments",
         )?;
-        let first = self.height().saturating_sub(2).max(1);
+        let first = self.height().saturating_sub(2).max(base);
         let (earlier, window) = self.decisions.split_at(self.decisions.len() - recent);
         if let [selection] = earlier {
             // The first retained proof lacks its parent. Every re-verifiable
@@ -322,6 +357,11 @@ impl SumeragiFinalityCheckpoint {
             "checkpoint exceeds canonical byte bound",
         )
     }
+}
+
+// Decisions from `base` to `height`, at most the tip and its two predecessors.
+fn window_len(height: u64, base: u64) -> usize {
+    height.saturating_sub(base.saturating_sub(1)).min(3) as usize
 }
 
 impl SumeragiFinalityVerifier {
@@ -504,8 +544,8 @@ impl SumeragiFinalityVerifier {
         tip: &SumeragiFinalityProof,
         validation: Option<&mut EpochValidationScope>,
     ) -> Result<SumeragiFinalityCheckpoint, FinalityReadError> {
-        let genesis = self.signed_genesis()?;
-        let first = tip.height().saturating_sub(2).max(1);
+        let (base, genesis_wire) = self.checkpoint_root()?;
+        let first = tip.height().saturating_sub(2).max(base);
         let earlier = self
             .decisions
             .get(&(first + 1))
@@ -520,13 +560,9 @@ impl SumeragiFinalityVerifier {
             })
             .map(|decision| CheckpointDecision::capture(decision.schedule.height, decision));
         let checkpoint = SumeragiFinalityCheckpoint {
-            network_id: NetworkId::from_genesis_hash(genesis.hash()),
+            network_id: NetworkId::from_genesis_hash(self.genesis.hash()),
             chain_id: self.chain_id.clone(),
-            genesis_wire: genesis
-                .canonical_resultless_proposal()
-                .map_err(|error| super::genesis::genesis_wire_error(&error))?
-                .encode_wire()
-                .map_err(|error| super::genesis::genesis_wire_error(&error))?,
+            genesis_wire,
             genesis_committee: self.genesis_committee.clone(),
             decisions: earlier
                 .into_iter()
@@ -538,12 +574,22 @@ impl SumeragiFinalityVerifier {
                 .collect(),
             tip: tip.clone(),
         };
-        if let Some(validation) = validation {
-            checkpoint.validate_bounds_with_validation(Some(validation))?;
-        } else {
-            checkpoint.validate_bounds()?;
-        }
+        checkpoint.validate_bounds_from(base, validation)?;
         Ok(checkpoint)
+    }
+
+    // First height of a decision window and the exact genesis bytes of an exported checkpoint.
+    fn checkpoint_root(&self) -> Result<(u64, Vec<u8>), FinalityReadError> {
+        if let Some(root) = self.taira_current_root() {
+            return Ok((root.archived().height(), root.frame().to_vec()));
+        }
+        let genesis_wire = self
+            .signed_genesis()?
+            .canonical_resultless_proposal()
+            .map_err(|error| super::genesis::genesis_wire_error(&error))?
+            .encode_wire()
+            .map_err(|error| super::genesis::genesis_wire_error(&error))?;
+        Ok((1, genesis_wire))
     }
 
     /// Import an independently authenticated local checkpoint as the new trust root.
@@ -557,6 +603,8 @@ impl SumeragiFinalityVerifier {
     /// Bounds, network/chain/genesis mismatch, discontinuous commitments, substituted tip,
     /// committee, invalid proof of possession or failed certificate authentication. Original
     /// genesis decoder resource fields are retained for the caller's locality classification.
+    /// A checkpoint of the original Taira network is always refused here and by the entries
+    /// below: use [`Self::from_trusted_checkpoint_at_boundary`].
     pub fn from_trusted_checkpoint(
         checkpoint: &SumeragiFinalityCheckpoint,
         network: &NetworkId,
@@ -646,6 +694,7 @@ impl SumeragiFinalityVerifier {
     where
         C: std::borrow::Borrow<SumeragiFinalityCheckpoint>,
     {
+        taira::refuse_without_boundary(checkpoint.borrow())?;
         let (verifier, tip) = {
             // No caller callback runs until native authentication is complete. Intrinsic decoder
             // scopes retain their original work; only an owner active at this entry disables reuse.

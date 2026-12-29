@@ -260,7 +260,7 @@ impl SumeragiCommitVerifierV1 {
     /// # Errors
     /// Private roots or an inconsistent signed genesis context are rejected.
     pub fn new(native: &SumeragiFinalityVerifier) -> Result<Self, FinalityError> {
-        let genesis = native.signed_genesis()?;
+        let genesis_hash = native.restart_genesis_hash()?;
         need(
             matches!(
                 native.root_scope(),
@@ -292,7 +292,7 @@ impl SumeragiCommitVerifierV1 {
             }
         }
         Ok(Self {
-            genesis_hash: genesis.hash(),
+            genesis_hash,
             network: initial.network_id,
             chain: native.chain_id().into(),
             instance: native.instance(),

@@ -2132,6 +2132,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Roots(&["execution_witness_roots"]),
     },
     ConstructionUse {
+        path: "crates/iroha_core/src/sumeragi/lanes/original/table.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Rebuilds the Merkle root of one archived block's transaction entrypoint hashes and compares it with the header of that block",
+        ),
+    },
+    ConstructionUse {
         path: "crates/iroha_core/src/sumeragi/node/replay/check.rs",
         uses: &[("MerkleTree", 2)],
         owner: UseOwner::Other(
@@ -10292,7 +10300,7 @@ fn governed_layout_successors_have_exact_instruction_name_owners() {
     let text = source(path);
     let scan = scan_sources([(path, text.as_str())]);
     let owners = domain_owners();
-    assert_eq!(LAYOUTS.len(), 19);
+    assert_eq!(LAYOUTS.len(), 20);
     for pair in LAYOUTS {
         assert_ne!(pair.installed, pair.successor);
         assert_eq!(

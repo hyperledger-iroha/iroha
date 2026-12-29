@@ -8,6 +8,10 @@ use crate::{
     sumeragi::certified_chain::{CertifiedBlock, CertifiedChain},
 };
 
+#[cfg(feature = "taira-cut")]
+#[path = "../taira_successor/published.rs"]
+mod taira_source;
+
 impl State {
     /// Authenticate a State decoded from a snapshot under the keyed commitment and install
     /// its published version (`specs/sumeragi.md` §16.5, E56). Returns whether a snapshot

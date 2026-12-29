@@ -124,6 +124,7 @@ fn fee_policy_or_peer_identity_substitution_refuses_despite_unchanged_expected_h
         let fees = iroha_genesis::signed_genesis_root_fee_policy(&signed).unwrap();
         assert!(fees.per_byte_fee > Quantity::zero());
         assert!(fees.per_gas_unit_fee > Quantity::zero());
+        assert!(fees.base_fee.is_zero() && fees.per_instruction_fee.is_zero());
         assert_eq!(original_config.genesis.expected_hash, selected.genesis_hash);
         let original_policy = crate::localnet::service_authorities::configured_execution_policy(
             &original_config,
@@ -186,12 +187,9 @@ fn fee_policy_or_peer_identity_substitution_refuses_despite_unchanged_expected_h
             .insert(
                 "fees".into(),
                 toml::Value::Table(
-                    [(
-                        "per_instruction_fee".into(),
-                        toml::Value::String("0".into()),
-                    )]
-                    .into_iter()
-                    .collect(),
+                    [("per_byte_fee".into(), toml::Value::String("0".into()))]
+                        .into_iter()
+                        .collect(),
                 ),
             );
         let altered = toml::to_string(&*table).unwrap();

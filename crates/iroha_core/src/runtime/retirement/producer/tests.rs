@@ -638,8 +638,12 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                         },
                     )
                     .err()
-                    .expect("an unretired alias must block source removal");
-                    assert_eq!(missing, Some(missing_alias), "{refusal:?}");
+                    .expect("a missing alias receipt must block source removal");
+                    assert_eq!(
+                        missing,
+                        Some(missing_alias),
+                        "source verification must reach the same unretired alias: {refusal:?}"
+                    );
                     assert!(matches!(
                         refusal,
                         source_candidate::CandidateError::Evidence(

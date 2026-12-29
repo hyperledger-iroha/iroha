@@ -41,6 +41,7 @@ mod taira_compatibility;
 mod taira_readback;
 pub use taira_compatibility::TairaReplayCompatibilityV1;
 mod suffix_inventory;
+mod taira_checkpoint_export;
 pub use suffix_inventory::KagemushaSuffixRowInventoryV1;
 mod sorafs_authority_inspect;
 pub use sorafs_authority_inspect::run_sorafs_authority_inspection;

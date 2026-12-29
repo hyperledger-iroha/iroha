@@ -314,3 +314,106 @@ async fn invalid_founding_authority_or_notice_publishes_neither_schedule() {
         );
     }
 }
+
+fn stock_chain() -> (CertifiedTestChain, Vec<KeyPair>) {
+    let stock = genesis::StockFounding {
+        heights: [8, 10, 12],
+        qualifications: [[0x44; 32], [0x45; 32], [0x46; 32]],
+    };
+    let mut config = config();
+    *config.genesis_parameters.last_mut().unwrap() = Parameter::Custom(
+        genesis::genesis_recipe_with([4, 6], [[0x43; 32], [0xac; 32]], Some(stock))
+            .unwrap()
+            .0,
+    );
+    let keys = config.validator_keys.clone().unwrap();
+    let crypto = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::MlDsa]).unwrap();
+    let prepared = CertifiedTestChain::prepare_with_crypto_policy(config, crypto).unwrap();
+    let chain = CertifiedTestChain::from_prepared(prepared).unwrap();
+    let view = chain.state().view();
+    assert_eq!(view.world().runtime_change_sets().len(), 5);
+    assert!(
+        view.world()
+            .runtime_change_sets()
+            .iter()
+            .all(|(_, record)| {
+                record.status == ChangeSetStatusV1::Scheduled && record.attestations.is_empty()
+            })
+    );
+    assert_eq!(
+        view.world().runtime_selection(),
+        &crate::runtime::founded_selection().unwrap()
+    );
+    drop(view);
+    (chain, keys)
+}
+
+/// Record the support each validator's own node signs for the step due in two blocks: one
+/// block still has to carry it.
+/// Drafting runs the ordinary release checks against the committed selection.
+fn support_coming_step(chain: &CertifiedTestChain, keys: &[KeyPair], time_ms: u64) {
+    let committee: Vec<_> = chain
+        .validators()
+        .iter()
+        .map(|(peer, _)| peer.public_key().clone())
+        .collect();
+    let (id, record) = {
+        let view = chain.state().view();
+        let Some((id, record)) = view
+            .world()
+            .runtime_change_sets()
+            .iter()
+            .find(|(_, record)| record.change_set.effective_height == chain.height() + 2)
+        else {
+            return;
+        };
+        let mut record = record.clone();
+        for key in keys {
+            let signed = crate::runtime::attestation::sign_support(
+                view.world(),
+                &committee,
+                chain.height(),
+                *id,
+                key,
+                [0x75; 32],
+            )
+            .unwrap();
+            change_set::check_attestation(&record, *id, &signed, &committee).unwrap();
+            change_set::record_attestation(&mut record, signed);
+        }
+        (*id, record)
+    };
+    chain.setup_world_at(time_ms, |tx| {
+        tx.world.runtime_change_sets.insert(id, record);
+    });
+}
+
+/// Founding schedules only. A withheld support lapses its step and every step after it.
+/// The paid race on a local network covers the other case. There each validator's support is an
+/// ordinary transaction, and all five steps activate. This fixture writes support straight into
+/// World, which a keyed root rightly refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsupported_founding_steps_lapse_and_never_select_the_stock_profile() {
+    let (mut chain, keys) = stock_chain();
+    for height in 2..=12 {
+        if height < 7 {
+            support_coming_step(&chain, &keys, height * 1_000 - 1);
+        }
+        chain.commit_at(height * 1_000, Vec::new());
+    }
+    let view = chain.state().view();
+    assert!(!crate::runtime::stock_replay::selected(
+        view.world().runtime_selection()
+    ));
+    for (_, record) in view.world().runtime_change_sets().iter() {
+        let at = record.change_set.effective_height;
+        assert_eq!(
+            record.status,
+            if at < 8 {
+                ChangeSetStatusV1::Activated(at)
+            } else {
+                ChangeSetStatusV1::Lapsed(at)
+            },
+        );
+    }
+}

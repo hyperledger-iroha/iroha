@@ -33,9 +33,25 @@ lake env leanchecker Kotodama.FlowBudget
 lake env leanchecker Kotodama.GuardedWords
 lake env leanchecker Kotodama.GuardedFlow
 lake env leanchecker Kotodama.LoopBudget
+lake env leanchecker Kotodama.ObserverBudget
+lake env leanchecker Kotodama.QueryBudget
+lake env leanchecker Kotodama.ArgumentInstall
+lake env leanchecker Kotodama.SubscriptionBudget
+lake env leanchecker Kotodama.SubscriptionEntry
+lake env leanchecker Kotodama.Dispatch
+lake env leanchecker Kotodama.StateRead.Budget
+lake env leanchecker Kotodama.StateRead.AccessLog
+lake env leanchecker Kotodama.StateRead
 lake env leanchecker Kotodama
 lake env python3 -B ../../scripts/formal/kotodama_flow_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_loop_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_observer_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_query_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_argument_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_subscription_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_subscription_entry_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_state_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_dispatch_mutations.py
 ```
 
 The [two-guard model](Kotodama/GuardedFlow.lean) checks every edge and price
@@ -46,6 +62,50 @@ to compare the emitted words and suffix prices with the Lean input.
 The [loop model](Kotodama/LoopBudget.lean) assumes correct recognition,
 single entry and a counter that increases on every successful iteration.
 Its normal-return theorem alone cannot establish peak reservation or trap costs.
+
+The [reserved dispatch model](Kotodama/Dispatch.lean) tracks the internal
+gas balance, the output registers saved for privacy and whether a call
+completed. A local refusal or a resumed callback unwind has no completed
+verdict. The model starts after SCALL admission and assumes correct host
+replies, no independent gas movement and reliable cleanup. See the
+[dispatch assumptions](../../specs/kotodama_verification.md#reserved-dispatch)
+for recorder, logging and privacy failures.
+
+The [subscription proofs](Kotodama/SubscriptionBudget.lean) cover the
+Oracle candidate after dispatch checks. They assume the host chooses the
+right action, payment and renewal, measures the final JSON lengths and
+classifies local refusals correctly. A retained prefix after an output
+failure cannot enter certified execution artifacts. Diagnostic draining
+remains possible for deterministic limit violations. The [entry guard](Kotodama/SubscriptionEntry.lean)
+takes a prior output failure as input. It assumes admitted Oracle reserved
+dispatch, successful privacy and register-log setup and restoration, no
+initial reserve and no other gas movements. It separates insufficient gas
+during preparation from a completed trap or local refusal at dispatch and
+preserves the specific fault after reservation. Both models exclude unwind
+and ledger finality.
+
+The [state read proofs](Kotodama/StateRead.lean) assume an admitted call,
+a stable snapshot, faithful physical merge and visibility, validated frame
+lengths and supplied logging and executor decisions. The budget module
+separates successful lookup costs from traps that retain the full reserve.
+An exact count quote needs a bound on visited keys, even for an empty
+result. The access log model requires an initially healthy log. Its exact
+natural-number totals require nonoverflow or effective limits below the
+counter ceiling. The error routes describe publication under the selected
+decisions. They do not establish live settlement or a bound on database time.
+
+The [argument installation proofs](Kotodama/ArgumentInstall.lean) assume
+a validated plan, ordered envelopes, an uncaptured root and a functioning
+VM meter. They distinguish a failed table debit from a capacity trap after
+the debit. Replay the preflight and prepayment fixtures with
+`cargo test --locked -p ivm --lib argument_record::tests::`.
+The [observer proofs](Kotodama/ObserverBudget.lean) assume the selected
+registry prices, a canonical trigger envelope and complete dispatch checks.
+A summary needs stable event counts and an unchanged encoded width.
+The [query proofs](Kotodama/QueryBudget.lean) take the actual item counts,
+metered bytes and publication lengths as inputs. The balance limits require
+the specific global asset and quantity encodings. Neither model proves the
+Rust implementation, authorization, successful allocation or ledger finality.
 
 ## Proof scope
 
@@ -3819,6 +3879,20 @@ identities. For a refusal it compares the exact error class and drops the transa
 
 The projection omits events, permission epochs, cache invalidations and the per-transaction
 counters of account admission. The lifecycle cases explicitly identify the indexes they observe.
+
+The Lean witnesses and focused Rust tests also exercise two cases outside these vector worlds.
+
+- Direct account registration and fresh native multisig registration count the members of the
+  revealed, validated controller. Outside initial genesis, implicit receipt with fewer than two
+  members requires the global root. The handler rejects a private root with a policy error and
+  missing or malformed scope with `invalid_parameter` before charging a fee or consuming quota.
+  This check is separate from the executor's earlier scope check. See `RegistryAccountRegister`,
+  `RegistryMultisigRegister` and `private_root_home_tests.rs`.
+- For a signed SoraSwap input, `Transfer.grant_free_iff` assumes the host validated the live
+  authorization and resolved the direct call, including its image, ABI and custody checks.
+  Only the first queued instruction can use the matching debit. Only `swap_exact_in` permits
+  a smaller positive amount. The transfer then uses the owner's ordinary movement checks.
+  See `signed_swap_debit` in `AssetNumeric.lean` and the tests in `executor/swap_output.rs`.
 
 | Vectors | Instructions | Cases |
 | --- | --- | --- |

@@ -17,7 +17,8 @@ def registerArgs : MultisigRegister.Args := ⟨⟨50⟩, none, specOf [alice, ca
 
 def creation : AccountCreation.State :=
   {(by fill_empty : AccountCreation.State) with
-    beforePolicy := some [1], accountClass := fun _ => .multisig, recordBound := fun _ _ => true}
+    beforePolicy := some [1], accountClass := fun _ => .multisig, recordBound := fun _ _ => true
+    executionRoot := some .global}
 
 /-- The fee program; the default admission policy charges no fee. -/
 def noFee : AccountCreation.Charge := fun _ _ _ => pure ()
@@ -53,6 +54,32 @@ theorem foreign_register_refused :
     (MultisigRegister.exec noFee codec bob registerArgs).succeeds successorWorld = false := by
   unfold MultisigRegister.exec MultisigRegister.anchored MultisigRegister.fresh MultisigRegister.create MultisigRegister.payload MultisigRegister.admitted
     MultisigRegister.members Signatory.controller Members.store Members.sync
+  simp only [mergeSort_eq]
+  decide +kernel
+
+private def weightedMember : Native.Spec := ⟨[(alice, 2)], 2, 3600⟩
+
+private def registerSpec (s : Native.Spec) : Prog MultisigRegister.State Unit :=
+  MultisigRegister.exec noFee codec bob ⟨idOf s, none, s, none⟩
+
+private def privateCreation : AccountCreation.State := {creation with executionRoot := some .dataspace}
+
+private def privateWorld : World MultisigRegister.State :=
+  {registerWorld with fam := {registerWorld.fam with creation := privateCreation}}
+
+/-- The nested registration applies the same member count independently of threshold.
+An existing native record can still be replayed on a private root with implicit receipt. -/
+theorem nested_multisig_admission :
+    (registerSpec weightedMember).succeeds registerWorld = true ∧
+    (registerSpec weightedMember).succeeds privateWorld = false ∧
+    (registerSpec (specOf [alice, carol] 1)).succeeds privateWorld = true ∧
+    (registerSpec weightedMember).succeeds
+      ⟨ledgerOf [idOf weightedMember] (idOf weightedMember), msAuthz weightedMember,
+       ⟨msState weightedMember, privateCreation, true⟩⟩ = true := by
+  unfold registerSpec MultisigRegister.exec MultisigRegister.anchored MultisigRegister.fresh
+    MultisigRegister.create MultisigRegister.payload MultisigRegister.admitted MultisigRegister.members
+    MultisigRegister.replayed MultisigRegister.reconcile Signatory.controller Members.reconcile
+    Members.store Members.sync Native.read Native.derive
   simp only [mergeSort_eq]
   decide +kernel
 

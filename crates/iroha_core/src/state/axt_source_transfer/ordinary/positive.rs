@@ -191,7 +191,9 @@ pub(super) fn prove_spends(
     bind_axt_batch_with_proof_metadata(&mut batch, &binding, manifest, da, Some(2), Some(expiry))
         .expect("seal all transfer occurrences under the original public metadata");
     assert_eq!(batch.transitions.len(), updates);
-    let proof = crate::unit_test_support::prove_axt_bound_batch_when_available(&batch, &binding);
+    let bytes = limits.allocation_bytes(updates, updates).unwrap();
+    let proof =
+        crate::unit_test_support::prove_axt_bound_batch_with_tree_bytes(&batch, &binding, bytes);
     let artifact = FastpqAxtCompactArtifactV1::decode_canonical_with_limits(
         &proof,
         quantity_profile_id(),

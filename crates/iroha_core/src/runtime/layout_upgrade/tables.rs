@@ -9,7 +9,8 @@ use iroha_data_model::{
     account::AccountId,
     bridge::SccpNetworkV1,
     events::data::prelude::DataEventFilter,
-    isi::{installed_sccp as old, installed_soracloud},
+    isi::{installed_sccp as old, installed_soracloud, installed_sponsor},
+    nexus::{FeeSponsorProgramRevision, FeeSponsorProgramRevisionKey},
     sccp,
     smart_contract::{ContractArtifactId, manifest::ContractManifest},
     trigger::TriggerId,
@@ -94,6 +95,23 @@ fn compare<K: Ord + norito::codec::Decode>(
     other: &[u8],
 ) -> Result<Ordering, MigrationError> {
     Ok(source::<K>(key)?.cmp(&source::<K>(other)?))
+}
+
+// Cursors and deletions have no value against which to check the revision.
+// Revision zero is reserved, including during the post-cutover drain.
+fn compare_sponsor_keys(key: &[u8], other: &[u8]) -> Result<Ordering, MigrationError> {
+    let read = |bytes: &[u8]| {
+        let key = source::<FeeSponsorProgramRevisionKey>(bytes)?;
+        if key.revision == 0 {
+            return Err(MigrationError::InvalidSource);
+        }
+        Ok(key)
+    };
+    let left = read(key)?;
+    if key == other {
+        return Ok(Ordering::Equal);
+    }
+    Ok(left.cmp(&read(other)?))
 }
 
 // The storage owner orders the string tuple lexically, including the slot.
@@ -196,6 +214,14 @@ macro_rules! table {
 pub(super) static TABLES: &[Table] = &[
     table!(retained "triggers.data", TriggerId, LoadedActionDto<old::DataEventFilter> => LoadedActionDto<DataEventFilter>, |_, _| true),
     table!(retained "world.contract_manifests", ContractArtifactId, old::ContractManifest => ContractManifest, manifest_bound),
+    // Preserve the exact bytes of the installed revision. New selector tags
+    // belong only to the successor and cannot appear in a source leaf.
+    Table {
+        compare: compare_sponsor_keys,
+        ..table!(retained "world.fee_sponsor_program_revisions", FeeSponsorProgramRevisionKey,
+            installed_sponsor::FeeSponsorProgramRevision => FeeSponsorProgramRevision,
+            |key, value| key.revision != 0 && key.revision == value.revision && key.program_id == value.program_id)
+    },
     table!(
         "world.governance_proposals",
         false,

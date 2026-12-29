@@ -672,20 +672,25 @@ def test_isolated_release_runner_rejects_a_concurrent_path_swap(
     assert swapped
 
 
-def test_isolated_pipeline_ignores_shadow_modules_and_hostile_python_env(
-    tmp_path: Path,
-) -> None:
+def _pipeline_scripts(tmp_path: Path) -> Path:
+    """Copy the real release entrypoint and the complete set of bootstrap helpers."""
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    dependencies = (
+    for name in (
         "run_release_pipeline.py",
         "release_artifact_contract.py",
         "release_manifest_signing.py",
         "publish_plan.py",
         "check_release_feature_graph.py",
-    )
-    for name in dependencies:
+    ):
         shutil.copyfile(REPO / "scripts" / name, scripts / name)
+    return scripts
+
+
+def test_isolated_pipeline_ignores_shadow_modules_and_hostile_python_env(
+    tmp_path: Path,
+) -> None:
+    scripts = _pipeline_scripts(tmp_path)
     marker = tmp_path / "pipeline-shadow-executed"
     (scripts / "json.py").write_text(
         f"open({str(marker)!r}, 'w', encoding='utf-8').write('executed')\n"
@@ -716,20 +721,32 @@ def test_isolated_pipeline_ignores_shadow_modules_and_hostile_python_env(
     assert not marker.exists()
 
 
+def test_pipeline_authenticates_acceptance_and_host_inputs(tmp_path: Path) -> None:
+    """The pipeline pin covers the paths used by the validator and host probes."""
+    scripts = _pipeline_scripts(tmp_path)
+    checker = scripts / "check_release_feature_graph.py"
+    original = checker.read_bytes()
+    command = [sys.executable, "-I", "-S", str(scripts / "run_release_pipeline.py"), "--help"]
+    intact = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert intact.returncode == 0, intact.stderr
+    for selector in (
+        b":(top,glob)fixtures/oracle/**",
+        b":(top,glob)crates/iroha_test_network/**",
+        b":(top,literal)integration_tests/tests/contracts.rs",
+        b":(top,literal)integration_tests/tests/sumeragi.rs",
+    ):
+        assert original.count(selector) == 1
+        checker.write_bytes(original.replace(selector, selector + b".missing"))
+        result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+        assert result.returncode != 0, selector
+        assert "bootstrap helper differs from review: check_release_feature_graph.py" in result.stderr
+
+
 def test_pipeline_authenticates_compiler_inventory_except_the_review_seal(
     tmp_path: Path,
 ) -> None:
     """Only the seal value can change without reviewing the loader's helper pin."""
-    scripts = tmp_path / "scripts"
-    scripts.mkdir()
-    for name in (
-        "run_release_pipeline.py",
-        "release_artifact_contract.py",
-        "release_manifest_signing.py",
-        "publish_plan.py",
-        "check_release_feature_graph.py",
-    ):
-        shutil.copyfile(REPO / "scripts" / name, scripts / name)
+    scripts = _pipeline_scripts(tmp_path)
 
     def bootstrap() -> subprocess.CompletedProcess[str]:
         # Help passes through helper authentication without running any release stages.

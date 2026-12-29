@@ -114,6 +114,15 @@ fn taira_cold_full_native_fixture_diagnoses_independent_fields_but_rejects_forei
         sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
     };
 
+    // This test waits for every restored generation to refund its original
+    // pool. Other tests may pin the process-wide reclamation epoch throughout
+    // that wait, so check the same deadline in a dedicated test process.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "state::taira_successor::cold::tests::taira_cold_full_native_fixture_diagnoses_independent_fields_but_rejects_foreign_history",
+    ) {
+        return;
+    }
+
     let mut world = World::new();
     crate::runtime::keyed_state::install_for_test(&mut world);
     let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).unwrap();
@@ -123,6 +132,18 @@ fn taira_cold_full_native_fixture_diagnoses_independent_fields_but_rejects_forei
     let budget = AllocationBudget::new(512 << 20);
     let errors = inspect_fields(source.as_bytes(), &budget).unwrap();
     assert_eq!(errors, []);
+    let mut seat = SnapshotResourcePolicy::default();
+    let counted = needs(source.as_bytes(), seat).unwrap();
+    assert_eq!(counted.payload_bytes, source.len());
+    assert!(counted.decode_items > 0 && counted.transient_bytes > source.len());
+    // A seat whose own counts are too small still learns the value that it needs.
+    seat.max_decode_items = NonZeroUsize::MIN;
+    seat.max_transient_bytes = NonZeroUsize::MIN;
+    assert_eq!(needs(source.as_bytes(), seat), Ok(counted));
+    // Its limits for one string or for the depth are refusals.
+    seat.max_decode_depth = NonZeroUsize::MIN;
+    assert_eq!(needs(source.as_bytes(), seat).unwrap_err().code(), 207);
+    assert_eq!(needs(b"{}", seat).unwrap_err().code(), 207);
     assert!(
         inspect_contract_fields(source.as_bytes(), &budget)
             .unwrap()

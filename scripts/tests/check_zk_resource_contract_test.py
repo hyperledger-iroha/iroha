@@ -1455,9 +1455,9 @@ def test_stock_replay_and_settlement_share_the_game_product_limits() -> None:
     assert limits["crates/iroha_data_model/src/game.rs"]["GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1"] == (
         "512 * 1024"
     )
-    assert limits["crates/iroha_core/src/gas.rs"]["STOCK_MAX_SLOT_TICKS"] == (
-        "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64 * 8"
-    )
+    gas = limits["crates/iroha_core/src/gas.rs"]
+    assert gas["STOCK_MAX_DRIVERS"] == "iroha_data_model::execution_proofs::RACE_MAX_PLAYERS_V1 as u64"
+    assert gas["STOCK_MAX_TICKS"] == "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64"
 
 
 def test_pq_archive_quorum_tracks_the_same_fault_bound_as_the_committee() -> None:
@@ -5298,11 +5298,52 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     key_width, key_reason = holders[keys, "WIDTH"]
     assert "fixed 42-column order and 37-column bit traces" in key_reason
     assert terms[keys] == key_width["term_of"]
+    # Both KEY sites name the RAM-LFE backend. The conservative import scan
+    # also pins the public ballot constant of the same name.
+    ram = "crates/iroha_core_zk/src/ram_lfe_proof"
+    backend = (f"{ram}/backend.rs", "PAD_BYTES")
+    ballot = ("crates/iroha_parliament_ballot_proof/src/proving.rs", "PAD_BYTES")
+    users = [f"{ram}/circuit.rs", f"{ram}/execution.rs"]
+    for key, expr, reason in (
+        (backend, "LEVEL.bytes()", "Fixed byte padding and the corresponding bit widths"),
+        (ballot, "32", "The import scan reaches the ballot proof pad under the same name"),
+    ):
+        holder, classification = holders[key]
+        assert holder["exprs"] == {"PAD_BYTES": expr}
+        assert excluded_terms[key] == [f"{user}: KEY" for user in users]
+        assert classification.startswith(reason)
+    for user in users:
+        holder, classification = holders[user, "KEY"]
+        assert holder["exprs"] == {"KEY": "backend::PAD_BYTES * 8"}
+        assert classification == holders[backend][1]
+    frames = f"{ram}/execution/frames.rs"
+    crc = (frames, "CRC")
+    holder, classification = holders[crc]
+    assert holder["exprs"] == {"HEADER": "CRC + 9", "CRC": "31"}
+    assert excluded_terms[crc] == [f"{frames}: HEADER"]
+    assert classification.startswith("Offsets in the canonical RAM-LFE frame header")
+    payload = ("crates/sorafs_manifest/src/da.rs", "MAX_PAYLOAD_BYTES")
+    assert excluded_terms[payload] == ["crates/iroha_torii_shared/src/da/upload.rs: DA_UPLOAD_MAX_BYTES"]
+    assert holders[payload][0]["exprs"]["MAX_PAYLOAD_BYTES"] == "64 * 1024 * 1024"
+    assert holders[payload][1].startswith("Torii's data-availability ingest")
+    # The lane record imports Sumeragi's SIGNATURE_LEN. The scan also follows
+    # the identically named public constants of the other signature suites.
+    signatures = {
+        (bls, "SIGNATURE_LEN"): "96",
+        (mldsa, "SIGNATURE_LEN"): "ML_DSA_65_SIGNATURE_BYTES",
+        ("crates/iroha_crypto/src/signature/mldsa_settlement.rs", "SIGNATURE_LEN"): "ML_DSA_65_SIGNATURE_BYTES",
+        ("crates/iroha_sccp/src/v1/committee.rs", "SIGNATURE_LEN"): "96",
+    }
+    for key, width in signatures.items():
+        assert excluded_terms[key] == ["crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"]
+        assert holders[key][0]["exprs"] == {"SIGNATURE_LEN": width}
+        assert holders[key][1].startswith("These constants specify the exact signature widths")
     # Every other term retains the general term classification.
+    dedicated = {geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc, payload, *por_terms, *signatures}
     for key in excluded_terms:
         if key[0] == keys:
             assert holders[key] == (key_width, key_reason)
-        elif key not in (geometry_term, swap_depth, slots, pin_margin) and key not in por_terms:
+        elif key not in dedicated:
             assert holders[key][1].startswith("Terms of excluded limits"), key
     # The cases a reviewer would try: a term of a product limit, of a limit function, of a
     # limit of another crate and of another term.
@@ -5393,6 +5434,30 @@ def _recorded_literal_sites(contract: dict | None = None) -> dict:
     }
 
 
+def test_resource_owners_and_literal_sites_are_unique() -> None:
+    """Do not let a second classification hide behind a dictionary lookup."""
+    owners = [
+        (owner["path"], owner["kind"], owner["symbol"], tuple(CHECKER["_owner_anchors"](owner)))
+        for item in CONTRACT["bounds"]
+        for owner in [item["owner"]]
+    ]
+    section = CONTRACT["completeness"]
+    excluded = [
+        (CHECKER["_scope_key"](holder), symbol)
+        for group in section["excluded"]
+        for holder in group.get("files", [group])
+        for symbol in holder["symbols"]
+    ]
+    sites = [
+        (holder["path"], text)
+        for group in section["literals"]["groups"]
+        for holder in group["files"]
+        for text in holder["sites"]
+    ]
+    for records in (owners, excluded, sites):
+        assert len(set(records)) == len(records)
+
+
 def test_state_scan_fee_records_and_sponsor_work_have_enforced_limits() -> None:
     """Retain both fee eligibility checks and the individual sponsor work caps."""
     for identifier, symbol, value, occurrences in (
@@ -5427,10 +5492,16 @@ def test_oracle_window_and_proxy_capacity_limits_are_distinct() -> None:
     for symbol, expression in (("MAX_WINDOWS", "64"), ("MAX_PROVIDER_ROWS", "1024")):
         assert pinned[symbol] == CHECKER["scope_expression"](source, scope, symbol, "test") == expression
     recorded = _recorded_literal_sites()
-    assert recorded[
-        "crates/iroha_torii/src/torii_proxy_response_bounds.rs",
-        "body.capacity().saturating_mul(2).clamp(next_len, ceiling)",
-    ] == 1
+    growth = "body.capacity().saturating_mul(2).clamp(next_len, ceiling)"
+    proxy = "crates/iroha_torii/src/torii_proxy_response_bounds.rs"
+    assert (proxy, growth) not in recorded
+    assert "append_admitted_http_frame(body, chunk, next_len, ceiling)" in CHECKER["_read"](ROOT, proxy, "test")
+    for owner, expression in (
+        ("crates/iroha_torii/src/lib.rs", growth),
+        ("crates/iroha_torii/src/routing.rs", "out.capacity().saturating_mul(2).max(512)"),
+    ):
+        assert recorded[owner, expression] == 1
+        assert CHECKER["_read"](ROOT, owner, "test").count(expression) == 1
     assert recorded[
         "crates/iroha_data_model/src/identifier.rs", "expires - self.verified_at_ms <= 120_000"
     ] == 1

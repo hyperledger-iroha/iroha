@@ -20,7 +20,6 @@ WHEEL_PATH=""
 WHEEL_SEAL=""
 SDK_WHEEL_PATH=""
 SDK_WHEEL_SEAL=""
-TEMPORARY_WORKSPACE_LOCK=0
 
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONNOUSERSITE=1
@@ -488,14 +487,14 @@ PY
 }
 
 assert_expected_venv_distributions() {
-  local include_sdk="$1"
-  # Both calls follow the hash-locked install and startup-file inspection.
+  local phase="$1"
+  # All three phases follow the hash-locked install and startup-file inspection.
   # Evaluate markers with the private interpreter and its pinned packaging.
   "${VENV_DIR}/bin/python" -I -B - \
     "${VENV_DIR}" \
     "${REQUIREMENTS_LOCKFILE}" \
     "${BOOTSTRAP_VENV_DISTRIBUTIONS}" \
-    "${include_sdk}" <<'PY'
+    "${phase}" <<'PY'
 import importlib.metadata
 import json
 import re
@@ -508,7 +507,9 @@ from packaging.utils import canonicalize_name
 root = Path(sys.argv[1]).resolve(strict=True)
 requirements = Path(sys.argv[2]).read_text(encoding="utf-8")
 baseline = set(json.loads(sys.argv[3]))
-include_sdk = sys.argv[4] == "1"
+phase = sys.argv[4]
+if phase not in {"0", "1", "2"}:
+    raise SystemExit("error: unknown private wheel installation phase")
 
 
 locked = {}
@@ -537,8 +538,10 @@ for line in requirements.replace("\\\n", " ").splitlines():
 if not locked:
     raise SystemExit("error: requirements lock contains no pinned distributions")
 expected = (baseline - declared) | set(locked)
-if include_sdk:
+if phase in {"1", "2"}:
     expected.update(("iroha-native", "iroha-python"))
+if phase == "2":
+    expected.update(("iroha-norito", "iroha-torii-client"))
 
 site_roots = sorted(
     path.resolve(strict=True)
@@ -753,6 +756,12 @@ verify_installed_wheel() {
     "${SDK_WHEEL_SEAL}"
 }
 
+verify_dependency_wheels() {
+  "${VENV_DIR}/bin/python" -I -B \
+    "${SCRIPT_DIR}/verify_privacy_python_wheel.py" \
+    "$1" "${ROOT_DIR}" "${PRIVATE_CARGO_WRAPPER_DIR}/dependencies" "${@:2}"
+}
+
 preflight_private_wheel() {
   "${VENV_DIR}/bin/python" -I -B \
     "${SCRIPT_DIR}/verify_privacy_python_wheel.py" \
@@ -907,6 +916,23 @@ PRIVATE_CARGO_WRAPPER_DIR="$(
   mktemp -d "${TMPDIR:-/tmp}/iroha-privacy-sdk-cargo.XXXXXX"
 )"
 PRIVATE_CARGO_WRAPPER_DIR="$(cd "${PRIVATE_CARGO_WRAPPER_DIR}" && pwd -P)"
+# A policy capture can fail before the full set of inputs exists. Clean up
+# from the start and enable final revalidation once setup is complete.
+CHECK_INPUTS_ON_EXIT=0
+trap '
+  CLEANUP_STATUS=$?
+  trap - EXIT HUP INT TERM
+  if [[ "${CHECK_INPUTS_ON_EXIT}" == 1 ]] && ! assert_privacy_sdk_inputs_unchanged; then
+    CLEANUP_STATUS=1
+  fi
+  if [[ -n "${PRIVATE_CARGO_WRAPPER_DIR:-}" && -d "${PRIVATE_CARGO_WRAPPER_DIR}" ]]; then
+    rm -rf -- "${PRIVATE_CARGO_WRAPPER_DIR}"
+  fi
+  exit "${CLEANUP_STATUS}"
+' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 PRIVATE_CARGO_AUDIT_PATH="${PRIVATE_CARGO_WRAPPER_DIR}/invocations"
 PRIVATE_CARGO_TARGET_DIR="${PRIVATE_CARGO_WRAPPER_DIR}/target"
 PRIVATE_WHEEL_DIR="${PRIVATE_CARGO_WRAPPER_DIR}/native-wheels"
@@ -919,21 +945,25 @@ PRIVATE_WHEEL_DIR="$(cd "${PRIVATE_WHEEL_DIR}" && pwd -P)"
 PRIVATE_SDK_WHEEL_DIR="$(cd "${PRIVATE_SDK_WHEEL_DIR}" && pwd -P)"
 configure_private_cargo_home
 export IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME="${CARGO_HOME}"
-export IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME_DIRECTORY_STATE="$(
+IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME_DIRECTORY_STATE="$(
   privacy_sdk_capture_directory_state "${CARGO_HOME}" "${PYTHON_BIN}"
 )"
-export IROHA_PRIVACY_AUTHENTICATED_CARGO_REGISTRY_LINK_STATE="$(
+export IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME_DIRECTORY_STATE
+IROHA_PRIVACY_AUTHENTICATED_CARGO_REGISTRY_LINK_STATE="$(
   privacy_sdk_capture_cargo_cache_component_state \
     "${CARGO_HOME}" registry "${PYTHON_BIN}"
 )"
-export IROHA_PRIVACY_AUTHENTICATED_CARGO_GIT_LINK_STATE="$(
+export IROHA_PRIVACY_AUTHENTICATED_CARGO_REGISTRY_LINK_STATE
+IROHA_PRIVACY_AUTHENTICATED_CARGO_GIT_LINK_STATE="$(
   privacy_sdk_capture_cargo_cache_component_state \
     "${CARGO_HOME}" git "${PYTHON_BIN}"
 )"
-export IROHA_PRIVACY_AUTHENTICATED_CARGO_TARGET_DIRECTORY_STATE="$(
+export IROHA_PRIVACY_AUTHENTICATED_CARGO_GIT_LINK_STATE
+IROHA_PRIVACY_AUTHENTICATED_CARGO_TARGET_DIRECTORY_STATE="$(
   privacy_sdk_capture_directory_state \
     "${PRIVATE_CARGO_TARGET_DIR}" "${PYTHON_BIN}"
 )"
+export IROHA_PRIVACY_AUTHENTICATED_CARGO_TARGET_DIRECTORY_STATE
 ln -s "${SCRIPT_DIR}/privacy_sdk_cargo_wrapper.sh" \
   "${PRIVATE_CARGO_WRAPPER_DIR}/cargo"
 AUTHENTICATED_TOOLCHAIN_BIN="$(dirname "${IROHA_PRIVACY_AUTHENTICATED_RUSTC_PATH}")"
@@ -1031,21 +1061,7 @@ assert_privacy_sdk_inputs_unchanged() {
   return "${status}"
 }
 
-cleanup_privacy_sdk_cargo_wrapper() {
-  local status=$?
-  trap - EXIT HUP INT TERM
-  if ! assert_privacy_sdk_inputs_unchanged; then
-    status=1
-  fi
-  if [[ -n "${PRIVATE_CARGO_WRAPPER_DIR:-}" && -d "${PRIVATE_CARGO_WRAPPER_DIR}" ]]; then
-    rm -rf -- "${PRIVATE_CARGO_WRAPPER_DIR}"
-  fi
-  exit "${status}"
-}
-trap cleanup_privacy_sdk_cargo_wrapper EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+CHECK_INPUTS_ON_EXIT=1
 
 assert_privacy_sdk_inputs_unchanged
 
@@ -1137,7 +1153,7 @@ case "${IROHA_PRIVACY_AUTHENTICATED_RUST_TOOLCHAIN_SELECTOR}" in
     ;;
 esac
 export IROHA_PRIVACY_AUTHENTICATED_MATURIN_PYO3_CONFIG_PATH="${PRIVATE_CARGO_TARGET_DIR}/maturin/pyo3-config-${AUTHENTICATED_RUST_HOST_TRIPLE}-3.12-abi3.txt"
-export IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY="$(
+IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY="$(
   printf 'v1|%s|%s|%s|%s|%s|%s|%s' \
     "${IROHA_PRIVACY_AUTHENTICATED_RUST_TOOLCHAIN_SELECTOR}" \
     "${IROHA_PRIVACY_AUTHENTICATED_CARGO_TARGET_DIR}" \
@@ -1147,6 +1163,7 @@ export IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY="$(
     "${IROHA_PRIVACY_AUTHENTICATED_PYO3_PYTHON}" \
     "${IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION}"
 )"
+export IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY
 
 # Unconditional in both production and the explicit inert command harness. The
 # real CLI requires the existing complete, clean, committed source identity.
@@ -1243,8 +1260,19 @@ NATIVE_ABI_MANIFEST="${PRIVATE_CARGO_WRAPPER_DIR}/python-native-abi.json"
   --python "${VENV_DIR}/bin/python"
 assert_privacy_sdk_inputs_unchanged
 
+# Isolated installed tests resolve all four owners from the private venv.
+DEPENDENCY_PIN="$(verify_dependency_wheels --install-dependencies)"
+if [[ ! "${DEPENDENCY_PIN}" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "error: invalid installed dependency pin" >&2
+  exit 1
+fi
+assert_no_python_startup_injection
+if [[ "${TEST_MODE}" == "0" ]]; then
+  assert_expected_venv_distributions 2
+fi
+assert_privacy_sdk_inputs_unchanged
+
 export IROHA_PYTHON_TEST_INSTALLED_PACKAGE=1
-export PYTHONPATH="${ROOT_DIR}/python/norito_py/src:${ROOT_DIR}/python"
 NATIVE_TEST_XML="${PRIVATE_CARGO_WRAPPER_DIR}/installed-tests.xml"
 PYTEST_STATUS=0
 "${VENV_DIR}/bin/python" -I -B -m pytest -q \
@@ -1264,6 +1292,17 @@ PYTEST_STATUS=0
   "${ROOT_DIR}/scripts/tests/check_privacy_jvm_native_gate_test.py" \
   "${ROOT_DIR}/scripts/tests/check_privacy_python_witness_boundary_test.py" || PYTEST_STATUS=$?
 assert_privacy_sdk_inputs_unchanged
+assert_no_python_startup_injection
+if [[ "${TEST_MODE}" == "0" ]]; then
+  assert_expected_venv_distributions 2
+fi
+verify_dependency_wheels --check-dependencies "${DEPENDENCY_PIN}"
+assert_privacy_sdk_inputs_unchanged
+VERIFIED_NATIVE_PATH="$(verify_installed_wheel)"
+if [[ "${VERIFIED_NATIVE_PATH}" != "${INSTALLED_NATIVE_PATH}" ]]; then
+  echo "error: installed native path changed during Python SDK tests" >&2
+  exit 1
+fi
 
 "${VENV_DIR}/bin/python" -I -S "${ABI_CHECKER}" verify \
   --artifact "${INSTALLED_NATIVE_PATH}" \
@@ -1282,6 +1321,7 @@ if [[ -n "${EVIDENCE_OUTPUT}" ]]; then
     --native "${INSTALLED_NATIVE_PATH}" \
     --native-wheel "${WHEEL_PATH}" --native-wheel-seal "${WHEEL_SEAL}" \
     --sdk-wheel "${SDK_WHEEL_PATH}" --sdk-wheel-seal "${SDK_WHEEL_SEAL}" \
+    --dependency-pin "${DEPENDENCY_PIN}" \
     --manifest "${NATIVE_ABI_MANIFEST}" --source-pin "${SOURCE_BEFORE_PIN}" \
     --tests "${NATIVE_TEST_XML}" --test-exit "${PYTEST_STATUS}" \
     --cargo-audit "${PRIVATE_CARGO_AUDIT_PATH}"

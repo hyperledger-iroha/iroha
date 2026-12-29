@@ -17,6 +17,12 @@ structure Payload extends LifecycleAccount.Identity where
   /-- The controller the registration reveals (`NewAccount::controller`). -/
   controller : Option Rekey.Admission.Controller
 
+/-- Only the root kind is inspected by multisig admission. -/
+inductive ExecutionRoot where
+  | global
+  | dataspace
+  deriving DecidableEq, Inhabited
+
 structure State where
   ctx : Metadata.Context
   header : Nat
@@ -37,6 +43,9 @@ structure State where
   /-- The account admission chain parameter: absence selects the Rust default, a failed decode
   is an error. -/
   admission : Except Err (Option Iroha.Isi.Asset.Admission.Policy)
+  /-- Authenticated root kind. Missing or malformed scope projects to `none`.
+  Local resource deferrals are outside the completed instruction model. -/
+  executionRoot : Option ExecutionRoot
   /-- `implicit_account_creations_in_tx`. -/
   createdTx : Nat
   /-- The controller records (`World::account_controllers`). -/

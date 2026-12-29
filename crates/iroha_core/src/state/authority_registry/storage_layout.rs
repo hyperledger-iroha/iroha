@@ -51,6 +51,13 @@ struct ChangedSincePin {
 /// and all reachable changed Rust types in the fresh-genesis evidence.
 const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
     ChangedSincePin {
+        // A fresh revision can include a precise payment or beneficiary fee limit.
+        name: "iroha_data_model::nexus::fee_sponsor_program::FeeSponsorRuleSelector",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::FeeSponsorRuleSelector,
+        >,
+    },
+    ChangedSincePin {
         // The genesis-selected PqV1 variant reaches every stored epoch authorization.
         name: "iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1",
         reached_by: iroha_schema::MetaMap::contains_key::<
@@ -69,13 +76,6 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         name: "iroha_data_model::nexus::ValidatorCommitteeTransitionV1",
         reached_by: iroha_schema::MetaMap::contains_key::<
             iroha_data_model::nexus::ValidatorCommitteeTransitionV1,
-        >,
-    },
-    ChangedSincePin {
-        // Fresh revisions can restrict a private payment and a beneficiary's epoch spend.
-        name: "iroha_data_model::nexus::fee_sponsor_program::FeeSponsorRuleSelector",
-        reached_by: iroha_schema::MetaMap::contains_key::<
-            iroha_data_model::nexus::FeeSponsorRuleSelector,
         >,
     },
     ChangedSincePin {
@@ -354,8 +354,8 @@ fn governed_table_programs_cover_the_exact_source_and_target_positions() {
             writeln!(evidence, "{destination}\t{position}\t{successor}").unwrap();
         }
     }
-    assert_eq!(seen.len(), 54);
-    assert_eq!(evidence.lines().count(), 29);
+    assert_eq!(seen.len(), 56);
+    assert_eq!(evidence.lines().count(), 30);
     assert_eq!(
         evidence,
         include_str!(concat!(
@@ -459,6 +459,11 @@ fn printer_reproduces_every_pinned_row_outside_the_types_changed_since_the_pin()
             structure.contains_key::<iroha_data_model::game::SignedGameCheckpointV1>(),
             (namespace, position) == ("world.game_sessions", "value"),
             "only the game session value stores the signed checkpoint"
+        );
+        assert_eq!(
+            structure.contains_key::<iroha_data_model::nexus::FeeSponsorRuleSelector>(),
+            (namespace, position) == ("world.fee_sponsor_program_revisions", "value"),
+            "only fee sponsor revision values store sponsor rule selectors"
         );
         let changes = changed_types(&structure);
         if changes.is_empty() {

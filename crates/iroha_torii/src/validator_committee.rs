@@ -8,7 +8,9 @@ use iroha_core::{
     },
     state::{StateReadOnly, WorldReadOnly},
     sumeragi::certified_chain::CertifiedChain,
-    validator_committee_evidence::validate_validator_committee_selection_binding_v1,
+    validator_committee_evidence::{
+        CommitteeDecisionV1, validate_validator_committee_selection_binding_v1,
+    },
 };
 #[cfg(test)]
 use iroha_data_model::Registrable as _;
@@ -162,8 +164,12 @@ fn load(
             )?;
             resolved_epoch = Some(epoch);
             transition = state.world().validator_committee_transitions().get(&epoch);
+            // A selection at an archived Taira height has no current-format block to walk to.
             transition
-                .filter(|row| row.preparation.selection_height != height)
+                .filter(|row| {
+                    row.preparation.selection_height != height
+                        && row.preparation.selection_height >= reader.first_current_height()
+                })
                 .map(|row| {
                     usize::try_from(row.preparation.selection_height)
                         .ok()
@@ -176,19 +182,43 @@ fn load(
     let target_epoch = resolved_epoch.ok_or_else(unavailable)?;
     let latest_finality =
         NativeFinalityArtifact::from_block(latest.block(), limits).map_err(artifact_error)?;
+    // The audited archive serves the original frame of that selection, with its own quorum
+    // verified, which is what this route returned before the network changed its block format.
+    let archived = transition
+        .map(|row| row.preparation.selection_height)
+        .filter(|selection| *selection < reader.first_current_height())
+        .map(|selection| {
+            let decision = reader.archived(selection).map_err(|error| {
+                query_error(
+                    error.map_rejection(|error| QueryExecutionFail::Conversion(error.to_string())),
+                )
+            })?;
+            let bytes = u64::try_from(decision.block_wire().len()).map_err(|_| capacity())?;
+            admit(1, bytes).map_err(query_error)?;
+            Ok::<_, Error>(decision)
+        })
+        .transpose()?;
     let outcome = &latest.commitment().schedule;
     let selected = transition
         .map(|transition| {
             let selecting = historical.as_ref().unwrap_or(&latest);
+            let decision = archived
+                .as_ref()
+                .map_or_else(|| CommitteeDecisionV1::from(selecting), Into::into);
             validate_validator_committee_selection_binding_v1(
                 transition,
-                selecting,
+                decision,
                 &latest,
                 target_epoch,
             )
             .map_err(invalid)?;
-            let selecting_finality = NativeFinalityArtifact::from_block(selecting.block(), limits)
-                .map_err(artifact_error)?;
+            let selecting_finality = match &archived {
+                Some(decision) => NativeFinalityArtifact {
+                    block_wire: decision.block_wire().to_vec(),
+                },
+                None => NativeFinalityArtifact::from_block(selecting.block(), limits)
+                    .map_err(artifact_error)?,
+            };
             let selection = ValidatorCommitteeSelectionStatusV1 {
                 transition: admitted_copy(transition, limits.block_bytes)?,
                 selecting_finality,
@@ -723,6 +753,41 @@ mod tests {
             "capacity refusal must preserve canonical storage for retry"
         );
     }
+    #[test]
+    fn validator_committee_status_answers_on_a_store_adopted_from_the_original_network() {
+        use iroha_core::sumeragi::certified_chain::AdoptedTairaStore;
+        let envelope = CommitteeMemoryEnvelope::new(48 * 1024 * 1024, usize::MAX).unwrap();
+        // State stands at A+1, and then two blocks later.
+        for committed in [1, 3] {
+            let store = AdoptedTairaStore::new(3, committed);
+            let view = store.state().view();
+            let tip = store.last_archived() + u64::try_from(committed).unwrap();
+            let read = |limits: NativeFinalityLimits| {
+                norito::core::with_decode_limits_scope(limits.decode_limits().unwrap(), || {
+                    load(&view, None, limits)
+                })
+            };
+            let status = read(envelope.limits).unwrap();
+            assert_eq!(&status.network_id, view.network_id());
+            assert_eq!(
+                status.latest_finality.block_wire,
+                store.block(tip).encode_wire().unwrap()
+            );
+            assert!(status.selected.is_none());
+            assert!(status.pending_beacon_session.is_none());
+            // The archive root is admitted from the same request allowance as signed genesis.
+            assert!(matches!(
+                read(NativeFinalityLimits {
+                    block_count: 1,
+                    ..envelope.limits
+                }),
+                Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                    QueryExecutionFail::CapacityLimit
+                )))
+            ));
+        }
+    }
+
     #[test]
     fn committee_copy_charges_one_frame_and_its_independently_measured_decoded_graph() {
         let source = vec![0x37_u8; 64];

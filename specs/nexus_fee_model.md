@@ -369,6 +369,34 @@ canonical keys, but generic IVM state syscalls cannot create, overwrite, or
 delete them; updates must pass through the validating native allocation and fee
 settlement paths.
 
+## Stock race terms
+
+A Stock race moves small stakes and replays a large public input. At the shipped
+rates (0.001 XOR per instruction and 0.00005 XOR per gas unit) one settlement
+costs about 61 XOR, whatever the stake. `iroha_data_model::nexus` therefore
+defines two governed records for a Global root:
+
+- `stock_race_tariff` lowers the instruction rate to 0.0001 XOR and the gas rate
+  to 0.000000005 XOR. It keeps every other field of the current policy. An
+  account without a sponsor can then settle, claim and answer a full dispute for
+  less than the 1 XOR that it can win.
+- `stock_race_sponsor_revision` builds an `enrolled_only` program revision for
+  Open, Join, Start, Checkpoint, Settle, Claim and Expire. Its budgets are whole
+  races at the current rates. Forced dispute steps are left out, because a driver
+  who stalls could otherwise spend the program's money.
+
+The sponsor is an addition. A paused, empty or exhausted program never prevents
+an account that pays its own fee from settling or claiming.
+
+The lower tariff applies to every transaction on the root, not only to races. A
+full block of gas also becomes cheap, so operators must judge that effect before
+they enact it. Gas weights and block limits do not change.
+
+`taira_stock_race_fees` prints the tariff, its exact rollback and the sponsor
+revision from the body of `GET /v1/parameters`. It sends nothing. A revision can
+be staged only after the Stock definitions are active, because the root must have
+selected every instruction that the revision names.
+
 ## Reservations and settlement
 
 Queue admission reserves the deterministic quoted maxima authorized by the signed
@@ -379,17 +407,26 @@ Reservations are released on every queue exit: routing or push failure,
 rejection, expiry/culling, proposal removal, queue clearing, and commit.
 Rechecks subtract existing reservations before admitting another transaction.
 
-When a direct authority call lacks the quoted XOR maximum, the active
-`dlmm_router::dlmm.universal` instance can supply XOR within the same
-transaction. Admission checks the reviewed router code hash, lifecycle,
-unpaused state, network XOR definition, input balance and permissions.
-Only `route_swap` with `input_is_base = 0` and `route_exact_in_quote` qualify.
-All fee components must resolve to one global network XOR balance. The
-signed limits and actual opening balance remain unchanged. A new router
-image requires review and a matching runtime pin.
+A wallet can directly sign a swap on the active reviewed
+`dlmm_router::dlmm.universal` or `dlmm_pool::dlmm.universal` instance
+without a trading role or transfer grant. The immutable root call authorizes
+one input debit from the signer's global balance to the invoked subject.
+The asset and quantity must match the signed direction and arguments.
+Only the generic pool call `swap_exact_in` can use a partial amount.
+Batches, triggers, attachments and nested invocations cannot use this
+consent. Each new image requires review and a matching runtime pin.
+
+A direct authority-paid sale of the quote asset into global network XOR
+can cover the quoted fee shortfall from its output. The router accepts
+`route_swap` with `input_is_base = 0` and `route_exact_in_quote`. The pool
+accepts `swap_exact_in_quote` and `swap_exact_in` with the quote asset.
+Admission checks the code hash, lifecycle, custody account, router pause
+state where applicable, network XOR definition and spendable input.
+All fee components must resolve to one global network XOR balance.
+The signed limits and actual opening balance remain unchanged.
 
 For such a call the queue holds the signed input once and permits one
-pending sale relying on proceeds per authority. After the router credits
+pending sale relying on proceeds per authority. After the contract credits
 the trader, normal fee settlement must succeed and leave at least the
 opening XOR balance. A shortfall rejects the business overlay. The usual
 rejection fee attempt can use only pre-swap funds and may itself fail

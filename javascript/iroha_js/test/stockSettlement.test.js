@@ -10,7 +10,7 @@ import { browserSignedTransactionHashHex, browserTransactionPayloadHashHex } fro
 import {
   approveStockSettlementInWalletV1, approveStockSettlementV1, reviewStockSettlementV1,
 } from "../src/stockSettlement.js";
-import { accounts, addresses, fixture, hash, identity, publicKey, sessionId } from "./helpers/stockWallet.js";
+import { accounts, addresses, fixture, hash, identity, publicKey, sessionId, sponsorProgram } from "./helpers/stockWallet.js";
 
 const { networkId, networkPrefix, baseUrl } = identity;
 
@@ -80,6 +80,31 @@ test("rejects a valid classical account, altered signing key or unpinned identit
     { xorAssetDefinition: "6TEAJqbb8oEPmLncoNiMRbLEK6tw" }, { maxFee: "0.1" },
   ]) await assert.rejects(approveStockSettlementV1(payload, { ...f.pins, ...overrides }, f.wallet));
   assert.deepEqual(f.calls, []);
+});
+
+test("a sponsor pays for settlement only when the wallet selected that exact program", async () => {
+  const f = fixture();
+  const { sponsorIdentity, programId } = sponsorProgram;
+  const feeSponsor = { programId, programRevision: "2" };
+  const feePayment = { ...f.feePayment, payer: "sponsor", ...feeSponsor };
+  const review = await reviewStockSettlementV1(f.payload({ feePayment, sponsorIdentity }), { ...f.pins, sponsorIdentity, feeSponsor }, f.wallet);
+  assert.deepEqual(review.feeSponsor, feeSponsor);
+  assert.equal(review.maxFee, f.pins.maxFee);
+  assert.equal(Object.hasOwn(await reviewStockSettlementV1(f.payload(), f.pins, f.wallet), "feeSponsor"), false);
+
+  const refused = fixture();
+  for (const [payment, selected] of [
+    [feePayment, undefined], [f.feePayment, feeSponsor],
+    [feePayment, { ...feeSponsor, programRevision: "3" }],
+    [{ ...feePayment, chargeLimits: [{ ...feePayment.chargeLimits[0], maxAmount: "0.26" }] }, feeSponsor],
+  ]) {
+    await assert.rejects(approveStockSettlementV1(refused.payload({ feePayment: payment, sponsorIdentity }),
+      { ...refused.pins, sponsorIdentity, ...(selected && { feeSponsor: selected }) }, refused.wallet));
+  }
+  // An uninspected sponsor cannot be encoded in a browser.
+  assert.throws(() => refused.payload({ feePayment }), /sponsor is not a/);
+  assert.throws(() => refused.payload({ feePayment, sponsorIdentity: { ...sponsorIdentity } }), /native inspection failed/);
+  assert.deepEqual(refused.calls, []);
 });
 
 test("rejects mixed instructions, fee changes, extra fields, oversized, invalid and stale transactions", async () => {

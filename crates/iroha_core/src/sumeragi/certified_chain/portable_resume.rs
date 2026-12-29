@@ -7,10 +7,11 @@
 //! a proof-capturing cursor starts its local source fence from the sealed portable identity
 //! ([`portable_proof_source`]), which the final source join rewalks from the durable proof.
 
-use super::*;
-use iroha_data_model::sumeragi_finality::{
-    ScheduledConfig, ScheduledSlot, VerifiedPortableCheckpointV1,
+use super::{
+    sealed_parent::{AuthorityOwner, SealedParent},
+    *,
 };
+use iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1;
 
 /// Reverify the installed portable cut against the same original State publication.
 /// This lends certified metadata only; callers cannot obtain native body custody at H.
@@ -125,125 +126,47 @@ impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
     }
 }
 
-/// Only a verified transferred parent can construct this predecessor owner.
-pub(super) struct PortableParent {
-    tip: ParentProjection,
-    schedule: schedule::ConsensusSchedule,
-    authority: PrefixAuthority,
-    pub(super) validation: EpochValidationScope,
-}
-
-/// The AMX reader keeps the parent alive across native successor refusals.
-pub(super) enum PortableReader<'a> {
-    Original,
-    Query,
-    Amx(&'a iroha_allocation::AllocationBudget),
-}
-
-impl PortableParent {
-    pub(super) fn from_sealed(
-        sealed: &VerifiedPortableCheckpointV1,
-        instance: Hash32,
-        scope: SumeragiRootScope,
-        reader: PortableReader<'_>,
-    ) -> Result<Self, ExecutionAttemptError<ChainReadError>> {
-        let parent = sealed.checkpoint();
-        let height = parent.header().height().get();
-        let outcome = &parent.certified_result().commitment().schedule;
-        if parent.root_scope() != scope || sealed.successor_header().instance != instance {
-            return Err(ChainReadError::WrongInstance { height }.into());
-        }
-        let params = sealed.predecessor().map_or_else(
-            || *outcome.next.params(),
-            |previous| {
-                *previous
-                    .certified_result()
-                    .commitment()
-                    .schedule
-                    .next
-                    .params()
-            },
-        );
-        // These exact three slots were authenticated by the portable cursor. Account for
-        // each actual cloned epoch graph before reconstructing the native schedule window.
-        norito::core::reserve_decode_allocation(3 * std::mem::size_of::<ScheduledSlot>())
-            .map_err(|error| read_decode_error(height, error))?;
-        query_reader::admit_epoch_clone(&outcome.current, height)?;
-        for slot in [&outcome.next, &outcome.after_next] {
-            if let ScheduledSlot::Ready(config) = slot {
-                query_reader::admit_epoch_clone(&config.epoch, height)?;
-            }
-        }
-        let schedule = schedule::ConsensusSchedule::from_owned_entries(vec![
-            ScheduledSlot::Ready(ScheduledConfig {
-                height,
-                epoch: outcome.current.clone(),
-                params,
-            }),
-            outcome.next.clone(),
-            outcome.after_next.clone(),
-        ])
-        .map_err(|error| ChainReadError::Committee {
+/// Only a verified transferred parent can lend this transient predecessor.
+pub(super) fn portable_parent(
+    sealed: &VerifiedPortableCheckpointV1,
+    instance: Hash32,
+    scope: SumeragiRootScope,
+    owner: AuthorityOwner<'_>,
+) -> Result<SealedParent, ExecutionAttemptError<ChainReadError>> {
+    let parent = sealed.checkpoint();
+    let height = parent.header().height().get();
+    let outcome = &parent.certified_result().commitment().schedule;
+    if parent.root_scope() != scope || sealed.successor_header().instance != instance {
+        return Err(ChainReadError::WrongInstance { height }.into());
+    }
+    let params = sealed.predecessor().map_or_else(
+        || *outcome.next.params(),
+        |previous| {
+            *previous
+                .certified_result()
+                .commitment()
+                .schedule
+                .next
+                .params()
+        },
+    );
+    // The portable cursor authenticated these exact three slots.
+    SealedParent::new(
+        ParentProjection {
             height,
-            reason: error.to_string(),
-        })?;
-        let mut validation = EpochValidationScope::new();
-        query_reader::admit_epoch_clone(&outcome.current, height)?;
-        norito::core::reserve_decode_arc_allocation::<VerifiedAuthority>()
-            .map_err(|error| read_decode_error(height, error))?;
-        let authority = match reader {
-            PortableReader::Query => PrefixAuthority::Transient(Arc::new(
-                VerifiedAuthority::new_query(outcome.current.clone(), height, &mut validation)?,
-            )),
-            PortableReader::Original => PrefixAuthority::Transient(Arc::new(
-                VerifiedAuthority::new(outcome.current.clone(), height, &mut validation)?,
-            )),
-            PortableReader::Amx(budget) => {
-                // An unchanged H+1 committee reuses this authority. It must already
-                // belong to the AMX reader's pool before the first native join.
-                schedule_custody::check_prefix(&schedule)?;
-                let current =
-                    schedule
-                        .ready(height)
-                        .map_err(|error| ChainReadError::Committee {
-                            height,
-                            reason: error.to_string(),
-                        })?;
-                PrefixAuthority::Funded(funded_authority::FundedPrefixAuthority::admit(
-                    current,
-                    height,
-                    &mut validation,
-                    budget,
-                )?)
-            }
-        };
-        Ok(Self {
-            tip: ParentProjection {
-                height,
-                iroha_hash: parent.header().hash(),
-                core_hash: parent.core_hash(),
-                result: parent.result(),
-                root_scope: scope,
-                beacon: ParentBeacon::from_checked(
-                    parent.certified_result().commitment(),
-                    parent.core_header(),
-                ),
-            },
-            schedule,
-            authority,
-            validation,
-        })
-    }
-
-    pub(super) fn borrowed(&mut self) -> PrefixRef<'_> {
-        PrefixRef {
-            tip: self.tip,
-            schedule: &self.schedule,
-            authority: &self.authority,
-            validation: &mut self.validation,
-            proof_source: None,
-        }
-    }
+            iroha_hash: parent.header().hash(),
+            core_hash: parent.core_hash(),
+            result: parent.result(),
+            root_scope: scope,
+            beacon: ParentBeacon::from_checked(
+                parent.certified_result().commitment(),
+                parent.core_header(),
+            ),
+        },
+        outcome,
+        params,
+        owner,
+    )
 }
 
 impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
@@ -254,11 +177,11 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
         let Some(sealed) = self.source.portable_checkpoint(target)? else {
             return Ok(None);
         };
-        let mut parent = PortableParent::from_sealed(
+        let mut parent = portable_parent(
             &sealed,
             self.instance,
             self.root_scope,
-            PortableReader::Original,
+            AuthorityOwner::Transient,
         )?;
         let height = sealed.successor_header().height;
         let original = read_frame_with_validation(
@@ -298,11 +221,11 @@ impl QueryCertifiedChain<'_> {
         let Some(sealed) = self.source.portable_checkpoint(target)? else {
             return Ok(None);
         };
-        let parent = PortableParent::from_sealed(
+        let parent = portable_parent(
             &sealed,
             self.instance,
             self.root_scope,
-            PortableReader::Query,
+            AuthorityOwner::Query,
         )?;
         // Only a proof-capturing cursor carries a source fence, as from signed genesis.
         let proof_source = self
@@ -321,6 +244,7 @@ impl QueryCertifiedChain<'_> {
                 sealed.successor_core_hash(),
                 sealed.successor_result_hash(),
             )),
+            taira_successor: None,
         }))
     }
 }

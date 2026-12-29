@@ -59,7 +59,149 @@ fn leaf(value: &impl NoritoSerialize) -> Vec<u8> {
 }
 
 #[test]
-fn selection_admits_exactly_seven_retained_programs_and_no_replacement_owner() {
+fn retained_sponsor_rows_bind_the_program_and_revision_and_refuse_new_terms() {
+    use crate::runtime::layout_upgrade::{Row, barrier, stage};
+    use iroha_data_model::{
+        nexus::{
+            FeeSponsorAssetBudget, FeeSponsorBeneficiaryLimit, FeeSponsorEligibility,
+            FeeSponsorNativeInstructionSelector, FeeSponsorProgramId, FeeSponsorProgramRevision,
+            FeeSponsorProgramRevisionKey, FeeSponsorRule, FeeSponsorRuleEffect,
+            FeeSponsorRuleSelector,
+        },
+        runtime::obligation::MigrationRecordV1,
+    };
+
+    let state = state();
+    let view = state.view();
+    let source = InstalledSource::bind(&view).unwrap();
+    let table = "world.fee_sponsor_program_revisions";
+    let storage = release_catalog().unwrap().world_storage[table];
+    let program = FeeSponsorProgramId::new(authority(), "shop".parse().unwrap());
+    let key = leaf(&FeeSponsorProgramRevisionKey::new(program.clone(), 2));
+    let mut revision = FeeSponsorProgramRevision {
+        program_id: program.clone(),
+        revision: 2,
+        eligibility: FeeSponsorEligibility::EnrolledOnly,
+        rules: vec![FeeSponsorRule {
+            id: "pay".parse().unwrap(),
+            effect: FeeSponsorRuleEffect::Allow,
+            selectors: vec![FeeSponsorRuleSelector::NativeInstruction(
+                FeeSponsorNativeInstructionSelector {
+                    wire_id: iroha_data_model::isi::TransferBox::WIRE_ID.into(),
+                    asset_definition_id: None,
+                },
+            )],
+        }],
+        asset_budgets: vec![FeeSponsorAssetBudget {
+            asset_definition_id: "66owaQmAQMuHxPzxUN3bqZ6FJfDa".parse().unwrap(),
+            per_transaction: 1u32.into(),
+            per_block: 10u32.into(),
+            per_program_epoch: 100u32.into(),
+            per_beneficiary_epoch: 5u32.into(),
+            reserve_floor: 1u32.into(),
+            epoch_length_blocks: std::num::NonZeroU64::new(100).unwrap(),
+        }],
+    };
+    revision.validate().unwrap();
+    let value = leaf(&revision);
+    source.check_retained_row(storage, &key, &value).unwrap();
+    let mut record = MigrationRecordV1::started(1);
+    let copied = stage(
+        source.network(),
+        table,
+        &record,
+        &[Row {
+            key: &key,
+            value: &value,
+        }],
+    )
+    .unwrap();
+    let [effect] = copied.effects.as_slice() else {
+        panic!("one row")
+    };
+    assert_eq!(
+        effect.namespace,
+        "world.fee_sponsor_program_revisions_governed_v1"
+    );
+    assert_eq!(effect.key, key);
+    assert_eq!(effect.value.as_ref(), Some(&value));
+    record.cursor = copied.cursor;
+    let mirrored = barrier(source.network(), table, &record, &key, Some(&value))
+        .unwrap()
+        .unwrap();
+    assert_eq!(&mirrored, effect);
+
+    // Keys without a corresponding value must also identify real revisions.
+    let zero = leaf(&FeeSponsorProgramRevisionKey::new(program.clone(), 0));
+    let mut invalid_cursor = record.clone();
+    invalid_cursor.cursor.clone_from(&zero);
+    assert_eq!(
+        stage(source.network(), table, &invalid_cursor, &[]),
+        Err(MigrationError::InvalidSource)
+    );
+    assert_eq!(
+        barrier(source.network(), table, &invalid_cursor, &key, None),
+        Err(MigrationError::InvalidSource)
+    );
+    assert_eq!(
+        barrier(source.network(), table, &record, &zero, None),
+        Err(MigrationError::InvalidSource)
+    );
+    let mut drain = record.clone();
+    drain.status = iroha_data_model::runtime::obligation::MigrationStatusV1::CutOver(3);
+    assert_eq!(
+        stage(
+            source.network(),
+            table,
+            &drain,
+            &[Row {
+                key: &zero,
+                value: &value,
+            }],
+        ),
+        Err(MigrationError::InvalidSource)
+    );
+
+    let other = FeeSponsorProgramId::new(authority(), "other".parse().unwrap());
+    revision.rules[0]
+        .selectors
+        .push(FeeSponsorRuleSelector::BeneficiaryLimit(
+            FeeSponsorBeneficiaryLimit {
+                beneficiary: authority(),
+                per_epoch: 2u32.into(),
+            },
+        ));
+    revision.validate().unwrap();
+    let new_terms = leaf(&revision);
+    for (k, v) in [
+        (leaf(&FeeSponsorProgramRevisionKey::new(program, 3)), &value),
+        (leaf(&FeeSponsorProgramRevisionKey::new(other, 2)), &value),
+        (key, &new_terms),
+    ] {
+        assert!(matches!(
+            source.check_retained_row(storage, &k, v),
+            Err(Rejected(MigrationError::InvalidSource))
+        ));
+        let start = MigrationRecordV1::started(1);
+        assert_eq!(
+            stage(
+                source.network(),
+                table,
+                &start,
+                &[Row { key: &k, value: v }]
+            ),
+            Err(MigrationError::InvalidSource)
+        );
+        record.cursor.clone_from(&k);
+        assert_eq!(
+            barrier(source.network(), table, &record, &k, Some(v)),
+            Err(MigrationError::InvalidSource)
+        );
+    }
+}
+
+#[test]
+fn selection_admits_exactly_eight_retained_programs_and_no_replacement_owner() {
     let state = state();
     let view = state.view();
     let source = InstalledSource::bind(&view).unwrap();
@@ -81,6 +223,7 @@ fn selection_admits_exactly_seven_retained_programs_and_no_replacement_owner() {
         [
             "triggers.data",
             "world.contract_manifests",
+            "world.fee_sponsor_program_revisions",
             "world.governance_proposals",
             "world.private_settlement_receipts",
             "world.private_settlement_staged_locks",

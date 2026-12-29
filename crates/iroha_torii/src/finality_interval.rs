@@ -85,6 +85,159 @@ impl Drop for RunningWorker {
     }
 }
 
+/// A single-proof GET with one `X-Iroha-Finality-Wait: next` header may wait
+/// for the next committed height for up to 400 ms and half its remaining budget.
+/// An optional single-proof read may arrive with the transaction, just before
+/// its carrier. At most one already-admitted read in this process can wait for
+/// that one publication. The notice confers no trust or right to a response.
+static NEXT_PUBLICATION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// At most one opt-in future-height reader waits in this process. Give that
+/// reader a head start over optional warmup for the same publication. No
+/// proof bytes, state owner or query admission are stored in this slot.
+struct ForegroundSlot {
+    reader: parking_lot::Mutex<Option<(std::sync::Weak<CoreState>, u64)>>,
+    released: tokio::sync::Notify,
+}
+
+static FOREGROUND: ForegroundSlot = ForegroundSlot::new();
+
+pub(super) struct ForegroundGuard<'a>(&'a ForegroundSlot);
+
+impl Drop for ForegroundGuard<'_> {
+    fn drop(&mut self) {
+        self.0.reader.lock().take();
+        self.0.released.notify_waiters();
+    }
+}
+
+impl ForegroundSlot {
+    const fn new() -> Self {
+        Self {
+            reader: parking_lot::Mutex::new(None),
+            released: tokio::sync::Notify::const_new(),
+        }
+    }
+
+    fn register(&self, state: &Arc<CoreState>, height: u64) -> Option<ForegroundGuard<'_>> {
+        let mut reader = self.reader.lock();
+        if reader.is_some() {
+            return None;
+        }
+        *reader = Some((Arc::downgrade(state), height));
+        Some(ForegroundGuard(self))
+    }
+
+    /// Only the optional warmer yields. Register before inspecting the marker
+    /// so a completing or cancelled HTTP request cannot lose the wakeup.
+    /// A notice is never evidence. Only the original verified floor can skip
+    /// the step. A stuck reader cannot suppress warmup indefinitely.
+    async fn retained_after_reader(&self, state: &CoreState, target: u64) -> bool {
+        let mut released = std::pin::pin!(self.released.notified());
+        released.as_mut().enable();
+        let matching = self.reader.lock().as_ref().is_some_and(|(owner, height)| {
+            *height == target && std::ptr::eq(owner.as_ptr(), state)
+        });
+        if matching {
+            let _ = tokio::time::timeout(Duration::from_millis(400), released).await;
+        }
+        // Include the case where the reader finished just before registration.
+        state.finality_ladder_floor(target.saturating_add(1)) >= target
+    }
+}
+
+async fn wait_if_adjacent(
+    state: &CoreState,
+    selection: Selection,
+    headers: &axum::http::HeaderMap,
+    deadline: Instant,
+    slots: &tokio::sync::Semaphore,
+) {
+    let _ = wait_adjacent_with(state, selection, headers, deadline, slots, |_| ()).await;
+}
+
+async fn wait_adjacent_with<T>(
+    state: &CoreState,
+    selection: Selection,
+    headers: &axum::http::HeaderMap,
+    deadline: Instant,
+    slots: &tokio::sync::Semaphore,
+    register: impl FnOnce(u64) -> T,
+) -> Option<T> {
+    let Selection::Single(height) = selection else {
+        return None;
+    };
+    let mut values = headers.get_all("x-iroha-finality-wait").iter();
+    if !matches!(values.next(), Some(value) if value.as_bytes() == b"next")
+        || values.next().is_some()
+        || u64::try_from(state.committed_height())
+            .ok()
+            .and_then(|tip| tip.checked_add(1))
+            != Some(height)
+    {
+        return None;
+    }
+    let Ok(_permit) = slots.try_acquire() else {
+        return None;
+    };
+    // The existing route still owns cancellation and both query permits.
+    // Reserve at least half its remaining time for the native read and encoding.
+    let wait =
+        (deadline.saturating_duration_since(Instant::now()) / 2).min(Duration::from_millis(400));
+    if wait.is_zero() {
+        return None;
+    }
+    let marker = register(height);
+    let _ = tokio::time::timeout(wait, state.wait_for_committed_height(height)).await;
+    Some(marker)
+}
+
+/// A direct single proof and the prefix ladder can meet at the same publication.
+/// The ladder's smaller reservation can temporarily prevent the complete native
+/// working set from fitting. Wait for that exact credit inside the existing
+/// queue, before starting any producer or allocating proof data.
+pub(super) async fn admit_single(
+    app: &SharedAppState,
+    selection: Selection,
+    headers: &axum::http::HeaderMap,
+    format: ResponseFormat,
+    deadline: Instant,
+    queue_deadline: tokio::time::Instant,
+    admission: QueryAdmissionPermit,
+) -> Result<(QueryAdmissionPermit, Option<ForegroundGuard<'static>>), Response> {
+    let route_deadline = tokio::time::Instant::from_std(deadline);
+    let until = route_deadline.min(queue_deadline);
+    // Waiting for a notice must not pin the entire fanout pool. The caller
+    // retains query and heavy admission. The notice itself grants no credit.
+    let foreground = wait_adjacent_with(
+        &app.state,
+        selection,
+        headers,
+        until.into_std(),
+        &NEXT_PUBLICATION,
+        |height| FOREGROUND.register(&app.state, height),
+    )
+    .await
+    .flatten();
+    if tokio::time::Instant::now() >= until {
+        return Err(if tokio::time::Instant::now() >= route_deadline {
+            route_timeout_error_response(format)
+        } else {
+            query_fanout_memory_exhausted()
+        });
+    }
+    let admission = acquire_finite_finality_credit(app, admission, until, true)
+        .await
+        .map_err(|response| {
+            if tokio::time::Instant::now() >= route_deadline {
+                route_timeout_error_response(format)
+            } else {
+                response
+            }
+        })?;
+    Ok((admission, foreground))
+}
+
 /// Current single-proof and interval responses share one actual native producer.
 #[derive(Clone, Copy, Debug)]
 pub enum Selection {
@@ -248,7 +401,30 @@ impl norito::json::JsonSerialize for BorrowedInterval<'_> {
 }
 
 /// Produce and encode under the original physical worker, response and deadline owners.
+#[cfg(test)]
 pub async fn prepare(
+    state: Arc<CoreState>,
+    selection: Selection,
+    format: ResponseFormat,
+    admission: QueryAdmissionPermit,
+    response_limit: usize,
+    deadline: Instant,
+) -> Result<PreparedResponse, Error> {
+    prepare_for_request(
+        None,
+        state,
+        selection,
+        format,
+        admission,
+        response_limit,
+        deadline,
+    )
+    .await
+}
+
+/// Keep the original owner and deadline across an optional publication wait.
+pub(super) async fn prepare_for_request(
+    headers: Option<&axum::http::HeaderMap>,
     state: Arc<CoreState>,
     selection: Selection,
     format: ResponseFormat,
@@ -273,6 +449,12 @@ pub async fn prepare(
     .map_err(|_| invalid_interval())?;
     if Instant::now() >= deadline {
         return Ok(PreparedResponse::deadline(format));
+    }
+    if let Some(headers) = headers {
+        wait_if_adjacent(&state, selection, headers, deadline, &NEXT_PUBLICATION).await;
+        if Instant::now() >= deadline {
+            return Ok(PreparedResponse::deadline(format));
+        }
     }
     run_with_stop(admission, owner, move |owner, physical_cancel| {
         if Instant::now() >= deadline {
@@ -337,14 +519,15 @@ pub async fn prepare(
     .await
 }
 
-/// Keep this node's verified finality prefixes within one ladder step of its tip.
+/// Keep this node's finite, verified finality ladder warm through its committed tip.
 ///
 /// Retained prefixes are process-local and never persisted: each carries the native
 /// authority that its own walk from signed genesis verified. A restarted node starts
 /// cold, so its first read near the tip would walk the whole chain, which can outlast
 /// the route deadline. From startup on, this worker reads the proof one ladder step
 /// above the nearest retained prefix, under its own heavy-query admission and route
-/// deadline, until the tip is within one step; then it follows the tip. Every step is
+/// deadline, including a final partial step to the current tip. It then sleeps until
+/// a committed height advances. Every step is
 /// an ordinary authenticated read, and client reads resume from each completed one.
 pub async fn keep_prefix_ladder_warm(
     app: SharedAppState,
@@ -363,33 +546,47 @@ async fn keep_prefix_ladder_warm_in_steps(
     let mut pause = LADDER_STEP_RETRY;
     loop {
         let tip = u64::try_from(app.state.committed_height()).unwrap_or(u64::MAX);
-        let floor = app.state.finality_ladder_floor(tip);
-        if tip.saturating_sub(floor) <= step {
+        let next_height = tip.saturating_add(1);
+        let floor = app.state.finality_ladder_floor(next_height);
+        if floor >= tip {
             if !reported {
                 reported = true;
                 iroha_logger::info!(
                     tip,
                     floor,
                     elapsed_ms = started.elapsed().as_millis(),
-                    "finality prefix ladder is within one step of the committed tip"
+                    "finality prefix ladder reached the committed tip"
                 );
             }
             tokio::select! {
                 () = shutdown.receive() => return ToriiCriticalWorkerExit::StoppedByShutdown,
-                () = app.state.wait_for_committed_height(floor + step + 1) => continue,
+                () = app.state.wait_for_committed_height(next_height) => continue,
+            }
+        }
+        let target = tip.min(floor.saturating_add(step));
+        if target == tip {
+            // No ladder permits or memory are held here. A failed or cancelled
+            // foreground read leaves the original ladder step in place.
+            let retained = tokio::select! {
+                () = shutdown.receive() => return ToriiCriticalWorkerExit::StoppedByShutdown,
+                retained = FOREGROUND.retained_after_reader(&app.state, target) => retained,
+            };
+            if retained {
+                pause = LADDER_STEP_RETRY;
+                continue;
             }
         }
         let result = tokio::select! {
             () = shutdown.receive() => return ToriiCriticalWorkerExit::StoppedByShutdown,
-            result = ladder_step(&app, floor + step) => result,
+            result = ladder_step(&app, target) => result,
         };
-        if result.is_ok() && app.state.finality_ladder_floor(tip) > floor {
+        if result.is_ok() && app.state.finality_ladder_floor(next_height) > floor {
             pause = LADDER_STEP_RETRY;
             continue;
         }
         let refusal = result.err().map(|error| error.to_string());
         iroha_logger::warn!(
-            height = floor + step,
+            height = target,
             retry_ms = pause.as_millis(),
             refusal = refusal.as_deref().unwrap_or("its prefix was not retained"),
             "finality prefix ladder step kept no prefix"

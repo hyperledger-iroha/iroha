@@ -21,6 +21,14 @@ programs without `CNTR` or `DBG1`. Kotodama test harnesses use the ordinary
 host. A declared hash alone grants no permission.
 A nested call requires the same policy at both ends. A prepared cache entry for
 a different policy cannot satisfy a request, even on an identical code hash.
+
+A network may retain contracts admitted by a retired release. Their headers carry one of
+the exact stamps in [`retired_host_profile`](../../crates/iroha_core/src/runtime/retired_host_profile.rs),
+for which no policy exists, so every execution path refuses them. The stored bytes, manifest,
+binding and state stay readable. The owner of a bound contract may replace it in place with
+`ActivateContractInstance`. The replacement passes ordinary admission in full. The retired
+program is only identified by its stamp, and is never compared, verified or run.
+
 Manifest registration and instance activation recheck the current ZK trace
 ceiling even if an earlier block accepted the upload. Nested calls and deployed
 views check the ceiling and backend availability on every invocation, including
@@ -75,6 +83,15 @@ reserve all available gas. The following groups refer to the
 | 16 | Batch application, lock opening and nested calls |
 | 32 | Contract event emission |
 | 4096 | Subscription billing and usage |
+
+In the installed C10 and lifecycle definitions, Core accepts any positive
+remaining gas for the first 17 operations in the one-gas row, through
+setting execution depth. The registry lists 16 for public input, ZK roots,
+tally, instruction execution, bulk NFT creation and setting depth. It lists
+4,096 for the other eleven. For a registry minimum `m`, preparation in that
+arm admits a smaller reserve exactly when `0 < remaining < m`. A successful
+reservation says nothing about the later measured charge or final outcome.
+The Oracle definition records one for all 17.
 
 The Oracle definition checks the nested-call minimum after validating the
 public descriptors. A depth or authorization refusal already costs 16.

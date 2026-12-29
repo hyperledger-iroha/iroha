@@ -156,6 +156,16 @@ impl<'v, V: StateReadOnly> AmxChainInitialization<'v, V> {
             }
             .into());
         }
+        // The original Taira network has no current-format genesis to acquire. Its audited
+        // archive is the root, and the unused genesis source retires without any I/O.
+        if let Some(root) = taira_resume::taira_root(self.view)? {
+            self.acquisition = None;
+            self.completed = true;
+            return Ok(CertifiedChain::from_taira_root(
+                ChainSource::State(self.view),
+                root,
+            ));
+        }
         #[cfg(all(test, sumeragi_core_mutation = "HC204"))]
         if self.acquisition.is_none() {
             // Only the deliberate HC204 omission recreates a discarded original.

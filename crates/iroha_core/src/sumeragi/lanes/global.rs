@@ -139,6 +139,17 @@ impl AnchorView for GlobalAnchors {
         view.block_hashes().hash_at(index).copied()
     }
 
+    fn first_anchor(&self) -> u64 {
+        let kura = self.state.kura();
+        if !kura.has_taira_archive() {
+            return 0;
+        }
+        // An archive whose commissioned boundary is not installed admits no anchor at all.
+        kura.taira_encoding_boundary().map_or(u64::MAX, |boundary| {
+            boundary.last_archived.saturating_add(1)
+        })
+    }
+
     fn creation_time_ms(
         &self,
         height: u64,
@@ -196,6 +207,7 @@ impl AnchorSource for GlobalAnchors {
             // or turn loss of local authority into a verdict on a historical body.
             return Err("the original lane incarnation has retired".into());
         };
+        let first = self.first_anchor();
         let applied = usize::try_from(height)
             .ok()
             .and_then(|height| height.checked_sub(1))
@@ -203,6 +215,7 @@ impl AnchorSource for GlobalAnchors {
         // SPEC: §13.4 HC1012 — the closing boundary may postdate worker startup.
         Ok(applied.map(|hash| {
             hash == expected
+                && (height >= first || cfg!(all(test, sumeragi_core_mutation = "HC1107")))
                 && (current.admits_anchor(height)
                     || cfg!(all(test, sumeragi_core_mutation = "HC1012")))
         }))

@@ -158,6 +158,16 @@ pub fn subject(evidence: &Evidence) -> (Hash32, u64, u64) {
     }
 }
 
+/// Whether a report accuses the leader of a view. Only the demotion headers identify the leader.
+fn accuses_leader(evidence: &Evidence) -> bool {
+    match evidence {
+        Evidence::ProposalEquivocation(..) | Evidence::InvalidProposal { .. } => true,
+        Evidence::VoteEquivocation(..)
+        | Evidence::TimeoutEquivocation(..)
+        | Evidence::ConflictingCertificates(..) => false,
+    }
+}
+
 fn position(height: u64) -> Result<NonZeroUsize, NativeEvidenceError> {
     usize::try_from(height)
         .ok()
@@ -225,12 +235,23 @@ pub fn verify_from_state(
         ));
     }
     let window = state.world().parameters().sumeragi().demotion_window.get();
-    let interval = demotion_window(height, GENESIS_HEIGHT, window);
+    // CONSENSUS RULE CHANGE, working choice of owner decision 3: "double signing at or below the
+    // last old block can no longer be punished on chain". A report that needs a block from before
+    // the cut is invalid for good. The walk below would refuse it as this node's own damaged
+    // history. Only a report against the leader needs the demotion headers, so any other report
+    // is checked without them where they are archived. The limit is 1 on every other network.
+    let readable = state.kura().first_readable_height();
+    let interval = demotion_window(height, GENESIS_HEIGHT, window).filter(|(first, _)| {
+        accuses_leader(evidence) || position(*first).is_ok_and(|first| first >= readable)
+    });
     let parent_height = height - 1;
     let grandparent_height = (parent_height > GENESIS_HEIGHT).then(|| parent_height - 1);
     let first = interval
         .map_or(parent_height, |(first, _)| first)
         .min(grandparent_height.unwrap_or(parent_height));
+    if position(first)? < readable {
+        return Err(invalid("report needs a block from before the cut"));
+    }
     let mut parent = None;
     let mut grandparent = None;
     let count = interval

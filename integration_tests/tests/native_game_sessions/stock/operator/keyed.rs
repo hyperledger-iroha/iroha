@@ -10,21 +10,27 @@ use norito::json;
 
 #[path = "keyed/desktop.rs"]
 pub(super) mod desktop;
+#[path = "keyed/live.rs"]
+mod live;
 #[path = "keyed/payout.rs"]
 pub(super) mod payout;
 #[path = "keyed/pq_beacon.rs"]
 mod pq_beacon;
 
-const HEIGHTS: [u64; 2] = [6, 11];
-const QUALIFICATIONS: [[u8; 32]; 2] = [[0x41; 32], [0x42; 32]];
-const FIRST: u64 = HEIGHTS[1] + 1;
+/// The two keyed State steps, then the lifecycle tables, the start of the session migration
+/// and the cutover that selects the Stock profile. All five are signed into genesis.
+pub(super) const STEPS: usize = 5;
+const HEIGHTS: [u64; STEPS] = [6, 11, 16, 21, 27];
+const QUALIFICATIONS: [[u8; 32]; STEPS] =
+    [[0x41; 32], [0x42; 32], [0x43; 32], [0x44; 32], [0x45; 32]];
+const FIRST: u64 = HEIGHTS[STEPS - 1] + 1;
 const CHECKPOINT: u64 = FIRST + 4;
 
 // Use the same review artifacts that the genesis signer and policy builder
 // consume. No direct mutation of the runtime catalog or World is available.
 pub(super) fn founding_plan(
     schedule: Schedule,
-    heights: [u64; 2],
+    heights: [u64; STEPS],
 ) -> Result<(CustomParameter, [u8; 32])> {
     let staging = tempfile::tempdir()?;
     let plan = staging.path().canonicalize()?.join("plan");
@@ -40,8 +46,12 @@ pub(super) fn founding_plan(
             &hex::encode(QUALIFICATIONS[0]),
             "--cutover-qualification",
             &hex::encode(QUALIFICATIONS[1]),
-            "--output",
+            "--stock-heights",
         ])
+        .args(heights[2..].iter().map(ToString::to_string))
+        .arg("--stock-qualifications")
+        .args(QUALIFICATIONS[2..].iter().map(hex::encode))
+        .arg("--output")
         .arg(&plan);
     if schedule == Schedule::PqNpos {
         command.arg("--pq-beacon");
@@ -204,7 +214,12 @@ async fn exercise(mode: Mode) -> Result<()> {
                 Some(&account(&payer)),
             )?);
         }
-        game_network_builder(&accounts)
+        let network = game_network_builder(&accounts)?;
+        if matches!(mode, Mode::Browser(_)) {
+            Pricing::DeferredDesktop.configure(network)
+        } else {
+            Ok(network)
+        }
     })?;
     let builder = if matches!(mode, Mode::Browser(_)) {
         entry::browser_transport(builder)?
@@ -241,7 +256,7 @@ async fn exercise(mode: Mode) -> Result<()> {
                 gameplay,
                 exchange,
                 &drivers[1],
-                entry::Evidence::Keyed(&deployment, Pricing::Standard),
+                entry::Evidence::Keyed(&deployment, Pricing::DeferredDesktop),
                 true,
             ))
             .await?
@@ -263,7 +278,11 @@ async fn exercise(mode: Mode) -> Result<()> {
         let audit = Box::pin(payout::Audit::at_checkpoint(
             &network,
             &source,
-            Pricing::Standard,
+            if matches!(mode, Mode::Browser(_)) {
+                Pricing::DeferredDesktop
+            } else {
+                Pricing::Standard
+            },
         ))
         .await?;
 
@@ -362,7 +381,10 @@ async fn change(peer: &NetworkPeer, step: usize, at: u64) -> Result<(String, Cha
         let items = view["items"]
             .as_array()
             .ok_or_else(|| eyre!("missing runtime changes"))?;
-        ensure!(items.len() == 2, "expected only the signed genesis changes");
+        ensure!(
+            items.len() == STEPS,
+            "expected only the signed genesis changes"
+        );
         let item = &items[step];
         let id = item["id_hex"]
             .as_str()
@@ -435,6 +457,17 @@ pub(super) async fn activate(
         })
         .await?;
         submit_instruction(payer, instruction, fees()).await?;
+    }
+    // Four supports fill the usual interval. A longer one is closed by ordinary paid logs.
+    while height(payer).await? < at - 1 {
+        let next = height(payer).await? + 1;
+        submit_instruction(
+            payer,
+            Log::new(Level::INFO, format!("awaiting keyed State step {step}")),
+            fees(),
+        )
+        .await?;
+        network.ensure_blocks(next).await?;
     }
     ensure!(height(payer).await? == at - 1, "missed activation interval");
     submit_instruction(

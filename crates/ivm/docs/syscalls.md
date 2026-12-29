@@ -542,8 +542,14 @@ Canonical instruction bridge
   frames, tag `0`, unknown tags, mismatched instruction types, and all other instruction types are
   rejected. There is no compatibility decoding path.
 - 0xA1 EXECUTE_QUERY — Args: `r10=&NoritoBytes(QueryRequest)` → `ptr` — Gas: G_scq
-- 0xA2 CREATE_NFTS_FOR_ALL_USERS — Args: none → `u64=count` — Gas: G_create_nfts_all
-- 0xA3 SET_SMARTCONTRACT_EXECUTION_DEPTH — Args: `r10=depth:u64` → `u64=prev` — Gas: G_sc_depth
+- 0xA2 CREATE_NFTS_FOR_ALL_USERS — Args: none → `unit` — Gas: G_create_nfts_all
+  Core queues NFT registration and transfer pairs for up to 256 accounts in
+  snapshot order. The charge is the metered batch cost with a floor for an
+  empty batch. No recipient count is written to a guest register.
+- 0xA3 SET_SMARTCONTRACT_EXECUTION_DEPTH — Args: `r10=depth:u64` → `unit` — Gas: G_sc_depth
+  Zero leaves the depth unchanged and still incurs the gas floor. Core queues
+  a parameter update for a positive depth, capped at 255. No guest register
+  receives the previous depth.
 - 0xA4 GET_AUTHORITY — Args: none → host-owned `ptr (&AccountId)` — Gas: G_get_auth. The immediate caller: the transaction or trigger authority at top level, the calling seiyaku's subject account in a nested seiyaku call.
 - 0xA7 RESOLVE_ACCOUNT_ALIAS — Args: `r10=&Blob(alias literal)` → host-owned `ptr (&AccountId)` — Gas: G_alias_resolve
 
@@ -912,6 +918,10 @@ It preserves the exact text used to hash the selected ABI V1 profiles.
 [Core tests](../../iroha_core/src/smartcontracts/ivm/host/core_query_execution_tests.rs)
 verify that both calls reject `&NoritoBytes(Name)`.
 
+For `0xA2` and `0xA3`, the specification retains the frozen `ret` labels
+`u64=count` and `u64=prev` in the ABI hash. The table identifies both as unit
+results, written `()` in Kotodama. The host reports the actual gas charge to the VM.
+
 Regenerate the table and Rust assets with
 `cargo run --locked -p ivm --features dev-tools --bin gen_syscalls_doc -- --write`.
 Use `--check` in place of `--write` to verify them. Run
@@ -1010,8 +1020,8 @@ Use `--check` in place of `--write` to verify them. Run
 | 0x9A | IROHA_HASH | r10=&Blob(message) | r10=ptr (&Blob(Iroha Hash::new digest)) | asset:gas/G_hash@ivm.core/v2 + bytes |
 | 0xA0 | SMARTCONTRACT_EXECUTE_INSTRUCTION | r10=&NoritoBytes(InstructionBox), r11=operation_tag(1=SubmitBallot;2=SubmitPrivacyZkX509CertificateV1) | tag1:u64=0;tag2:r10=PendingAction(original signed action ordinal;queued only;no proof/effect authority) | asset:gas/G_sci@ivm.core/v2 |
 | 0xA1 | SMARTCONTRACT_EXECUTE_QUERY | r10=&NoritoBytes(QueryRequest) | r10=ptr (&NoritoBytes(QueryResponse)) | asset:gas/G_scq@ivm.core/v2 |
-| 0xA2 | CREATE_NFTS_FOR_ALL_USERS | - | u64=count | asset:gas/G_create_nfts_all@ivm.core/v2 |
-| 0xA3 | SET_SMARTCONTRACT_EXECUTION_DEPTH | r10=depth:u64 | u64=prev | asset:gas/G_sc_depth@ivm.core/v2 |
+| 0xA2 | CREATE_NFTS_FOR_ALL_USERS | - | unit (no guest result) | asset:gas/G_create_nfts_all@ivm.core/v2 |
+| 0xA3 | SET_SMARTCONTRACT_EXECUTION_DEPTH | r10=depth:u64 | unit (no guest result) | asset:gas/G_sc_depth@ivm.core/v2 |
 | 0xA4 | GET_AUTHORITY | - | ptr (AccountId in INPUT) | asset:gas/G_get_auth@ivm.core/v2 + bytes |
 | 0xA5 | SUBSCRIPTION_BILL | - | u64=0 | asset:gas/G_sub_bill@ivm.core/v2 |
 | 0xA6 | SUBSCRIPTION_RECORD_USAGE | - | u64=0 | asset:gas/G_sub_usage@ivm.core/v2 |

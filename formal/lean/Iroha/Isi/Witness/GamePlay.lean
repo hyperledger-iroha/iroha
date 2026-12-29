@@ -126,6 +126,15 @@ def stockStarted : World (State Unit) :=
 def stockPrefix (signature : Sig) : StockCheckpointArgs :=
   ⟨3, ⟨⟨3, 0, 6, 11, 21, false⟩, [⟨0, signature⟩, ⟨1, signature⟩], List.replicate 12 1⟩, none⟩
 
+/-- A rival buys a thousand blocks within the minimum time and still cannot end the selection.
+Time alone does not end it either. Both limits together do. -/
+theorem stock_blocks_cannot_cut_selection :
+    let w := after (challenge stockCtx 3 0 0 ⟨3309, 0⟩) stockStarted
+    (advanceDeadline { stockCtx with height := 1040, time := 180000 } 3).succeeds w = false ∧
+    (advanceDeadline { stockCtx with height := 40, time := 180001 } 3).succeeds w = false ∧
+    (advanceDeadline { stockCtx with height := 41, time := 180001 } 3).succeeds w = true := by
+  decide +kernel
+
 /-- A nonparticipant can submit the Stock prefix with both ML-DSA-65 signatures. -/
 theorem stock_checkpoint_succeeds :
     (commitStockCheckpoint stockCtx (stockPrefix ⟨3309, 0⟩)).succeeds stockStarted = true := by

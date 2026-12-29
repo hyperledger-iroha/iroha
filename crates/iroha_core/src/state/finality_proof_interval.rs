@@ -143,7 +143,7 @@ impl State {
     ) -> Result<(), FinalityProofIntervalReadError> {
         let first = limits.first_height();
         let mut floor = self.finality_ladder_floor(first);
-        while first - floor > step {
+        while first.saturating_sub(floor) > step {
             let target = NonZeroU64::new(floor + step).expect("a step above its floor");
             drop(self.read_finality_proof_interval_after_read(
                 owner,
@@ -257,8 +257,9 @@ impl State {
 
     /// Borrowable receipt of a still-current tip, certified through this State's ladder.
     ///
-    /// The nearest retained prefix is strictly below `height`; a repeated same-height
-    /// request may reverify the final gap. Cold walks try target increments of 64.
+    /// A repeated tip can reuse the completed native verdict after checking the
+    /// original frame and joining the gap from the nearest lower checkpoint.
+    /// Cold walks try target increments of 64.
     /// Optional cache refusal or an invalid checkpoint can require a longer direct
     /// walk, still subject to the original proof deadline and capacity owners.
     ///
@@ -398,13 +399,18 @@ impl State {
     ///
     /// A read of `height` verifies every frame above this floor. Retained prefixes are
     /// process-local, so a restarted node's floor is signed genesis until reads or the
-    /// startup ladder retain new ones. The floor grants no authority by itself.
+    /// startup ladder retain new ones. The floor grants no authority by itself. On the original
+    /// Taira network no walk starts below the end of its archive.
     pub fn finality_ladder_floor(&self, height: u64) -> u64 {
+        let archived = self
+            .kura
+            .taira_encoding_boundary()
+            .map_or(GENESIS_HEIGHT, |boundary| boundary.last_archived);
         self.ivm_execution_budget
             .with_deferred_refund_notifications(|_| {
                 self.finality_prefix_checkpoints
                     .resume_point(height, &self.ivm_execution_budget)
-                    .map_or(GENESIS_HEIGHT, |checkpoint| checkpoint.height())
+                    .map_or(archived, |checkpoint| checkpoint.height())
             })
     }
 }
