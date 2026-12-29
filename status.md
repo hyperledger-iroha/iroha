@@ -247,8 +247,13 @@ recursive Cargo/Rustc controls use anonymous kernel-sealed executable originals
 and retained filesystem witnesses. These results do not qualify the combined
 Windows repairs, installed SDK packages or the release corridor.
 
-The [unsigned Windows packages](docs/validation/windows_native.md) use
-clean commit `79d83ab089` on MSVC Rust 1.99.1. The earlier native consumer
+On `19401ba1a7` the MSVC workspace tests stop during compilation. Core
+declares `producer_finance` without a module root and lacks the execution
+handler for `ExecuteEconomicOperationV1`. The Lean build passes but the
+instruction catalog lacks that operation and five Parliament handlers
+need review. The [unsigned Windows packages](docs/validation/windows_native.md)
+use `bac4646150` plus the recorded four-file patch on MSVC Rust 1.99.1.
+The earlier native consumer
 run on `c8466f0406` with the daemon test fixes passed 5,541 tests in 23
 selections across all seven groups. The checks pass for the CAR library, manifest builder,
 fetch, orchestrator, CLI and its parity and integration targets. Deployment

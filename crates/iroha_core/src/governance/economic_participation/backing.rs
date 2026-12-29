@@ -22,7 +22,7 @@ impl CivicStateV1 {
     /// Parliament. No transaction supplies a pulse, chooses a slot, or
     /// bypasses a still-live Parliament reference on withdrawal.
     pub(super) fn sync_pulse(&mut self, state: &StateTransaction<'_, '_>) -> Result<()> {
-        let Some(terms) = self.policy.experiment.clone() else {
+        let Some(terms) = self.policy.experiment else {
             return Ok(());
         };
         let now = state.block_height();
