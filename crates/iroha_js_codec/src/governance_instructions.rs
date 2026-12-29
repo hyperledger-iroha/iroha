@@ -5,7 +5,10 @@
 //! JSON integer tokens.
 
 use iroha_data_model::{
-    governance::citizen_referendum::validate_citizen_referendum_text_v1,
+    governance::{
+        anonymous_ballot::{RegisterParliamentCredentialV1, SubmitAnonymousParliamentTransitionV1},
+        citizen_referendum::validate_citizen_referendum_text_v1,
+    },
     isi::{
         InstructionBox,
         citizen_referendum::CreateCitizenReferendumV1,
@@ -37,6 +40,26 @@ impl StaticRules for CreateCitizenReferendumV1 {
 impl StaticRules for SubmitParliamentLifecycleTransitionV1 {
     fn check(&self) -> Result<(), String> {
         self.validate_static().map_err(str::to_owned)
+    }
+}
+
+impl StaticRules for SubmitAnonymousParliamentTransitionV1 {
+    fn check(&self) -> Result<(), String> {
+        self.validate_static().map_err(str::to_owned)
+    }
+}
+
+impl StaticRules for RegisterParliamentCredentialV1 {
+    fn check(&self) -> Result<(), String> {
+        // The typed registration bounds its proof. Eligibility, authority and proof
+        // verification require the committed election and remain Core checks.
+        if self.governance_attempt_id.as_bytes() == &[0; 32] {
+            return Err("governance attempt id must be non-zero".into());
+        }
+        if self.election_attempt_id.as_bytes() == &[0; 32] {
+            return Err("body election attempt id must be non-zero".into());
+        }
+        Ok(())
     }
 }
 
@@ -83,6 +106,8 @@ governance_codec!(
     UnregisterCitizen,
     CreateCitizenReferendumV1,
     SubmitParliamentLifecycleTransitionV1,
+    SubmitAnonymousParliamentTransitionV1,
+    RegisterParliamentCredentialV1,
 );
 
 #[cfg(test)]
