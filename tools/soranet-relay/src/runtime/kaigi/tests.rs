@@ -86,7 +86,7 @@ async fn a_credential_opens_only_the_route_it_was_signed_for() {
     let good = |binding: &KaigiCircuitBindingV1| prove(&grant, &world.ticket(|_| ()), binding);
 
     type Credential<'a> = Box<dyn Fn(&KaigiCircuitBindingV1) -> KaigiRouteOpenV1 + 'a>;
-    let cases: [(&str, Close, [u8; 32], Credential<'_>); 11] = [
+    let cases: [(&str, Close, [u8; 32], Credential<'_>); 12] = [
         (
             "another relay",
             Close::Refused,
@@ -132,6 +132,20 @@ async fn a_credential_opens_only_the_route_it_was_signed_for() {
                         KaigiRoutePathV1::Stream(id) => KaigiRoutePathV1::Stream(id + 4),
                         _ => unreachable!(),
                     },
+                    ..*binding
+                })
+            }),
+        ),
+        (
+            "a strict exit with the same identifier as the stream",
+            Close::Refused,
+            CHANNEL,
+            Box::new(|binding| {
+                let KaigiRoutePathV1::Stream(id) = binding.path else {
+                    unreachable!()
+                };
+                good(&KaigiCircuitBindingV1 {
+                    path: KaigiRoutePathV1::StrictExit(id),
                     ..*binding
                 })
             }),

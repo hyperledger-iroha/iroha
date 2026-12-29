@@ -14,6 +14,8 @@
 //! a fork, and replaced choices in the place of the present ones. It cannot see a fork whose
 //! files somebody else keeps: that needs four validators who sign two replacements for the same
 //! choices.
+//!
+//! [`super::AllowedTransactions`]: crate::taira_cut::AllowedTransactions
 
 use std::fmt;
 

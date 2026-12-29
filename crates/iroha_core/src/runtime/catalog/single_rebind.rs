@@ -77,7 +77,10 @@ impl ReleaseCatalog {
                         )
                     })?;
                 }
-                let ids = sorted(addition.rebinds.values().copied().collect());
+                let mut ids = sorted(addition.rebinds.values().copied().collect());
+                if let Some(memo) = &mut self.memo {
+                    memo.share(&mut ids);
+                }
                 Some((addition, EntrypointV1::Instructions(ids)))
             }) else {
                 continue;

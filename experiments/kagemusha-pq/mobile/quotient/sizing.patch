@@ -1,0 +1,326 @@
+--- a/src/recursive/whole/gap/circuit.rs
++++ b/src/recursive/whole/gap/circuit.rs
+@@ -8,5 +8,5 @@
+ type X = ExtensionTarget<2>;
+
+-fn denominators(b: &mut B, z: [X; 2]) -> X {
++pub(super) fn denominators(b: &mut B, z: [X; 2]) -> X {
+     let nonbase = b.mul(z[0].0[1], z[1].0[1]);
+     let mut guard = b.convert_to_ext(nonbase);
+@@ -76,4 +76,5 @@
+         let z = from_fn(|_| fs.get_extension_challenge(b));
+         let mut guard = denominators(b, z);
++        let mut claims = [[b.zero_extension(); 3]; 2];
+         for (i, t) in z.into_iter().enumerate() {
+             let f = b.add_virtual_extension_target();
+@@ -82,4 +83,5 @@
+             pw.set_extension_target(a, self.packet.a[i])?;
+             let upper = equation(b, point, y, t, f, a, &mut guard);
++            claims[i] = [f, a, upper];
+             for (x, e) in [
+                 (t, self.z[i]),
+@@ -92,4 +94,31 @@
+             }
+         }
++        for &c in quotient::DOMAIN_BATCH {
++            fs.observe_element(b.constant(F::from_canonical_u8(c)));
++        }
++        for i in 0..2 {
++            fs.observe_extension_element(z[i]);
++            fs.observe_extension_elements(&claims[i]);
++        }
++        for limb in self.packet.quotient {
++            let id = b.add_virtual_target();
++            pw.set_target(id, limb)?;
++            b.range_check(id, 48);
++            b.register_public_input(id);
++            expected.push(limb);
++            fs.observe_element(id);
++        }
++        let coins: [[X; 3]; 2] = from_fn(|_| from_fn(|_| fs.get_extension_challenge(b)));
++        let diff = b.sub_extension(coins[0][2], coins[1][2]);
++        guard = b.mul_extension(guard, diff);
++        let den = b.sub_extension(z[1], z[0]);
++        let inv = b.inverse_extension(den);
++        for (coin, expected_row) in coins.into_iter().zip(self.reads.0) {
++            let row = weights(b, z, claims, coin, inv, &mut guard);
++            for (id, x) in row.into_iter().zip(expected_row) {
++                b.register_public_inputs(&id.0);
++                expected.extend(x.0);
++            }
++        }
+         let inv = b.inverse_extension(guard);
+         let test = b.mul_extension(guard, inv);
+@@ -97,5 +126,5 @@
+         b.connect_extension(test, one);
+         eprintln!(
+-            "gap_slot extra_gates={} points=2 pending_evaluations=6 authentication_pending=true",
++            "gap_slot extra_gates={} points=2 joint_reads=2 pending_vectors=6 authentication_pending=true",
+             b.num_gates() - start
+         );
+@@ -103,2 +132,47 @@
+     }
+ }
++
++// Use the same transcript state that produced z. A post-seal read has six
++// coefficients in source, low, high, shifted-source, shifted-low, shifted-high
++// order. We must prove it against the original commitments before accepting.
++fn weights(
++    b: &mut B,
++    z: [X; 2],
++    claims: [[X; 3]; 2],
++    coins: [X; 3],
++    inv: X,
++    guard: &mut X,
++) -> [X; 10] {
++    let [alpha, beta, t] = coins;
++    let d = b.sub_extension(t, z[0]);
++    let e = b.sub_extension(z[1], t);
++    let neg_z = b.mul_extension(d, e);
++    for x in [alpha, beta, t, neg_z] {
++        *guard = b.mul_extension(*guard, x);
++    }
++    let mut n = t;
++    for _ in 0..BITS {
++        n = b.mul_extension(n, n);
++    }
++    let sq = b.mul_extension(t, t);
++    let fourth = b.mul_extension(sq, sq);
++    let fifth = b.mul_extension(t, fourth);
++    let sixth = b.mul_extension(t, fifth);
++    let recip = b.inverse_extension(sixth);
++    let short = b.mul_extension(n, recip);
++    let long = b.mul_extension(short, fifth);
++    let a = b.mul_extension(long, alpha);
++    let c = b.mul_extension(long, beta);
++    let qa = b.mul_extension(neg_z, alpha);
++    let qb = b.mul_extension(neg_z, beta);
++    // Interpolate the weighted endpoints rather than each column.
++    let endpoints = claims.map(|[f, l, h]| {
++        let w = b.mul_extension(short, f);
++        let w = b.mul_add_extension(a, l, w);
++        b.mul_add_extension(c, h, w)
++    });
++    let left = b.mul_extension(e, endpoints[0]);
++    let rhs = b.mul_add_extension(d, endpoints[1], left);
++    let target = b.mul_extension(inv, rhs);
++    [alpha, beta, t, short, a, c, neg_z, qa, qb, target]
++}
+--- a/src/recursive/whole/gap.rs
++++ b/src/recursive/whole/gap.rs
+@@ -11,5 +11,8 @@
+ use std::io::{Read, Write};
+ #[cfg(test)]
++mod boundary;
++#[cfg(test)]
+ mod circuit;
++mod quotient;
+ mod reader;
+
+@@ -290,4 +293,6 @@
+         let reads = quotient::Reads::derive(fs, &packet, z, b)?;
+         Ok(Record {
++            #[cfg(test)]
++            boundary: boundary::Boundary::from_context(&s, &packet.seal)?,
+             packet,
+             z,
+@@ -304,4 +309,6 @@
+     b: Pair,
+     reads: quotient::Reads,
++    #[cfg(test)]
++    pub(in crate::recursive::whole) boundary: boundary::Boundary,
+ }
+ impl Record {
+@@ -489,4 +496,5 @@
+     {
+         ensure!(product.split(c.value + E::ONE).is_err());
++        r.boundary.check(v, a, b)?;
+         let mut wrong = r.reads.clone();
+         wrong.0[1][9] += E::ONE;
+--- a/src/recursive/whole/measure.rs
++++ b/src/recursive/whole/measure.rs
+@@ -72,26 +72,6 @@
+ }
+
+-// The slot order and all selector/constant data come from the pinned plan.
+-// These folds use no witness-supplied table evaluation.
+-fn column(b: &mut B, g: &Plan, r: &[X; R], mut entry: impl FnMut(&mut B, &Row) -> Target) -> X {
+-    let z = b.zero_extension();
+-    let mut values = vec![z; N];
+-    for (out, row) in values.iter_mut().zip(&g.rows) {
+-        let x = entry(b, row);
+-        *out = b.convert_to_ext(x);
+-    }
+-    for (i, &x) in r.iter().enumerate() {
+-        for j in 0..N >> (i + 1) {
+-            let (a, d) = (values[2 * j], values[2 * j + 1]);
+-            values[j] = if a == d {
+-                a
+-            } else {
+-                let v = b.sub_extension(d, a);
+-                b.mul_add_extension(x, v, a)
+-            };
+-        }
+-    }
+-    values[0]
+-}
++#[path = "known.rs"]
++mod known;
+ fn draw(b: &mut B, fs: &mut RcFs, guard: &mut X) -> X {
+     let x = fs.get_extension_challenge(b);
+@@ -143,7 +123,5 @@
+     b.connect_extension(chk, one);
+     let after = b.num_gates();
+-    let selectors: [X; K] =
+-        from_fn(|k| column(b, g, &r, |b, a| b.constant(F::from_bool(a.k == k))));
+-    let constants: [X; 2] = from_fn(|k| column(b, g, &r, |b, a| b.constant(a.c[k])));
++    let (selectors, constants, known) = known::fixed(b, g, &vars, &r);
+     let fixed = b.num_gates();
+     let mut out = z;
+@@ -170,13 +148,9 @@
+     let mut result = b.sub_extension(y, out);
+     for j in 0..W {
+-        let known = column(b, g, &r, |b, a| {
+-            let id = a.src[j];
+-            if id < PUB { zero } else { vars.fixed(b, g, id) }
+-        });
+-        let delta = b.sub_extension(vars.wires[j], known);
++        let delta = b.sub_extension(vars.wires[j], known[j]);
+         result = b.mul_add_extension(gamma[j], delta, result);
+     }
+     eprintln!(
+-        "whole_slot transcript={} fixed={} residuals={} known_and_mix={} total={} authentication_pending=true",
++        "whole_slot transcript={} fixed_and_known={} residuals={} mix={} total={} authentication_pending=true",
+         after - entry,
+         fixed - after,
+@@ -276,11 +250,48 @@
+     pair
+ }
+-fn two_slots(g: &Plan, captures: [&Capture; 2]) -> Result<()> {
++// This diagnostic proves the real Receive transition and both parent
++// reductions together. Only the already verified FRI proofs supply ancestry.
++// The caller supplies the same borrowed private inputs used in Engine::prove.
++fn two_slots(
++    g: &Plan,
++    captures: [&Capture; 2],
++    child: &[F],
++    boundary: bool,
++    assign: impl Fn(&crate::relation::Inputs, &mut PartialWitness<F>, &[F], &[F]) -> Result<()>,
++) -> Result<()> {
++    use crate::relation::{Inputs, WIDTH};
+     let program = project::check(g, captures)?;
+     let mut b = super::super::builder(2);
+     let mut pw = PartialWitness::new();
+-    let mut expected = Vec::new();
+-    for c in captures {
++    ensure!(child.len() == P);
++    let parents: [[Target; P]; 2] = from_fn(|_| b.add_virtual_target_arr::<P>());
++    let inputs = Inputs::new(&mut b);
++    let (own, peer) = inputs.constrain(&mut b, &parents[0], &parents[1]);
++    // Both slots are active for Receive. The expected child public values
++    // come from the already verified proof, including its pinned key words.
++    let one = b.one();
++    b.connect(own.target, one);
++    b.connect(peer.target, one);
++    let key = b.add_virtual_target_arr::<{ P - WIDTH }>();
++    b.register_public_inputs(&key);
++    pw.set_target_arr(&key, &child[WIDTH..])?;
++    for parent in &parents {
++        for (&inner, &outer) in parent[WIDTH..].iter().zip(&key) {
++            b.connect(inner, outer);
++        }
++    }
++    assign(
++        &inputs,
++        &mut pw,
++        &captures[0].public[..WIDTH],
++        &captures[1].public[..WIDTH],
++    )?;
++    let mut expected = child.to_vec();
++    let transition = b.num_gates();
++    for (parent, c) in parents.into_iter().zip(captures) {
+         let (vars, out, r, beta, gamma) = slot(&mut b, g);
++        for (statement, read) in parent.into_iter().zip(vars.public) {
++            b.connect(statement, read);
++        }
+         let q = g.query(&c.public, &c.tape)?;
+         ensure!(q.target == c.target);
+@@ -324,18 +335,47 @@
+             expected.extend(x.0);
+         }
+-        c.gap.constrain(
+-            &mut b,
+-            &mut pw,
+-            &mut expected,
+-            &vars.public,
+-            &vars.digest,
+-            &point,
+-            value,
+-        )?;
++        if boundary {
++            c.gap.boundary.constrain(
++                &mut b,
++                &mut pw,
++                &mut expected,
++                &vars.public,
++                &vars.digest,
++                &point,
++                value,
++            )?;
++        } else {
++            c.gap.constrain(
++                &mut b,
++                &mut pw,
++                &mut expected,
++                &vars.public,
++                &vars.digest,
++                &point,
++                value,
++            )?;
++        }
+     }
+     let gates = b.num_gates();
++    eprintln!(
++        "linked_receive boundary={boundary} transition_gates={transition} both_reductions={} child_public={P} connected_per_parent={P} active=2 authentication_pending=true",
++        gates - transition
++    );
+     eprintln!(
+         "whole_pair starting_gates={gates} public={} authentication_pending=true",
+         expected.len()
++    );
++    let count = b.formal_export_view().constant_targets.len();
++    let extra = b
++        .formal_export_view()
++        .gate_instances
++        .iter()
++        .map(|inst| inst.gate_ref.0.extra_constant_wires().len())
++        .sum::<usize>();
++    let constant_rows = count.saturating_sub(extra).div_ceil(b.config.num_constants);
++    let input_rows = expected.len().div_ceil(8) * 3 + 1;
++    eprintln!(
++        "whole_pair_finalize constants={count} constant_rows={constant_rows} inputs={input_rows} with_32768_blinders={}",
++        gates + constant_rows + input_rows + 7072
+     );
+     let data = b.build::<Config>();
+@@ -386,4 +426,5 @@
+     proved: &super::super::Proof,
+     parents: [Option<&super::super::Proof>; 2],
++    assign: impl Fn(&crate::relation::Inputs, &mut PartialWitness<F>, &[F], &[F]) -> Result<()>,
+ ) -> Result<()> {
+     ensure!(current.public == proved.public_inputs);
+@@ -409,5 +450,6 @@
+             let right = find(b)?;
+             ensure!(left.public != right.public);
+-            two_slots(g, [left, right])?;
++            two_slots(g, [left, right], &proved.public_inputs, false, &assign)?;
++            two_slots(g, [left, right], &proved.public_inputs, true, assign)?;
+             state.verified.clear();
+             state.checked = true;
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -320,4 +320,5 @@
+             &proof,
+             [previous, incoming],
++            |inputs, witness, own, peer| inputs.set(witness, owner, step, signature, own, peer),
+         )?;
+         Ok(proof)

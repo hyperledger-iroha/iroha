@@ -796,7 +796,8 @@ fn require_cut(
 /// only on the commitment profile and the installed storage, regardless of installation order.
 /// `B+R` is also the root that `runtime_citizen_referenda_foundation_v1` founds,
 /// `S+R` the one that `runtime_sccp_citizen_referenda_foundation_v1` founds, and `B+A+R` the one
-/// that selected R before A.
+/// that selected R before A. Taira also requires P+K, with and without R, on both
+/// sides of the Ironwood cutover. Time and restricted read delegation add no storage.
 fn native_world_schema_selections_v1() -> Result<
     Vec<(
         String,
@@ -805,8 +806,8 @@ fn native_world_schema_selections_v1() -> Result<
     String,
 > {
     use crate::runtime::catalog::additions::{
-        ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, ENDORSED_RUNTIME_UPGRADE_PROPOSAL,
-        GAME_PARTITIONS, PARLIAMENT_ANONYMOUS, SORAFS_AUTHORITY,
+        ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, CITIZEN_REFERENDA_KEYLESS,
+        ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, PARLIAMENT_ANONYMOUS, SORAFS_AUTHORITY,
     };
     use iroha_data_model::runtime::definition::{
         DefinitionDescriptorV1, DefinitionId, RootSelectionV1,
@@ -831,16 +832,15 @@ fn native_world_schema_selections_v1() -> Result<
         iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed([0; 32])),
     );
     let advance = |current: &RootSelectionV1,
-                   published: &Definitions,
+                   mut definitions: Definitions,
                    module: &str|
      -> Result<(RootSelectionV1, Definitions), String> {
         let change = catalog
-            .activation(module, current, published, network, 1, [0; 32])
+            .activation(module, current, &definitions, network, 1, [0; 32])
             .map_err(|error| error.to_string())?;
         let applied = change
-            .apply(current, published)
+            .apply(current, &definitions)
             .map_err(|error| error.to_string())?;
-        let mut definitions = published.clone();
         definitions.extend(applied.published);
         applied
             .selection
@@ -887,12 +887,12 @@ fn native_world_schema_selections_v1() -> Result<
                 _ => &[ACCOUNT_SIGNING_KEYS.module],
             };
             for module in additions {
-                (prefix, definitions) = advance(&prefix, &definitions, module)?;
+                (prefix, definitions) = advance(&prefix, definitions, module)?;
             }
             paths.push((name, prefix.clone(), definitions.clone()));
             if let Some(names) = authority {
                 let (with_authority, definitions) =
-                    advance(&prefix, &definitions, SORAFS_AUTHORITY.module)?;
+                    advance(&prefix, definitions.clone(), SORAFS_AUTHORITY.module)?;
                 paths.push((names[step], with_authority, definitions));
             }
         }
@@ -915,31 +915,57 @@ fn native_world_schema_selections_v1() -> Result<
         ironwood.selection.clone(),
         catalog.definitions.clone(),
     ));
-    let mut selections = Vec::with_capacity(2 * paths.len() + 4);
+    let mut selections = Vec::with_capacity(2 * paths.len() + 7);
     let mut successors = Vec::with_capacity(paths.len());
     for (name, selection, definitions) in paths {
-        let (with_referenda, _) = advance(&selection, &definitions, CITIZEN_REFERENDA.module)?;
+        let (with_referenda, _) = advance(&selection, definitions, CITIZEN_REFERENDA.module)?;
         selections.push((name.to_owned(), selection));
         successors.push((format!("{name}+R"), with_referenda));
     }
     selections.append(&mut successors);
-    // Qualify only the exact new paths. Neither the signed SCCP foundation nor the R
-    // successors above imply any further combination with independent K or P.
-    let (keys, key_definitions) =
-        advance(&catalog.baseline, &published, ACCOUNT_SIGNING_KEYS.module)?;
-    let (authority, _) = advance(&keys, &key_definitions, SORAFS_AUTHORITY.module)?;
-    let (parliament, parliament_definitions) =
-        advance(&catalog.baseline, &published, PARLIAMENT_ANONYMOUS.module)?;
-    let (parliament_keys, _) = advance(
-        &parliament,
-        &parliament_definitions,
+    // Qualify only the exact additional paths. The signed SCCP foundation and unrelated
+    // subsets of the Parliament, signing-key and referendum tables stay outside these paths.
+    let (keys, key_definitions) = advance(
+        &catalog.baseline,
+        published.clone(),
         ACCOUNT_SIGNING_KEYS.module,
     )?;
+    let (authority, _) = advance(&keys, key_definitions, SORAFS_AUTHORITY.module)?;
+    let (parliament, parliament_definitions) =
+        advance(&catalog.baseline, published, PARLIAMENT_ANONYMOUS.module)?;
+    let (parliament_keys, definitions) = advance(
+        &parliament,
+        parliament_definitions,
+        ACCOUNT_SIGNING_KEYS.module,
+    )?;
+    // Taira's keyless custody uses the same two tables as the original module.
+    let (with_referenda, _) = advance(
+        &parliament_keys,
+        definitions,
+        CITIZEN_REFERENDA_KEYLESS.module,
+    )?;
+    // Follow the release's combined service order, including the signing-key handler
+    // bound to the replacement event grammar. These intermediate steps derive S only.
+    let time = catalog
+        .clone()
+        .lifecycle_successor(&ironwood.selection)
+        .map_err(|error| error.to_string())?;
+    let (combined, definitions) = advance(
+        &time,
+        catalog.definitions.clone(),
+        PARLIAMENT_ANONYMOUS.module,
+    )?;
+    let (combined, definitions) = advance(&combined, definitions, ACCOUNT_SIGNING_KEYS.module)?;
+    let (combined_referenda, _) =
+        advance(&combined, definitions, CITIZEN_REFERENDA_KEYLESS.module)?;
     selections.extend([
         ("B+K".to_owned(), keys),
         ("B+K+A".to_owned(), authority),
         ("B+P".to_owned(), parliament),
         ("B+P+K".to_owned(), parliament_keys),
+        ("B+P+K+R".to_owned(), with_referenda),
+        ("Ironwood+P+K".to_owned(), combined),
+        ("Ironwood+P+K+R".to_owned(), combined_referenda),
     ]);
     Ok(selections)
 }

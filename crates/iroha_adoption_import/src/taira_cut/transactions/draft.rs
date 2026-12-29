@@ -9,6 +9,11 @@
 //! that says anything else, however small, is refused.
 //!
 //! The network is a constant. A pair for another network cannot be made here.
+//!
+//! [`Draft::messages`]: crate::taira_cut::transactions::draft::Draft::messages
+//! [`Draft::join`]: crate::taira_cut::transactions::draft::Draft::join
+//! [`Draft::read`]: crate::taira_cut::transactions::draft::Draft::read
+
 use std::time::Duration;
 
 use iroha_crypto::{Algorithm, Hash, HashOf, PublicKey, Signature};

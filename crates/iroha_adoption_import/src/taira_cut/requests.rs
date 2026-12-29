@@ -6,6 +6,9 @@
 //! [`RuntimeCertificate`] repeat those layouts under the same type names, and the importer reads
 //! each new request and each new certificate back with them before it writes the file. So a
 //! difference between the two is found before anyone signs, and before anyone uses the result.
+//!
+//! [`RuntimeRequest`]: crate::taira_cut::requests::RuntimeRequest
+//! [`RuntimeCertificate`]: crate::taira_cut::requests::RuntimeCertificate
 
 use iroha_crypto::{PublicKey, Signature};
 use iroha_data_model::{

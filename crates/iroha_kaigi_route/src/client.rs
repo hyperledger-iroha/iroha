@@ -16,6 +16,7 @@ mod circuit;
 mod relay;
 mod route;
 mod session;
+mod strict;
 
 pub use relay::{AdmissionRequest, IssueAdmission, RelayAdmission, RelayTarget};
 pub use route::{KaigiRoute, RelayCircuit, RouteEvent};
