@@ -4747,14 +4747,13 @@ mod tests {
             trigger::Trigger,
         };
 
-        tx!(
+        // Registration at height two requires the root selected by the signed genesis.
+        runtime_tx!(
             state,
             block,
             tx,
             World::new(),
-            "multisig-global-trigger-rekey",
-            2_u64,
-            0
+            "multisig-global-trigger-rekey"
         );
         let domain_id = DomainId::try_new("trigger-rekey", "universal").unwrap();
         let owner_key = checked_keypair();
@@ -4847,14 +4846,12 @@ mod tests {
             trigger::Trigger,
         };
 
-        tx!(
+        runtime_tx!(
             state,
             block,
             tx,
             World::new(),
-            "multisig-revoked-global-trigger-rekey",
-            2_u64,
-            0
+            "multisig-revoked-global-trigger-rekey"
         );
         let domain_id = DomainId::try_new("trigger-rekey-revoked", "universal").unwrap();
         let owner_key = checked_keypair();

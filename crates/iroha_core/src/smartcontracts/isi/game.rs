@@ -3371,8 +3371,7 @@ mod tests {
             drivers
                 .iter()
                 .chain([&relayer])
-                .map(|id| Account::new(id.clone()).build(owner))
-                .collect::<Vec<_>>(),
+                .map(|id| Account::new(id.clone()).build(owner)),
             [AssetDefinition::numeric(
                 asset.clone(),
                 "Stock stake".to_owned(),
@@ -3382,8 +3381,7 @@ mod tests {
             .build(owner)],
             drivers
                 .iter()
-                .map(|id| Asset::new(AssetId::of(asset.clone(), id.clone()), 5_u32))
-                .collect::<Vec<_>>(),
+                .map(|id| Asset::new(AssetId::of(asset.clone(), id.clone()), 5_u32)),
             [],
         );
         crate::runtime::stock_replay::install_for_test(&mut world);

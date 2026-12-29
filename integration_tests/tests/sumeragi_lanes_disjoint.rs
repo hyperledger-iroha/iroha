@@ -89,10 +89,10 @@ fn disjoint_builder() -> Result<NetworkBuilder> {
             LANES.len() * MEMBERS,
         )?)?
         .with_config_layer(|layer| {
-            // Retain the global builder's merge selection and retry reason across peer restarts.
+            // Retain merge selection, stage timings and durable transitions across restarts.
             layer.write(
                 ["logger", "filter"],
-                "info,iroha_core::sumeragi::executor=debug,iroha_core::sumeragi::driver::exec=debug",
+                "info,iroha_core::sumeragi::executor=debug,iroha_core::sumeragi::driver::exec=debug,iroha_core::sumeragi::driver::audit=debug",
             );
         })
         .with_genesis_block_and_committee_validator_entries(disjoint_genesis))

@@ -1518,6 +1518,35 @@ mod registry_dispatch_tests {
         }
     }
     #[test]
+    fn private_sponsorship_registers_exactly_the_typed_program_family() {
+        use crate::runtime::catalog::additions::PRIVATE_SPONSORSHIP;
+        use iroha_data_model::isi::{Instruction, nexus, wire_id_of};
+
+        fn wire<T: Instruction + NativeInstructionRegistered>() -> &'static str {
+            wire_id_of::<T>().expect("registered sponsor instruction")
+        }
+
+        let reviewed = BTreeSet::from([
+            wire::<nexus::CreateFeeSponsorProgram>(),
+            wire::<nexus::StageFeeSponsorProgramRevision>(),
+            wire::<nexus::ActivateFeeSponsorProgramRevision>(),
+            wire::<nexus::PauseFeeSponsorProgram>(),
+            wire::<nexus::BeginCloseFeeSponsorProgram>(),
+            wire::<nexus::CloseFeeSponsorProgram>(),
+            wire::<nexus::EnrollFeeSponsorBeneficiary>(),
+            wire::<nexus::UnenrollFeeSponsorBeneficiary>(),
+            wire::<nexus::FundFeeSponsorProgram>(),
+            wire::<nexus::WithdrawFeeSponsorProgram>(),
+            wire::<nexus::RegisterVerifiedFeeSponsorVaultAllocation>(),
+        ]);
+        let registered = &ADDITION_HANDLERS[PRIVATE_SPONSORSHIP.module];
+        assert_eq!(reviewed.len(), PRIVATE_SPONSORSHIP.rebinds.len());
+        assert_eq!(
+            registered.keys().copied().collect::<BTreeSet<_>>(),
+            reviewed
+        );
+    }
+    #[test]
     fn the_bound_implementation_selects_the_handler() {
         let instruction = InstructionBox::from(iroha_data_model::isi::Log::new(
             iroha_data_model::level::Level::INFO,

@@ -90,7 +90,7 @@ fn verifying_key_fixture_publishes_record_and_circuit_index_without_finality() {
 #[test]
 fn evidence_fixture_publishes_signed_record_without_finality() {
     let mut state = state();
-    let proof = phase_vote_evidence();
+    let proof = phase_vote_evidence(0xA2);
     let key = crate::sumeragi::evidence::evidence_key(&proof);
     let record = EvidenceRecord {
         evidence: iroha_data_model::block::consensus::RecordedEvidenceV1::Native(proof),
@@ -112,6 +112,36 @@ fn evidence_fixture_publishes_signed_record_without_finality() {
     );
     assert_eq!(evidence_count(&view), 1);
     assert_eq!(evidence_list_snapshot(&view), vec![record]);
+}
+
+#[test]
+fn evidence_snapshot_counts_and_orders_ties_by_storage_key() {
+    let mut state = state();
+    let mut proofs = [0xA2, 0xA3, 0xA4, 0xA5, 0xA6].map(phase_vote_evidence);
+    proofs.sort_by_key(crate::sumeragi::evidence::evidence_key);
+    // In key order, deliberately interleave two ties with other heights, views and times.
+    let stamps = [(2, 1, 20), (1, 9, 90), (2, 1, 30), (2, 1, 20), (2, 2, 10)];
+    let records = proofs
+        .into_iter()
+        .zip(stamps)
+        .map(|(proof, (height, view, ms))| EvidenceRecord {
+            evidence: iroha_data_model::block::consensus::RecordedEvidenceV1::Native(proof),
+            attribution: fixture_attribution(),
+            recorded_at_height: height,
+            recorded_at_view: view,
+            recorded_at_ms: ms,
+            penalty_status: EvidencePenaltyStatus::Pending,
+        })
+        .collect::<Vec<_>>();
+    for record in records.iter().rev() {
+        insert_evidence_record_for_test(&mut state, record.clone());
+    }
+    let world = state.world_view();
+    assert_eq!(evidence_count_from_world(&world), records.len());
+    assert_eq!(
+        evidence_list_snapshot_from_world(&world),
+        [4, 2, 0, 3, 1].map(|index| records[index].clone())
+    );
 }
 
 #[test]
@@ -283,7 +313,7 @@ fn governance_lock_fixture_publishes_original_custody_without_finality() {
     assert_eq!(stored.custody, record.custody);
 }
 
-fn phase_vote_evidence() -> Evidence {
+fn phase_vote_evidence(second_subject: u8) -> Evidence {
     use iroha_sumeragi::{
         message::{Evidence as NativeEvidence, Vote, VoteKind},
         types::{EpochId, Hash32, SIGNATURE_LEN, Signature as NativeSignature},
@@ -311,8 +341,11 @@ fn phase_vote_evidence() -> Evidence {
         );
         vote
     };
-    Evidence::from_native(&NativeEvidence::VoteEquivocation(vote(0xA1), vote(0xA2)))
-        .expect("native signed pair")
+    Evidence::from_native(&NativeEvidence::VoteEquivocation(
+        vote(0xA1),
+        vote(second_subject),
+    ))
+    .expect("native signed pair")
 }
 fn fixture_attribution() -> EvidenceAttribution {
     let key =

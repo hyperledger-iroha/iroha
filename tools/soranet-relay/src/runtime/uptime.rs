@@ -274,7 +274,12 @@ mod tests {
             recorded.expect("open epoch");
         }
         // The disk refuses the epoch that has just ended.
+        #[cfg(not(windows))]
         std::fs::remove_dir_all(&spool).expect("remove spool");
+        // Windows retains the spool and its lock for the logger's lifetime.
+        // Refuse the sync after staging the actual bytes, then retry on that same spool.
+        #[cfg(windows)]
+        log.fail_next_snapshot_sync();
         snapshot(&performance, relay_id, Some(&log), 10).await;
         let state = async || {
             let epochs = performance.lock().await;
@@ -283,6 +288,9 @@ mod tests {
         };
         assert_eq!(state().await, (1, 1));
 
+        #[cfg(windows)]
+        assert!(crate::incentive_log::test_spool_entries(&spool).is_empty());
+        #[cfg(not(windows))]
         std::fs::create_dir(&spool).expect("restore spool");
         let circuits = Circuits::new();
         let tracker = tokio::spawn(track_uptime(
