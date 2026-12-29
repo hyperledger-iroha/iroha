@@ -212,8 +212,8 @@ pub struct ReleaseCatalog {
     kaigi_session_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Single-owner successors by native module and predecessor bundle.
     single_rebinds: BTreeMap<(&'static str, DefinitionId), AdditionDefinitions>,
-    /// Citizen referendum owners keyed by the predecessor bundle that answers the public ballots.
-    citizen_referendum_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Citizen referendum owners by custody module and the bundle answering both public ballots.
+    citizen_referendum_compositions: BTreeMap<(&'static str, DefinitionId), AdditionDefinitions>,
     /// Pool policy successors keyed by the exact preceding native bundle.
     padding_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Reviewed predecessor ledger owner to its unique compiled Spartan composition.
@@ -957,6 +957,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::PRIVATE_FEE_CUSTODY.module
                 || addition.module == additions::PRIVATE_SPONSORSHIP.module
                 || addition.module == additions::CITIZEN_REFERENDA.module
+                || addition.module == additions::CITIZEN_REFERENDA_KEYLESS.module
                 || addition.module == additions::PRIVATE_SWAP.module
                 || addition.module == additions::PRIVATE_SETTLEMENT_PADDING.module
                 || addition.module == additions::SORAFS_RELIABILITY.module
@@ -1492,6 +1493,17 @@ impl ReleaseCatalog {
         }
 
         let mut interfaces = BTreeMap::new();
+        if module == additions::CITIZEN_REFERENDA_KEYLESS.module {
+            // Publish an alternative implementation over the very same wire and tables.
+            // The root activates just one variant, without ever admitting the other one.
+            let original = self
+                .additions
+                .iter()
+                .find(|prior| prior.module == additions::CITIZEN_REFERENDA.module)
+                .ok_or_else(|| fail("missing citizen referendum definitions".into()))?;
+            interfaces.clone_from(&original.interfaces);
+            storage.clone_from(&original.storage);
+        }
         for wire_id in addition.instructions {
             let Some(payload) = payloads.get(wire_id) else {
                 return Err(fail(format!("{wire_id} is not a compiled instruction")));
@@ -1773,8 +1785,10 @@ impl ReleaseCatalog {
             self.single_rebind_for(current, additions::PRIVATE_SPONSORSHIP)?
         } else if module == additions::PRIVATE_FEE_CUSTODY.module {
             self.single_rebind_for(current, additions::PRIVATE_FEE_CUSTODY)?
-        } else if module == additions::CITIZEN_REFERENDA.module {
-            self.citizen_referenda_for(current)?
+        } else if module == additions::CITIZEN_REFERENDA.module
+            || module == additions::CITIZEN_REFERENDA_KEYLESS.module
+        {
+            self.citizen_referenda_for(current, addition.module)?
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
             self.padding_for(current)?
         } else if module == additions::SORAFS_RELIABILITY.module {
@@ -1873,7 +1887,9 @@ impl ReleaseCatalog {
             Some(additions::PRIVATE_SPONSORSHIP.rebinds[0])
         } else if module == additions::PRIVATE_FEE_CUSTODY.module {
             Some(additions::PRIVATE_FEE_CUSTODY.rebinds[0])
-        } else if module == additions::CITIZEN_REFERENDA.module {
+        } else if module == additions::CITIZEN_REFERENDA.module
+            || module == additions::CITIZEN_REFERENDA_KEYLESS.module
+        {
             Some(additions::CITIZEN_REFERENDA.rebinds[0])
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
             Some(additions::PRIVATE_SETTLEMENT_PADDING.rebinds[0])

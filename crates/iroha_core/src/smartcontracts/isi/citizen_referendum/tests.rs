@@ -605,6 +605,97 @@ fn creation_follows_the_plain_voting_switch_and_freezes_the_policy() {
     );
 }
 
+#[test]
+fn keyless_asset_resolution_never_substitutes_the_original_voting_asset() {
+    let mut ledger = Ledger::unselected();
+    ledger.state.gov.citizenship_asset_id =
+        iroha_config::parameters::actual::Governance::default().voting_asset_id;
+    assert_ne!(ledger.state.gov.citizenship_asset_id, ledger.asset);
+    assert!(ledger.block(|stx| frozen_policy(stx, true)).is_err());
+    let original = ledger
+        .block(|stx| frozen_policy(stx, false))
+        .expect("original policy still uses its registered voting asset");
+    assert_eq!(original.asset_definition_id, ledger.asset);
+    assert_eq!(original.asset_scale, 2);
+}
+
+#[test]
+fn keyless_ballot_escrow_is_created_once_and_does_not_hold_citizenship_bonds() {
+    use crate::runtime::{
+        catalog::additions::CITIZEN_REFERENDA_KEYLESS, citizen_referenda_keyless_custody,
+    };
+    let mut ledger = Ledger::unselected();
+    let ann = ledger.ann.clone();
+    let ben = ledger.ben.clone();
+    // TAIRA's original voting definition is absent and its old custody roles coincide.
+    ledger.state.gov.voting_asset_id =
+        iroha_config::parameters::actual::Governance::default().voting_asset_id;
+    assert_ne!(ledger.state.gov.voting_asset_id, ledger.asset);
+    ledger.state.gov.slash_receiver_account = ledger.escrow.clone();
+    ledger.register(&ann);
+    ledger.register(&ben);
+    let old_escrow = ledger.escrow.clone();
+    let original_balance = ledger.balance(&old_escrow);
+    activate_additions_for_testing(&ledger.state.world, CITIZEN_REFERENDA_KEYLESS.module)
+        .expect("select keyless citizen referenda");
+    let (escrow, receiver) =
+        citizen_referenda_keyless_custody(ledger.state.world.view().runtime_selection())
+            .expect("complete selection")
+            .expect("protocol custody");
+    assert_ne!(escrow, old_escrow);
+    assert_ne!(receiver, old_escrow);
+    for role in [&escrow, &receiver] {
+        let draft = ledger.draft("park");
+        let refusal = ledger
+            .block(|stx| {
+                stx.world
+                    .account_controllers
+                    .insert(role.clone(), controller(91));
+                draft.execute(&ann, stx)
+            })
+            .expect_err("a controller on either protocol role invalidates custody");
+        assert!(whole(&refusal).contains("distinct protocol accounts"));
+    }
+    let mut invalid = ledger.draft("park");
+    invalid.end_height = invalid.start_height - 1;
+    assert!(ledger.run(&ann, invalid).is_err());
+    for account in [&escrow, &receiver] {
+        assert!(ledger.state.world.view().account(account).is_err());
+    }
+    let draft = ledger.draft("park");
+    let start = draft.start_height;
+    ledger.ok(&ann, draft);
+    let created = ledger.referendum("park").expect("referendum");
+    let policy = created.plain_policy().expect("frozen policy");
+    assert_eq!(policy.asset_definition_id, ledger.asset);
+    assert_eq!(policy.asset_scale, 2);
+    assert_eq!(policy.bond_escrow_account, escrow);
+    assert_eq!(policy.slash_receiver_account, receiver);
+    for account in [&escrow, &receiver] {
+        let world = ledger.state.world.view();
+        assert!(world.account(account).is_ok());
+        assert!(world.account_controller(account).is_none());
+        assert_eq!(ledger.balance(account), Quantity::zero());
+    }
+    ledger.before(start);
+    ledger.ok(&ben, vote("park", &ben, 0));
+    assert_eq!(ledger.balance(&escrow), Quantity::from(4_u64));
+    // Reusing the protocol accounts may not overwrite an existing lock or its balance.
+    let other = ledger.draft("library");
+    ledger.ok(&ben, other);
+    ledger.ok(&ben, raise("park", &ben));
+    assert_eq!(ledger.balance(&escrow), Quantity::from(9_u64));
+    assert_eq!(ledger.balance(&ben), Quantity::from(BALANCE - BOND - 9));
+    assert_eq!(ledger.balance(&old_escrow), original_balance);
+    assert_eq!(ledger.state.gov.bond_escrow_account, old_escrow);
+    assert_eq!(ledger.state.gov.slash_receiver_account, old_escrow);
+    ledger.before(ledger.height + 20);
+    assert_eq!(ledger.balance(&escrow), Quantity::zero());
+    assert_eq!(ledger.balance(&receiver), Quantity::zero());
+    assert_eq!(ledger.balance(&old_escrow), original_balance);
+    assert_eq!(ledger.balance(&ben), Quantity::from(BALANCE - BOND));
+}
+
 /// A configured bond of zero is not citizenship.
 #[test]
 fn a_zero_bond_still_needs_a_citizenship_record() {
@@ -659,7 +750,7 @@ fn a_permission_neither_replaces_citizenship_nor_loses_its_first_meaning() {
         // A referendum that no citizen created.
         ledger
             .block(|stx| {
-                let policy = frozen_policy(stx)?;
+                let policy = frozen_policy(stx, false)?;
                 stx.world.governance_referenda.insert(
                     "council".to_owned(),
                     GovernanceReferendumRecord {

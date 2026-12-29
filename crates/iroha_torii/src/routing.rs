@@ -39545,7 +39545,7 @@ mod explorer_lookup_tests {
             .build(&owner_id)],
             [
                 dm::Asset::new(
-                    dm::AssetId::new(definition_id.clone(), owner_id),
+                    dm::AssetId::new(definition_id.clone(), owner_id.clone()),
                     iroha_primitives::numeric::Quantity::from(60_u32),
                 ),
                 dm::Asset::new(
@@ -39559,6 +39559,52 @@ mod explorer_lookup_tests {
             &mut world,
             iroha_data_model::block::consensus::SumeragiRootScope::Global,
         );
+        // The keyless citizen module uses the citizenship asset even if the original
+        // voting asset is absent. Never add the two balances across different assets.
+        {
+            let mut policy = iroha_config::parameters::actual::Governance {
+                citizenship_asset_id: definition_id.clone(),
+                bond_escrow_account: escrow_id.clone(),
+                ..Default::default()
+            };
+            let original = policy.voting_asset_id.clone();
+            assert_ne!(original, definition_id);
+            assert_eq!(ballot_escrows_for_asset(&definition_id, &policy, None), None);
+            assert_eq!(
+                ballot_escrows_for_asset(&definition_id, &policy, Some(&owner_id)),
+                Some((&owner_id, None)),
+            );
+            assert_eq!(
+                ballot_escrows_for_asset(&original, &policy, Some(&owner_id)),
+                Some((&escrow_id, None)),
+            );
+            policy.voting_asset_id = definition_id.clone();
+            assert_eq!(
+                ballot_escrows_for_asset(&definition_id, &policy, Some(&owner_id)),
+                Some((&escrow_id, Some(&owner_id))),
+            );
+        }
+        // Two distinct escrows count both balances. An identical escrow counts only once.
+        {
+            let view = world.view();
+            let zero = Quantity::zero();
+            let visibility = DataspaceReadVisibility::all_for_tests();
+            for (second, expected) in [(None, 40_u32), (Some(&escrow_id), 40), (Some(&owner_id), 100)] {
+                let locked = escrow_balances(
+                    &view, &visibility, &definition_id, &escrow_id, second, &zero,
+                ).expect("valid supply").expect("both accounts visible");
+                assert_eq!(locked.as_ref(), &Quantity::from(expected));
+            }
+            for account in [&escrow_id, &owner_id] {
+                // An exact holding scope is narrower than a global definition grant.
+                let restricted = visibility.clone().with_exact_account(
+                    BTreeSet::from([DataSpaceId::UNIVERSAL]), account.clone(),
+                );
+                assert!(escrow_balances(
+                    &view, &restricted, &definition_id, &escrow_id, Some(&owner_id), &zero,
+                ).expect("valid supply").is_none());
+            }
+        }
         let mut state = State::new_with_pre_genesis_nexus_for_testing(
             world,
             iroha_config::parameters::actual::Nexus::default(),
@@ -56330,7 +56376,90 @@ fn handle_v1_explorer_domains_sync(
 
     })
 }
-fn explorer_circulating_quantity(
+/// The citizen module can select a distinct, protocol-controlled escrow.
+/// Never report the founding account on a malformed or split selection.
+pub(crate) fn selected_citizen_escrow(
+    world: &impl WorldReadOnly,
+) -> Result<Option<AccountId>, Error> {
+    iroha_core::runtime::citizen_referenda_keyless_custody(world.runtime_selection())
+        .map(|roles| roles.map(|(escrow, _)| escrow))
+        .map_err(|_| conversion_error("invalid citizen referendum custody selection".into()))
+}
+
+/// Count only the escrow balances denominated in the requested asset. With
+/// separate definitions a deposit of XOR into a legacy escrow is not a ballot bond.
+pub(crate) fn explorer_governance_locked<'a>(
+    world: &'a impl WorldReadOnly,
+    visibility: &DataspaceReadVisibility,
+    definition: &AssetDefinitionId,
+    gov: &iroha_config::parameters::actual::Governance,
+    zero: &'a Quantity,
+) -> Result<Option<std::borrow::Cow<'a, Quantity>>, Error> {
+    if definition != &gov.voting_asset_id && definition != &gov.citizenship_asset_id {
+        return Ok(None);
+    }
+    let selected = selected_citizen_escrow(world)?;
+    let Some((first, second)) = ballot_escrows_for_asset(definition, gov, selected.as_ref()) else {
+        return Ok(None);
+    };
+    escrow_balances(world, visibility, definition, first, second, zero)
+}
+
+fn ballot_escrows_for_asset<'a>(
+    definition: &AssetDefinitionId,
+    gov: &'a iroha_config::parameters::actual::Governance,
+    selected: Option<&'a AccountId>,
+) -> Option<(&'a AccountId, Option<&'a AccountId>)> {
+    let citizen = selected.filter(|_| definition == &gov.citizenship_asset_id);
+    if definition == &gov.voting_asset_id {
+        Some((&gov.bond_escrow_account, citizen))
+    } else {
+        citizen.map(|account| (account, None))
+    }
+}
+
+fn escrow_balances<'a>(
+    world: &'a impl WorldReadOnly,
+    visibility: &DataspaceReadVisibility,
+    voting_asset: &AssetDefinitionId,
+    founding: &AccountId,
+    selected: Option<&AccountId>,
+    zero: &'a Quantity,
+) -> Result<Option<std::borrow::Cow<'a, Quantity>>, Error> {
+    use std::borrow::Cow;
+    let selected = selected.filter(|id| *id != founding);
+    let mut locked = Cow::Borrowed(zero);
+    for account in std::iter::once(founding).chain(selected) {
+        let id = world
+            .assets_in_account_iter(account)
+            .map(|entry| entry.id)
+            .find(|id| {
+                id.definition() == voting_asset
+                    && matches!(id.scope(), dm::asset::AssetBalanceScope::Global)
+            });
+        let Some(id) = id else {
+            if !visibility.can_read_all || visibility.exact_account_id().is_some() {
+                return Ok(None);
+            }
+            continue;
+        };
+        if !visibility.allows_asset(world, id) {
+            return Ok(None);
+        }
+        if let Some(value) = world.assets().get(id) {
+            locked = if locked.as_ref() == zero {
+                Cow::Borrowed(value.as_ref())
+            } else {
+                Cow::Owned(locked.checked_add(value.as_ref()).map_err(|error| {
+                    conversion_error(format!("governance locked quantity overflow: {error}"))
+                })?)
+            };
+        }
+    }
+    Ok(Some(locked))
+}
+
+pub(crate) fn explorer_circulating_quantity(
     total: &iroha_primitives::numeric::Quantity,
     locked: &iroha_primitives::numeric::Quantity,
 ) -> Result<iroha_primitives::numeric::Quantity, Error> {
@@ -56385,7 +56514,7 @@ fn handle_v1_explorer_asset_definitions_sync(
 ) -> Result<AxResponse, Error> {
     with_explorer_response_byte_budget(byte_budget, || {
     let world = state.world_view();
-    let (voting_asset_id, bond_escrow_account) = state.governance_voting_asset_and_bond_escrow();
+    let gov = &state.gov;
     let mut page = crate::explorer::asset_definitions_page_for_filters(
         &world,
         domain,
@@ -56395,25 +56524,20 @@ fn handle_v1_explorer_asset_definitions_sync(
         byte_budget,
     )
     .map_err(explorer_world_cursor_error)?;
-    // Enrich the governance voting asset definition with locked/circulating supply figures.
-    // (Other assets default to null for these fields.)
+    // There are at most two different definitions. Keep any owned sums alive
+    // through serialization and count an asset common to both roles only once.
     let zero_locked_quantity = Quantity::zero();
-    if page.items.iter().any(|item| item.id == voting_asset_id) {
-        // Borrow the committed key instead of cloning the escrow controller to build a lookup ID.
-        let escrow_asset_id = world.assets_in_account_iter(bond_escrow_account)
-            .map(|entry| entry.id)
-            .find(|asset| asset.definition() == voting_asset_id
-                && matches!(asset.scope(), dm::asset::AssetBalanceScope::Global));
-        if visibility.can_read_all || escrow_asset_id.is_some_and(|id| visibility.allows_asset(&world, id)) {
-            let locked = escrow_asset_id.and_then(|id| world.assets().get(id))
-                .map_or(&zero_locked_quantity, |value| value.as_ref());
-            for item in &mut page.items {
-                if item.id == voting_asset_id {
-                    item.locked_quantity = Some(locked);
-                    item.circulating_quantity = Some(explorer_circulating_quantity(item.total_quantity, locked)?);
-                    break;
-                }
-            }
+    let mut holdings = [None, None];
+    let relevant = page.items.iter_mut().filter(|item| {
+        item.id == &gov.voting_asset_id || item.id == &gov.citizenship_asset_id
+    });
+    for (item, locked) in relevant.zip(&mut holdings) {
+        *locked = explorer_governance_locked(
+            &world, visibility, item.id, gov, &zero_locked_quantity,
+        )?;
+        if let Some(quantity) = locked.as_deref() {
+            item.locked_quantity = Some(quantity);
+            item.circulating_quantity = Some(explorer_circulating_quantity(item.total_quantity, quantity)?);
         }
     }
     bounded_explorer_json_response(&page, byte_budget)
@@ -58625,18 +58749,12 @@ pub async fn handle_v1_explorer_asset_definition_detail(
         asset_definition_dataspace_for_read(&world, &definition_id)?,
     );
     let zero_locked_quantity = Quantity::zero();
-    if definition_id == governance.voting_asset_id {
-        let escrow_asset_id = AssetId::new(
-            definition_id.clone(),
-            governance.bond_escrow_account.clone(),
-        );
-        if visibility.allows_asset(&world, &escrow_asset_id) {
-            let locked = world.assets().get(&escrow_asset_id)
-                .map_or(&zero_locked_quantity, |value| value.as_ref());
-            let circulating = explorer_circulating_quantity(definition.total_quantity(), locked)?;
-            dto.locked_quantity = Some(locked);
-            dto.circulating_quantity = Some(circulating);
-        }
+    let locked = explorer_governance_locked(
+        &world, &visibility, &definition_id, &governance, &zero_locked_quantity,
+    )?;
+    if let Some(quantity) = locked.as_deref() {
+        dto.locked_quantity = Some(quantity);
+        dto.circulating_quantity = Some(explorer_circulating_quantity(definition.total_quantity(), quantity)?);
     }
     owner.json(&dto)
     })
