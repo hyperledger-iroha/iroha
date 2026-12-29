@@ -213,8 +213,8 @@ fn another_number_or_word_in_a_row_is_refused() {
         ("nfts", r#""note""#, r#""notes""#),
         (
             "ram_lfe_program_policies",
-            r#""active":true"#,
             r#""active":false"#,
+            r#""active":true"#,
         ),
         (
             "repo_agreements",
@@ -289,6 +289,18 @@ fn a_row_that_still_holds_something_may_not_be_missing() {
         let refusal = rows.unwrap_err();
         assert_eq!((refusal.code, refusal.table), (OPEN, table), "{from}");
     }
+}
+
+#[test]
+fn a_game_only_in_the_undo_rows_cannot_justify_a_returned_item() {
+    let mut pair = filled(true);
+    let games = table_of(&pair.source, "game_sessions");
+    let images = parts(&games).unwrap();
+    let undo = images["revert"].as_ref();
+    assert_ne!(undo, "{}");
+    let removed = object([("revert", undo), ("blocks", "{}")]);
+    pair.source = with(&pair.source, "game_sessions", Some(&removed));
+    assert_eq!(refused(&pair), Some((OPEN, "nft_custody_records")));
 }
 
 #[test]

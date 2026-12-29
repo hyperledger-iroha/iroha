@@ -24,6 +24,7 @@ fn retained_record(h: &H) -> SafetyRecord {
         proposal: Some(RecordedProposal {
             view: 2,
             block_hash: lock.block_hash,
+            exclusion: None,
             justify: Some(tc.clone()),
         }),
         proposal_signature: None,
@@ -32,6 +33,7 @@ fn retained_record(h: &H) -> SafetyRecord {
             block_hash: lock.block_hash,
             result: lock.result,
         }),
+        alternate_tc: None,
         first_prepare: None,
         prepare_signature: Some(
             h.signers[0]
@@ -308,6 +310,7 @@ fn proposal_record_with_tc(
     record.proposal = Some(RecordedProposal {
         view,
         block_hash: h.bh(block),
+        exclusion: None,
         justify: Some(tc.clone()),
     });
     if signed {

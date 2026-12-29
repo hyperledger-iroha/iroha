@@ -6,7 +6,6 @@ from threading import Thread
 from unittest.mock import Mock, patch
 
 import pytest
-
 from iroha_torii_client import AnonymousBallotClientV1, AnonymousBallotRefusal
 
 

@@ -57,7 +57,7 @@ def test_check_rejects_changed_entry_view(gate, sumeragi_reducer_mir, monkeypatc
                  "((*_1).19: bool) = const true;", id="await-even-after-entry"),
     pytest.param("enter_height", "Lt(move _15, move _16)", "Le(move _15, move _16)",
                  id="exclude-applied-predecessor"),
-    pytest.param("enter_height", "0: bb67, otherwise: bb66", "0: bb66, otherwise: bb67",
+    pytest.param("enter_height", "0: bb69, otherwise: bb68", "0: bb68, otherwise: bb69",
                  id="invert-halt-after-restore-check"),
     pytest.param("select_keys", "signs: const true", "signs: const false",
                  id="disarm-selected-key"),
@@ -80,11 +80,11 @@ def test_check_rejects_changed_entry_view(gate, sumeragi_reducer_mir, monkeypatc
     pytest.param("resume_view", "::max(move _3)", "::min(move _3)", id="resume-earliest-view"),
     pytest.param("resume_view::{closure#4}", "const 1_u64", "const 0_u64",
                  id="fail-to-advance-high-tc"),
-    pytest.param("restore_round", "Gt(copy _31, move _42)", "Lt(copy _31, move _42)",
+    pytest.param("restore_round", "Gt(copy _31, move _45)", "Lt(copy _31, move _45)",
                  id="restore-view-comparison"),
     pytest.param("restore_round", "_35 = &(_2.10: std::option::Option<message::Qc>);",
                  "_35 = &(_2.4: std::option::Option<message::Qc>);", id="restore-parent-as-lock"),
-    pytest.param("restore_round", "0: bb66, otherwise: bb65", "0: bb65, otherwise: bb66",
+    pytest.param("restore_round", "0: bb67, otherwise: bb66", "0: bb66, otherwise: bb67",
                  id="commit-after-height-change"),
 ])
 def test_changed_controls_do_not_reproduce_program(gate, sumeragi_reducer_mir, method, before, after):

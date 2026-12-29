@@ -182,6 +182,10 @@ fn inspect(
         instance,
         config: lane_height_config(record)?,
     });
+    ensure!(
+        schedule.lane_cut_tip().is_none(),
+        "unexpected archived lane prefix"
+    );
     let directory = peer
         .kura_store_dir()
         .join("lanes")

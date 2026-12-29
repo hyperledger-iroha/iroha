@@ -203,7 +203,13 @@ mod app_routed_read_http_admission_tests {
             assert!(matches!(
                 entry.decoder,
                 AppRoutedReadHttpDecoder::None
-                    | AppRoutedReadHttpDecoder::Query("ListQuery")
+                    | AppRoutedReadHttpDecoder::Query(
+                        "ListQuery"
+                            | "ContractRollupSwapsFillsParams"
+                            | "ContractRollupSwapsCandlesParams"
+                            | "ContractEventGetParams"
+                            | "TraderRollupAccountParams"
+                    )
                     | AppRoutedReadHttpDecoder::Json("ListQuery" | "AccountInspectionRequest")
             ));
             assert!(
@@ -260,7 +266,76 @@ mod app_routed_read_http_admission_tests {
             inspection.decoder,
             AppRoutedReadHttpDecoder::Json("AccountInspectionRequest")
         );
-        assert_eq!(ids.len(), 45);
+        assert_eq!(ids.len(), 49);
+    }
+
+    #[tokio::test]
+    async fn swap_and_trader_rollups_inherit_the_http_history_owner() {
+        use route_catalog::application_api as api;
+
+        let app = mk_app_state_for_tests();
+        let before = app.query_fanout_inflight.available_bytes();
+        for (descriptor, identity, decoder) in [
+            (
+                api::CONTRACTS_ROLLUPS_SWAPS_FILLS_GET,
+                AppLocalCollectionRead::SwapFills,
+                "ContractRollupSwapsFillsParams",
+            ),
+            (
+                api::CONTRACTS_ROLLUPS_SWAPS_CANDLES_GET,
+                AppLocalCollectionRead::SwapCandles,
+                "ContractRollupSwapsCandlesParams",
+            ),
+            (
+                api::CONTRACTS_ROLLUPS_TRADER_ACTIVITY_GET,
+                AppLocalCollectionRead::TraderActivity,
+                "ContractEventGetParams",
+            ),
+            (
+                api::CONTRACTS_ROLLUPS_TRADER_ACCOUNT_GET,
+                AppLocalCollectionRead::TraderAccount,
+                "TraderRollupAccountParams",
+            ),
+        ] {
+            let entry = app_routed_read_http_endpoint(descriptor.stable_route_id()).unwrap();
+            assert_eq!(
+                entry.endpoint,
+                AppReadHttpIdentity::LocalCollection(identity)
+            );
+            assert_eq!(entry.decoder, AppRoutedReadHttpDecoder::Query(decoder));
+            let router = Router::new()
+                .route(
+                    descriptor.path(),
+                    any(|| async {
+                        // Same lookup as HistoryReadBudget::read on a cold index.
+                        crate::history_producer::HistoryProducerOwner::current()
+                            .expect("rollup must inherit the request reservation");
+                        StatusCode::NO_CONTENT
+                    }),
+                )
+                .layer(from_fn_with_state(
+                    app.clone(),
+                    enforce_app_routed_read_http_admission,
+                ))
+                .layer(from_fn(move |request, next| {
+                    insert_test_route_metadata(descriptor, request, next)
+                }));
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .uri(descriptor.path())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            drop(response);
+            assert_eq!(app.query_fanout_inflight.available_bytes(), before);
+        }
+        // Contract writes must not inherit the read-only rollup admission.
+        let call = route_catalog::contracts_and_verification_keys::CONTRACTS_CALL_POST;
+        assert!(app_routed_read_http_endpoint(call.stable_route_id()).is_none());
     }
 
     async fn native_read_owner_probe(

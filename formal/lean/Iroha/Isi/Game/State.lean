@@ -83,14 +83,18 @@ structure Crypto where
   inputAccount : Key → AccountId
   /-- SHA3-384 on the network, manifest, original roster, checkpoint and input prefix. -/
   stockCheckpointHash : Nat → Manifest → Admission → Checkpoint → Bytes → Nat
-  /-- The encoded initial state. The same constructor must succeed to compute `initialRoot`. -/
-  initialStockState : Manifest → Nat → Bytes
-  /-- Replay the proposed prefix and return the computed state only on a match. -/
+  /-- Initial race image computed from the manifest and driver count. -/
+  initialStockState : Manifest → Nat → Option Bytes
+  /-- Reproduce a proposed checkpoint and return its canonical race image on success. -/
   acceptStockCheckpoint : Session → Checkpoint → Bytes → Option Bytes
-  /-- Drive the newest batch from the retained state, returning the new state and terminal bit. -/
+  /-- Apply the newest resolved batch to the prior image. The adapter determines termination. -/
   advanceStockState : Session → Option (Bytes × Bool)
-  /-- Consensus settlement relation on the retained state, transcript, proof and outcome. -/
-  settleStock : Proof → Session → Outcome → Bool
+  /-- Norito length of the entire proof envelope, including its statement. -/
+  stockEnvelopeBytes : Proof → Nat
+  /-- Unique statement, source commitment and result reconstructed from retained state. -/
+  stockFromState : Session → Option (Proof × Outcome)
+  /-- Independent public derivation by replaying the signed prefix and forced history. -/
+  stockFromReplay : Session → Option (Proof × Outcome)
   frontierHash : Nat → Nat → Nat → Nat → Nat → List Nat → Nat
   challengeHash : Nat → Nat → Nat → Nat → Nat
   inputHash : Nat → Nat → Nat → Nat → Nat → Nat → Nat

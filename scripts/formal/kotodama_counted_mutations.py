@@ -5,6 +5,9 @@ After lake build Kotodama, run from formal/lean with
 lake env python3 -B ../../scripts/formal/kotodama_counted_mutations.py.
 """
 
+import hashlib
+import re
+
 import kotodama_flow_mutations as flow
 
 MODEL = flow.LEAN / "Kotodama/CountedBudget.lean"
@@ -23,13 +26,120 @@ MUTATIONS = (
     ("DoubleAdvance", "delayed", "cs k = r k + 1", "cs k = r k + 2"),
     ("DoubleWrite", "fold", "if done then 0 else 1", "if done then 0 else 2"),
     ("ReversedGuard", "advances", "k n 10 ≠ 0", "k n 10 = 0"),
+    (
+        "FreeSuffix",
+        "scannedProgress",
+        "(measure t).spend - (measure suffix).spend",
+        "(measure t).spend",
+    ),
     ("LoseContinuation", "earlyExit", "(price + cost)", "price"),
 )
 
 
+GAS = flow.LEAN.parents[1] / "crates/kotodama_toolchain/src/bin/koto/gas.rs"
+COUNTED = GAS.with_suffix("") / "counted.rs"
+
+# Narrow translation over one reviewed source shape. Capture only closed choices
+# and canonical unsigned decimal literals. Pin every remaining byte, including
+# control flow and the call site, so a new path requires a new review.
+_NUMBER = r"(0|[1-9][0-9]{0,2})"
+_FIELDS = (
+    rf"head\.saturating_sub\({_NUMBER}\)",
+    rf"constant\(word, index, ints\) == Some\({_NUMBER}\)",
+    r"if (!?)joins\[pc\] \|\|",
+    rf"tail < head \+ {_NUMBER}",
+    rf"joins\[head \+ {_NUMBER}\.\.=tail\]",
+    rf"if !matches!\(index, {_NUMBER}\.\.={_NUMBER} \| {_NUMBER}\.\.={_NUMBER}",
+    r"exit (<=|<) tail",
+    r"exit (>=|>) words\.len\(\)",
+    r"Format::Branch if destination\(pc, current\) (==|!=) Some\(exit\)",
+    r"unique_jump\[target\] = \((!?)joins\[target\]\)\.then_some\(pc\)",
+    r"joins\[target\] = (true|false);",
+)
+_SHAPE = "4fc15ad36a88ac5e653678585f419976e88075f0bde61d5bc908872d9e725228"
+_OPERATORS = {"<=": "≤", "<": "<", ">=": "≥", ">": ">", "==": "=", "!=": "≠"}
+
+
+def project(counted: str, gas: str) -> str:
+    """Project necessary tests for decoded words, including the caller's join fold."""
+    source = counted + "\0" + gas
+    values = []
+    for index, pattern in enumerate(_FIELDS):
+        matches = list(re.finditer(pattern, source))
+        if len(matches) != 1:
+            raise ValueError(f"unreviewed counted scan, expected one match of {pattern}")
+        match = matches[0]
+        values.extend(match.groups())
+        source = source[: match.start()] + f"\0{index}\0" + source[match.end() :]
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    if digest != _SHAPE:
+        raise ValueError(f"unreviewed counted scan shape {digest}")
+    window, start, stop, span, first, lo, hi, lo2, hi2, left, right, equal, fresh, bit = values
+    return f"""def rustInit (rows : List Before) : Bool :=
+  match rows.find? (fun row => match row with
+      | .other join => {stop}join
+      | _ => true) with
+  | some (.literal n) => n == {start}
+  | _ => false
+
+def rustRecord (state : Bool × Option Nat) (pc : Nat) : Bool × Option Nat :=
+  ({bit}, if {fresh}state.1 then some pc else none)
+
+def scanned (edges : Edges) (pc : Nat) : Bool × Option Nat :=
+  (edges pc).2.foldl rustRecord ((edges pc).1, none)
+
+def rustScan (w : Loop) (k : Nat) (pre : List Before) (edges : Edges) : Prop :=
+  ¬ (w.tail ≥ w.size ∨ w.tail < w.head + {span}) ∧
+  (∀ i, w.head + {first} ≤ i → i ≤ w.tail → (scanned edges i).1 ≠ true) ∧
+  (({lo} ≤ k ∧ k ≤ {hi}) ∨ ({lo2} ≤ k ∧ k ≤ {hi2})) ∧
+  rustInit (pre.take {window}) = true ∧
+  ¬ (w.dst {_OPERATORS[left]} w.tail ∨ w.dst {_OPERATORS[right]} w.size) ∧
+  (∀ row ∈ w.body, ∀ dest, row.branch = some dest → dest {_OPERATORS[equal]} w.dst) ∧
+  (scanned edges w.head).2 = some w.tail
+"""
+
+
+# Mutate the Rust operands in memory, then retranslate. No mutation is allowed
+# to pass by merely failing the shape check or changing an unrelated theorem.
+_SCAN_EDITS = (
+    ("StaleStart", "initScan", "ints) == Some(0)", "ints) == Some(1)"),
+    ("InvertPreheaderJoin", "initScan", "if joins[pc]", "if !joins[pc]"),
+    ("OverwriteHeader", "recordScan", "(!joins[target])", "(joins[target])"),
+    ("ForgetTarget", "recordScan", "joins[target] = true;", "joins[target] = false;"),
+    ("ExtendSearch", "recognized", "saturating_sub(32)", "saturating_sub(33)"),
+    ("ShortIteration", "recognized", "tail < head + 11", "tail < head + 10"),
+    ("SkipFirstTarget", "recognized", "joins[head + 1..=tail]", "joins[head + 2..=tail]"),
+    ("ClobberedIndex", "recognized", "!matches!(index, 2..=9", "!matches!(index, 2..=10"),
+    ("BreakAtTail", "recognized", "exit <= tail", "exit < tail"),
+    ("ExitPastImage", "recognized", "exit >= words.len()", "exit > words.len()"),
+    (
+        "DifferentBreak",
+        "recognized",
+        "destination(pc, current) == Some(exit)",
+        "destination(pc, current) != Some(exit)",
+    ),
+)
+
+
+def source_cases() -> tuple[tuple[str, str, str, str], ...]:
+    """Reject Rust or Lean drift before replaying the proof-local controls."""
+    counted, gas = COUNTED.read_bytes().decode(), GAS.read_bytes().decode()
+    original = project(counted, gas)
+    if MODEL.read_text(encoding="utf-8").count(original) != 1:
+        raise ValueError("stale projection of the Rust counted-loop scan")
+    cases = []
+    for name, theorem, old, new in _SCAN_EDITS:
+        if old in gas:
+            variant = project(counted, flow.mutate(gas, old, new))
+        else:
+            variant = project(flow.mutate(counted, old, new), gas)
+        cases.append((name, theorem, original, variant))
+    return tuple(cases)
+
+
 def check() -> None:
     """Check the baseline and require each edit to fail its named proof."""
-    flow.check_model(MODEL, MUTATIONS)
+    flow.check_model(MODEL, MUTATIONS + source_cases())
 
 
 if __name__ == "__main__":

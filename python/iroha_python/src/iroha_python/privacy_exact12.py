@@ -890,12 +890,25 @@ def _validate_x509_row_v1(
 ) -> None:
     """Check the model-owned direct fixture bytes; this grants no execution authority."""
     fields = _encode_fields_v1
-    u32 = lambda value: struct.pack("<I", value)
-    u64 = lambda value: struct.pack("<Q", value)
-    tagged = lambda tag, payload: u32(tag) + fields((payload,))
-    sequence = lambda values: u64(len(values)) + fields(values)
-    wrapped = lambda digest: fields((digest,))
-    domain_hash = lambda domain, payload: blake3(domain + u64(len(payload)) + payload).digest()
+
+    def u32(value: int) -> bytes:
+        return struct.pack("<I", value)
+
+    def u64(value: int) -> bytes:
+        return struct.pack("<Q", value)
+
+    def tagged(tag: int, payload: bytes) -> bytes:
+        return u32(tag) + fields((payload,))
+
+    def sequence(values: Sequence[bytes]) -> bytes:
+        return u64(len(values)) + fields(values)
+
+    def wrapped(digest: bytes) -> bytes:
+        return fields((digest,))
+
+    def domain_hash(domain: bytes, payload: bytes) -> bytes:
+        return blake3(domain + u64(len(payload)) + payload).digest()
+
     wire = _encode_field_v1(PRIVACY_EXACT12_SUBMIT_X509_WIRE_ID_V1.encode("utf-8"))
     zero = bytes(32)
     reference = fields((u32(0), u32(0)))

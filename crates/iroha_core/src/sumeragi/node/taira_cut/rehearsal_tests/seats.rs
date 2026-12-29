@@ -656,7 +656,7 @@ impl Rehearsal {
         } = copy;
         let home = self.homes[seat].path();
         let config = NodeConfig {
-            role: iroha_config::parameters::actual::NodeRole::Validator,
+            role: NodeRole::Validator,
             records_dir: home.join("records"),
             installation_log: home.join("keys/installation.log"),
             bodies_dir: home.join("bodies"),

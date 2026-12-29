@@ -117,6 +117,8 @@ pub struct Proposal {
     pub header: BlockHeader,
     /// `Some` iff `view > 0`: a TC for `(height, view − 1)`.
     pub justify: Option<TimeoutCert>,
+    /// A second, independently verified TC permitting fresh work despite a stale high (§7.4).
+    pub exclusion: Option<Box<TimeoutCert>>,
     /// A `CommitQC` of `height − 1`; `None` iff `height == g + 1`.
     pub parent_qc: Option<Qc>,
     /// Signature of `L(height, view)` over `prop_preimage(height, view, bh, ad)`.
@@ -135,6 +137,16 @@ pub struct ProposalMessage {
 }
 
 impl Proposal {
+    /// A verified justification requires re-proposal unless a second TC rules out
+    /// a prior commit. Call only after verifying both attachments.
+    pub(crate) fn required_high(&self) -> Option<&Qc> {
+        self.justify
+            .as_ref()?
+            .high_pqc
+            .as_ref()
+            .filter(|_| self.exclusion.is_none())
+    }
+
     /// Check the signed justification shape before invoking its caller's authenticated verifier.
     pub(crate) fn justify_defect(
         &self,
@@ -142,13 +154,20 @@ impl Proposal {
         mut verify: impl FnMut(&TimeoutCert) -> bool,
     ) -> Option<Defect> {
         match (self.view, &self.justify) {
-            (0, None) => None,
+            (0, None) => self
+                .exclusion
+                .is_some()
+                .then_some(Defect::UnexpectedJustify),
             (0, Some(_)) => Some(Defect::UnexpectedJustify),
             (_, None) => Some(Defect::MissingJustify),
-            (view, Some(tc)) => {
-                (tc.height != height || Some(tc.view) != view.checked_sub(1) || !verify(tc))
-                    .then_some(Defect::InvalidJustify)
-            }
+            (view, Some(tc)) => (tc.height != height
+                || Some(tc.view) != view.checked_sub(1)
+                || !verify(tc)
+                || self
+                    .exclusion
+                    .as_deref()
+                    .is_some_and(|witness| !tc.permits_fresh_with(witness) || !verify(witness)))
+            .then_some(Defect::InvalidJustify),
         }
     }
 
@@ -208,9 +227,7 @@ impl Proposal {
         }
         let w = p.view;
         let certified = p
-            .justify
-            .as_ref()
-            .and_then(|tc| tc.high_pqc.as_ref())
+            .required_high()
             .filter(|_| w > 0 && enabled(Defect::TcRule));
         if let Some(q) = certified {
             // Re-proposal: exactly Q's block; Q's honest signers checked the rest.
@@ -235,9 +252,14 @@ impl Proposal {
         self.header.hash(crypto)
     }
 
-    /// `ad = att_digest(justify, parent_qc)`.
+    /// Signed digest of all proposal attachments, including any exclusion TC.
     pub fn att_digest(&self, crypto: &dyn Crypto) -> Hash32 {
-        preimage::att_digest(crypto, self.justify.as_ref(), self.parent_qc.as_ref())
+        preimage::att_digest(
+            crypto,
+            self.justify.as_ref(),
+            self.parent_qc.as_ref(),
+            self.exclusion.as_deref(),
+        )
     }
 
     /// The signing preimage `prop_preimage(height, view, bh, ad)` of this proposal.
@@ -396,6 +418,23 @@ pub struct TimeoutCert {
 }
 
 impl TimeoutCert {
+    /// Structural check on two independently authenticated TCs. A commit through
+    /// `self.view` would force both highs to name its block, since even the
+    /// earlier timeout quorum covers the view of the later high (§7.5).
+    pub(crate) fn permits_fresh_with(&self, witness: &Self) -> bool {
+        self.instance == witness.instance
+            && self.epoch == witness.epoch
+            && self.height == witness.height
+            && witness.view <= self.view
+            && self.high_pqc.as_ref().is_some_and(|high| {
+                (high.view <= witness.view || cfg!(sumeragi_mutation = "MS87"))
+                    && witness
+                        .high_pqc
+                        .as_ref()
+                        .is_none_or(|other| other.block_hash != high.block_hash)
+            })
+    }
+
     /// `max(entries.hq)` (`None` if every entry has `None`).
     pub fn max_hq(&self) -> Option<u64> {
         self.entries.iter().filter_map(|entry| entry.hq).max()
@@ -591,6 +630,9 @@ macro_rules! visit_signatures {
                     signature!(qc.agg_sig);
                 }
                 if let Some(tc) = &$($mut)? message.proposal.justify {
+                    timeout!(tc);
+                }
+                if let Some(tc) = &$($mut)? message.proposal.exclusion {
                     timeout!(tc);
                 }
             }
@@ -871,7 +913,8 @@ pub(crate) fn check_header(header: &BlockHeader) -> Result<(), CodecError> {
 pub(crate) fn check_proposal(p: &Proposal) -> Result<(), CodecError> {
     check_header(&p.header)?;
     check_opt_qc(p.parent_qc.as_ref())?;
-    p.justify.as_ref().map_or(Ok(()), check_tc)
+    p.justify.as_ref().map_or(Ok(()), check_tc)?;
+    p.exclusion.as_deref().map_or(Ok(()), check_tc)
 }
 
 /// Traffic class of a wire message (§12.3 O8, the table of §3.5): the transport and the
@@ -1289,6 +1332,7 @@ mod tests {
             height: 9,
             view: 4,
             header: sample_header(),
+            exclusion: None,
             justify: Some(sample_tc()),
             parent_qc: Some(sample_qc(VoteKind::Commit, 0)),
             sig: Signature([13; SIGNATURE_LEN]),
@@ -2058,6 +2102,7 @@ mod tests {
         let proposal = proposal_message(Proposal {
             header,
             parent_qc: Some(parent),
+            exclusion: None,
             justify: Some(tc),
             ..sample_proposal()
         });
@@ -2145,6 +2190,7 @@ mod tests {
                 height: u64::MAX,
                 view: u64::MAX,
                 header: header.clone(),
+                exclusion: None,
                 justify: Some(TimeoutCert {
                     instance: h(1),
                     epoch,
@@ -2189,9 +2235,30 @@ mod tests {
         let overhead = FRAME_OVERHEAD as usize;
         let smallest_transport = usize::try_from(minimum_transport_frame_bytes(1)).unwrap();
         // Measured canonical lengths; a change to any carrier must update them deliberately.
+        // With two timeout quorums, even combining unrelated generic key
+        // and bitmap maxima with the 31-seat Global quorum must fit. Each of
+        // the five bundles has exactly q signatures for the largest roster.
+        let mut excluded = proposal.clone();
+        let WireMessage::Proposal(carrier) = &mut excluded else {
+            unreachable!()
+        };
+        let count = crate::types::MAX_ML_DSA_SIGNATURES;
+        let votes = count - (count - 1) / 3;
+        let bundle =
+            AggregateSignature::from_mldsa(&vec![7; votes * crate::types::ML_DSA_SIGNATURE_LEN])
+                .unwrap();
+        let p = &mut carrier.proposal;
+        let tc = p.justify.as_mut().unwrap();
+        tc.agg_sig = bundle.clone();
+        tc.high_pqc.as_mut().unwrap().agg_sig = bundle.clone();
+        p.parent_qc.as_mut().unwrap().agg_sig = bundle;
+        let mut witness = tc.clone();
+        witness.high_pqc.as_mut().unwrap().block_hash = h(22);
+        p.exclusion = Some(Box::new(witness));
         let mut measured = Vec::new();
         for (label, message) in [
             ("proposal", proposal),
+            ("proposal with exclusion", excluded),
             ("manifest", manifest),
             ("one-entry sync response", sync),
             ("row", row),
@@ -2206,7 +2273,10 @@ mod tests {
                 "{label} decodes only within its complete length"
             );
         }
-        assert_eq!(measured, [5_767_310, 5_438_007, 5_540_963, 262_284]);
+        assert_eq!(
+            measured,
+            [5_767_312, 5_824_881, 5_438_007, 5_540_963, 262_284]
+        );
     }
 
     /// The raw classifier refuses what is not a canonical `WireMessage` frame.

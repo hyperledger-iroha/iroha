@@ -582,8 +582,8 @@ impl PreparedTairaCut {
     /// restarted seat can still serve that block to the others.
     ///
     /// # Errors
-    /// An observer role, a fresh-key assertion, a key without a safety record, a State outside A
-    /// to A+2, and every refusal of the ordinary start.
+    /// An observer role, a fresh-key assertion, a key without a safety record of this instance,
+    /// a State outside A to A+2, and every refusal of the ordinary start.
     pub fn start<N: Net + 'static>(
         self,
         inputs: StartInputs<N>,
@@ -599,8 +599,10 @@ impl PreparedTairaCut {
             observer,
             driver,
         } = inputs;
+        // Every cut seat installs a live signing key. Refuse an observer before
+        // reserving the queue or touching the seat's records.
         if config.role != NodeRole::Validator {
-            return Err(refused("the Taira cut requires a validator seat"));
+            return Err(refused("an observer cannot sign for a Taira cut seat"));
         }
         // This key signed for this chain before. Only its own records may restart it.
         if config.assert_fresh_key {

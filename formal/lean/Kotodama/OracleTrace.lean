@@ -284,11 +284,138 @@ theorem ceiling_balance (cs : List Call) (rate : Tariff) (signed blockWork recor
   rw [Nat.sub_sub_self paid] at h
   exact h
 
+/-- Oracle batch application and lock opening require 16 after SCALL.
+The asset controls and all four recovery calls need one unit to enter. -/
+def dynamicFloor : NativeGas.Dynamic → Floor
+  | .batch _ | .lockOpen _ => .batchOrLock
+  | .control _ => .nonempty
+
+/-- Core rejects a decoded empty transfer batch before pricing the queue. -/
+def emptyBatch : NativeGas.Dynamic → Bool
+  | .batch 0 => true
+  | _ => false
+
+/-- Model only public, decoded requests, with the correct lock TLV size,
+no pending transfer batch and successful non-gas checks apart from emptiness.
+A failed measured preflight reports exactly the reserve as its meter. -/
+def dynamicReply (c : NativeGas.Dynamic) (budget : Nat) : Reply :=
+  if emptyBatch c then .trap none
+  else
+    let (cost, queued) := preflight budget c
+    if queued then .ok cost else .trap (some cost)
+
+/-- The price may be unknown at preparation. Reserve the whole balance
+after the opcode when the floor is met. A refusal here has no meter. -/
+def dynamicEvent (c : NativeGas.Dynamic) : Event :=
+  .scall fun budget =>
+    let prep := match reserve (dynamicFloor c) budget with
+      | none => Reply.trap none
+      | some q => Reply.ok q
+    ⟨false, .active, false, some prep, some (dynamicReply c budget), false⟩
+
+/-- Separate the unaffordable opcode, preparation refusal, empty batch,
+failed gas preflight and exact refund. Only the last path can stage a queue. -/
+theorem dynamic_step (c : NativeGas.Dynamic) (inside : v ≤ limit) (valid : limit ≤ ceiling) :
+    step limit v (dynamicEvent c) = some (
+      if v < 5 then ⟨v, .trap⟩
+      else if v - 5 < minimum (dynamicFloor c) then ⟨v - 5, .trap⟩
+      else if emptyBatch c then ⟨0, .trap⟩
+      else runDynamic limit (v - 5) c) := by
+  by_cases op : v < 5
+  · simp [step, dynamicEvent, op]
+  have bound : v - 5 ≤ limit := by omega
+  simp only [step, dynamicEvent, op, ↓reduceIte, invoke, reserve]
+  by_cases low : v - 5 < minimum (dynamicFloor c)
+  · simp only [low, ↓reduceIte]
+    rfl
+  simp only [low, ↓reduceIte, dynamicReply]
+  rw [Dispatch.clean_dispatch _ _ _ _ (.inr rfl),
+      Dispatch.quote_debited _ _ _ (Nat.le_refl _)]
+  by_cases empty : emptyBatch c = true
+  · simp only [empty, ↓reduceIte]
+    rw [(Dispatch.records _ _).1, Dispatch.unmetered _ _ bound valid (Nat.le_refl _),
+        Nat.sub_self]
+    rfl
+  rw [(preflight_exact c bound valid).1]
+  simp only [empty, Bool.false_eq_true, ↓reduceIte, preflight]
+  by_cases short : v - 5 < measured c
+  · simp only [short, ↓reduceIte, Bool.false_eq_true]
+    rw [(Dispatch.records _ _).1,
+        Dispatch.charged_trap _ _ bound valid (Nat.le_refl _) (Nat.le_refl _),
+        Nat.sub_self, Nat.sub_eq_zero_of_le (Nat.le_of_lt short)]
+    rfl
+  simp only [short, ↓reduceIte]
+  rw [(Dispatch.records _ _).1,
+      Dispatch.charged_return _ _ bound valid (Nat.le_refl _) (Nat.le_of_not_lt short)]
+  rfl
+
+/-- A successful callback after an arbitrary paid prefix leaves the refund
+available for the rest of the program, including any protected return. -/
+theorem dynamic_suffix (c : NativeGas.Dynamic) (earlier later : List Event) (valid : limit ≤ ceiling)
+    (start : trace limit earlier limit = some ⟨v, .success⟩)
+    (nonempty : emptyBatch c = false) (paid : 5 + measured c ≤ v) :
+    trace limit (earlier ++ dynamicEvent c :: later) limit =
+      trace limit later (v - 5 - measured c) := by
+  have floor : minimum (dynamicFloor c) ≤ measured c := by
+    cases c with
+    | batch n =>
+      cases n with
+      | zero => contradiction
+      | succ n => simp only [dynamicFloor, minimum, measured, ceiling]; omega
+    | lockOpen n => simp only [dynamicFloor, minimum, measured]; omega
+    | control b => cases b <;> decide
+  have inside : v ≤ limit := (TraceBudget.trace_bound start).1
+  have enough : ¬v - 5 < measured c := by omega
+  have enters : ¬v - 5 < minimum (dynamicFloor c) := by omega
+  rw [TraceBudget.append, start]
+  simp [trace, dynamic_step c inside valid, show ¬v < 5 by omega, enters, nonempty,
+    (preflight_exact c (show v - 5 ≤ limit by omega) valid).1, enough]
+
+/-- A short or empty request cannot charge a continuation. Rejection retains
+the prior work, adds only the affordable opcode below the floor, and consumes
+the entire balance once the failing callback has entered. -/
+theorem dynamic_rejection (c : NativeGas.Dynamic) (earlier later : List Event) (rate : Tariff)
+    (recordGas : Nat) (fits : Bool) (tail : Tail) (valid : limit ≤ ceiling)
+    (start : trace limit earlier limit = some ⟨v, .success⟩)
+    (fail : v < 5 + measured c ∨ emptyBatch c = true) :
+    TraceBudget.publish rate recordGas limit (earlier ++ dynamicEvent c :: later)
+        false fits tail =
+      DirectBudget.rejected rate
+        (if v < 5 then limit - v
+         else if v - 5 < minimum (dynamicFloor c) then limit - v + 5 else limit)
+        recordGas tail := by
+  have inside : v ≤ limit := (TraceBudget.trace_bound start).1
+  unfold TraceBudget.publish
+  rw [TraceBudget.append, start]
+  simp only [↓reduceIte, trace, dynamic_step c inside valid]
+  by_cases op : v < 5
+  · simp [op, project]
+  by_cases low : v - 5 < minimum (dynamicFloor c)
+  · simp [op, low, project, show limit - (v - 5) = limit - v + 5 by omega]
+  by_cases empty : emptyBatch c = true
+  · simp [op, low, empty, project]
+  have short : v - 5 < measured c := by
+    have under := fail.resolve_right empty
+    omega
+  simp [op, low, empty, (preflight_exact c (show v - 5 ≤ limit by omega) valid).1,
+    short, Nat.sub_eq_zero_of_le (Nat.le_of_lt short), project]
+
 /-- A mint for the current owner can release its transfer reservation to
 a subsequent toggle. One unit less than the peak fails at the first quote. -/
 theorem checked :
     let cs := [Call.mintNft false, .toggle true]
     let xs := cs.map event
+    step 4 4 (dynamicEvent (.batch 2)) = some ⟨4, .trap⟩ ∧
+    step 20 20 (dynamicEvent (.batch 2)) = some ⟨15, .trap⟩ ∧
+    step 21 21 (dynamicEvent (.batch 2)) = some ⟨0, .trap⟩ ∧
+    step 21 21 (dynamicEvent (.batch 0)) = some ⟨0, .trap⟩ ∧
+    step 364 364 (dynamicEvent (.batch 2)) = some ⟨0, .trap⟩ ∧
+    step 365 365 (dynamicEvent (.batch 2)) = some ⟨0, .success⟩ ∧
+    step 382 382 (dynamicEvent (.batch 2)) = some ⟨17, .success⟩ ∧
+    step 6 6 (dynamicEvent (.control false)) = some ⟨0, .trap⟩ ∧
+    step 32901 32901 (dynamicEvent (.control true)) = some ⟨0, .success⟩ ∧
+    step 267 267 (dynamicEvent (.lockOpen 96)) = some ⟨0, .trap⟩ ∧
+    step 268 268 (dynamicEvent (.lockOpen 96)) = some ⟨0, .success⟩ ∧
     required cs = 385 ∧ spent cs = 278 ∧
     required cs.reverse = 458 ∧ spent cs.reverse = 278 ∧
     trace 457 (cs.reverse.map event) 457 = some ⟨379, .trap⟩ ∧
@@ -387,5 +514,148 @@ theorem restaged_balance (inside : v ≤ limit) (valid : limit ≤ ceiling) :
         <;> omega
       · simp [low, show v < 460 by omega, show ¬v - 5 - 68 - 1 - 1 < 5 by omega]
         <;> omega
+
+/-- A paid opening can leave too little for the restaged body. Only the
+opening and the debits completed before the trap reach the direct rejection
+rule. No later work, including the protected return, runs. The projection
+assumes no independent abandonment and leaves penalty funding to the tail. -/
+theorem restaged_rejection (earlier later : List Event) (rate : Tariff)
+    (recordGas : Nat) (fits : Bool) (tail : Tail) (valid : limit ≤ ceiling)
+    (start : trace limit earlier limit = some ⟨v, .success⟩) :
+    let mint := event (.mintNft false)
+    let enable := event (.toggle true)
+    let move := Event.debit 1 false
+    (v < 385 → TraceBudget.publish rate recordGas limit
+        (earlier ++ ([mint, move, move, enable] ++ later)) false fits tail =
+      DirectBudget.rejected rate (limit - v + if v < 5 then 0 else 5) recordGas tail) ∧
+    (v < 460 → TraceBudget.publish rate recordGas limit
+        (earlier ++ ([enable, move, move, mint] ++ later)) false fits tail =
+      DirectBudget.rejected rate (limit - v +
+        if v < 74 then (if v < 5 then 0 else 5)
+        else if v < 80 then min v 75 else 80) recordGas tail) := by
+  dsimp only
+  have inside : v ≤ limit := (TraceBudget.trace_bound start).1
+  have bill (body : List Event) (left work : Nat)
+      (stop : trace limit body v = some ⟨left, .trap⟩)
+      (paid : limit - left = limit - v + work) :
+      TraceBudget.publish rate recordGas limit (earlier ++ (body ++ later)) false fits tail =
+        DirectBudget.rejected rate (limit - v + work) recordGas tail := by
+    have stopped := TraceBudget.trap_stop limit v left body later stop
+    unfold TraceBudget.publish
+    rw [TraceBudget.append, start]
+    simp [stopped, project, paid]
+  have entry : limit - (if v < 5 then v else v - 5) =
+      limit - v + if v < 5 then 0 else 5 := by split <;> omega
+  obtain ⟨forward, reverse⟩ := restaged_balance inside valid
+  constructor
+  · intro short
+    rw [if_pos short] at forward
+    exact bill _ _ _ forward entry
+  · intro short
+    by_cases low : v < 74
+    · rw [if_pos low] at reverse ⊢
+      exact bill _ _ _ reverse entry
+    rw [if_neg low] at reverse ⊢
+    by_cases moves : v < 80
+    · rw [if_pos moves] at reverse ⊢
+      exact bill _ _ _ reverse (by omega)
+    rw [if_neg moves] at reverse ⊢
+    rw [if_pos short] at reverse
+    exact bill _ _ _ reverse (by omega)
+
+/-- A short sequence of ordinary debits has a first unaffordable instruction. -/
+private theorem first_unpaid (costs : List Nat) {gas : Nat} (short : gas < costs.sum) :
+    ∃ paid n skipped, costs = paid ++ n :: skipped ∧ paid.sum ≤ gas ∧ gas < paid.sum + n := by
+  induction costs generalizing gas with
+  | nil => simp at short
+  | cons n ns ih =>
+    by_cases low : gas < n
+    · exact ⟨[], n, ns, rfl, by simp, by simpa⟩
+    rw [List.sum_cons] at short
+    obtain ⟨paid, k, skipped, rfl, fits, fails⟩ := ih (gas := gas - n) (by omega)
+    exact ⟨n :: paid, k, skipped, rfl, by rw [List.sum_cons]; omega,
+      by rw [List.sum_cons]; omega⟩
+
+/-- After a successful opening, either probe order can pay a protected return
+from the refunded balance. Supply its ordinary debits in execution order, with
+no independent reservation or fault. An unpaid debit preserves the units left
+by the completed prefix. Assume no local abandonment and fitting output on
+success. The penalty tail still determines whether a trap funds a receipt. -/
+theorem restaged_return (earlier body : List Event) (peak : Nat) (costs : List Nat)
+    (rate : Tariff) (recordGas : Nat) (tail : Tail) (valid : limit ≤ ceiling)
+    (start : trace limit earlier limit = some ⟨v, .success⟩)
+    (order :
+      (body = [event (.mintNft false), .debit 1 false, .debit 1 false, event (.toggle true)] ∧
+        peak = 385) ∨
+      (body = [event (.toggle true), .debit 1 false, .debit 1 false, event (.mintNft false)] ∧
+        peak = 460)) :
+    let whole := earlier ++ (body ++ costs.map (fun n => Event.debit n false))
+    (∀ left, trace limit whole limit = some ⟨left, .success⟩ ↔
+      max peak (280 + costs.sum) ≤ v ∧ left + 280 + costs.sum = v) ∧
+    (max peak (280 + costs.sum) ≤ v →
+      TraceBudget.publish rate recordGas limit whole false true tail =
+        some (applied rate (limit - v + 280 + costs.sum + recordGas))) ∧
+    (peak ≤ v → v < 280 + costs.sum →
+      ∃ paid n skipped, costs = paid ++ n :: skipped ∧ paid.sum ≤ v - 280 ∧
+        v - 280 - paid.sum < n ∧
+        trace limit whole limit = some ⟨v - 280 - paid.sum, .trap⟩ ∧
+        TraceBudget.publish rate recordGas limit whole false true tail =
+          DirectBudget.rejected rate (limit - v + 280 + paid.sum) recordGas tail) := by
+  intro whole
+  have inside : v ≤ limit := (TraceBudget.trace_bound start).1
+  have floor : 280 ≤ peak := by rcases order with ⟨_, rfl⟩ | ⟨_, rfl⟩ <;> decide
+  have calls (r : Nat) :
+      trace limit body v = some ⟨r, .success⟩ ↔ peak ≤ v ∧ r + 280 = v := by
+    obtain ⟨forward, reverse⟩ := restaged_balance inside valid
+    rcases order with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+    · rw [forward]
+      split <;> simp <;> omega
+    · rw [reverse]
+      repeat' split
+      all_goals simp <;> omega
+  have post (ns : List Nat) (r : Nat) :
+      trace limit (ns.map (fun n => Event.debit n false)) (v - 280) =
+        some ⟨r, .success⟩ ↔ ns.sum ≤ v - 280 ∧ r + ns.sum = v - 280 := by
+    simpa [required, spent, net] using
+      instructions_iff (v := v - 280) (rest := r) ns [] (by omega) valid
+  have opened : trace limit whole limit =
+      trace limit (body ++ costs.map (fun n => Event.debit n false)) v := by
+    unfold whole
+    rw [TraceBudget.append, start]
+    rfl
+  have resume (enough : peak ≤ v) : trace limit whole limit =
+      trace limit (costs.map (fun n => Event.debit n false)) (v - 280) := by
+    have ran := (calls (v - 280)).mpr ⟨enough, by omega⟩
+    rw [opened, TraceBudget.append, ran]
+    rfl
+  have complete (left : Nat) : trace limit whole limit = some ⟨left, .success⟩ ↔
+      max peak (280 + costs.sum) ≤ v ∧ left + 280 + costs.sum = v := by
+    by_cases enough : peak ≤ v
+    · rw [resume enough, post]
+      omega
+    rw [opened, TraceBudget.append]
+    cases h : trace limit body v with
+    | none => simp; omega
+    | some r =>
+      rcases r with ⟨balance, outcome⟩
+      cases outcome with
+      | success => exact (enough ((calls balance).mp h).1).elim
+      | trap | quoteExceeded => simp; omega
+  refine ⟨complete, ?_, ?_⟩
+  · intro enough
+    have done := (complete (v - 280 - costs.sum)).mpr ⟨enough, by omega⟩
+    have bill : limit - (v - 280 - costs.sum) = limit - v + 280 + costs.sum := by omega
+    simp [TraceBudget.publish, done, project, bill]
+  · intro enough short
+    obtain ⟨paid, n, skipped, split, fits, low⟩ :=
+      first_unpaid costs (gas := v - 280) (by omega)
+    have unpaid : v - 280 - paid.sum < n := by omega
+    have done := (post paid (v - 280 - paid.sum)).mpr ⟨fits, Nat.sub_add_cancel fits⟩
+    have stop : trace limit whole limit = some ⟨v - 280 - paid.sum, .trap⟩ := by
+      rw [resume enough, split, List.map_append, TraceBudget.append, done]
+      simp [trace, step, unpaid]
+    refine ⟨paid, n, skipped, split, fits, unpaid, stop, ?_⟩
+    have bill : limit - (v - 280 - paid.sum) = limit - v + 280 + paid.sum := by omega
+    simp [TraceBudget.publish, stop, project, bill]
 
 end Kotodama.OracleTrace

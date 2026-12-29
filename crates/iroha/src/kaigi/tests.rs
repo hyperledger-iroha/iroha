@@ -364,6 +364,68 @@ fn offers_bind_network_call_ordered_signers_epoch_and_fresh_ephemeral_keys() {
 }
 
 #[test]
+fn both_hybrid_contributions_and_one_use_proofs_are_authenticated() {
+    let (host, member) = (key(1), key(2));
+    let roster = room(&host, &[&member]).roster();
+    let view = roster.at(10);
+    let (host, member) = (identity(&host), identity(&member));
+    for part in 0..5 {
+        let (pending, offer) = KaigiMediaOffer::start(view, &host, member.owner()).unwrap();
+        let (_, answer) = KaigiMediaSession::accept(view, &member, host.owner(), &offer).unwrap();
+        let change = |wire: &[u8], is_answer: bool| {
+            let mut changed = SignedUpdate::decode(wire).unwrap();
+            assert_eq!(changed.update.answer, is_answer);
+            assert_eq!(
+                changed.update.ml_kem.len(),
+                if is_answer { 1088 } else { 1184 }
+            );
+            match part {
+                0 => changed.update.x25519[0] ^= 1,
+                1 => changed.update.ml_kem[0] ^= 1,
+                2 => changed.update.ml_kem.clear(),
+                3 => changed.update.answer = !is_answer,
+                _ => changed.proof = Signature::from_bytes(&[0; 64]),
+            }
+            encode(&changed).unwrap()
+        };
+        assert!(matches!(
+            KaigiMediaSession::accept(view, &member, host.owner(), &change(&offer, false)),
+            Err(KaigiMediaError::Authentication)
+        ));
+        assert!(matches!(
+            pending.finish(view, &change(&answer, true)),
+            Err(KaigiMediaError::Authentication)
+        ));
+    }
+}
+
+#[test]
+fn a_signed_classical_only_offer_or_answer_is_refused() {
+    let (host, member) = (key(1), key(2));
+    let roster = room(&host, &[&member]).roster();
+    let view = roster.at(10);
+    let (host, member) = (identity(&host), identity(&member));
+    let (pending, wire) = KaigiMediaOffer::start(view, &host, member.owner()).unwrap();
+    let mut update = SignedUpdate::decode(&wire).unwrap().update;
+    let pair = view.pair(host.owner(), member.owner()).unwrap();
+    update.ml_kem.clear();
+    update.offer_id = commit(b"hybrid-offer", &[&pair, &update.x25519, &update.ml_kem]).unwrap();
+    let (offer, _) = SignedUpdate::issue(&host, update).unwrap();
+    assert!(matches!(
+        KaigiMediaSession::accept(view, &member, host.owner(), &encode(&offer).unwrap()),
+        Err(KaigiMediaError::Authentication)
+    ));
+    let (_, wire) = KaigiMediaSession::accept(view, &member, host.owner(), &wire).unwrap();
+    let mut update = SignedUpdate::decode(&wire).unwrap().update;
+    update.ml_kem.clear();
+    let (answer, _) = SignedUpdate::issue(&member, update).unwrap();
+    assert!(matches!(
+        pending.finish(view, &encode(&answer).unwrap()),
+        Err(KaigiMediaError::Authentication)
+    ));
+}
+
+#[test]
 fn rekeyed_and_multisig_owners_take_part_through_their_media_key() {
     let (host, media) = (key(1), key(9));
     let members = [key(2), key(3)]

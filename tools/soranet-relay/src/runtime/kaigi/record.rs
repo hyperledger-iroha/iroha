@@ -51,7 +51,7 @@ impl<'a, R: AsyncRead + Unpin> MemberReader<'a, R> {
         match kind {
             Kind::Open => true,
             Kind::Frame | Kind::Revocation | Kind::Close => self.opened,
-            Kind::Accepted | Kind::HubNonce | Kind::HubOpen => false,
+            Kind::Accepted | Kind::HubNonce | Kind::HubOpen | Kind::HubClose => false,
         }
     }
 
@@ -145,9 +145,14 @@ impl<'a, W: AsyncWrite + Unpin> MemberWriter<'a, W> {
     }
 
     /// Finish the queued record, say why the route ends, and finish the stream.
-    pub(super) async fn close(mut self, code: KaigiRouteCloseV1) -> io::Result<()> {
+    pub(super) async fn close(self, code: KaigiRouteCloseV1) -> io::Result<()> {
+        self.finish(Kind::Close, &[code as u8]).await
+    }
+
+    /// Forward the final record once, without appending an unsigned reason.
+    pub(super) async fn finish(mut self, kind: Kind, body: &[u8]) -> io::Result<()> {
         self.drain().await?;
-        self.queue(Kind::Close, &[code as u8])?;
+        self.queue(kind, body)?;
         self.drain().await?;
         self.stream.shutdown().await
     }
@@ -215,6 +220,8 @@ mod tests {
             (true, Kind::Frame, true),
             (true, Kind::Revocation, true),
             (true, Kind::Close, true),
+            (true, Kind::HubClose, false),
+            (false, Kind::HubClose, false),
             (true, Kind::Accepted, false),
             (true, Kind::HubNonce, false),
             (true, Kind::HubOpen, false),

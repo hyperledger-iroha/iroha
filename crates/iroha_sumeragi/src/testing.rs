@@ -576,7 +576,7 @@ impl FakeValidators {
         parent_qc: Option<Qc>,
     ) -> Proposal {
         let bh = preimage::block_hash(&self.crypto, &header);
-        let ad = preimage::att_digest(&self.crypto, justify.as_ref(), parent_qc.as_ref());
+        let ad = preimage::att_digest(&self.crypto, justify.as_ref(), parent_qc.as_ref(), None);
         let msg = preimage::prop_preimage(
             instance,
             &crate::testing::TEST_EPOCH.id,
@@ -590,6 +590,7 @@ impl FakeValidators {
             height,
             view,
             header,
+            exclusion: None,
             justify,
             parent_qc,
             sig: self

@@ -121,8 +121,10 @@ def record_layouts(mir):
     used = {
         "Core": {"instance": 3, "keys": 6, "now": 12, "out": 13, "height": 20, "view": 21,
                  "cfg": 22, "safety": 32, "t_lastvote": 39, "mine": 40, "retx": 41,
-                 "high_pqc": 56, "high_tc": 57, "exec": 61, "pm": 64, "local": 2},
-        "SafetyRecord": {"prepare": 7, "prepare_signature": 8, "lock": 10, "high_tc": 11},
+                 "high_pqc": 56, "high_tc": 57, "alternate_tc": 58,
+                 "exec": 62, "pm": 65, "local": 2},
+        "SafetyRecord": {"prepare": 7, "prepare_signature": 8, "lock": 10, "high_tc": 11,
+                         "alternate_tc": 12},
         "RecordedVote": {"view": 0, "block_hash": 1, "result": 2},
         "Me": {"slot": 0, "index": 1}, "Mine": {"prepare": 1, "commit": 2},
         "HeightConfig": {"epoch": 0},
@@ -177,7 +179,7 @@ record
 9 10,85 _20 = Option::<&SafetyRecord>::and_then::<IndividualWire, @cache_get>(move _21, const ZeroSized: @cache_get) -> [return: @, unwind: @];
 10 11,12,1 _28 = discriminant(_20); switchInt(move _28) -> [1: @, 0: @, otherwise: @];
 11 61 _29 = move ((_20 as Some).0: types::signatures::IndividualWire); _16 = move _29; goto -> @;
-12 13,85 _34 = &((*_1).61: std::collections::BTreeMap<types::Hash32, machine::ExecState>); _35 = &_5; _33 = BTreeMap::<Hash32, ExecState>::get::<Hash32>(move _34, copy _35) -> [return: @, unwind: @];
+12 13,85 _34 = &((*_1).62: std::collections::BTreeMap<types::Hash32, machine::ExecState>); _35 = &_5; _33 = BTreeMap::<Hash32, ExecState>::get::<Hash32>(move _34, copy _35) -> [return: @, unwind: @];
 13 14,85 _32 = <Option<&ExecState> as Try>::branch(move _33) -> [return: @, unwind: @];
 14 15,16,1 _36 = discriminant(_32); switchInt(move _36) -> [0: @, 1: @, otherwise: @];
 15 17,85 _37 = copy ((_32 as Continue).0: &machine::ExecState); _31 = <ExecState as Clone>::clone(copy _37) -> [return: @, unwind: @];
@@ -235,7 +237,7 @@ record
 67 68,69 _111 = Option::<Vote>::Some(move _112); drop((((*_1).40: machine::Mine).2: Option<message::Vote>)) -> [return: @, unwind: @];
 68 70 (((*_1).40: machine::Mine).2: Option<message::Vote>) = move _111; goto -> @;
 !69 81 (((*_1).40: machine::Mine).2: Option<message::Vote>) = move _111; goto -> @;
-70 71,81 _115 = copy ((*_1).12: u64); _114 = Option::<u64>::Some(move _115); ((*_1).39: Option<u64>) = move _114; _117 = &((*_1).64: pacemaker::Pacemaker); _118 = copy ((*_1).21: u64); _116 = Pacemaker::t_retx(move _117, move _118) -> [return: @, unwind: @];
+70 71,81 _115 = copy ((*_1).12: u64); _114 = Option::<u64>::Some(move _115); ((*_1).39: Option<u64>) = move _114; _117 = &((*_1).65: pacemaker::Pacemaker); _118 = copy ((*_1).21: u64); _116 = Pacemaker::t_retx(move _117, move _118) -> [return: @, unwind: @];
 71 72,81 _122 = copy ((*_1).12: u64); _124 = copy (((*_1).2: api::LocalParams).4: u64); _123 = retransmit_spacing(const 1_u32, copy _116, move _124) -> [return: @, unwind: @];
 72 73,81 _121 = core::num::<impl u64>::saturating_add(move _122, move _123) -> [return: @, unwind: @];
 73 74,81 _125 = copy ((*_1).12: u64); _120 = Retx { next: move _121, k: const 1_u32, sent: move _125 }; _119 = Option::<Retx>::Some(move _120); _128 = &_3; _129 = const machine::votes::<impl machine::Core>::record_vote::promoted[0]; _127 = <VoteKind as PartialEq>::eq(move _128, move _129) -> [return: @, unwind: @];
@@ -276,14 +278,15 @@ cast
 8 - unreachable;
 persist
 0 1 _3 = &mut ((*_1).32: Option<safety::SafetyRecord>); _2 = Option::<SafetyRecord>::as_mut(move _3) -> [return: @, unwind continue];
-1 2,7,8 _4 = discriminant(_2); switchInt(move _4) -> [1: @, 0: @, otherwise: @];
+1 2,8,9 _4 = discriminant(_2); switchInt(move _4) -> [1: @, 0: @, otherwise: @];
 2 3 _5 = move ((_2 as Some).0: &mut safety::SafetyRecord); _7 = &mut ((*_5).10: Option<message::Qc>); _8 = &((*_1).56: Option<message::Qc>); _6 = <Option<Qc> as Clone>::clone_from(move _7, copy _8) -> [return: @, unwind continue];
 3 4 _10 = &mut ((*_5).11: Option<message::TimeoutCert>); _11 = &((*_1).57: Option<message::TimeoutCert>); _9 = <Option<TimeoutCert> as Clone>::clone_from(move _10, copy _11) -> [return: @, unwind continue];
-4 5 _13 = &mut ((*_1).13: Vec<api::Action>); _17 = &(*_5); _16 = <SafetyRecord as Clone>::clone(move _17) -> [return: @, unwind continue];
-5 6 _15 = Box::<SafetyRecord>::new(move _16) -> [return: @, unwind continue];
-6 7 _14 = Action::PersistSafety(move _15); _12 = Vec::<Action>::push(move _13, move _14) -> [return: @, unwind continue];
-7 - return;
-8 - unreachable;
+4 5 _13 = &mut ((*_5).12: Option<std::boxed::Box<message::TimeoutCert>>); _14 = &((*_1).58: Option<std::boxed::Box<message::TimeoutCert>>); _12 = <Option<Box<TimeoutCert>> as Clone>::clone_from(move _13, copy _14) -> [return: @, unwind continue];
+5 6 _16 = &mut ((*_1).13: Vec<api::Action>); _20 = &(*_5); _19 = <SafetyRecord as Clone>::clone(move _20) -> [return: @, unwind continue];
+6 7 _18 = Box::<SafetyRecord>::new(move _19) -> [return: @, unwind continue];
+7 8 _17 = Action::PersistSafety(move _18); _15 = Vec::<Action>::push(move _16, move _17) -> [return: @, unwind continue];
+8 - return;
+9 - unreachable;
 cache_filter
 0 1 _5 = no_retag copy (*_2); _3 = copy ((*_5).7: Option<safety::RecordedVote>); _6 = no_retag copy (_1.0: &u64); _7 = no_retag copy (_1.1: &types::Hash32); _8 = no_retag copy (_1.2: &types::Hash32); _4 = @cache_match { self: copy _6, bh: copy _7, result: copy _8 }; _0 = Option::<RecordedVote>::is_some_and::<@cache_match>(move _3, move _4) -> [return: @, unwind continue];
 1 - return;
@@ -328,17 +331,18 @@ def generate_snapshot_clone(mir):
         "prepare": "Option<safety::RecordedVote>", "prepare_signature": "Option<types::signatures::IndividualWire>",
         "timeout": "Option<safety::RecordedTimeout>", "lock": "Option<message::Qc>",
         "high_tc": "Option<message::TimeoutCert>",
+        "alternate_tc": "Option<std::boxed::Box<message::TimeoutCert>>",
         "first_prepare": "Option<(safety::RecordedVote, types::signatures::IndividualWire)>",
     }
     def require(condition, reason):
         if not condition:
             raise Unsupported(f"SafetyRecord::clone: {reason}")
     require(set(layout.values()) == set(expected), "changed record members")
-    require(set(graph) == set(range(22)), "unexpected basic block set")
+    require(set(graph) == set(range(24)), "unexpected basic block set")
 
     # The first three field clones cannot require dropping an earlier field.
     # Subsequent unwinds enter exactly the destructor chain emitted by rustc.
-    unwinds = [None, None, None, 20, 19, 18, 17, 17, 16, 15, 14, 13]
+    unwinds = [None, None, None, 22, 21, 20, 19, 19, 18, 17, 16, 15, 14]
     refs, values = {}, {}
     for pc, unwind in enumerate(unwinds):
         cleanup, shape, successors = graph[pc]
@@ -367,14 +371,14 @@ def generate_snapshot_clone(mir):
         field = refs[ref]
         expected_owner = (expected[field].replace("types::signatures::IndividualWire", "IndividualWire")
                           .replace("types::Hash32", "Hash32").replace("types::EpochId", "EpochId")
-                          .replace("safety::", "").replace("message::", ""))
+                          .replace("safety::", "").replace("message::", "").replace("std::boxed::Box", "Box"))
         require(owner == expected_owner,
                 f"wrong Clone receiver at bb{pc}")
         require(handler == ("unwind continue" if unwind is None else "unwind: @"),
                 f"wrong unwind at bb{pc}")
         values[dst] = field
 
-    cleanup, shape, successors = graph[12]
+    cleanup, shape, successors = graph[13]
     aggregate = re.fullmatch(r"_0 = SafetyRecord \{ (.+) \}; return;", shape)
     require(not cleanup and successors == () and aggregate is not None, "bad aggregate/return")
     sources = {}
@@ -389,18 +393,18 @@ def generate_snapshot_clone(mir):
     # fields and the two QCs are pairwise type-compatible but semantically distinct.
     for dest, source in sources.items():
         require(dest == source, f"{dest} cloned from {source}")
-    for pc, field in enumerate(("high_tc", "lock", "timeout", "prepare_signature",
-                                "proposal_signature", "proposal", "parent_commit_qc", "key"), 13):
+    for pc, field in enumerate(("alternate_tc", "high_tc", "lock", "timeout", "prepare_signature",
+                                "proposal_signature", "proposal", "parent_commit_qc", "key"), 14):
         cleanup, shape, successors = graph[pc]
         drop = re.fullmatch(r"drop\((_\d+)\) -> \[return: @, unwind terminate\(cleanup\)\];", shape)
         require(cleanup and successors == (pc + 1,) and drop is not None and
                 values.get(drop[1]) == field, f"unsupported cleanup bb{pc}")
-    require(graph[21] == (True, "resume;", ()), "unsupported cleanup return")
+    require(graph[23] == (True, "resume;", ()), "unsupported cleanup return")
     visible = {"prepare": "prepare", "prepare_signature": "signature", "lock": "lock",
                "timeout": "timeout", "high_tc": "highTc"}
     result = ", ".join("r." + visible[sources[field]] for field in visible)
     return f"""
-/-- Copy the retained record into Core::persist's box. Each of its thirteen
+/-- Copy the retained record into Core::persist's box. Each of its fourteen
 aggregate operands comes from the corresponding field of the borrowed record. -/
 abbrev cloneSnapshot (r : RecordImage) : RecordImage :=
   ⟨{result}, r.other⟩
@@ -412,7 +416,9 @@ inductive Phase where | prepare | commit
   deriving DecidableEq, Repr
 
 /-- Projection at Core::persist. The opaque `other` includes the copied `first_prepare`
-field. The driver may add replay evidence later, at dispatch. -/
+field. The alternate TC is checked at its own clone and store sites and is
+outside this signer projection, including `other`. The driver may add replay
+evidence later, at dispatch. -/
 structure RecordImage where
   prepare : Option PrepareReservation.Vote := none
   signature : Option Nat := none
@@ -520,14 +526,16 @@ def compile_persist(graph):
             return go(0, ("{ " + record + " with lock := high }", snapshot, effects))
         if pc == 3:
             return go(0, ("{ " + record + " with highTc := tc }", snapshot, effects))
-        if pc == 4:  # Clone captures the value here, before boxing.
+        if pc == 4:  # alternate_tc is not a signing reservation or an opaque record field.
+            return go(0)
+        if pc == 5:  # Clone captures the value here, before boxing.
             return go(0, (record, f"cloneSnapshot ({record})", effects))
-        if pc == 6:
-            return go(0, (record, snapshot, f"[.persist ({snapshot})]"))
         if pc == 7:
+            return go(0, (record, snapshot, f"[.persist ({snapshot})]"))
+        if pc == 8:
             image = "none" if record is None else f"some ({record})"
             return f"({image}, {effects})"
-        if pc in {0, 5}:
+        if pc in {0, 6}:
             return go(0)
         raise Unsupported(f"persist bb{pc}: {shape}")
     return walk_normal("persist", graph, execute, (None, None, "[]"))
@@ -693,25 +701,25 @@ bb7:
 switchInt(move _13) -> [0: bb8, otherwise: bb49];
 bb8:
 _19 = &((*_1).34: Option<machine::Held>);
-_18 = Option::<Held>::as_ref(move _19) -> [return: bb9, unwind continue];
+_18 = Option::<machine::Held>::as_ref(move _19) -> [return: bb9, unwind continue];
 bb9:
 _21 = &_6;
 _20 = closure#1 { view: move _21 };
-_17 = Option::<&Held>::filter::<closure#1>(move _18, move _20) -> [return: bb10, unwind continue];
+_17 = Option::<&machine::Held>::filter::<closure#1>(move _18, move _20) -> [return: bb10, unwind continue];
 bb10:
-_16 = Option::<&Held>::map::<Hash32, closure#2>(move _17, const ZeroSized: closure#2) -> [return: bb11, unwind continue];
+_16 = Option::<&machine::Held>::map::<Hash32, closure#2>(move _17, const ZeroSized: closure#2) -> [return: bb11, unwind continue];
 bb11:
 _22 = discriminant(_16);
 switchInt(move _22) -> [1: bb12, 0: bb49, otherwise: bb54];
 bb12:
 _15 = copy ((_16 as Some).0: types::Hash32);
-_24 = &((*_1).60: BTreeMap<types::Hash32, availability::artifact::custody::AvailableBody>);
+_24 = &((*_1).61: BTreeMap<types::Hash32, availability::artifact::custody::AvailableBody>);
 _25 = &_15;
 _23 = BTreeMap::<Hash32, AvailableBody>::contains_key::<Hash32>(move _24, copy _25) -> [return: bb13, unwind continue];
 bb13:
 switchInt(move _23) -> [0: bb49, otherwise: bb14];
 bb14:
-_29 = &((*_1).61: BTreeMap<types::Hash32, machine::ExecState>);
+_29 = &((*_1).62: BTreeMap<types::Hash32, machine::ExecState>);
 _30 = &_15;
 _28 = BTreeMap::<Hash32, ExecState>::get::<Hash32>(move _29, copy _30) -> [return: bb15, unwind continue];
 bb15:
@@ -838,7 +846,7 @@ _4 = no_retag copy (_1.0: &u64);
 _3 = copy (*_4);
 _0 = {fenceOp}(copy _2, move _3);
 return;""",
-    """(_1: closure#1, _2: &&Held) -> bool
+    """(_1: closure#1, _2: &&machine::Held) -> bool
 bb0:
 _6 = no_retag copy (*_2);
 _4 = copy (((*_6).0: message::Proposal).2: u64);
@@ -854,7 +862,7 @@ _0 = const false;
 goto -> bb3;
 bb3:
 return;""",
-    """(_1: closure#2, _2: &Held) -> Hash32
+    """(_1: closure#2, _2: &machine::Held) -> Hash32
 bb0:
 _0 = copy ((*_2).1: types::Hash32);
 return;""",
@@ -922,11 +930,11 @@ def _prepare_operations(mir):
     layout = {
         "Core": {"now": 12, "view": 21, "rnd": 24, "safety": 32, "timeout_view": 33,
                  "proposal": 34, "stage": 35, "t_ready": 37, "mine": 40,
-                 "blocks": 60, "exec": 61},
+                 "blocks": 61, "exec": 62},
         "SafetyRecord": {"prepare": 7, "prepare_signature": 8},
         "RecordedVote": {"view": 0, "block_hash": 1, "result": 2},
         "Mine": {"prepare": 1}, "Me": {"index": 1},
-        "Held": {"p": 0, "bh": 1}, "Proposal": {"view": 2},
+        "machine::Held": {"p": 0, "bh": 1}, "Proposal": {"view": 2},
     }
     for typ, used in layout.items():
         resolved = fields(mir, typ)

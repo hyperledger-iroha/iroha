@@ -299,6 +299,7 @@ def persistRust := "fn persist(&mut self) {
   if let Some(record) = self.safety.as_mut() {
     #[cfg(not(sumeragi_mutation = \"MS25\"))] record.lock.clone_from(&self.high_pqc);
     #[cfg(not(sumeragi_mutation = \"ML9\"))] record.high_tc.clone_from(&self.high_tc);
+    record.alternate_tc.clone_from(&self.alternate_tc);
     self.out.push(Action::PersistSafety(Box::new(record.clone()))); } }"
 
 /-- Instance and epoch identities are opaque. Height is a Rust u64. -/

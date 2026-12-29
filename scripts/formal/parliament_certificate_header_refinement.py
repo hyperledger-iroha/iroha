@@ -7,12 +7,21 @@ import re
 from isi_catalog import rust_item
 from parliament_activation_rust import capture
 from parliament_ballot_ir import item_prefix
-from sumeragi_rust_source import _source_code, read_body
+from sumeragi_rust_source import _declaration, _source_code, read_body
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = "crates/iroha_data_model/src/governance/anonymous_ballot/"
 PARAM = "crates/iroha_data_model/src/parameter/"
 OUTPUT = ROOT / "formal/lean/ParliamentUpgrade/CertificateHeaderSource.lean"
+# A historical receipt recognizes one pair. Both the certificate and G3
+# projections require these exact unconditional Rust declarations on regeneration.
+COMMITTED_2536_AUTHORIZATION = 0x1905168a84688aab19aabdc64edc9bb965674cfbf9e5c3e3cec20e30636b8840
+COMMITTED_2536_PLAN = 0x4b517b5da45f210ceaef63cba0b16e0f97bdc9740957714bf65c9f253392d25b
+COMMITTED_2536_DECLARATIONS = tuple(
+    f"pub(crate) const TAIRA_2536_COMMITTED_{name}: [u8; 32] = ["
+    + "".join(f"0x{byte:02x}," for byte in value.to_bytes(32, "big")) + "];"
+    for name, value in (("AUTHORIZATION", COMMITTED_2536_AUTHORIZATION), ("PLAN", COMMITTED_2536_PLAN))
+)
 RULES = {
     "deriveballot": (BASE + "policy.rs", "FrozenParliamentAttemptPolicyV1", "pub fn ballot_policy(", """pub fn ballot_policy(
         &self,
@@ -154,8 +163,10 @@ RULES = {
         Ok(())
     }"""),
     "bootstrap": (BASE + "purpose.rs", 'ParliamentNetworkBootstrapV1', "pub fn is_recognized(", """pub fn is_recognized(&self) -> bool {
-        (self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1)
-            && self.plan $plan:tt [0; 32]
+        ((self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1)
+            && self.plan $plan:tt [0; 32])
+            || (self.authorization_digest == TAIRA_2536_COMMITTED_AUTHORIZATION
+                && self.plan == TAIRA_2536_COMMITTED_PLAN)
     }"""),
     "profile": (BASE + "bytes.rs", 'ProofProfileIdV1', "pub fn is_v1(", """pub fn is_v1(&self) -> bool {
         *self == Self::V1
@@ -543,7 +554,10 @@ def generate(source=None):
     const = constants()
     authorization = byte_constant(BASE+"purpose.rs", "pub const TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1: [u8; 32] = [", 32)
     decision_2536 = byte_constant(BASE+"purpose.rs", "pub const TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1: [u8; 32] = [", 32)
-    if decision_2536 == authorization:
+    purpose = _source_code((ROOT / BASE / "purpose.rs").read_text())
+    for declaration in COMMITTED_2536_DECLARATIONS:
+        _declaration(purpose, declaration, None, BASE + "purpose.rs")
+    if len({decision_2536, authorization, COMMITTED_2536_AUTHORIZATION}) != 3:
         raise ValueError("Parliament bootstrap decisions must be distinct")
     profile = byte_constant(BASE+"bytes.rs", "pub const V1: Self = Self([", 64, True)
     if rust_item(BASE+"qualification.rs::pub const PARLIAMENT_BALLOT_QUALIFICATION_V1:")[2].strip() != (
@@ -570,11 +584,22 @@ inductive Purpose
 def profileV1 : Nat := {profile}
 def bootstrapAuthority : Nat := {authorization}
 def bootstrap2536Authority : Nat := {decision_2536}
+def committed2536Authority : Nat := {COMMITTED_2536_AUTHORIZATION}
+def committed2536Plan : Nat := {COMMITTED_2536_PLAN}
 
 def purposeValid : Purpose → Bool
   | .candidate version profile => decide (version = 1 ∧ profile = profileV1)
   | .qualified _ => false
-  | .bootstrap auth plan => decide ((auth = bootstrapAuthority ∨ auth = bootstrap2536Authority) ∧ plan {ops["plan"]} 0)
+  | .bootstrap auth plan => decide (
+      ((auth = bootstrapAuthority ∨ auth = bootstrap2536Authority) ∧ plan {ops["plan"]} 0) ∨
+      (auth = committed2536Authority ∧ plan = committed2536Plan))
+
+/-- The historical authorization accepts only the plan in the committed receipt. -/
+theorem committed2536_exact (plan : Nat) :
+    purposeValid (.bootstrap committed2536Authority plan) = true ↔ plan = committed2536Plan := by
+  have a : committed2536Authority ≠ bootstrapAuthority := by decide
+  have b : committed2536Authority ≠ bootstrap2536Authority := by decide
+  simp [purposeValid, a, b]
 
 inductive ExpectedHead
   | absent (subject : Nat)

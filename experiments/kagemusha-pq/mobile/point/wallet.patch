@@ -1,0 +1,92 @@
+--- a/src/recursive/whole.rs
++++ b/src/recursive/whole.rs
+@@ -1,6 +1,6 @@
+ //! Witness-local reduction of the *entire* active builder, including both
+-//! recursive verifications. It runs alongside the original proof. No tape,
+-//! witness or opening is serialized. Only the pinned proof can authorize.
++//! recursive verifications. It runs alongside the original proof. Only a bounded in-memory
++//! reduction frame is constructed. No witness or tape leaves the process. Only the pinned proof can authorize.
+ //! TODO: authenticate the final linear functional in zero knowledge and
+ //! verify that opening in both recursive slots before replacing FRI.
+ use super::{B, Config, Data, F, PartialWitness};
+@@ -27,6 +27,7 @@
+ use sha2::{Digest, Sha384};
+ use std::{array::from_fn, time::Instant};
+ use zeroize::{Zeroize, Zeroizing};
++mod point;
+ type E = QuadraticExtension<F>;
+ type Fs = Challenger<F, H>;
+ const N: usize = 1 << R;
+@@ -212,6 +213,7 @@
+ }
+
+ struct Secret {
++    encoded: point::Encoded,
+     salt: Zeroizing<[u8; 32]>,
+     words: Vec<F>,
+ }
+@@ -225,6 +227,7 @@
+ impl Secret {
+     fn new(v: impl ExactSizeIterator<Item = F>) -> Result<Self> {
+         let mut secret = Self {
++            encoded: point::Encoded(Vec::new()),
+             salt: Zeroizing::new([0; 32]),
+             words: Vec::with_capacity(v.len() + 2 * MASKS),
+         };
+@@ -235,6 +238,7 @@
+         for _ in 0..MASKS {
+             secret.words.extend(E::sample(&mut rng).0);
+         }
++        secret.encoded = point::Encoded::sample(&secret.words, &mut rng)?;
+         Ok(secret)
+     }
+     fn mask(&self, i: usize) -> E {
+@@ -242,19 +246,7 @@
+         QuadraticExtension([self.words[j], self.words[j + 1]])
+     }
+     fn digest(&self) -> [F; 8] {
+-        let mut h = Sha384::new();
+-        h.update(b"KP/ALL-GATES/PRIVATE/1");
+-        h.update(*self.salt);
+-        h.update((self.words.len() as u64).to_le_bytes());
+-        for x in &self.words {
+-            h.update(x.to_canonical_u64().to_le_bytes());
+-        }
+-        let bytes = h.finalize();
+-        from_fn(|i| {
+-            let mut b = [0; 8];
+-            b[..6].copy_from_slice(&bytes[i * 6..i * 6 + 6]);
+-            F::from_canonical_u64(u64::from_le_bytes(b))
+-        })
++        self.encoded.digest(&self.salt)
+     }
+ }
+
+@@ -275,7 +267,7 @@
+ fn start(p: &[F], digest: &[F; 8]) -> Result<(Fs, E, [E; R])> {
+     ensure!(p.len() == P && digest.iter().all(|x| x.to_canonical_u64() < (1 << 48)));
+     let mut fs = Fs::new();
+-    fs.observe_elements(&(*b"KP/ALL-GATES/MASKED/1").map(F::from_canonical_u8));
++    fs.observe_elements(&(*b"KP/ALL-GATES/POINT/1").map(F::from_canonical_u8));
+     fs.observe_elements(p);
+     fs.observe_elements(digest);
+     let [t] = draw(&mut fs)?;
+@@ -549,6 +541,7 @@
+         let q = self.query(&public, &tape)?;
+         let read = start.elapsed().as_micros();
+         q.check_private(&tape, &secret)?;
++        let (_messages, _claim) = point::audit(&public, &tape, &q, &secret)?;
+         #[cfg(test)]
+         {
+             // Exercise the full public adjoint on each genuine transition.
+@@ -657,8 +650,8 @@
+     }
+     #[test]
+     fn fixed_width_and_challenge_order() -> Result<()> {
+-        let v = Secret::new([F::TWO].into_iter())?;
+-        assert_eq!(v.words.len(), 2 * MASKS + 1);
++        let v = Secret::new(vec![F::TWO; 983_704 - 2 * MASKS].into_iter())?;
++        assert_eq!(v.words.len(), 983_704);
+         let p = [F::ZERO; P];
+         let digest = v.digest();
+         let mut bad = digest;

@@ -27,8 +27,10 @@ BIN_ARGS = ("build --locked --profile deploy -p irohad -p iroha_kagami -p kotoda
 TEST_ARGS = ("test --locked --no-fail-fast -p iroha_core -p integration_tests "
              "-p kotodama_lang -p kotodama_toolchain -p ivm "
              "--features iroha_core/iroha-core-tests,iroha_core/dev-tools --lib --bin koto "
-             "--test ivm_group_01 --test ivm_group_03 --test ivm_group_04 --test ivm_group_06 "
+             "--test ivm_group_01 --test ivm_group_02 --test ivm_group_03 --test ivm_group_04 "
+             "--test ivm_group_06 --test ivm_group_07 --test ivm_group_08 --test ivm_group_09 "
              "--test iroha_core_group_03 --test core_api --test sumeragi --no-run")
+DELAYED = "threshold_escrow::settlement::replay::delayed::verified_tick_reaches_delayed_observer"
 TRANSPORT_HOLD = "observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality"
 COUNTER = "contracts::dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers"
 # Keep the module filter broad enough to run new probes. Libtest filters match
@@ -65,16 +67,28 @@ CONTRACT_TESTS = (
     "contracts::typed_core_query_pagination_is_deterministic_on_four_peers",
     IVM_PROVED_REFUSAL,
 )
+KOTO_VERIFY_TESTS = (
+    "verify::tests::lean_report_checks_directory_and_filename_aliases_on_the_output_volume",
+    "verify::tests::lean_report_cannot_replace_an_export",
+    "verify::tests::gas_bound_gates_verification_and_publication_on_the_same_image",
+    "verify::tests::gas_limits_distinguish_normal_return_from_traps_in_verify_and_build",
+    "verify::tests::lean_exports_only_certified_goals_of_partial_reports",
+    "verify::tests::lean_names_are_unique_after_sanitization_and_case_folding",
+    "verify::tests::lean_requires_a_term_for_every_proved_goal",
+    "verify::tests::lean_source_and_bytecode_with_the_same_stem_both_survive",
+)
 SCENARIOS = {
     "ivm": ("schedule_hash_binds_", "oracle_schedule_", "state_scan::tests::",
             "state_map_key_at_", "state_map_path_", "value_record::capture::tests::",
             "value_record::materialize_tests::", "argument_record::tests::",
             "value_utilities::tests::"),
     "ivm_group_01": ("abi_hash_versions::", "abi_policy::", "abi_syscall_list_golden::"),
-    "ivm_group_03": ("gas_schedule_hash::",),
+    "ivm_group_03": ("gas_schedule_hash::", "host_syscall_coverage::"),
     "ivm_group_04": ("kotodama_call_facts::",),
-    "ivm_group_06": ("pointer_type_ids_golden::",),
+    "ivm_group_06": ("pointer_type_ids_golden::",
+                     "numeric_syscalls::every_shipping_numeric_syscall_executes_with_a_semantic_assertion"),
     "kotodama_lang": (
+        "pointer_literals::tests::",
         "verify::tests::progress::", "verify::tests::ledger::",
         "compiler::call_facts::tests::",
         "compiler::tests::declaration_order_does_not_change_the_code_of_a_shared_chain",
@@ -83,22 +97,20 @@ SCENARIOS = {
     "kotodama_toolchain": (
         "koto_test_driver::tests::a_literal_argument_in_one_file_does_not_replace_a_value_passed_in_another",
     ),
-    "koto": ("gas::", "gas_bound_gates_verification_and_publication_on_the_same_image",
-             "verify::tests::lean_requires_a_term_for_every_proved_goal",
-             "verify::tests::lean_exports_only_certified_goals_of_partial_reports",
-             "verify::tests::lean_source_and_bytecode_with_the_same_stem_both_survive",
-             "verify::tests::lean_names_are_unique_after_sanitization_and_case_folding",
-             "gas_limits_distinguish_normal_return_from_traps_in_verify_and_build"),
+    "koto": ("gas::", *KOTO_VERIFY_TESTS),
     "iroha_core": (
+        "state::axt_source_transfer::ordinary::tests::axt_governed_",
         "oracle_gas_tests::", *sorted(ORACLE_PROFILE_TESTS), "executor::kotodama_settlement::tests::",
         "zk_vote_tally_syscall_", "from_state_hydrates_zk_snapshots", "zk_roots_prepare_reserves_gas_",
+        "smartcontracts::ivm::host::pointer_abi_tests::authorized_view_binding_rejects_effect_syscalls_before_input_decode",
         "fixed_context_preflight_matches_canonical_publication",
-        "native_event_",
+        "native_event_", "smartcontracts::ivm::host::output_measurement_tests::",
         "subscription_json_distinguishes_document_limit_from_local_refusal",
         "subscription_json_failure_discards_only_the_staged_queue",
         "local_refusal_subscription_usage_arguments_defer",
         "local_refusal_subscription_metadata_readings_defer",
         "subscription_bill_fixed_plan_transfers_and_reschedules",
+        "subscription_bill_short_reserve_rolls_back_all_five_priced_instructions",
         "subscription_usage_recording_and_billing_use_nominal_quantities",
         "subscription_plan_metadata_rejects_negative_usage_unit_price",
         "subscription_bill_failed_reschedules_and_records_invoice",
@@ -195,9 +207,17 @@ PREPARED_INPUTS = {
 }
 PAID = "threshold_escrow::settlement::paid_progress_and_escrow_settle_on_four_validators"
 # A prefix can still match after one of its obligations disappears. Bind the
-# price cases from formal_lean.yml and both contract and escrow suites by name.
+# ABI, compiler, pricing, verification and network regressions by name.
 REQUIRED_TESTS = {
     "ivm": {
+        "gas::tests::schedule_hash_binds_domain_version_opcode_order_and_costs",
+        "gas::tests::schedule_hash_binds_every_named_host_formula_parameter_and_order",
+        "gas::tests::schedule_hash_binds_the_complete_live_ledger_query_formula",
+        "gas::tests::schedule_hash_binds_the_complete_live_vrf_formula",
+        "gas::tests::schedule_hash_binds_vrf_syscalls_to_the_vrf_formula_family",
+        "gas::tests::schedule_hash_binds_every_ledger_query_syscall_to_its_formula_family",
+        "gas::tests::schedule_hash_binds_every_staged_metering_phase_name_tag_and_order",
+        "gas::tests::schedule_hash_binds_exhaustive_syscall_metering_records",
         "gas::prepared::tests::schedule_hash_binds_every_prepared_input_and_its_name",
         "gas::tests::oracle_schedule_binds_prepared_and_measured_inputs",
         "gas::tests::oracle_schedule_binds_each_extra_price_and_limit",
@@ -207,21 +227,248 @@ REQUIRED_TESTS = {
         "value_utilities::tests::oracle_schedule_utility_bounds_match_the_prepared_inputs",
     },
     "ivm_group_03": {
+        "host_syscall_coverage::abi_v1_allowed_syscalls_are_covered_by_lightweight_hosts",
+        "host_syscall_coverage::abi_v1_allowed_syscalls_have_one_exhaustive_host_metering_registry",
+        "host_syscall_coverage::abi_v1_prepare_paths_never_treat_an_allowed_syscall_as_unclassified",
+        "host_syscall_coverage::fastpq_batch_scope_syscalls_charge_fixed_gas_in_all_hosts",
+        "host_syscall_coverage::ledger_query_syscalls_use_the_descriptor_bound_v1_formula",
+        "host_syscall_coverage::normalize_norito_bytes_is_identical_across_lightweight_hosts",
+        "host_syscall_coverage::state_get_metering_reserves_available_gas_and_retains_its_exact_formula",
         "gas_schedule_hash::candidate_metering_cannot_replace_a_live_schedule",
         "gas_schedule_hash::candidate_classifies_the_read_and_every_changed_quote",
         "gas_schedule_hash::schedule_hash_matches_expected_digest",
         "gas_schedule_hash::schedule_opcode_set_has_no_duplicates",
     },
+    "ivm_group_01": {
+        "abi_hash_versions::abi_hash_has_valid_iroha_hash_marker",
+        "abi_hash_versions::abi_hash_is_stable",
+        "abi_hash_versions::abi_hash_matches_v1_golden",
+        "abi_hash_versions::abi_v1_account_recovery_propose_takes_a_norito_controller",
+        "abi_hash_versions::abi_v1_execute_instruction_binds_typed_x509_queue_semantics",
+        "abi_hash_versions::abi_v1_register_asset_requires_owning_domain",
+        "abi_hash_versions::named_runtime_lifecycle_profile_has_exact_separate_identity_without_changing_v1",
+        "abi_policy::first_release_compiler_runtime_syscalls_are_ungated_in_abi_v1",
+        "abi_policy::pointer_type_policy_allows_soracloud_response_under_abi_v1",
+        "abi_policy::syscall_policy_allows_known_and_rejects_unknown_for_v1",
+        "abi_syscall_list_golden::abi_syscall_list_matches_golden",
+        "abi_syscall_list_golden::named_runtime_lifecycle_profile_keeps_the_exact_v1_syscall_numbers",
+    },
+    "ivm_group_04": {
+        "kotodama_call_facts::a_diamond_uses_the_argument_of_each_caller",
+        "kotodama_call_facts::a_function_reached_directly_and_through_another_keeps_both_arguments",
+        "kotodama_call_facts::a_literal_caller_cannot_make_a_recursive_chain_compilable",
+        "kotodama_call_facts::a_longer_chain_uses_the_argument_of_each_caller",
+        "kotodama_call_facts::a_private_list_argument_aliases_only_the_handle_selected_at_runtime",
+        "kotodama_call_facts::a_two_function_chain_uses_the_argument_of_each_caller",
+        "kotodama_call_facts::an_account_check_sees_the_caller_and_not_a_literal_from_elsewhere",
+        "kotodama_call_facts::branch_and_loop_joins_preserve_each_word_of_a_private_call",
+        "kotodama_call_facts::random_call_graphs_compute_the_source_result",
+    },
+    "ivm_group_06": {
+        "numeric_syscalls::every_shipping_numeric_syscall_executes_with_a_semantic_assertion",
+        "pointer_type_ids_golden::named_runtime_lifecycle_profile_preserves_every_pointer_id_and_policy",
+        "pointer_type_ids_golden::numeric_pointer_ids_are_exactly_the_v1_reset_layout",
+        "pointer_type_ids_golden::pointer_policy_allows_expected_types_for_v1",
+        "pointer_type_ids_golden::pointer_type_ids_match_golden",
+        "pointer_type_ids_golden::unassigned_numeric_pointer_id_is_unknown_and_never_allowed",
+    },
+    "kotodama_lang": {
+        "pointer_literals::tests::pointer_constructors_reject_external_runtime_parameters_during_check",
+        "pointer_literals::tests::axt_runtime_spend_bytes_decode_the_exact_pointer_type_before_staging",
+        "pointer_literals::tests::axt_runtime_spend_bytes_do_not_admit_other_types_or_constructors",
+        "pointer_literals::tests::pointer_constructors_preserve_literals_specialization_and_typed_parameters",
+        "pointer_literals::tests::encoded_pointer_bytes_preserve_the_carrier_contract",
+        "pointer_literals::tests::axt_pointer_literals_check_and_build_reject_invalid_payloads_identically",
+        "pointer_literals::tests::axt_pointer_literals_preserve_valid_bindings_and_specialized_calls",
+        "compiler::call_facts::tests::a_call_that_omits_an_argument_proves_nothing_about_it",
+        "compiler::call_facts::tests::a_fact_that_a_later_caller_refutes_leaves_nothing_behind",
+        "compiler::call_facts::tests::facts_that_every_caller_shares_reach_the_end_of_a_chain",
+        "compiler::call_facts::tests::outside_callers_cycles_and_redefinitions_get_no_facts",
+        "compiler::call_facts::tests::random_call_graphs_match_the_values_that_can_reach_each_parameter",
+        "compiler::tests::an_authority_hint_does_not_outlive_the_caller_that_justified_it",
+        "compiler::tests::declaration_order_does_not_change_the_code_of_a_shared_chain",
+        "verify::tests::ledger::executable_balance_reads_share_a_snapshot_independent_of_projected_payments",
+        "verify::tests::ledger::mint_and_burn_affect_one_ambient_partition",
+        "verify::tests::ledger::named_transfer_debits_the_source_but_does_not_fix_destination_routing",
+        "verify::tests::ledger::only_an_available_registration_supplies_the_transfer_scope",
+        "verify::tests::ledger::only_fresh_ledgers_have_nonnegative_partition_balances",
+        "verify::tests::ledger::payer_proves_the_commit_and_rollback_effects_without_promising_a_scope",
+        "verify::tests::ledger::payment_claims_detect_changes_to_authority_amount_asset_direction_and_rollback",
+        "verify::tests::progress::progress_accepts_integer_expressions_and_rechecks_retained_state",
+        "verify::tests::progress::progress_cannot_assume_a_queued_zero_mint_will_settle",
+        "verify::tests::progress::progress_is_erased_and_certified_alongside_actual_bytecode",
+        "verify::tests::progress::progress_rejects_blocked_last_step_stalls_resets_and_negative_ranks",
+        "verify::tests::progress::progress_rejects_outer_rollback_or_guard_in_an_unfolded_helper",
+        "verify::tests::progress::progress_requires_a_verified_public_driver_and_an_integer_state_rank",
+    },
+    "kotodama_toolchain": set(SCENARIOS["kotodama_toolchain"]),
+    "koto": {
+        *KOTO_VERIFY_TESTS,
+        "gas::counted::tests::transfer_and_break_preserve_the_saved_index_and_common_exit",
+        "gas::execution_tests::gas_bound_covers_numeric_calls_sums_and_counted_loops",
+        "gas::page::tests::integer_reduction_uses_fresh_bytes_instead_of_the_guest_count",
+        "gas::execution_tests::fixed_context_replies_bound_the_preflight_and_the_return",
+        "gas::execution_tests::prepared_inputs_name_each_subscription_charge",
+        "gas::tests::returned_core_quotes_keep_peak_unknown_and_charge_each_scall",
+        "gas::execution_tests::subscription_documents_and_optional_effects_are_bounded_only_on_return",
+        "gas::execution_tests::counted_loop_in_a_private_call_prices_both_join_paths",
+        "gas::tests::private_calls_price_each_return_and_refuse_recursion_or_overflow",
+    },
     "core_api": {
         *CONTRACT_TESTS, PAID,
+        *((DELAYED,) if os.name == "posix" else ()),
         "threshold_escrow::threshold_escrow_refunds_when_unresolved",
         "threshold_escrow::threshold_escrow_releases_when_fully_funded",
         "threshold_escrow::settlement::deployed_driver_uses_the_image_checked_for_progress",
         "threshold_escrow::settlement::replay::retained_state::retained_replay_requires_genesis_complete_success_and_exact_state_height",
     },
-    "iroha_core": ORACLE_GAS_TESTS | ORACLE_PROFILE_TESTS,
+    "iroha_core": ORACLE_GAS_TESTS | ORACLE_PROFILE_TESTS | {
+        "state::axt_source_transfer::ordinary::tests::axt_governed_contract_rejects_unverified_claim",
+        "state::axt_source_transfer::ordinary::tests::axt_governed_signed_contract_redeems_once_after_restart",
+        "smartcontracts::ivm::host::pointer_abi_tests::authorized_view_binding_rejects_effect_syscalls_before_input_decode",
+        "smartcontracts::ivm::host::tests::fixed_context_preflight_matches_canonical_publication",
+        "smartcontracts::ivm::host::tests::native_event_preparation_does_not_traverse_guest_values_before_gas_reservation",
+        "smartcontracts::ivm::host::tests::oracle_balance_query_matches_the_measured_budget_and_refund",
+        "smartcontracts::ivm::host::tests::subscription_bill_failed_reschedules_and_records_invoice",
+        "smartcontracts::ivm::host::tests::subscription_bill_fixed_plan_transfers_and_reschedules",
+        "smartcontracts::ivm::host::tests::subscription_bill_short_reserve_rolls_back_all_five_priced_instructions",
+        "smartcontracts::ivm::host::tests::subscription_bill_suspends_after_max_failures",
+        "smartcontracts::ivm::host::tests::subscription_usage_recording_and_billing_use_nominal_quantities",
+    },
     "sumeragi": set(SCENARIOS["sumeragi"]),
 }
+# Behavioral checks for host dispatch, returned values, metering and refusal.
+# Includes direct Core probes, VM execution and separately scoped helper tests.
+HOST_BEHAVIOR_TESTS = {
+    "iroha_core": (
+        "smartcontracts::ivm::host::fi_link_revision::tests::fi_revision_host_returns_exact_full_u64_tlv_and_shared_source_output_gas",
+        "smartcontracts::ivm::host::generic_carrier::tests::declared_storage_uses_one_ordered_queue_and_exact_read_own_writes",
+        "smartcontracts::ivm::host::oracle_reading::tests::oracle_clocks_follow_the_execution_class_on_a_shared_host",
+        "smartcontracts::ivm::host::same_uid::tests::same_uid_host_returns_only_canonical_boolean_with_source_gas_and_no_allocations",
+        "smartcontracts::ivm::host::tests::block_height_sysvar_uses_attached_transaction_context",
+        "smartcontracts::ivm::host::tests::core_host_rejects_raw_private_witness_transport_without_mutation",
+        "smartcontracts::ivm::host::tests::core_queries_return_typed_handles_and_specialists_remain_norito",
+        "smartcontracts::ivm::host::tests::core_query_page_is_bounded_ordered_and_validates_arguments",
+        "smartcontracts::ivm::host::output_measurement_tests::actual_counting_sink_overflow_remains_a_deterministic_limit_violation",
+        "smartcontracts::ivm::host::output_measurement_tests::allocator_and_malformed_encoders_cannot_claim_a_byte_overflow",
+        "smartcontracts::ivm::host::output_measurement_tests::deterministic_output_fault_keeps_diagnostic_drains_but_never_certified_artifacts",
+        "smartcontracts::ivm::host::output_measurement_tests::encoder_unwind_cannot_export_prior_effects_or_a_partial_measurement",
+        "smartcontracts::ivm::host::output_measurement_tests::interrupted_staged_syscall_keeps_the_prior_effect_and_prevents_export",
+        "smartcontracts::ivm::host::output_measurement_tests::measurement_failures_survive_nested_rollback_and_limit_reconfiguration",
+        "smartcontracts::ivm::host::output_measurement_tests::prior_output_limit_refusal_stops_the_encoder_before_local_work",
+        "smartcontracts::ivm::host::output_measurement_tests::real_map_scratch_refusal_keeps_original_owner_and_prevents_artifact_export",
+        "smartcontracts::ivm::host::output_measurement_tests::refused_staged_suffix_retains_the_budget_fault_and_no_partial_effects",
+        "smartcontracts::ivm::host::output_measurement_tests::staged_effects_restore_the_prefix_and_accounting_before_a_successful_retry",
+        "smartcontracts::ivm::host::output_measurement_tests::unfinished_child_blocks_root_exports_and_rollback_restores_the_definition_boundary",
+        "smartcontracts::ivm::host::tests::dispatched_failed_query_consumes_its_fail_closed_reserve",
+        "smartcontracts::ivm::host::tests::exact_json_getters_accept_only_canonical_strings_through_ledger_host",
+        "smartcontracts::ivm::host::tests::execute_query_rejects_oversized_singular_response_before_output_allocation",
+        "smartcontracts::ivm::host::tests::execute_query_syscall_returns_norito_response_and_gas",
+        "smartcontracts::ivm::host::tests::full_width_int_pointer_codec_roundtrips_through_ledger_host",
+        "smartcontracts::ivm::host::tests::generic_verify_proof_syscall_reports_registry_precheck_errors",
+        "smartcontracts::ivm::host::tests::input_publish_tlv_is_forwarded_to_default_host",
+        "smartcontracts::ivm::host::tests::native_event_local_capacity_refusal_has_no_effect_and_retries_with_original_budget",
+        "smartcontracts::ivm::host::tests::production_dispatch_tests::ledger_entrypoint_tracks_each_context_and_clears_after_rebind",
+        "smartcontracts::ivm::host::tests::production_dispatch_tests::ledger_json_build_checks_schema_words_and_publishes_exact_fields",
+        "smartcontracts::ivm::host::tests::production_dispatch_tests::ledger_json_getters_distinguish_absence_from_wrong_type",
+        "smartcontracts::ivm::host::tests::production_dispatch_tests::ledger_uid_quote_counts_only_member_balances_and_requires_live_grant",
+        "smartcontracts::ivm::host::tests::production_typed_state_map_scans_and_writes_validate_cntr",
+        "smartcontracts::ivm::host::tests::resolve_account_alias_syscall_reads_current_alias_binding",
+        "smartcontracts::ivm::host::tests::sm_syscalls_ignore_local_crypto_preferences",
+        "smartcontracts::ivm::host::tests::state_has_and_len_borrow_values_amid_large_unrelated_state",
+        "smartcontracts::ivm::host::tests::zk_syscalls_preserve_original_decode_refusal_without_register_or_latch_publication",
+        "smartcontracts::ivm::host::tests::zk_verify_batch_accepts_stark_registry_bound_envelope",
+        "smartcontracts::ivm::host::uid_holding_quote::tests::quote_projection_preserves_nominal_fields_full_revision_and_optional_limit",
+        "smartcontracts::ivm::host::uid_holding_quote::tests::quote_requires_authenticated_frame_before_decoding_or_returning_values",
+        "smartcontracts::ivm::tests::declared_contract_abort_maps_to_manifest_authenticated_rejection",
+    ),
+    "iroha_core_group_03": (
+        "ivm_codec_helpers::build_path_key_norito_appends_canonical_key_bytes",
+        "ivm_codec_helpers::json_encode_decode_roundtrip",
+        "ivm_codec_helpers::name_decode_from_norito_bytes",
+        "ivm_codec_helpers::production_schema_host_rejects_unknown_and_malformed_inputs_for_canonical_syscalls",
+        "ivm_codec_helpers::schema_encode_decode_roundtrip",
+        "ivm_codec_helpers::schema_info_returns_registry_snapshot",
+        "ivm_corehost_goldilocks::goldilocks::core_host_rejects_non_binding_goldilocks_commitments",
+        "ivm_syscall_policy::allow_forwarded_alloc_in_current",
+    ),
+    "ivm": (
+        "argument_record::tests::schema_bound_argument_syscall_preserves_original_decode_refusal_before_table_writes",
+        "argument_record::tests::unaffordable_vm_dispatch_never_decodes_or_allocates_outputs",
+        "core_host::tests::codec_results_spill_to_owned_heap_after_input_exhaustion",
+        "core_host::tests::maximum_state_map_path_roundtrips_into_durable_state",
+        "core_host::tests::oracle_schedule_json_reservation_and_debit_include_the_prepared_option_size",
+        "core_host::tests::state_map_key_at_decodes_canonical_hex_and_returns_null_past_page",
+        "core_host::tests::tlv_eq_syscall_compares_payloads",
+        "core_host::tests::tlv_len_syscall_charges_payload_bytes",
+        "host::tests::block_height_syscall_uses_configured_deterministic_value",
+        "host::tests::chain_id_sysvar_charges_returned_bytes",
+        "host::tests::commit_output_charges_and_copies_only_the_written_prefix",
+        "host::tests::debug_log_quote_and_execution_charge_payload_bytes",
+        "host::tests::default_host_runtime_helpers_charge_declared_gas",
+        "host::tests::default_host_vrf_verify_status_paths_charge_bytes_and_examined_items",
+        "host::tests::default_zk_syscalls_publish_nothing_for_original_decode_refusal_then_retry",
+        "host::tests::state_path_from_name_is_explicit_and_state_rejects_name_carrier",
+        "host::tests::state_syscalls_defer_local_decode_refusal_without_mutation",
+        "host::tests::time_syscalls_use_configured_deterministic_value",
+        "host::tests::unaffordable_signature_syscall_preserves_inputs_before_dispatch",
+        "host::tests::vm_dispatched_vrf_batch_success_refunds_reserved_tail",
+        "ivm::tests::runtime_memory::funded_non_zk_merkle_syscall_defers_on_pool_admission_and_replays_whole",
+        "json::tests::build_json_orders_keys_and_converts_amount_and_bytes",
+        "json::tests::typed_getters_emit_all_norito_outputs_canonically_under_alternate_flags",
+        "json::tests::typed_string_and_bool_getters_read_exact_json_types",
+        "mock_wsv::tests_null_decode::contract_context_byte_outputs_have_exact_gas_quotes_and_canonical_address_bytes",
+        "mock_wsv::tests_null_decode::debug_log_syscall_accepts_current_kotodama_payloads_and_charges_bytes",
+        "mock_wsv::tests_null_decode::decode_syscalls_accept_null_pointers",
+        "state_scan::tests::cursor_survives_deletion_and_reads_current_inter_page_insertions",
+    ),
+    "ivm_group_02": (
+        "core_host_json_schema_syscalls::json_get_asset_definition_id_reads_address_literals",
+        "core_host_json_schema_syscalls::json_get_blob_hex_accepts_canonical_lowercase_hex",
+        "core_host_json_schema_syscalls::json_object_builders_roundtrip_i64_and_account_id",
+        "core_host_json_schema_syscalls::json_set_account_id_accepts_input_heap_and_literal_pointers",
+        "core_host_json_schema_syscalls::json_set_i64_accepts_input_heap_and_literal_pointers",
+    ),
+    "ivm_group_03": (
+        "dynamic_memory::test_heap_growth_allocation",
+        "host_roundtrip::host_roundtrip",
+    ),
+    "ivm_group_04": (
+        "kotodama_sm_syscalls::kotodama_sm2_verify_accepts_valid_signature",
+        "kotodama_sm_syscalls::kotodama_sm3_hash_returns_expected_digest",
+        "kotodama_sm_syscalls::kotodama_sm4_ccm_open_returns_plaintext",
+        "kotodama_sm_syscalls::kotodama_sm4_ccm_seal_matches_vector",
+        "kotodama_sm_syscalls::kotodama_sm4_gcm_open_returns_plaintext",
+        "kotodama_sm_syscalls::kotodama_sm4_gcm_seal_matches_vector",
+    ),
+    "ivm_group_07": (
+        "privacy_enforcement::valcom_declassifies_matching_private_operands",
+    ),
+    "ivm_group_08": (
+        "syscalls::debug_print_is_handled_by_default_host",
+        "syscalls::hash_syscalls_return_expected_digest_blobs",
+        "syscalls::syscall_abort_marks_failure",
+        "syscalls::syscall_exit_halts_execution",
+        "syscalls::test_execution_summary_syscall_returns_deterministic_summary",
+        "syscalls::test_get_merkle_path_syscall",
+        "syscalls::test_get_merkle_path_syscall_out_of_bounds",
+        "syscalls_compact_end2end::compact_proof_decodes_and_verifies",
+        "syscalls_register_compact::register_compact_proof_decodes_and_verifies",
+        "verify_signature_tlv::syscall_verify_signature_secp256k1_via_tlv",
+    ),
+    "ivm_group_09": (
+        "vrf_verify_syscall::syscall_vrf_verify_normal_returns_expected_output",
+    ),
+}
+# Preserve broad discovery for future probes and require each reviewed full
+# name independently. A substring match alone cannot replace a missing case.
+for _target, _cases in HOST_BEHAVIOR_TESTS.items():
+    _filters = SCENARIOS.get(_target, ())
+    SCENARIOS[_target] = _filters + tuple(
+        case for case in _cases if not any(selector in case for selector in _filters)
+    )
+    REQUIRED_TESTS[_target] = set(REQUIRED_TESTS.get(_target, ())).union(_cases)
+
 CHARGES = [("hajimari", "Applied"), ("tick", "Applied"), ("tick", "Applied"),
            ("tick", "Rejected"), ("open_escrow", "Applied"), ("deposit", "Applied"),
            ("release_if_ready", "Applied"), ("release_if_ready", "Rejected")]
@@ -266,6 +513,25 @@ def sources() -> str:
     return result.hexdigest()
 
 
+def cargo_target(name: str) -> tuple[str, Path]:
+    """Identify the workspace source and target kind for each acceptance executable."""
+    if name in {"iroha_core", "ivm", "kotodama_lang", "kotodama_toolchain"}:
+        return "lib", ROOT / "crates" / name / "src/lib.rs"
+    if name in {"core_api", "sumeragi"}:
+        return "test", ROOT / "integration_tests/tests" / f"{name}.rs"
+    owner, _, number = name.partition("_group_")
+    if owner in {"iroha_core", "ivm"} and re.fullmatch(r"[0-9]{2}", number):
+        return "test", ROOT / "crates" / owner / "tests/grouped" / f"group_{number}.rs"
+    sources = {
+        "koto": "crates/kotodama_toolchain/src/bin/koto.rs",
+        "iroha3d": "crates/irohad/bins/src/bin/iroha3d.rs",
+        "kagami": "crates/iroha_kagami/src/main.rs",
+    }
+    if name not in sources:
+        raise ValueError(f"unknown qualification target {name}")
+    return "bin", ROOT / sources[name]
+
+
 def programs(cargo: list[str], args: str, target: Path, required: set[str]) -> dict[str, Path]:
     """Use only executable paths emitted by this successful Cargo invocation."""
     output = subprocess.check_output(
@@ -274,21 +540,29 @@ def programs(cargo: list[str], args: str, target: Path, required: set[str]) -> d
     )
     selection: dict[str, Path] = {}
     for line in output.splitlines():
-        message = json.loads(line)
+        message = evidence_json(line)
         if message["reason"] != "compiler-artifact" or not message.get("executable"):
             continue
-        name = message["target"]["name"]
-        if name not in required or message["profile"]["test"] != args.startswith("test "):
+        artifact = message["target"]
+        name = artifact["name"]
+        if name not in required or message["profile"].get("test") is not args.startswith("test "):
             continue
-        path = Path(message["executable"]).resolve(strict=True)
-        if name in selection or not path.is_relative_to(target):
+        kind, source = cargo_target(name)
+        if (artifact.get("kind") != [kind] or artifact.get("src_path") != str(source)):
+            raise ValueError(f"unexpected Cargo target for {name}")
+        path = Path(message["executable"])
+        filenames = message.get("filenames")
+        if (not isinstance(filenames, list) or filenames.count(str(path)) != 1
+                or name in selection or not path.is_relative_to(target)
+                or not path.is_file() or path.resolve(strict=True) != path):
             raise ValueError(f"ambiguous or foreign executable for {name}")
+        if any(path.samefile(previous) for previous in selection.values()):
+            raise ValueError(f"another Cargo target already owns the executable for {name}")
         if not args.startswith("test "):
             # Cargo honors environmental profile overrides even with --profile deploy.
             # Check what Cargo actually produced, independently of the test graph.
             profile = message["profile"]
             if (args != BIN_ARGS or path.parent.name != "deploy"
-                    or message["target"]["kind"] != ["bin"]
                     or profile.get("opt_level") != "3" or profile.get("debug_assertions") is not False):
                 raise ValueError(f"{name} lacks the expected optimized deploy profile")
         selection[name] = path
@@ -482,13 +756,21 @@ def evidence_json(data: bytes):
     return json.loads(data, object_pairs_hook=unique, parse_constant=invalid)
 
 
-def prove(koto: Path, output: Path, env: dict[str, str]) -> tuple[str, str]:
+def check_files(output: Path, expected: dict[str, str]) -> None:
+    """Ensure each retained file still contains the bytes used to issue its result."""
+    for name, sha256 in expected.items():
+        path = output / name
+        if path.is_symlink() or not path.is_file() or digest(path) != sha256:
+            raise ValueError(f"qualification evidence changed: {name}")
+
+
+def prove(koto: Path, output: Path, env: dict[str, str]) -> tuple[str, str, str]:
     project = ROOT / "formal/lean"
     source = ROOT / "integration_tests/tests/threshold_escrow/drain.ko"
     report = output / "driver.proof.json"
     if os.path.lexists(report):
         raise ValueError("Drain proof report already exists")
-    with (output / "proof.log").open("xb") as stream:
+    with (output / "proof.log").open("x+b") as stream:
         for command in [["lake", "build", "Kotodama"], ["lake", "env", "leanchecker", "Kotodama"]]:
             subprocess.run(command, cwd=project, env=env, check=True,
                            stdout=stream, stderr=subprocess.STDOUT)
@@ -499,6 +781,8 @@ def prove(koto: Path, output: Path, env: dict[str, str]) -> tuple[str, str]:
         )
         stream.write(result.stdout)
         result.check_returncode()
+        stream.seek(0)
+        proof_log = hashlib.file_digest(stream, "sha256").hexdigest()
     # koto renders the document once for both outputs. Bind the result to this
     # process before trusting even a structurally valid summary in the file.
     if report.is_symlink() or not report.is_file() or report.read_bytes() != result.stdout:
@@ -515,7 +799,7 @@ def prove(koto: Path, output: Path, env: dict[str, str]) -> tuple[str, str]:
             or subject.get("graph_hash") != driver_graph_hash(data)
             or subject.get("compiler") != marked_hash(compiler.digest())):
         raise ValueError("Drain proof inputs differ from the selected source or compiler")
-    return driver_proof(document), hashlib.sha256(raw).hexdigest()
+    return driver_proof(document), hashlib.sha256(raw).hexdigest(), proof_log
 
 
 def manifest_hash(digest: str) -> str:
@@ -524,9 +808,14 @@ def manifest_hash(digest: str) -> str:
     return f"{literal}#{binascii.crc_hqx(literal.encode('ascii'), 0xffff):04X}"
 
 
-def publication(koto: Path, output: Path, env: dict[str, str], driver: str, proof_sha256: str) -> int:
+def publication(koto: Path, output: Path, env: dict[str, str], driver: str,
+                proof_sha256: str) -> tuple[int, dict[str, str]]:
     """Publish at the tightest reported limit, then refuse a smaller limit on the same cache."""
-    raw = (output / "driver.proof.json").read_bytes()
+    evidence = {"driver.proof.json": proof_sha256}
+    report = output / "driver.proof.json"
+    if report.is_symlink() or not report.is_file():
+        raise ValueError("Drain proof changed before publication")
+    raw = report.read_bytes()
     document = evidence_json(raw)
     if hashlib.sha256(raw).hexdigest() != proof_sha256 or driver_proof(document) != driver:
         raise ValueError("Drain proof changed before publication")
@@ -535,6 +824,9 @@ def publication(koto: Path, output: Path, env: dict[str, str], driver: str, proo
     for name, limit in (("published", maximum), ("refused", maximum - 1)):
         image = output / f"{name}.to"
         manifest = output / f"{name}.manifest.json"
+        log = output / f"{name}.log"
+        if any(os.path.lexists(path) for path in (image, manifest, log)):
+            raise ValueError(f"existing Drain outputs for {name}")
         result = subprocess.run(
             [koto, "build", "--format", "json", "--require-coverage",
              "--max-ivm-return-gas", str(limit), "--target-dir", output / "build-cache",
@@ -542,7 +834,9 @@ def publication(koto: Path, output: Path, env: dict[str, str], driver: str, proo
             cwd=ROOT / "integration_tests/tests/threshold_escrow", env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
-        (output / f"{name}.log").write_bytes(result.stdout)
+        with log.open("xb") as stream:
+            stream.write(result.stdout)
+        evidence[log.name] = hashlib.sha256(result.stdout).hexdigest()
         if name == "published":
             if (result.returncode or not image.is_file() or not manifest.is_file()
                     or image.is_symlink() or manifest.is_symlink()):
@@ -553,7 +847,10 @@ def publication(koto: Path, output: Path, env: dict[str, str], driver: str, proo
             # contract_code_hash and the proof report's raw image hash have
             # different domains. Bind both to the entire checked image.
             code = iroha_hash(b"iroha:ivm:contract-artifact:v1\0" + image_bytes)
-            published = evidence_json(manifest.read_bytes())
+            manifest_bytes = manifest.read_bytes()
+            published = evidence_json(manifest_bytes)
+            evidence[image.name] = hashlib.sha256(image_bytes).hexdigest()
+            evidence[manifest.name] = hashlib.sha256(manifest_bytes).hexdigest()
             if (not isinstance(published, dict) or published.get("seiyaku_name") != "Drain"
                     or published.get("code_hash") != manifest_hash(code)
                     or published.get("abi_hash") != manifest_hash(ABI_V1)
@@ -562,13 +859,25 @@ def publication(koto: Path, output: Path, env: dict[str, str], driver: str, proo
         else:
             if result.returncode != 8 or os.path.lexists(image) or os.path.lexists(manifest):
                 raise ValueError("under-budget Drain publication was not refused cleanly")
+            # E_GAS_BOUND also covers unsupported operations and missing images.
+            # Require each checked entry and its actual relation to this limit.
+            lines = ["drain.ko", "  prepared IVM net gas on normal return only (including Err, "
+                     f"excluding traps), excluding input preparation, limit {limit}"]
+            for row in price["entries"]:
+                bound = row["upper_bound"]
+                detail = f"at most {bound}" if bound <= limit else f"upper bound {bound} exceeds the limit"
+                lines.append(f"    {row['name']}  {detail}")
             errors = evidence_json(result.stdout)
-            if (not isinstance(errors, list) or len(errors) != 1
+            if (not isinstance(errors, list) or len(errors) != 1 or not isinstance(errors[0], dict)
                     or errors[0].get("code") != "E_GAS_BOUND"
+                    or errors[0].get("phase") != "artifact" or errors[0].get("severity") != "error"
+                    or errors[0].get("message") != "\n".join(lines)
+                    or not isinstance(errors[0].get("help"), str)
                     or "A normal-return bound excludes traps and peak reservations."
                     not in errors[0].get("help", "")):
                 raise ValueError("missing or incorrect gas-bound diagnostic")
-    return maximum
+    check_files(output, evidence)
+    return maximum, evidence
 
 
 def captured_output(log: str, owner: str) -> str:
@@ -597,6 +906,52 @@ def validate_counter(planned: set[str], log: str, paid_ids: set[str]) -> None:
     ids = {txid for row in pairs for txid in row[1:3]}
     if len(ids) != 4 or ids & paid_ids or not 1 < int(pairs[0][0]) < int(pairs[1][0]) < 2**64:
         raise ValueError("reused counter transaction or invalid block order")
+
+
+def validate_delayed(log: str, driver: str, existing: set[str]) -> set[str]:
+    """Bind the isolated hold to the proved image, both payments and five local replays."""
+    captured = captured_output(log, DELAYED)
+    lines = [line for line in captured.splitlines() if line.startswith("DELAYED_")]
+    if len(lines) != 8 or log.count("DELAYED_") != 8:
+        raise ValueError("missing, misplaced or duplicate delayed observer evidence")
+    marked = r"([a-f0-9]{63}[13579bdf])"
+    number = r"([1-9][0-9]{0,19})"
+    amount = r"([1-9][0-9]{0,2}(?:\.[0-9]{0,4}[1-9])?)"
+    calls = []
+    for method, line in zip(("hajimari", "tick"), lines[:2], strict=True):
+        row = re.fullmatch(rf"DELAYED_SETTLED method={method} tx={marked} height={number} "
+                           rf"status=Applied validators=4 fee={amount} gas={number}", line)
+        if (not row or int(row[4]) > GAS_LIMIT
+                or Fraction(row[3]) != 1 + Fraction(int(row[4]), 20_000)):
+            raise ValueError("delayed driver requires exact certified paid calls")
+        calls.append(row.groups())
+    (init, baseline, _, _), (tick, height, fee, _) = calls
+    # After genesis the driver waits for at least one upload, registration
+    # and deployment in separate finalized blocks before calling hajimari.
+    if (init == tick or {init, tick} & existing or not 5 <= int(baseline) == int(height) - 1 < 32):
+        raise ValueError("reused or nonadjacent delayed calls")
+    end = re.fullmatch(rf"DELAYED_TICK image={driver} init={init} tx={tick} baseline={baseline} height={height} "
+                       rf"block={marked} context={marked} observer={marked} observer_pid={number} "
+                       rf"held_ms={number} held_bytes={number} resumed_bytes={number} "
+                       r"pending=2,1 validators=4 observers=1 exits=5", lines[-1])
+    if not end:
+        raise ValueError("wrong delayed driver, calls, rank or process closure")
+    block, context, observer, pid, elapsed, held, resumed = end.groups()
+    if not (int(pid) < 2**32 and 1000 <= int(elapsed) < 60_000 and int(held) < int(resumed) < 2**64):
+        raise ValueError("observer hold or release failed")
+    stores = set()
+    anchors = set()
+    for role, line in zip(["validator"] * 4 + ["observer"], lines[2:-1], strict=True):
+        store = re.fullmatch(rf"DELAYED_STORE genesis={marked} peer={marked} role={role} tx={tick} "
+                             rf"block={block} context={context} fee={re.escape(fee)} pending=2,1", line)
+        if not store or (store[2] == observer) != (role == "observer"):
+            raise ValueError("delayed replay contradicts the certified tick")
+        anchors.add(store[1])
+        stores.add(store[2])
+    if len(stores) != 5 or len(anchors) != 1 or any(
+            f"genesis={anchor}" in captured_output(log, PAID) for anchor in anchors):
+        raise ValueError("delayed scenario requires five distinct stores on a fresh genesis")
+    return {init, tick}
 
 
 def validate(name: str, planned: set[str], log: str, driver: str | None = None) -> int:
@@ -666,7 +1021,14 @@ def validate(name: str, planned: set[str], log: str, driver: str | None = None) 
             raise ValueError("deployed driver differs from the proof")
         if PAID not in planned:
             raise ValueError("missing paid fixture")
-        validate_counter(planned, log, validate_escrow(log, paid))
+        paid_ids = validate_escrow(log, paid)
+        if os.name == "posix" or DELAYED in planned:
+            if DELAYED not in planned:
+                raise ValueError("missing delayed verified tick")
+            paid_ids.update(validate_delayed(log, driver, paid_ids))
+        elif "DELAYED_" in log:
+            raise ValueError("unexpected delayed verified tick evidence")
+        validate_counter(planned, log, paid_ids)
     return int(result[1])
 
 
@@ -793,7 +1155,7 @@ def validate_execution(planned: set[str], log: str) -> None:
 
 
 def suite(name: str, binary: Path, env: dict[str, str], output: Path,
-          driver: str | None = None) -> int:
+          driver: str | None = None) -> tuple[int, dict[str, str]]:
     owner = name.partition("_group_")[0]
     if owner == "koto":
         owner = "kotodama_toolchain"
@@ -823,21 +1185,27 @@ def suite(name: str, binary: Path, env: dict[str, str], output: Path,
         raise ValueError("IvmProved refusal missing from the normally ignored inventory")
     if not include and planned & normally_ignored:
         raise ValueError(f"{name} selected ignored tests without --include-ignored")
-    (output / f"{name}.inventory.json").write_text(json.dumps({
+    inv = output / f"{name}.inventory.json"
+    inventory_bytes = (json.dumps({
         "selected": sorted(planned), "filtered": sorted(all_tests - planned),
         "normally_ignored": sorted(normally_ignored),
-    }, indent=2) + "\n")
+    }, indent=2) + "\n").encode()
+    with inv.open("xb") as stream:
+        stream.write(inventory_bytes)
     log = output / f"{name}.log"
     print(f"Running {len(planned)} {name} checks", flush=True)
-    with log.open("x") as stream:
+    with log.open("x+b") as stream:
         subprocess.run([binary, "--show-output", "--test-threads=1", *include, *selectors],
                        env=env, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, check=True)
-    transcript = log.read_text()
+        stream.seek(0)
+        log_bytes = stream.read()
+    transcript = log_bytes.decode().replace("\r\n", "\n")
     validate_execution(planned, transcript)
     filtered = validate(name, planned, transcript, driver)
     if filtered != len(all_tests - planned):
         raise ValueError(f"{name} reported an inconsistent filtered count")
-    return len(planned)
+    return len(planned), {log.name: hashlib.sha256(log_bytes).hexdigest(),
+                          inv.name: hashlib.sha256(inventory_bytes).hexdigest()}
 
 
 def main() -> int:
@@ -882,14 +1250,17 @@ def main() -> int:
     env["RUST_MIN_STACK"] = str(max(int(env.get("RUST_MIN_STACK", "0")), 64 * 1024 * 1024))
     env.pop("RUST_TEST_NOCAPTURE", None)
     programs_used = dict(tests)
+    evidence = {}
 
     def identities():
         return {name: digest(path) for name, path in programs_used.items()}
 
     def collect(name, pending):
         try:
-            record["checks"][name] = pending.result()
-        except (ValueError, subprocess.CalledProcessError) as error:
+            count, files = pending.result()
+            record["checks"][name] = count
+            evidence.update(files)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
             record["failures"].append(name)
             print(f"{name} failed. {error}", file=sys.stderr, flush=True)
         save()
@@ -911,12 +1282,15 @@ def main() -> int:
                            KOTO_BIN=str(bins["koto"]), KAGAMI_BIN=str(bins["kagami"]))
         driver = None
         try:
-            driver, proof_sha256 = prove(bins["koto"], output, network_env)
+            driver, proof_sha256, evidence["proof.log"] = prove(bins["koto"], output, network_env)
+            evidence["driver.proof.json"] = proof_sha256
             record["driver_image_hash"] = driver
             record["proof_sha256"] = proof_sha256
-            record["publication_limit"] = publication(bins["koto"], output, network_env, driver, proof_sha256)
-            record["published_sha256"] = digest(output / "published.to")
-            record["manifest_sha256"] = digest(output / "published.manifest.json")
+            limit, files = publication(bins["koto"], output, network_env, driver, proof_sha256)
+            evidence.update(files)
+            record["publication_limit"] = limit
+            record["published_sha256"] = files["published.to"]
+            record["manifest_sha256"] = files["published.manifest.json"]
         except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
             record["failures"].append("proof")
             print(f"proof failed. {error}", file=sys.stderr, flush=True)
@@ -926,15 +1300,20 @@ def main() -> int:
             collect(name, pool.submit(suite, name, tests[name], network_env, output, driver))
     if (record["revision"] != revision() or record["sources"] != sources()
             or record["cargo_lock_sha256"] != digest(ROOT / "Cargo.lock") or identities() != record["binaries"]
-            or (args.test_cargo_config and digest(args.test_cargo_config) != record["test_cargo_config_sha256"])
-            or ("proof_sha256" in record and digest(output / "driver.proof.json") != record["proof_sha256"])
-            or ("published_sha256" in record and digest(output / "published.to") != record["published_sha256"])
-            or ("manifest_sha256" in record and digest(output / "published.manifest.json") != record["manifest_sha256"])):
+            or (args.test_cargo_config and digest(args.test_cargo_config) != record["test_cargo_config_sha256"])):
         record["failures"].append("candidate changed")
+    # A later process can change or remove earlier files. Keep the hashes of
+    # the validated bytes even on failure, never reissue them from a glob.
+    record["inventories"] = {k: v for k, v in evidence.items() if k.endswith(".inventory.json")}
+    record["transcripts"] = {k: v for k, v in evidence.items() if k.endswith(".log")}
+    try:
+        check_files(output, evidence)
+        if any(os.path.lexists(output / name) for name in ("refused.to", "refused.manifest.json")):
+            raise ValueError("under-budget publication left an artifact")
+    except (OSError, ValueError) as error:
+        record["failures"].append(f"evidence: {error}")
     record["passed"] = not record["failures"]
     record["stage"] = "finished"
-    record["inventories"] = {p.name: digest(p) for p in output.glob("*.inventory.json")}
-    record["transcripts"] = {p.name: digest(p) for p in output.glob("*.log")}
     save()
     return 0 if record["passed"] else 1
 

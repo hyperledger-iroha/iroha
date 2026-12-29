@@ -35,6 +35,7 @@ def preparePeer (s : State) (x : Candidate) (atHeight : Nat) : Except Err Consen
   check (atHeight >= sat64 (s.height+s.keyLead) || (s.genesis && atHeight == s.height))
   -- Only a bonded global candidate can use the authenticated incumbent suite
   -- or the target of an open upgrade order outside the committed list.
+  -- Even at bootstrap this exception requires an authenticated epoch.
   let allowed := s.allowedSuites.contains suite ||
     (role == 0 && (authenticatedEpoch s (some peer)).isOk)
   check (allowed && s.schedule.possession peer x.pop) .verification

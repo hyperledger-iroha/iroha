@@ -2,12 +2,25 @@ import Iroha.Isi.Runtime.Common
 
 /-! Scheduled change sets, containment records and the tables the change-set instructions share.
 Identities, digests and signatures are parameters; so is the projection of a change set on the
-selection it will meet (`successor_under` and `successor_from_ordered_records`),
-which is a pure decision over exactly the arguments it is given here. -/
+selection it will meet. The projection includes lifecycle support for every due record and
+the proposed successor. The caller determines which selection must supply that engine. -/
 
 namespace Iroha.Isi.Runtime.ChangeSets
 
 inductive Root | universal | dataspace (id : Nat) deriving DecidableEq
+
+/-- The committed engine is required even when a scheduled step could install it.
+Only admission of a genesis plan can use each step's projected predecessor. -/
+inductive EngineRule | committed | met deriving BEq, DecidableEq
+
+/-- `EngineRule::of` uses the executing block's height, never a proposed effective height.
+Attestation, child administration and activation keep the committed rule. -/
+def admissionEngine (height : Nat) : EngineRule :=
+  if height = 1 then .met else .committed
+
+theorem admissionEngine_after_genesis {height : Nat} (later : 1 < height) :
+    admissionEngine height = .committed := by
+  simp [admissionEngine, Nat.ne_of_gt later]
 
 /-- A change set. `named` are the definitions its transitions address directly and `wires` the wire
 identifiers it binds or unbinds; `disables` is `needs_disable_notice`. -/
@@ -119,6 +132,15 @@ structure Certificate where
   runtimeProposer : AccountId
   deriving DecidableEq
 
+/-- Digests of the executing block and the sole signed schedule, as unsigned big-endian integers.
+The host supplies the entrypoint intent and the SHA-256 of the canonical instruction. -/
+structure SignedScheduleContext where
+  parent : Nat
+  block : Nat
+  intent : Nat
+  instruction : Nat
+  deriving DecidableEq
+
 structure State where
   network : Nat
   height : Nat
@@ -155,17 +177,12 @@ structure State where
   globalScope : Bool := false
   /-- Committed account lookup for the bootstrap proposer. -/
   registeredAccount : AccountId → Bool := fun _ => false
-
-/-- Which selection must run the lifecycle engine at each step of a projection. -/
-inductive EngineRule | committed | met deriving DecidableEq
-
-/-- Only genesis can schedule a change that relies on an earlier planned engine installation. -/
-def EngineRule.forHeight (height : Nat) : EngineRule :=
-  if height = 1 then .met else .committed
+  /-- Original transaction context. Missing parent or sole signed instruction gives no context. -/
+  signedSchedule : Option SignedScheduleContext := none
 
 structure Crypto where
   verify : Attestation → Bool
-  /-- Projection accepts under this engine rule, selection, due records and change set. -/
+  /-- `successor_under` and the ordered child projection, including the engine rule. -/
   projects : EngineRule → Nat → List (Nat × Record) → ChangeSet → Bool
   /-- Taira certificates require the exact chain and network authorized for this activation
   kind, a decision matching all owner pins, and all signatures over a canonical plan. -/

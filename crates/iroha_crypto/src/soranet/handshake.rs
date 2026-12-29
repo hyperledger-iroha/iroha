@@ -1246,6 +1246,65 @@ pub fn update_suite_list(
     entries.sort_by_key(|cap| cap.ty);
     encode_capabilities(&entries)
 }
+
+/// Require the first-release strict 1,024-byte DATAGRAM profile in an existing capability vector.
+/// This prepares the handshake inputs. Check [`SessionSecrets::strict_constant_rate`] before
+/// starting a strict transport, since the peer's signed response determines its actual mode.
+///
+/// # Errors
+/// Rejects a malformed vector, duplicate profile or an encoded vector beyond the protocol limit.
+pub fn require_strict_constant_rate(base: &[u8]) -> Result<Vec<u8>, HarnessError> {
+    let mut entries = parse_capabilities(base)?;
+    if entries
+        .iter()
+        .any(|entry| entry.ty == CAPABILITY_CONSTANT_RATE)
+    {
+        return Err(HarnessError::DuplicateCapability(capability_label(
+            CAPABILITY_CONSTANT_RATE,
+        )));
+    }
+    let [lo, hi] = FIRST_RELEASE_CONSTANT_RATE_CELL_BYTES.to_le_bytes();
+    entries.push(CapabilityTlv {
+        ty: CAPABILITY_CONSTANT_RATE,
+        value: vec![
+            FIRST_RELEASE_CONSTANT_RATE_VERSION,
+            CAPABILITY_REQUIRED_FLAG,
+            lo,
+            hi,
+        ],
+        required: true,
+    });
+    entries.sort_by_key(|entry| entry.ty);
+    encode_capabilities(&entries)
+}
+
+fn strict_constant_rate(capabilities: &[u8]) -> Result<bool, HarnessError> {
+    Ok(parse_capabilities(capabilities)?
+        .iter()
+        .any(|entry| entry.ty == CAPABILITY_CONSTANT_RATE && entry.required))
+}
+
+#[test]
+fn kaigi_strict_constant_rate_distinguishes_mandatory_and_best_effort_profiles() {
+    for base in [
+        &DEFAULT_CLIENT_CAPABILITIES[..],
+        &DEFAULT_RELAY_CAPABILITIES[..],
+    ] {
+        assert!(!strict_constant_rate(base).unwrap());
+        let strict = require_strict_constant_rate(base).unwrap();
+        validate_client_capability_vector(&strict).unwrap();
+        assert!(strict_constant_rate(&strict).unwrap());
+        assert!(require_strict_constant_rate(&strict).is_err());
+        let mut optional = parse_capabilities(&strict).unwrap();
+        optional
+            .iter_mut()
+            .find(|entry| entry.ty == CAPABILITY_CONSTANT_RATE)
+            .unwrap()
+            .required = false;
+        assert!(!strict_constant_rate(&encode_capabilities(&optional).unwrap()).unwrap());
+    }
+    assert!(require_strict_constant_rate(&[0]).is_err());
+}
 /// Transcript hash inputs for the Noise XX handshake.
 pub struct TranscriptInputs<'a> {
     /// Merkle commitment for the relay descriptor.
@@ -3938,6 +3997,9 @@ pub struct SessionSecrets {
     pub transcript_hash: [u8; 32],
     /// Negotiated handshake suite for the runtime session.
     pub handshake_suite: HandshakeSuite,
+    /// Whether the authenticated relay response selects strict cells. Optional support alone
+    /// does not authorize a client to use a strict transport.
+    pub strict_constant_rate: bool,
     /// Capability warnings raised during negotiation.
     pub warnings: Vec<CapabilityWarning>,
     /// Optional telemetry payload emitted as part of the handshake.
@@ -4480,6 +4542,7 @@ fn handle_nk2_relay_response(
         session_key,
         transcript_hash: transcript,
         handshake_suite: HandshakeSuite::Nk2Hybrid,
+        strict_constant_rate: strict_constant_rate(&parsed.relay_capabilities)?,
         warnings: Vec::new(),
         telemetry_payload: None,
     })
@@ -4663,6 +4726,7 @@ fn handle_nk3_relay_response(
         session_key,
         transcript_hash: transcript,
         handshake_suite: HandshakeSuite::Nk3PqForwardSecure,
+        strict_constant_rate: strict_constant_rate(&parsed.relay_capabilities)?,
         warnings: Vec::new(),
         telemetry_payload: None,
     })
@@ -5116,6 +5180,7 @@ fn process_nk2_client_hello<R: TryCryptoRng>(
         session_key,
         transcript_hash: transcript,
         handshake_suite: HandshakeSuite::Nk2Hybrid,
+        strict_constant_rate: strict_constant_rate(params.relay_capabilities)?,
         warnings: Vec::new(),
         telemetry_payload: None,
     };
@@ -5223,6 +5288,7 @@ fn process_nk3_client_hello<R: TryCryptoRng>(
         session_key,
         transcript_hash: transcript,
         handshake_suite: HandshakeSuite::Nk3PqForwardSecure,
+        strict_constant_rate: strict_constant_rate(params.relay_capabilities)?,
         warnings: Vec::new(),
         telemetry_payload: None,
     };

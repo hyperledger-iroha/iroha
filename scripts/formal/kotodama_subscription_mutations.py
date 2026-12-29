@@ -41,12 +41,18 @@ MUTATIONS = (
         "⟨completed, internal, none⟩",
         "⟨completed, internal, some internal⟩",
     ),
-    ("LostPrefix", "no_export", "prior ++ prefixItems\n", "prior ++ prefixItems.take 0\n"),
+    ("LostPrefix", "restore_exact", "(prior ++ pending).take prior.length", "(prior ++ pending).take 0"),
+    (
+        "KeepStaged",
+        "restore_exact",
+        "(prior ++ pending).take prior.length",
+        "(prior ++ pending).take (prior.length + 1)",
+    ),
     (
         "PriceRetainedOnly",
         "no_export",
-        "decide (accumulated 0 (queue a) ≤ available)",
-        "decide (accumulated 0 prefixItems ≤ available)",
+        "else some (settle cap available available available false)",
+        "else some (settle cap available available (accumulated 0 prefixItems) false)",
     ),
     (
         "SuppressBudgetTrap",

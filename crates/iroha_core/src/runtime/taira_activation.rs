@@ -7,6 +7,8 @@
 //! authorizes exactly one Ironwood pool, through the ordinary bootstrap instruction, once
 //! (`specs/runtime/taira_time_ironwood_v1.md`).
 
+mod committed_parliament;
+
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
     NetworkId, ValidationFail,
@@ -116,6 +118,11 @@ impl<'a> Schedule<'a> {
         instruction
             .downcast_ref::<ScheduleTairaParliamentBootstrapV1>()
             .map(Self::ParliamentBootstrap)
+    }
+
+    // Never queue the consumed Parliament receipt, even on a node still syncing.
+    fn committed_parliament(&self) -> bool {
+        matches!(self, Self::ParliamentBootstrap(s) if s.certificate.plan.is_committed_2536())
     }
 
     fn validate(
@@ -316,6 +323,9 @@ pub(crate) fn queue_admits(view: &StateView<'_>, signed: &SignedTransaction) -> 
     let Some(schedule) = Schedule::of(signed.instructions()) else {
         return false;
     };
+    if schedule.committed_parliament() {
+        return false;
+    }
     let Some(tip) = view.native_execution_tip() else {
         return false;
     };
@@ -357,6 +367,10 @@ pub(crate) fn prepare_signed_boundary(
         return Ok(());
     }
     let qualification = (|| {
+        if schedule.committed_parliament() {
+            committed_parliament::check(state, signed)
+                .map_err(|error| state.attempt_error_to_validation_fail(error))?;
+        }
         if crate::executor::root_scope::execution_root_scope(state)?
             != iroha_data_model::block::consensus::SumeragiRootScope::Global
         {

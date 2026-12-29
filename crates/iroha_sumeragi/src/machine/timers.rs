@@ -335,6 +335,13 @@ impl Core {
             }
         }
         let status = self.status_message();
+        // The latest TC travels in Status. Relay the independent contrary
+        // quorum as an ordinary authenticated TC, also after a cold restart.
+        if !self.awaiting
+            && let Some(witness) = &self.alternate_tc
+        {
+            self.broadcast(to.clone(), WireMessage::Tc(witness.clone()));
+        }
         self.broadcast(to, WireMessage::Status(Box::new(status)));
     }
 
@@ -365,6 +372,13 @@ impl Core {
             .cloned()
             .collect();
         let status = self.status_message();
+        // The latest TC travels in Status. Relay the independent contrary
+        // quorum as an ordinary authenticated TC, also after a cold restart.
+        if !self.awaiting
+            && let Some(witness) = &self.alternate_tc
+        {
+            self.broadcast(to.clone(), WireMessage::Tc(witness.clone()));
+        }
         self.broadcast(to, WireMessage::Status(Box::new(status)));
     }
 

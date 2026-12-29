@@ -28,7 +28,7 @@ and `now ≥ deadline` (Requested), `now ≥ until` (IdleWait) and its
 `enter_height`'s view `0`; and `restore_round`'s view test `resume > view`. -/
 namespace Sumeragi.CompiledBuildStateProgram
 
-open CompiledJustifyProgram (TcHead)
+open CompiledJustifyProgram (TcHead Exclusion permitsFresh)
 open CompiledOwnProposalProgram
 
 /-- `u64::MAX`. -/
@@ -71,6 +71,30 @@ def requestBuild (r : RequestIn) (s : St) : St :=
   match r.eligible with
   | none => { s with build := .idle }
   | some _ => { s with fresh := true, build := .requested r.req r.deadline false }
+
+/-- Observations at one unanswered fetch. The alternate may change after the request. -/
+structure RetryIn where
+  repropose : Bool
+  now : UInt64
+  entered : UInt64
+  fetchRetry : UInt64
+  hash : Nat
+  alternate : Option Exclusion
+  request : RequestIn
+
+/-- The elapsed-time test uses saturating addition. Equality with a valid UInt64 view
+also rules out checked addition overflowing the TC view. -/
+def retryAllowed (i : RetryIn) (s : St) : Bool :=
+  i.repropose && decide (s.build = .idle) &&
+    decide (i.now.toNat ≥ min (i.entered.toNat + i.fetchRetry.toNat) u64Max.toNat) &&
+    s.highTc.any (fun tc =>
+      (tc.view.toNat + 1 == s.view.toNat) &&
+      tc.high.any (fun q => q.fields.value.blockHash == i.hash) &&
+      i.alternate.any (permitsFresh tc))
+
+/-- `retry_excluded_high` only requests work. It does not reserve a proposal. -/
+def retryExcludedHigh (i : RetryIn) (s : St) : St :=
+  if retryAllowed i s then requestBuild i.request s else s
 
 /-- `wait_for_work(req, ready, too_large)`: `fresh_build = None`, then `request_build()` when
 `ready && !too_large`, otherwise `Build::IdleWait { req, until: wake }`. -/
@@ -208,7 +232,8 @@ def authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) : St :=
     | none => s
     | some _ =>
       if i.deferReservation then { s with build := .idleWait req i.retryWake, fresh := false }
-      else blockEffect b s
+      else if (authoredAttachments { i with requested := some req.toNat }).isSome then blockEffect b s
+      else s
   | _ => s
 
 /-- `commit_height` (bb35–bb36): `build = Build::Idle; fresh_build = None`. -/
@@ -232,7 +257,7 @@ structure RestoreIn where
   /-- `record.resume_view()`. -/
   resume : UInt64
 
-/-- `restore_round` up to its view write (bb0–bb22): `high_tc.clone_from(&record.high_tc)`,
+/-- `restore_round` up to its view write (bb0–bb23): `high_tc.clone_from(&record.high_tc)`,
 then `view = resume` when `resume > view`. It does not call `reset_view`. -/
 def restoreRound (r : RestoreIn) (s : St) : St :=
   if !r.tipMatches then s else
@@ -243,7 +268,7 @@ def restoreRound (r : RestoreIn) (s : St) : St :=
     if decide (r.resume > s.view) then { s with view := r.resume } else s
 
 /-- `on_verified_tc(tc, _)`: no write when `tc.view.checked_add(1)` is `None` (bb0–bb1, bb3);
-otherwise `high_tc = Some(tc)` when `newerTc` (bb2, bb4–bb8). -/
+otherwise `high_tc = Some(tc)` when `newerTc` (bb2, bb4–bb7). -/
 def storeTc (tc : TcHead) (s : St) : St :=
   if tc.view.toNat + 1 < 2 ^ 64 then
     if CompiledLearnProgram.newerTc (s.highTc.map (·.view)) tc.view then { s with highTc := some tc } else s
@@ -338,9 +363,7 @@ def writers : List String := [
   "round.rs::enter_height | drop(Core.high_tc);",
   "round.rs::enter_height | Core.high_tc = move _;",
   "round.rs::enter_height | Core.high_tc = move _;",
-  "timeout.rs::on_verified_tc | drop(Core.high_tc);",
-  "timeout.rs::on_verified_tc | Core.high_tc = move _;",
-  "timeout.rs::on_verified_tc | Core.high_tc = move _;",
+  "timeout.rs::on_verified_tc | _ = &mut Core.high_tc;",
   "proposal.rs::put_body | _ = &mut Core.blocks;",
   "round.rs::flush_pending_apply | _ = &mut Core.blocks;",
   "mod.rs::prune_bodies | _ = &mut Core.blocks;"]
@@ -362,6 +385,7 @@ def models : List (String × String) := [
   ("request_build", "requestBuild"),
   ("reset_view", "resetView"),
   ("restore_round", "restoreRound"),
+  ("retry_excluded_high", "retryExcludedHigh"),
   ("try_repropose", "reproposeEffect"),
   ("wait_for_work", "waitForWork")]
 
@@ -382,13 +406,14 @@ def modelCalls : List (String × List String) := [
   ("request_build", []),
   ("reset_view", []),
   ("restore_round", ["advance_to", "commit_height", "on_verified_tc", "propose"]),
+  ("retry_excluded_high", ["request_build"]),
   ("try_repropose", ["propose_block"]),
   ("wait_for_work", ["request_build"])]
 
 /-- Modeled functions inlined into their callers' models, with every call site. -/
 def inlined : List (String × List String) := [
   ("request_authoring", ["on_control_witness_built"]),
-  ("request_build", ["build_tick", "build_tick", "on_payload_ready", "propose", "wait_for_work"]),
+  ("request_build", ["build_tick", "build_tick", "on_payload_ready", "propose", "retry_excluded_high", "wait_for_work"]),
   ("reset_view", ["advance_to", "enter_height"]),
   ("restore_round", ["enter_height"]),
   ("wait_for_work", ["build_tick", "on_payload_built", "on_payload_built"])]

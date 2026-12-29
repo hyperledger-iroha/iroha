@@ -370,7 +370,10 @@ fn a_file_that_an_earlier_run_changed_is_not_called_the_old_file() {
     let report = fixture.run().unwrap();
     let doubt = "\nbackup found, but it has no genesis.file, so it may not be the old file that a \
                  rollback needs\n";
-    assert!(report.ends_with(doubt), "{report}");
+    assert!(
+        report.ends_with(&format!("{doubt}changed nexus.staking.max_validators\n")),
+        "{report}"
+    );
     assert!(fixture.run().unwrap().ends_with(doubt));
     // The last line says so too, with a first word that a script can stop at.
     let copy = fs::canonicalize(&fixture.request.backup).unwrap();
@@ -385,7 +388,7 @@ fn a_file_that_an_earlier_run_changed_is_not_called_the_old_file() {
     fixture.write("live.toml", &fixture.backup());
     let report = fixture.run().unwrap();
     assert!(
-        report.ends_with("\nfile replaced\nbackup found\n"),
+        report.ends_with(&format!("\nfile replaced\nbackup found\n{CHANGES}")),
         "{report}"
     );
     assert_eq!(fixture.backup(), old());

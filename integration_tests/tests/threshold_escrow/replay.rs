@@ -34,6 +34,10 @@ use iroha_test_samples::{ALICE_ID, BOB_ID, CARPENTER_ID};
 )]
 mod retained_state;
 
+#[cfg(unix)]
+#[path = "delayed.rs"]
+mod delayed;
+
 /// Replay every stopped store against the original signed genesis. Each
 /// copy, its intermediate World views and its Kura lock drop before the next.
 pub(super) async fn verify_payments(

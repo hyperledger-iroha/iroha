@@ -32,11 +32,11 @@ def checker(monkeypatch, request):
     result["expected"], result["control"] = {
         "query": (12, "FreeQuantity"),
         "argument": (15, "FreeTable"),
-        "subscription": (20, "SuppressBudgetTrap"),
+        "subscription": (21, "SuppressBudgetTrap"),
         "subscription_entry": (9, "ReplaceFault"),
         "subscription_return": (10, "UnmeteredRefund"),
         "trace": (16, "Controller"),
-        "oracle_trace": (15, "IgnorePeak"),
+        "oracle_trace": (26, "IgnorePeak"),
         "core_return": (16, "FreeProof"),
         "return_budget": (11, "CutReserve"),
     }[request.param]
@@ -131,11 +131,16 @@ def test_formal_ci_checks_measured_core_paths():
         "oracle_balance_query_matches_the_measured_budget_and_refund",
         "oracle_native_reservations_cover_metered_queues_and_refund_the_difference",
         "oracle_ordered_queue_matches_the_lean_threshold_and_net_charge",
+        "oracle_batch_preflights_the_aggregate_price_before_queueing",
+        "oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv",
+        "oracle_reserve_minimum_agrees_with_production_preparation",
         "subscription_bill_fixed_plan_transfers_and_reschedules",
         "subscription_usage_recording_and_billing_use_nominal_quantities",
         "subscription_bill_failed_reschedules_and_records_invoice",
         "subscription_bill_suspends_after_max_failures",
         "subscription_json_failure_discards_only_the_staged_queue",
+        "staged_effects_restore_the_prefix_and_accounting_before_a_successful_retry",
+        "refused_staged_suffix_retains_the_budget_fault_and_no_partial_effects",
     ):
         assert case in step
     assert 'grep -F "::$case_name ... ok"' in step
@@ -191,6 +196,14 @@ def test_formal_ci_tracks_oracle_and_proof_inputs():
 
 @pytest.mark.parametrize("title, command, cases", [
     ("Oracle prices", "ivm --lib -- oracle_schedule_ schedule_hash_binds_", (
+        "gas::tests::schedule_hash_binds_domain_version_opcode_order_and_costs",
+        "gas::tests::schedule_hash_binds_every_named_host_formula_parameter_and_order",
+        "gas::tests::schedule_hash_binds_the_complete_live_ledger_query_formula",
+        "gas::tests::schedule_hash_binds_the_complete_live_vrf_formula",
+        "gas::tests::schedule_hash_binds_vrf_syscalls_to_the_vrf_formula_family",
+        "gas::tests::schedule_hash_binds_every_ledger_query_syscall_to_its_formula_family",
+        "gas::tests::schedule_hash_binds_every_staged_metering_phase_name_tag_and_order",
+        "gas::tests::schedule_hash_binds_exhaustive_syscall_metering_records",
         "gas::prepared::tests::schedule_hash_binds_every_prepared_input_and_its_name",
         "gas::tests::oracle_schedule_binds_prepared_and_measured_inputs",
         "gas::tests::oracle_schedule_binds_each_extra_price_and_limit",

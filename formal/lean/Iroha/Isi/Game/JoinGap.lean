@@ -27,10 +27,12 @@ def crypto : Crypto where
   stockWallet _ := false
   inputAccount _ := gone
   stockCheckpointHash _ _ _ _ _ := 0
-  initialStockState _ _ := []
+  initialStockState _ _ := none
   acceptStockCheckpoint _ _ _ := none
   advanceStockState _ := none
-  settleStock _ _ _ := false
+  stockEnvelopeBytes _ := 0
+  stockFromState _ := none
+  stockFromReplay _ := none
   frontierHash _ _ _ _ _ _ := 0
   challengeHash _ _ _ _ := 0
   inputHash _ _ _ _ _ _ := 0
@@ -82,7 +84,7 @@ def lobby : Session where
   epoch := 0
   deadline := ⟨20, 0⟩
   checkpoint := none
-  simulationState := none
+  simulation := []
   pending := none
   nextTick := 0
   commitments := []

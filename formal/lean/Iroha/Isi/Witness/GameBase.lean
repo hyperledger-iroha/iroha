@@ -39,10 +39,12 @@ def crypto : Crypto where
   stockWallet a := a == alice || a == bob || a == host
   inputAccount k := ⟨100 + k.id⟩
   stockCheckpointHash _ _ _ _ _ := 22
-  initialStockState _ _ := []
+  initialStockState _ _ := none
   acceptStockCheckpoint _ _ _ := none
   advanceStockState _ := none
-  settleStock _ _ _ := false
+  stockEnvelopeBytes p := 384 + p.payload.length
+  stockFromState _ := none
+  stockFromReplay _ := none
   frontierHash _ _ _ _ _ _ := 13
   challengeHash _ _ _ _ := 14
   inputHash _ _ _ _ _ _ := 15

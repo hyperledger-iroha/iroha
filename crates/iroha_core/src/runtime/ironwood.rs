@@ -27,6 +27,7 @@ use iroha_data_model::{
 use super::catalog::{CatalogError, ReleaseCatalog};
 
 pub(crate) mod admission;
+mod parliament;
 
 const DOMAIN: &[u8] = b"iroha:runtime:ironwood:v1\0";
 const MODULE: &str = "iroha.ironwood.v1";
@@ -722,14 +723,11 @@ fn require_retained_restrictions(
     Ok(())
 }
 
-/// Compose Ironwood with an independently qualified service-only successor of the current
-/// committed selection. This creates a reviewable proposal, never runtime support: a merged
-/// release must include and attest the returned content-addressed composition before H.
-/// Retained storage owners, kernel, commitments, restrictions on retained definitions and
-/// unrelated active definitions are preserved. Any restricted definition that this constructor
-/// would replace is refused; resolve that policy through an explicit governed transition first.
-/// Restriction heights are never moved to the replacement or silently dropped. Overlapping
-/// service edits require an explicit reviewed composition.
+/// Compose Ironwood with a qualified service-only selection or the exact Parliament and
+/// signing-key predecessor reviewed in `parliament`. The latter proposal also enables Time,
+/// closing both replacement timed-OVN interfaces from their first active block.
+/// All other restricted replacements are refused. A draft grants no authority, certifies
+/// no evidence and still requires ordinary governance and unanimous release support.
 /// # Errors
 /// Missing/changed predecessor storage, incompatible native bundle, overlapping services,
 /// a restricted definition requiring replacement, or malformed definition identities/closure.
@@ -742,14 +740,11 @@ pub fn activation_change_set_for_selection(
     published: &BTreeMap<DefinitionId, Descriptor>,
 ) -> Result<ChangeSetV1, CatalogError> {
     let base = super::release_catalog()?;
-    let change = activation_change_set_in_catalog(
-        base,
-        network,
-        height,
-        qualification,
-        previous,
-        published,
-    )?;
+    let change = if previous.id()?.to_string() == parliament::PREDECESSOR {
+        parliament::draft(base, network, height, qualification, previous, published)?
+    } else {
+        activation_change_set_in_catalog(base, network, height, qualification, previous, published)?
+    };
     let applied = change
         .apply(previous, published)
         .map_err(|e| CatalogError::Parameters(e.to_string()))?;
@@ -1290,6 +1285,8 @@ pub fn install_for_test(world: &mut crate::state::World) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::parliament_with_signing_keys;
 
 #[cfg(any(test, feature = "iroha-core-tests"))]
 pub(crate) mod test_activation;

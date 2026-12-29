@@ -160,6 +160,13 @@ pub(in super::super) fn seat_text() -> String {
     let hash = |byte: &str| format!("blake3:{}", byte.repeat(32));
     let mut text = TEMPLATE.to_owned();
     for (from, to) in [
+        // The native updater retires this exact shipped policy before checking
+        // a seat. Keep the archived input intact and model its staged state.
+        (
+            "[soracloud_runtime.egress]\ndefault_allow = false\nallowed_hosts = []\n\
+             rate_per_minute = 600\nmax_bytes_per_minute = 104857600\n\n",
+            String::new(),
+        ),
         ("1337\",\n]\n", format!("1337\",\n{peers}]\n")),
         ("\" },\n]\n", format!("\" }},\n{proofs}]\n")),
         (

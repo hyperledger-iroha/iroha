@@ -571,7 +571,7 @@ fn a_replay_that_fails_after_the_store_names_the_file_to_replace() {
         prepared.identity.root_scope,
         Staging::new(),
         budget.clone(),
-        Arc::clone(&prepared.availability) as Arc<dyn AvailabilitySchedule>,
+        prepared.availability.clone(),
     ));
 
     // The result of A+1 stands in the certificate of A+2.
@@ -810,7 +810,7 @@ fn start_inputs(dir: &Path, assert_fresh_key: bool) -> StartInputs<P2pNet<IrohaN
 }
 
 #[test]
-fn an_observer_cannot_start_a_signing_seat() {
+fn an_observer_cannot_start_a_cut_seat_or_open_its_signing_records() {
     let store = CutStore::new();
     let dir = tempfile::tempdir().unwrap();
     let prepared = attempt(store.state(), dir.path()).unwrap();
@@ -818,7 +818,7 @@ fn an_observer_cannot_start_a_signing_seat() {
     inputs.config.role = NodeRole::Observer;
     input_refused(
         prepared.start(inputs, [[0; 32]; 2], Vec::new()),
-        "requires a validator seat",
+        "an observer cannot sign",
     );
     for file in ["records", "keys", "bodies"] {
         assert!(!dir.path().join(file).exists(), "{file}");

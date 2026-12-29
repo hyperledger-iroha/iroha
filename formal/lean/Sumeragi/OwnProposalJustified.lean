@@ -166,6 +166,46 @@ theorem own_justified {s : SendIn} (sent : Sent (SoundHead H) s) {v : UInt64} {j
     simp only at cbh cres
     rw [cres _ he, cbh, hb]
 
+/-- Unlike an ordinary re-proposal, the signed override binds two independent
+quorums and gives no expected execution result. The writer and restore verifiers
+provide each sound head in the same history. The block and view projections of
+`sendProposal` do not depend on whether the witness came from disk. -/
+structure OverrideSent (H : History C) (v : UInt64) (tc : TcHead) (w : Exclusion) : Prop where
+  prior : tc.view.toNat + 1 = v.toNat
+  main : SoundHead H tc
+  other : SoundHead H w.tc
+  permits : permitsFresh tc w = true
+
+/-- Recheck the actual slot at authoring, even if the contrary quorum that
+originally prompted a request has since been displaced. -/
+theorem authored_override_sent {d : AuthoredIn} {b : Nat} {tc : TcHead} {w : Exclusion}
+    (authored : authoredAttachments d = some (b, some tc, some w))
+    (high : tc.high.isSome = true) (prior : tc.view.toNat + 1 = d.view.toNat)
+    (main : SoundHead H tc) (other : ∀ x, d.alternate = some x → SoundHead H x.tc) :
+    OverrideSent H d.view tc w := by
+  obtain ⟨w', eq, slot, permits, _⟩ := authored_override high authored
+  cases eq
+  exact ⟨prior, main, other _ slot, permits⟩
+
+/-- A different value is justified only by a covering timeout quorum. -/
+theorem override_justified {v : UInt64} {tc : TcHead} {a : Exclusion}
+    (sent : OverrideSent H v tc a) {w : Nat} (view : v.toNat = w + 1) :
+    ∃ t : HonestTimeoutCert H w, ∀ u y, t.high = some (u, y) → HonestOverride H w u y.blockHash := by
+  obtain ⟨prior, ⟨t, rfl, htc, hhigh⟩, ⟨alt, ha, wtc, whigh⟩, permits⟩ := sent
+  simp only [permitsFresh, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Option.any_eq_true] at permits
+  obtain ⟨⟨_, upper⟩, q, hq, lower, other⟩ := permits
+  have prev : t.head.view.toNat = w := by omega
+  subst w
+  refine ⟨htc, fun u y eq => ?_⟩
+  rw [hhigh, Tc.high, hq] at eq
+  cases eq
+  rw [← ha] at upper lower other
+  refine ⟨alt.head.view.toNat, UInt64.le_iff_toNat_le.mp upper, UInt64.le_iff_toNat_le.mp lower, wtc, ?_⟩
+  rw [whigh, Tc.high]
+  cases eh : alt.head.high with
+  | none => simp
+  | some z => simpa [eh] using other
+
 /-- `on_proposal` passes the proposal's view to `accept_proposal`. -/
 theorem onProposalAccepts_view {i : ProposalIn} {h : Held} (acc : onProposalAccepts i = some h) :
     h.view = i.view := by
@@ -179,16 +219,22 @@ theorem onProposalAccepts_view {i : ProposalIn} {h : Held} (acc : onProposalAcce
 inventory: `on_proposal` passes `Some(from)`, `send_proposal` passes `None`), with what
 each established about the justification. -/
 inductive Accepted (D : Digests H) (Q : QcContract C H) (T : TcContract C H Q) : Held → Prop where
-  /-- A received proposal: the hypotheses of `CompiledJustify.justified`. -/
+  /-- A received proposal: the hypotheses of `CompiledJustify.justified_general`. -/
   | received {p : ProposalIn} {h : Held} (acc : onProposalAccepts p = some h) (t : Tc)
       (head : p.justify = some t.head) (c : Cache) (covered : Covered (Good D) c) (i : TcCall)
       (digest : i.digest = D.digest (.tc t))
       (high : i.high = t.head.high.map (fun q => D.digest (.qc q)))
       (full : i.full = true → T.ok t = true) (withHigh : i.withHigh = true → T.okHigh t = true)
-      (observed : (verifyTcCached i c).1 = p.verified) (core : p.height = D.height) : Accepted D Q T h
+      (observed : (verifyTcCached i c).1 = p.verified) (core : p.height = D.height)
+      (witness : WitnessCall D T p (verifyTcCached i c).2) : Accepted D Q T h
   /-- An own proposal: `Sent` with sound sources. -/
   | own {s : SendIn} (sent : Sent (SoundHead H) s) {v : UInt64} {j : Option TcHead} {bh : Nat}
       (acc : (sendProposal s).accepts = some (v, j, bh)) : Accepted D Q T (accept v j bh)
+  /-- An own proposal whose signed exclusion is carried through reservation or restore. -/
+  | fresh {s : SendIn} {v : UInt64} {tc : TcHead} {a : Exclusion} {bh : Nat}
+      (sent : OverrideSent H v tc a)
+      (acc : (sendProposal s).accepts = some (v, some tc, bh)) :
+      Accepted D Q T (accept v (required (some tc) (some a)) bh)
 
 /-- **Justified, received or own.** A Prepare candidate built by `try_prepare` at view
 `w + 1` for a held proposal stored by either caller of `accept_proposal`. -/
@@ -197,12 +243,18 @@ theorem prepare_justified {D : Digests H} {Q : QcContract C H} {T : TcContract C
     {pi : CompiledSigningProgram.PrepareInput} {me : Nat} {cv : PrepareReservation.Vote}
     (chosen : CompiledSigningProgram.preparePrefix pi = some (me, cv)) {lock : Option QC}
     (held : pi.proposal = some (h.view, h.bh)) (certified : pi.certified = certifiedResults (some h) lock) :
-    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → cv.value = y := by
+    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → cv.value = y ∨ HonestOverride H w u y.blockHash := by
   cases a with
-  | received acc t head c covered i digest high full withHigh observed core =>
+  | received acc t head c covered i digest high full withHigh observed core witness =>
     rw [onProposalAccepts_view acc] at view
-    exact justified acc view chosen held certified head covered digest high full withHigh observed core
-  | own sent acc => exact own_justified sent acc view chosen held certified
+    exact justified_general acc view chosen held certified head covered digest high full withHigh observed core witness
+  | own sent acc =>
+    obtain ⟨tc, rule⟩ := own_justified sent acc view chosen held certified
+    exact ⟨tc, fun u y eq => Or.inl (rule u y eq)⟩
+
+  | fresh sent _ =>
+    obtain ⟨tc, rule⟩ := override_justified sent view
+    exact ⟨tc, fun u y eq => Or.inr (rule u y eq)⟩
 
 /-- **`HonestMemberRules.justified` for one Prepare event.** If an honest key's event
 `.prepare (w + 1) x` is the cast of `try_prepare`'s candidate `cv` (`value`, [obs]) for a
@@ -215,7 +267,7 @@ theorem justified_event {D : Digests H} {Q : QcContract C H} {T : TcContract C H
     (chosen : CompiledSigningProgram.preparePrefix pi = some (me, cv)) {lock : Option QC}
     (held : pi.proposal = some (h.view, h.bh)) (certified : pi.certified = certifiedResults (some h) lock)
     (value : cv.value = x) {p t : Nat} (_ev : H.events p t = .prepare (w + 1) x) :
-    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → x = y := by
+    ∃ tc : HonestTimeoutCert H w, ∀ u y, tc.high = some (u, y) → x = y ∨ HonestOverride H w u y.blockHash := by
   obtain ⟨tc, bind⟩ := prepare_justified a view chosen held certified
   exact ⟨tc, fun u y hy => value ▸ bind u y hy⟩
 
@@ -258,7 +310,7 @@ theorem accepted4 : Accepted D4 Q4 T4 ⟨4, 7, some 8⟩ :=
 (`prepare_justified`); `OwnProposalWitness.leader_justified` goes through the event. -/
 theorem justified4 :
     ∃ tc : HonestTimeoutCert H4 3, ∀ u y, tc.high = some (u, y) → (⟨4, ⟨7, 8⟩⟩ : PrepareReservation.Vote).value = y :=
-  prepare_justified accepted4 (w := 3) rfl pi4_prepares (lock := none) rfl rfl
+  own_justified sent4 rfl (w := 3) rfl pi4_prepares (lock := none) rfl rfl
 
 end Example
 

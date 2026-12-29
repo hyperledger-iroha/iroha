@@ -1958,6 +1958,8 @@ fn seed_authoritative_hosted_http_revision(
         iroha_data_model::soracloud::SoraServiceHealthStatusV1,
     )],
 ) {
+    let (advertised_at_ms, heartbeat_expires_at_ms) =
+        live_inrou_advert_window(std::time::SystemTime::now());
     for (_, validator_account_id, peer_id, _) in assignments {
         let target = iroha_data_model::soracloud::SoraInrouPlacementTargetV1 {
             validator_account_id: validator_account_id.clone(),
@@ -2047,8 +2049,8 @@ fn seed_authoritative_hosted_http_revision(
             max_cpu_millis: u32::MAX,
             max_memory_bytes: u64::MAX,
             max_storage_bytes: u64::MAX,
-            advertised_at_ms: live_inrou_advert_window().0,
-            heartbeat_expires_at_ms: live_inrou_advert_window().1,
+            advertised_at_ms,
+            heartbeat_expires_at_ms,
         };
         capability
             .validate()
@@ -2791,20 +2793,27 @@ enum PublicLocalReadRouteCase {
 }
 /// Signing and expiry time of a host advert that stays live for the whole test.
 #[cfg(feature = "app_api")]
-fn live_inrou_advert_window() -> (u64, u64) {
-    static WINDOW: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-    *WINDOW.get_or_init(|| {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock after the Unix epoch")
-            .as_millis();
-        let advertised_at_ms = u64::try_from(now_ms).expect("current time fits u64");
-        (
-            advertised_at_ms,
-            advertised_at_ms
-                + iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
-        )
-    })
+fn live_inrou_advert_window(now: std::time::SystemTime) -> (u64, u64) {
+    // A suite can outlive an advert. Sample once per fixture, including all its replicas.
+    let now_ms = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after the Unix epoch")
+        .as_millis();
+    let advertised_at_ms = u64::try_from(now_ms).expect("current time fits u64");
+    (
+        advertised_at_ms,
+        advertised_at_ms + iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
+    )
+}
+#[cfg(feature = "app_api")]
+#[test]
+fn a_fresh_host_advert_is_live_after_an_earlier_fixture_expires() {
+    let lifetime = iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1;
+    let start = std::time::UNIX_EPOCH + Duration::from_secs(1);
+    let first = live_inrou_advert_window(start);
+    let next = live_inrou_advert_window(start + Duration::from_millis(lifetime + 1));
+    assert_eq!(first, (1_000, 1_000 + lifetime));
+    assert_eq!(next, (first.1 + 1, first.1 + 1 + lifetime));
 }
 #[cfg(feature = "app_api")]
 struct PublicLocalReadRouteSpec {

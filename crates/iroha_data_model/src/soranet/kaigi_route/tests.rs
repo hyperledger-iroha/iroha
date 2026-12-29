@@ -59,7 +59,7 @@ fn ticket(grant: &KaigiRouteGrantV1) -> KaigiRouteTicketV1 {
 
 const CIRCUIT: KaigiCircuitBindingV1 = KaigiCircuitBindingV1 {
     transcript_hash: [0x33; 32],
-    stream_id: 4,
+    path: KaigiRoutePathV1::Stream(4),
 };
 
 fn open() -> KaigiRouteOpenV1 {
@@ -85,7 +85,7 @@ fn an_open_verifies_once_decoded_and_only_on_its_own_circuit_stream() {
             ..CIRCUIT
         },
         KaigiCircuitBindingV1 {
-            stream_id: 8,
+            path: KaigiRoutePathV1::Stream(8),
             ..CIRCUIT
         },
     ] {
@@ -103,6 +103,40 @@ fn an_open_verifies_once_decoded_and_only_on_its_own_circuit_stream() {
         open.verify(&public(OTHER), &public(RELAY), &CIRCUIT, None, NOW),
         Err(KaigiRouteError::Binding),
         "a relay forwards only to its configured hub"
+    );
+}
+
+#[test]
+fn strict_tickets_bind_only_one_exit_lane_and_never_a_quic_stream() {
+    use KaigiRoutePathV1::{Stream, StrictExit};
+    let path = |path| KaigiCircuitBindingV1 { path, ..CIRCUIT };
+    let grant = grant();
+    let ticket = ticket(&grant);
+    let prove = |p| KaigiRouteOpenV1::sign(grant.clone(), ticket.clone(), &path(p), &key(HOLDER));
+    let strict = prove(StrictExit(4)).expect("strict proof");
+    let verify = |p| strict.verify(&public(HUB), &public(RELAY), &path(p), None, NOW);
+    assert_eq!(verify(StrictExit(4)), Ok(()));
+    for other in [StrictExit(5), Stream(4), Stream(8)] {
+        assert_eq!(verify(other), Err(KaigiRouteError::Signature));
+    }
+    for invalid in [
+        StrictExit(0),
+        Stream(0),
+        Stream(1),
+        Stream(2),
+        Stream(1 << 62),
+    ] {
+        assert_eq!(prove(invalid), Err(KaigiRouteError::Binding));
+    }
+    assert_eq!(
+        prove(Stream(4)).unwrap().verify(
+            &public(HUB),
+            &public(RELAY),
+            &path(StrictExit(4)),
+            None,
+            NOW
+        ),
+        Err(KaigiRouteError::Signature)
     );
 }
 
@@ -362,6 +396,37 @@ fn the_hub_authenticates_the_relay_and_the_holder_separately() {
 }
 
 #[test]
+fn hub_frame_padding_has_one_length_and_only_zero_fill() {
+    let frame = KaigiHubFrameV1::Send {
+        class: KaigiRouteClassV1::Media,
+        to: Some(4),
+        payload: vec![0xab; 120],
+    };
+    let bytes = frame.encode_wire().expect("small frame");
+    assert_eq!(bytes.len(), KAIGI_ROUTE_FRAME_BLOCK_BYTES_V1);
+    assert_eq!(KaigiHubFrameV1::decode_wire(&bytes), Ok(frame.clone()));
+    let mut changed = bytes.clone();
+    *changed.last_mut().expect("padding") = 1;
+    let mut overlong = bytes.clone();
+    overlong.resize(bytes.len() * 2, 0);
+    let mut overflow = bytes.clone();
+    overflow[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+    for malformed in [
+        &changed[..],
+        &overlong,
+        &overflow,
+        &bytes[..bytes.len() - 1],
+        &bytes[..3],
+        &canonical(&frame).unwrap(),
+    ] {
+        assert_eq!(
+            KaigiHubFrameV1::decode_wire(malformed),
+            Err(KaigiRouteError::Encoding)
+        );
+    }
+}
+
+#[test]
 fn hub_frames_are_bounded_and_canonical() {
     let frame = KaigiHubFrameV1::Deliver {
         class: KaigiRouteClassV1::Media,
@@ -400,7 +465,7 @@ fn hub_frames_are_bounded_and_canonical() {
 fn record_headers_bound_the_body_before_allocation() {
     for value in 0..=u8::MAX {
         let Some(kind) = KaigiRouteRecordKindV1::from_u8(value) else {
-            assert!(value > 6);
+            assert!(value > 7);
             continue;
         };
         assert_eq!(kind as u8, value);
@@ -421,7 +486,30 @@ fn record_headers_bound_the_body_before_allocation() {
             );
         }
     }
-    assert!(KaigiRouteRecordKindV1::parse_header([7, 0, 0, 0, 1]).is_err());
+    assert!(KaigiRouteRecordKindV1::parse_header([8, 0, 0, 0, 1]).is_err());
+}
+
+#[test]
+fn hub_closes_bind_the_code_ticket_challenge_and_signer() {
+    let opening = ticket(&grant()).digest().expect("ticket");
+    let challenge = [0x9a; 32];
+    for code in (0..=7).map(|value| KaigiRouteCloseV1::from_u8(value).expect("known code")) {
+        let proof = KaigiHubCloseV1::sign(&opening, challenge, code, &key(HUB)).expect("signed");
+        let mut bytes = proof.encode_wire().expect("canonical");
+        assert_eq!(KaigiHubCloseV1::decode_wire(&bytes), Ok(proof));
+        assert_eq!(proof.verify(&public(HUB), &opening, &challenge), Ok(code));
+        assert!(proof.verify(&public(OTHER), &opening, &challenge).is_err());
+        assert!(proof.verify(&public(HUB), &[0; 32], &challenge).is_err());
+        assert!(proof.verify(&public(HUB), &opening, &[0; 32]).is_err());
+        bytes.push(0);
+        assert!(KaigiHubCloseV1::decode_wire(&bytes).is_err());
+        let mut forged = proof;
+        forged.code ^= 1;
+        assert!(forged.verify(&public(HUB), &opening, &challenge).is_err());
+        forged.code = 8;
+        assert!(forged.encode_wire().is_err());
+        assert!(KaigiHubCloseV1::decode_wire(&canonical(&forged).unwrap()).is_err());
+    }
 }
 
 #[test]

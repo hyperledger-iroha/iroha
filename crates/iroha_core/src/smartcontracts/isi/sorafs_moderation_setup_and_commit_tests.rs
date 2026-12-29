@@ -1274,7 +1274,7 @@ fn panel_anchor_hash(
 }
 #[test]
 fn pre_activation_appeal_retains_accounts_and_immutable_policy_asset() {
-    let mut fixture = PanelFixture::new();
+    let mut fixture = PanelFixture::with_authenticated_root();
     let initial_signer = fixture.appellant_id();
     let member = MultisigMember::new(fixture.appellant.public_key().clone(), 1)
         .expect("valid pre-activation appellant member");
@@ -1768,6 +1768,14 @@ impl Fixture {
     fn new(quorum: u16) -> Self {
         Self::new_with_policy(quorum, &(policy()))
     }
+    fn with_authenticated_root(quorum: u16) -> Self {
+        Self::build(
+            quorum,
+            &policy(),
+            |accounts, manager| authenticated_moderation_state(moderation_world(accounts, manager)),
+            |_| {},
+        )
+    }
     fn new_with_policy(quorum: u16, case_policy: &ModerationLedgerPolicyV1) -> Self {
         Self::new_with_genesis(quorum, case_policy, |_| {})
     }
@@ -1776,33 +1784,44 @@ impl Fixture {
         case_policy: &ModerationLedgerPolicyV1,
         setup: impl FnOnce(&mut StateTransaction<'_, '_>),
     ) -> Self {
+        Self::build(quorum, case_policy, state, setup)
+    }
+    fn build(
+        quorum: u16,
+        case_policy: &ModerationLedgerPolicyV1,
+        make_state: fn(&[&KeyPair], &AccountId) -> State,
+        setup: impl FnOnce(&mut StateTransaction<'_, '_>),
+    ) -> Self {
         let manager = keypair(0x11);
         let jurors = [keypair(0x21), keypair(0x22), keypair(0x23)];
         let outsider = keypair(0x31);
         let manager_id = account(&manager);
         let juror_ids = jurors.iter().map(account).collect::<Vec<_>>();
         let spec = spec_with_policy(juror_ids, quorum, case_policy);
-        let mut state = state(
+        let mut state = make_state(
             &[&manager, &jurors[0], &jurors[1], &jurors[2], &outsider],
             &manager_id,
         );
         state.gov.bond_escrow_account = case_policy.challenge_escrow_account.clone();
         state.gov.slash_receiver_account = case_policy.challenge_slash_receiver_account.clone();
-        transact(&mut state, 1, OPENED_AT, |transaction| {
+        // The signed fixture already has a genesis parent when the case opens.
+        let height = u64::try_from(state.view().height()).expect("moderation fixture height") + 1;
+        transact(&mut state, height, OPENED_AT, |transaction| {
             setup(transaction);
             SetSorafsModerationPolicy::new(case_policy.clone())
                 .execute(&manager_id, transaction)?;
             seed_activated_case(transaction, &manager_id, spec.clone(), case_policy.clone())
         })
         .expect("activate policy and open case");
-        retain_moderation_fixture_header(&mut state, header(1, OPENED_AT));
+        let opened = fixture_header(&state, height, OPENED_AT);
+        retain_moderation_fixture_header(&mut state, opened);
         Self {
             manager,
             jurors,
             outsider,
             state,
             spec,
-            next_height: 2,
+            next_height: height + 1,
         }
     }
     fn manager_id(&self) -> AccountId {
@@ -1819,7 +1838,8 @@ impl Fixture {
         let height = self.next_height;
         let result = transact(&mut self.state, height, now, operation);
         if result.is_ok() {
-            retain_moderation_fixture_header(&mut self.state, header(height, now));
+            let committed_header = fixture_header(&self.state, height, now);
+            retain_moderation_fixture_header(&mut self.state, committed_header);
             self.next_height += 1;
         }
         result

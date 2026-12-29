@@ -11,7 +11,7 @@ use super::{
     sealed_parent::{AuthorityOwner, SealedParent},
     *,
 };
-use iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1;
+use iroha_data_model::sumeragi_finality::{PortableCertifiedBlockV1, VerifiedPortableCheckpointV1};
 
 /// Reverify the installed portable cut against the same original State publication.
 /// This lends certified metadata only; callers cannot obtain native body custody at H.
@@ -81,6 +81,16 @@ impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
         &self,
         target: u64,
     ) -> Result<Option<VerifiedPortableCheckpointV1>, ExecutionAttemptError<ChainReadError>> {
+        self.portable_checkpoint_observing(target, &mut |_| Ok(()))
+    }
+
+    fn portable_checkpoint_observing(
+        &self,
+        target: u64,
+        observe: &mut dyn FnMut(
+            &PortableCertifiedBlockV1,
+        ) -> crate::sumeragi::checkpoint_prefix::Attempt<()>,
+    ) -> Result<Option<VerifiedPortableCheckpointV1>, ExecutionAttemptError<ChainReadError>> {
         let (kura, count) = match self {
             Self::State(view) => {
                 let hashes = view.block_hashes();
@@ -115,7 +125,7 @@ impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
             *self.network_id(),
             count,
             &hash_at,
-            &mut |_| Ok(()),
+            observe,
         )
         .map_err(|error| {
             error.map_rejection(|error| ChainReadError::Malformed {
@@ -170,6 +180,36 @@ pub(super) fn portable_parent(
 }
 
 impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
+    /// Rewalk the sealed prefix from the attestation's exact genesis decision, then
+    /// authenticate the original full successor and every native frame up to the target.
+    /// Neither a prior genesis-only read nor a shared prefix may skip this source check.
+    #[inline(never)]
+    pub(in crate::sumeragi) fn certified_portable_attestation(
+        &self,
+        height: u64,
+        genesis: (HashOf<IrohaHeader>, Hash32, Hash32),
+    ) -> Result<CertifiedBlock, ExecutionAttemptError<ChainReadError>> {
+        if !matches!(self.source, ChainSource::State(_)) || self.terminal.is_some() {
+            return Err(ChainReadError::NotInView { height }.into());
+        }
+        self.root.require_current(height)?;
+        let mut first = None;
+        let sealed = self
+            .source
+            .portable_checkpoint_observing(height, &mut |parent| {
+                if parent.header().height().get() == GENESIS_HEIGHT {
+                    first = Some((parent.header().hash(), parent.core_hash(), parent.result()));
+                }
+                Ok(())
+            })?
+            .ok_or(ChainReadError::NotInView { height })?;
+        if first != Some(genesis) {
+            return Err(ChainReadError::ForeignGenesis.into());
+        }
+        let mut prefix = self.join_portable_successor(&sealed)?;
+        self.check_certificate_at_prefix(&mut prefix, self.source.block(height)?, height)
+    }
+
     pub(super) fn portable_native_prefix(
         &self,
         target: u64,
@@ -177,8 +217,15 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
         let Some(sealed) = self.source.portable_checkpoint(target)? else {
             return Ok(None);
         };
+        self.join_portable_successor(&sealed).map(Some)
+    }
+
+    fn join_portable_successor(
+        &self,
+        sealed: &VerifiedPortableCheckpointV1,
+    ) -> Result<VerifiedPrefix, ExecutionAttemptError<ChainReadError>> {
         let mut parent = portable_parent(
-            &sealed,
+            sealed,
             self.instance,
             self.root_scope,
             AuthorityOwner::Transient,
@@ -203,13 +250,13 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
             None,
             None,
         )?;
-        Ok(Some(VerifiedPrefix {
+        Ok(VerifiedPrefix {
             tip: original,
             schedule: prepared.schedule,
             authority: prepared.authority,
             validation: parent.validation,
             proof_source: None,
-        }))
+        })
     }
 }
 

@@ -179,17 +179,37 @@ def _validate_operator_prepared_transport(
     session_proxies = getattr(session, "proxies", {})
     if not isinstance(proxies, Mapping) or not isinstance(session_proxies, Mapping):
         raise TypeError("operator GETs require mapping proxy settings")
-    selected_proxy = requests.utils.select_proxy(prepared.url, proxies)
+    prepared_url = prepared.url
+    if not isinstance(prepared_url, str):
+        raise ValueError("canonical request preparation returned no exact URL")
+    selected_proxy = requests.utils.select_proxy(prepared_url, proxies)
     if selected_proxy is None or selected_proxy == "":
         return
     if not isinstance(selected_proxy, str):
         raise TypeError("operator GETs require string proxy URLs")
-    configured_proxy = requests.utils.select_proxy(prepared.url, session_proxies)
+    configured_proxy = requests.utils.select_proxy(prepared_url, session_proxies)
     if selected_proxy != configured_proxy:
         raise ValueError("operator GETs reject ambient environment proxies")
     parsed_proxy = urlsplit(selected_proxy)
     if parsed_proxy.username is not None or parsed_proxy.password is not None:
         raise ValueError("operator GETs reject proxy authentication")
+
+
+def _require_unchanged_request(
+    prepared: requests.PreparedRequest, method: str, url: str, body: bytes
+) -> None:
+    """Keep the signed request bound to its original preparation across session hooks."""
+
+    current = prepared.body
+    if current is None:
+        current = b""
+    if (
+        prepared.url != url
+        or prepared.method != method.upper()
+        or not isinstance(current, (bytes, bytearray, memoryview))
+        or bytes(current) != body
+    ):
+        raise ValueError("canonical prepared request changed before dispatch")
 
 
 def send_request(
@@ -294,6 +314,7 @@ def send_request(
             prepared=prepared,
             settings=environment_settings,
         )
+        _require_unchanged_request(prepared, method, prepared_url, body)
         signed_headers = build_operator_headers(
             headers.context,
             method,
@@ -313,6 +334,7 @@ def send_request(
             "cert": session.cert,
             "proxies": dict(session.proxies),
         }
+        _require_unchanged_request(prepared, method, prepared_url, body)
         response = session.send(
             prepared,
             allow_redirects=False,

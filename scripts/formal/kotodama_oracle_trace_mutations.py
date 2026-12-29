@@ -7,6 +7,21 @@ import kotodama_flow_mutations as flow
 
 MODEL = flow.LEAN / "Kotodama/OracleTrace.lean"
 MUTATIONS = (
+    ("SkipBatchFloor", "checked", ".lockOpen _ => .batchOrLock", ".lockOpen _ => .nonempty"),
+    ("RaiseControlFloor", "checked", ".control _ => .nonempty", ".control _ => .batchOrLock"),
+    ("QueueEmptyBatch", "checked", ".batch 0 => true", ".batch 0 => false"),
+    (
+        "WaiveFailedPreflight",
+        "checked",
+        "if queued then .ok cost else .trap (some cost)",
+        "if queued then .ok cost else .trap (some 0)",
+    ),
+    (
+        "ForfeitBeforeEntry",
+        "dynamic_rejection",
+        "minimum (dynamicFloor c) then limit - v + 5 else limit",
+        "minimum (dynamicFloor c) then limit else limit",
+    ),
     ("IgnorePeak", "checked", "max (quote c)", "max (prices c).sum"),
     ("KeepReserve", "checked", "((prices c).sum + required cs)", "(quote c + required cs)"),
     ("FreeOp", "checked", "5 + max (quote c)", "0 + max (quote c)"),
@@ -20,8 +35,39 @@ MUTATIONS = (
     ("MaskFailure", "checked", "some reply, false", "some (Reply.ok (prices c).sum), false"),
     ("PrivateOutput", "checked", "some reply, false", "some reply, true"),
     ("FreeMove", "restaged_balance", "⟨v - 75, .trap⟩", "⟨v - 74, .trap⟩"),
-    ("EarlyOpcode", "restaged_balance", "else if v < 80 then", "else if v < 79 then"),
+    ("EarlyOpcode", "restaged_balance", "else if v < 80 then ⟨", "else if v < 79 then ⟨"),
     ("FreeMintOpcode", "restaged_balance", "⟨v - 80, .trap⟩", "⟨v - 75, .trap⟩"),
+    ("OverbillLastMove", "restaged_rejection", "min v 75", "75"),
+    (
+        "ForgetMintOpening",
+        "restaged_rejection",
+        "DirectBudget.rejected rate (limit - v + if v < 5 then 0 else 5)",
+        "DirectBudget.rejected rate (if v < 5 then 0 else 5)",
+    ),
+    (
+        "IgnoreReturnPeak",
+        "restaged_return",
+        "max peak (280 + costs.sum) ≤ v ∧ left + 280 + costs.sum = v) ∧",
+        "280 + costs.sum ≤ v ∧ left + 280 + costs.sum = v) ∧",
+    ),
+    (
+        "WaiveReturn",
+        "restaged_return",
+        "applied rate (limit - v + 280 + costs.sum + recordGas)",
+        "applied rate (limit - v + 280 + recordGas)",
+    ),
+    (
+        "ForfeitReturnBalance",
+        "restaged_return",
+        "some ⟨v - 280 - paid.sum, .trap⟩ ∧",
+        "some ⟨0, .trap⟩ ∧",
+    ),
+    (
+        "BillUnpaidReturn",
+        "restaged_return",
+        "DirectBudget.rejected rate (limit - v + 280 + paid.sum) recordGas tail",
+        "DirectBudget.rejected rate (limit - v + 280 + paid.sum + n) recordGas tail",
+    ),
 )
 
 

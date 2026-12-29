@@ -121,6 +121,7 @@ pub(super) fn first(
         height,
         view: 1,
         header: body.header().clone(),
+        exclusion: None,
         justify: Some(tc.clone()),
         parent_qc: None,
         sig: Signature([0; 96]),

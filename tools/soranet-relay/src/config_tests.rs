@@ -1400,6 +1400,7 @@ fn incentive_log_defaults_when_enabled() {
 }
 #[test]
 fn private_reads_and_incentives_belong_to_one_network() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
     let network = |name: &[u8]| {
         iroha_data_model::NetworkId::from_genesis_hash(
             iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(name)),
@@ -1413,16 +1414,21 @@ fn private_reads_and_incentives_belong_to_one_network() {
                 "incentives": {{ "enable": false, "network_id": "{incentives}" }},
                 "private_read": {{
                     "listen": "127.0.0.1:0",
-                    "tls_certificate_path": "/etc/soranet/read.pem",
-                    "tls_private_key_path": "/etc/soranet/read.key",
-                    "tls_roots_path": "/etc/soranet/roots.pem",
+                    "tls_certificate_path": {certificate},
+                    "tls_private_key_path": {key},
+                    "tls_roots_path": {roots},
                     "network_id": "{reads}",
                     "chain_id": "test",
-                    "directory_path": "/var/lib/soranet/directory",
-                    "state_path": "/var/lib/soranet/reads"
+                    "directory_path": {directory},
+                    "state_path": {state}
                 }}
             }}"#,
             reads = network(b"one"),
+            certificate = json_path(&base.join("read.pem")),
+            key = json_path(&base.join("read.key")),
+            roots = json_path(&base.join("roots.pem")),
+            directory = json_path(&base.join("directory")),
+            state = json_path(&base.join("reads")),
         )))
     };
     load(network(b"one")).expect("one network");

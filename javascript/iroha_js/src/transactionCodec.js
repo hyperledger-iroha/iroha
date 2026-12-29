@@ -708,6 +708,9 @@ function normalizeFeeProgramId(value, authority, context) {
   // A browser has no native address parser. It needs a Torii inspection of the
   // sponsor under the same network and URL as the inspected signer.
   const { networkId, baseUrl, sponsorIdentity } = authority.inspection ?? {};
+  if (authority.inspection?.nativeIdentity !== undefined && sponsorIdentity === undefined) {
+    fail(INVALID_ACCOUNT, `${context}.sponsor is not a Torii-inspected account`);
+  }
   const sponsor = accountInfo(
     literal.slice(0, separator),
     `${context}.sponsor`,

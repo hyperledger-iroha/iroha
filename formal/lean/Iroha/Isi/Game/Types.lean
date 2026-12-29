@@ -177,8 +177,8 @@ structure Session where
   epoch : Nat
   deadline : Deadline
   checkpoint : Option SignedCheckpoint
-  /-- Ledger-computed Stock state. The empty field on every other row projects to none. -/
-  simulationState : Option Bytes
+  /-- Canonical state produced by the selected race adapter, empty before start. -/
+  simulation : Bytes
   pending : Option Frontier
   nextTick : Nat
   commitments : List (Option Nat)

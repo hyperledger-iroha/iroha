@@ -34,7 +34,7 @@ use iroha_data_model::{
         capacity::ProviderId,
         moderation_ledger::REPAIR_LEDGER_MIN_LEASE_MS_V1,
         pin_registry::{
-            ChunkerProfileHandle, ManifestDigest, ProviderIngestFinalizedAnchorV1,
+            ChunkerProfileHandle, ManifestDigest, PinStatus, ProviderIngestFinalizedAnchorV1,
             ReplicationOrderId, ReplicationOrderRecord, ReplicationOrderStatus, StorageClass,
             derive_sorafs_auto_replication_order_id_v1,
         },
@@ -958,6 +958,7 @@ fn a_closed_window_is_reported_and_a_retired_pin_is_not() {
             .pin_manifests()
             .get(&original.manifest_digest)
             .unwrap();
+        assert_eq!(pin.status, PinStatus::Retired(retention_ms / 1_000));
         assert_eq!(
             pin.retirement_reason.as_deref(),
             Some("consensus retention expired")

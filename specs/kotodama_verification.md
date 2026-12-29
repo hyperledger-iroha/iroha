@@ -856,9 +856,12 @@ the attempted charge is at most 2,097,860. With healthy output retention
 and successful host checks, execution after the opcode needs the larger
 of 4,096 and the attempted charge. A successful call refunds all excess.
 An underfunded preflight consumes the reserve and discards the staged
-instructions. A sticky output failure can leave an internal prefix, but
-prevents export. The proof assumes faithful host decisions and prices.
-It excludes panic unwind, authorization, calendar arithmetic and settlement.
+instructions. Core checks a sticky output failure before the action
+result and gas preflight. On failure the stage guard restores the exact
+pre-call queue, discarding even writes retained before the failure.
+The sticky fault prevents export. The proof assumes append-only effects,
+faithful host decisions, prices and counter restoration. It excludes
+panic unwind, authorization, calendar arithmetic and settlement.
 
 The [subscription entry guard](../formal/lean/Kotodama/SubscriptionEntry.lean) covers
 the case where output measurement or queue reservation has already failed.
@@ -916,6 +919,21 @@ unmetered body trap can consume the full effective budget. An explicit
 zero charge for that same trap refunds the reserve. A caller-dependent
 bound cannot justify an input-independent `--max-ivm-gas` certificate.
 
+**Oracle queues that reserve the remaining gas.** In the
+[Oracle trace model](../formal/lean/Kotodama/OracleTrace.lean),
+`dynamic_step` accounts for the five-unit SCALL before Core checks
+its minimum. Batch application and controlled lock opening need 16
+remaining units. Asset controls and account recovery need one.
+Below that minimum, preparation leaves the post-opcode balance intact.
+Once admitted, Core rejects a decoded empty batch and consumes the reserve.
+A valid request that exceeds its reserve also consumes it. On success
+the callback pays only the measured debit, including the full custody
+TLV for lock opening. For a two-leg batch a budget of 20 leaves 15,
+21 leaves zero on rejection and 365 pays for both legs exactly.
+The result assumes public decoded requests, healthy dispatch, correct
+native charges and lengths, no open transfer batch and no independent
+failure. It does not cover other profiles or establish ledger settlement.
+
 **Ordered Oracle queues.** For a fixed sequence of successful formula-18
 callbacks, let `q` be the current quote and `a` the sum of the prices of
 the actual instructions in its queue. The [Oracle trace proof](../formal/lean/Kotodama/OracleTrace.lean)
@@ -949,11 +967,44 @@ with mint, 5 through 384 pay only for the opcode. Either successful
 body spends 280, including the two moves. These results assume the
 specified replies whenever a callback runs.
 
+For either underfunded order, `restaged_rejection` carries the cost of a
+successful opening into the direct rejection rule. With enable first, the
+body adds 74 gas at an opening balance of 74 and 75 gas at balances of 75
+through 79. The trap prevents the protected return and any later work.
+The direct fee model accounts for controller gas separately.
+
+For a successful opening that leaves `v` gas, `restaged_return` includes
+the protected return as a list of ordinary debits in execution order.
+If they sum to `s`, the trace succeeds exactly when
+`v ≥ max(peak, 280 + s)`, where the body peak is 385 or 460. The VM leaves
+`v - 280 - s`. With fitting output and no local abandonment, the direct
+row counts opening work, 280, `s` and controller gas once each. If the body
+succeeds but the return runs short, the first unaffordable debit traps
+without consuming the remaining gas. The rejection rule sees opening work,
+280 and only the completed return debits. These results assume no other
+return fault or reservation.
+
+The Core fixture's eight return instructions cost 15. Checking the Unit node
+and result word costs another 1 and 8. With this 24-gas return, either body
+peak leaves enough to finish. The short-return result covers longer
+postludes under the same assumptions.
+
 The [qualification script](../scripts/qualify_kotodama.py) requires the
 seven Core gas probes, ten Oracle admission, reading and setup checks, and
-the eleven price and schedule cases from the formal workflow. It runs new
-cases that match the same module filters. A longer test name cannot replace
-a required case.
+the formal workflow's installed and Oracle pricing tests. These include
+all eight installed schedule mutation tests, the prepared-call bounds and
+the Lean export collision checks. The script also runs new cases that match
+the same module filters. A longer test name cannot replace a required case.
+
+The native queue probe compares all 68 input variants with the expected
+ordered instructions, frame and authority, including recovery approval
+and cancellation at the same price. The controlled lock probe checks the
+opening and the custody account returned for the submitted key. Each
+ledger query number runs through direct dispatch and SCALL. The tests
+compare the response to a separate ledger query, check the net charge
+and require an unmetered continuation failure to retain its reservation.
+The host tests also include lightweight dispatch, preparation and codec
+checks. These have narrower scope than a successful ledger execution.
 
 JSON and schema operations with bounded responses use their codec input and
 output caps. A JSON-valued lookup allows a complete pointer region for both
@@ -1133,12 +1184,17 @@ includes the final test. The Rust recognizers must establish those hypotheses
 from admitted instructions. [Counter progress](../formal/lean/Kotodama/LoopProgress.lean)
 covers the reverse register trace, early breaks, skipped blocks and the
 shared continuation given faithful register and branch semantics.
-The [counted budget](../formal/lean/Kotodama/CountedBudget.lean) checks
-zero initialization in the supplied preheader, a single incoming backedge
-to a non-callable header and one checked increment per completed iteration.
-A break reaches the common exit before exhaustion and pays for its own
-prefix and the continuation. Progress assumes successful guards and either
-a successful break or a successful body for each smaller index.
+The [counted budget](../formal/lean/Kotodama/CountedBudget.lean) derives
+the saved register range, zero initialization, one incoming backedge,
+absence of direct side entries and the common exit from the projected
+Rust scan. It assumes faithful decoding, complete direct edges, no
+indirect entry and one checked increment per completed iteration.
+A break reaches the common exit before exhaustion. With successful tests
+and either a successful break or a complete iteration at each smaller
+index, an exiting visit exists. Given a checked quote and a closed price
+graph within the gas ceiling, replay from full funding deducts the
+visit's spend and the continuation's spend once each. The continuation
+can still trap. Local price coverage and host effects remain assumptions.
 [Reduction costs](../formal/lean/Kotodama/ReductionBudget.lean) assume
 fresh publication, monotone cursors and locally bounded debits. A price
 justified only for normal returns gives no reservation or trap guarantee.
@@ -1766,6 +1822,10 @@ python3 scripts/qualify_kotodama.py ../kotodama-evidence \
 The script builds `iroha3d`, `kagami` and `koto` with ordinary features and
 the native bundle profile (`--locked --profile deploy`). It checks Cargo's
 reported optimization level and debug assertions for each executable.
+For each selected program and test, the Cargo artifact must identify the
+expected workspace source and target kind. Its executable must be a regular
+file under the requested target directory, listed exactly once among that
+artifact’s outputs. The gate rejects duplicate JSON keys and path aliases.
 It recomputes the single-file graph and source hashes, toolchain fingerprint
 and image hash from the exact `drain.ko`, `koto` and reported bytes. It checks
 the ABI header, compiler policy, C10 profile and pricing inputs against reviewed
@@ -1790,9 +1850,26 @@ proof digest and the manifest's domain-separated code hash, ABI, features
 and contract name. Duplicate keys in the proof or manifest fail the gate.
 A second build using the same
 cache and one unit less must reject with `E_GAS_BOUND` and leave neither an
-image nor a manifest at the requested output paths. The independently checked receipt
+image nor a manifest at the requested output paths. The diagnostic must
+identify the same source, normal-return scope, reduced limit and both proved
+entry bounds. An unsupported calculation can produce the same error code
+and fails this check. The independently checked receipt
 reports whole-transaction gas. Do not compare that number directly to the
 prepared-call bound.
+
+The runner checks exact test names before execution. It requires 17 ABI
+and pointer policy cases, nine private call execution regressions, seven
+compiler probes, 13 ledger and progress checks, one cross-file test and
+two private call gas checks. It also requires six CLI verification cases.
+The module filters also pick up new cases.
+An unrelated test in the same module cannot fill a missing requirement.
+The Core selection includes all eleven output measurement cases, including
+refused and interrupted queues, child rollback and retry. A separate billing
+case must discard all five staged instructions when the reserve is short.
+Seven additional pointer tests cover constructor typing, specialized
+calls and signed AXT spend arguments. Two Core cases require refusal
+of an unverified claim and one redemption of a signed contract after
+restart. These use a certified test chain inside Core.
 
 The host cases exercise signed calls, charged rollback, exhaustion and
 sponsorship. The paid scenario uses two independent networks of four real
@@ -1830,15 +1907,27 @@ requires the signed RS16
 transport test. Four validators finalize paid work while inbound traffic
 to an observer is held for at least one second. The original observer must
 acquire signed rows, apply that block and agree on the ledger after release.
-This tests delayed application at the observer. Validator fault injection
-belongs to the deterministic simulator. The report records selection of this
-Unix-only case, the Git revision, source and lockfile
+A separate Unix case holds the observer while four voters apply a paid
+`tick` to the verified driver. The earliest initialization is at height 5,
+after genesis, upload, registration and deployment. The next block must
+contain the tick. The measured second starts after validator
+settlement. The original observer must then catch up within the same
+60-second deadline. Replay from all five stopped stores must agree on the
+two adjacent calls, block identity, receipts, balances and the transition
+of `pending` from 2 to 1. Validator fault injection belongs to the
+deterministic simulator. The report records the Git revision, source and lockfile
 digests, stage and hashes of the test inventories. The inventories identify
 selected, filtered and normally ignored cases separately. The runner
 checks the row counts and unique names in each listing. It recomputes the
 selection from the complete listing, checks each serial start and result
 against the final successes, and reconciles the filtered count. The normally
 ignored IvmProved refusal must run in the mandatory network suite.
+
+The runner hashes each inventory and the exact transcript it validated.
+It keeps the image and manifest digests from the successful build and checks
+them again after the underfunded build. Before reporting success it rereads
+the proof, logs, inventories and published artifacts. Missing, redirected or
+changed files fail the run. Both underfunded output paths must remain absent.
 
 Read `qualification.json` together with the proof and transcripts. A passing
 run identifies the tested inputs and binaries on that machine. Its scope is

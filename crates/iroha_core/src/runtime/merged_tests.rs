@@ -283,6 +283,16 @@ fn supported_pairs_source() -> String {
     }
     selections.extend(replay);
     selections.extend(staged_spartan);
+    // Reproduce the installed Taira predecessor at its original restriction heights.
+    // Only definitions actually published along this path enter the upgrade draft.
+    let (network, selected, mut published) = ironwood::parliament_with_signing_keys();
+    let applied = next(false, network, 4000, &selected, &published)
+        .apply(&selected, &published)
+        .unwrap();
+    published.extend(applied.published);
+    applied.selection.check_closure(&published).unwrap();
+    assert!(owners(&applied.selection).unwrap().signing_key.is_some());
+    selections.push(applied.selection);
     let mut source = String::from(
         "// Generated from the release catalog by regenerate_merged_lifecycle_supported_pairs.\n\
          // Services, native lifecycle implementation and Norito hash of all ordered bindings.\n\

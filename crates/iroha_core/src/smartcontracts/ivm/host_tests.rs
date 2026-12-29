@@ -84,6 +84,8 @@ fn test_state_value_gas(path: &impl AsRef<str>, value_len: usize) -> u64 {
 include!("host/core_codec_and_contract_tests.rs");
 #[path = "host/oracle_gas_tests.rs"]
 mod oracle_gas_tests;
+#[path = "host/production_dispatch_tests.rs"]
+mod production_dispatch_tests;
 include!("host/native_event_tests.rs");
 include!("host/point_state_tests.rs");
 

@@ -522,6 +522,10 @@ fn parse_media_type(raw: &str) -> Result<ParsedMediaType, MediaParseError> {
     cursor.consume(b'/')?;
     let subtype = cursor.token()?.to_ascii_lowercase();
     let mut parameters: Vec<MediaParameter> = Vec::new();
+    // Short parameter lists need no extra allocation. Index additional names
+    // to keep duplicate checks subquadratic even on long extension lists.
+    const INLINE_NAMES: usize = 8;
+    let mut extra_names = std::collections::BTreeSet::new();
     loop {
         cursor.skip_optional_whitespace();
         if cursor.at_end() {
@@ -533,7 +537,12 @@ fn parse_media_type(raw: &str) -> Result<ParsedMediaType, MediaParseError> {
         // Whitespace around `=` is not part of the HTTP parameter grammar.
         cursor.consume(b'=')?;
         let (value, quoted) = cursor.parameter_value()?;
-        if parameters.iter().any(|parameter| parameter.name == name) {
+        if parameters
+            .iter()
+            .take(INLINE_NAMES)
+            .any(|parameter| parameter.name == name)
+            || (parameters.len() >= INLINE_NAMES && !extra_names.insert(name.clone()))
+        {
             return Err(MediaParseError::DuplicateParameter);
         }
         parameters.push(MediaParameter {
@@ -879,12 +888,65 @@ fn parse_accept_qvalue(raw: &str) -> Option<u16> {
         _ => None,
     }
 }
-fn split_accept_list(raw: &str) -> Result<Vec<&str>, MediaParseError> {
+#[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct MediaSpecificity {
+    type_level: u8,
+    parameter_count: usize,
+}
+#[derive(Clone, Debug)]
+struct ParsedAcceptRange {
+    media_type: ParsedMediaType,
+    quality: u16,
+}
+fn parse_accept_range(entry: &str) -> Result<ParsedAcceptRange, MediaParseError> {
+    let mut media_type = parse_media_type(entry)?;
+    if !media_type.has_valid_range_wildcards() {
+        return Err(MediaParseError::InvalidSyntax);
+    }
+    let quality_index = media_type
+        .parameters
+        .iter()
+        .position(|parameter| parameter.name == "q");
+    let quality = quality_index.map_or(Ok(1_000), |index| {
+        let parameter = &media_type.parameters[index];
+        if parameter.quoted {
+            return Err(MediaParseError::InvalidQuality);
+        }
+        parse_accept_qvalue(&parameter.value).ok_or(MediaParseError::InvalidQuality)
+    })?;
+    // Parameters after `q` are Accept extensions. They are required to
+    // be syntactically valid and unique, but do not constrain the
+    // selected representation.
+    if let Some(index) = quality_index {
+        media_type.parameters.truncate(index);
+    }
+    Ok(ParsedAcceptRange {
+        media_type,
+        quality,
+    })
+}
+/// Process one range at a time. Callers only use the accumulated preferences
+/// after the entire list, including any trailing extensions, has validated.
+fn parse_accept_ranges(
+    raw: &str,
+    visit: &mut dyn FnMut(usize, &ParsedAcceptRange),
+) -> Result<(), MediaParseError> {
     if !raw.is_ascii() {
         return Err(MediaParseError::InvalidSyntax);
     }
     let bytes = raw.as_bytes();
-    let mut entries = Vec::new();
+    let mut count = 0;
+    let mut result = Ok(());
+    let mut consume = |entry: &str| {
+        let entry = trim_optional_whitespace(entry);
+        if entry.is_empty() || result.is_err() {
+            return;
+        }
+        // Keep checking list syntax after the first bad range. A malformed
+        // quoted string anywhere in the header takes precedence over it.
+        result = parse_accept_range(entry).map(|range| visit(count, &range));
+        count += 1;
+    };
     let mut start = 0;
     let mut position = 0;
     let mut in_quotes = false;
@@ -918,10 +980,7 @@ fn split_accept_list(raw: &str) -> Result<Vec<&str>, MediaParseError> {
                 position += 1;
             }
             b',' => {
-                let entry = trim_optional_whitespace(&raw[start..position]);
-                if !entry.is_empty() {
-                    entries.push(entry);
-                }
+                consume(&raw[start..position]);
                 position += 1;
                 start = position;
             }
@@ -932,62 +991,20 @@ fn split_accept_list(raw: &str) -> Result<Vec<&str>, MediaParseError> {
     if in_quotes {
         return Err(MediaParseError::InvalidSyntax);
     }
-    let entry = trim_optional_whitespace(&raw[start..]);
-    if !entry.is_empty() {
-        entries.push(entry);
-    }
-    if entries.is_empty() {
+    consume(&raw[start..]);
+    if count == 0 {
         return Err(MediaParseError::InvalidSyntax);
     }
-    Ok(entries)
+    result
 }
-#[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct MediaSpecificity {
-    type_level: u8,
-    parameter_count: usize,
-}
-#[derive(Clone, Debug)]
-struct ParsedAcceptRange {
-    media_type: ParsedMediaType,
-    quality: u16,
-}
-fn parse_accept_ranges(raw: &str) -> Result<Vec<ParsedAcceptRange>, MediaParseError> {
-    split_accept_list(raw)?
-        .into_iter()
-        .map(|entry| {
-            let mut media_type = parse_media_type(entry)?;
-            if !media_type.has_valid_range_wildcards() {
-                return Err(MediaParseError::InvalidSyntax);
-            }
-            let quality_index = media_type
-                .parameters
-                .iter()
-                .position(|parameter| parameter.name == "q");
-            let quality = quality_index.map_or(Ok(1_000), |index| {
-                let parameter = &media_type.parameters[index];
-                if parameter.quoted {
-                    return Err(MediaParseError::InvalidQuality);
-                }
-                parse_accept_qvalue(&parameter.value).ok_or(MediaParseError::InvalidQuality)
-            })?;
-            // Parameters after `q` are Accept extensions. They are required to
-            // be syntactically valid and unique, but do not constrain the
-            // selected representation.
-            if let Some(index) = quality_index {
-                media_type.parameters.truncate(index);
-            }
-            Ok(ParsedAcceptRange {
-                media_type,
-                quality,
-            })
-        })
-        .collect()
-}
-fn parse_accept_header(header: &HeaderValue) -> Result<Vec<ParsedAcceptRange>, &'static str> {
+fn parse_accept_header(
+    header: &HeaderValue,
+    mut visit: impl FnMut(usize, &ParsedAcceptRange),
+) -> Result<(), &'static str> {
     let raw = header.to_str().map_err(
         |_| "invalid Accept header encoding; supported: application/json, application/x-norito",
     )?;
-    parse_accept_ranges(raw).map_err(|error| match error {
+    parse_accept_ranges(raw, &mut visit).map_err(|error| match error {
         MediaParseError::InvalidQuality => "invalid q-value in Accept header",
         MediaParseError::DuplicateParameter => "duplicate parameter in Accept header",
         MediaParseError::InvalidSyntax => "malformed Accept header",
@@ -1058,12 +1075,12 @@ fn native_range_specificity(
 /// follow the order in the request.
 pub(crate) fn prefers_c10_manifest(accept: Option<&HeaderValue>) -> bool {
     use iroha_data_model::ivm_c10::manifest::REGISTERED_MANIFEST_MEDIA_TYPE;
-    let Some(ranges) = accept.and_then(|header| parse_accept_header(header).ok()) else {
+    let Some(header) = accept else {
         return false;
     };
     let mut c10 = None;
     let mut baseline = None;
-    for (index, range) in ranges.iter().enumerate() {
+    let parsed = parse_accept_header(header, |index, range| {
         let media = &range.media_type;
         let order = core::cmp::Reverse(index);
         if media.has_concrete_type() && media.essence() == REGISTERED_MANIFEST_MEDIA_TYPE {
@@ -1074,11 +1091,13 @@ pub(crate) fn prefers_c10_manifest(accept: Option<&HeaderValue>) -> bool {
             let next = (specificity.type_level, order, range.quality);
             baseline = baseline.max(Some(next));
         }
-    }
-    c10.is_some_and(|candidate| {
-        candidate.0 > 0
-            && baseline.is_none_or(|(level, order, quality)| candidate > (quality, level, order))
-    })
+    });
+    parsed.is_ok()
+        && c10.is_some_and(|candidate| {
+            candidate.0 > 0
+                && baseline
+                    .is_none_or(|(level, order, quality)| candidate > (quality, level, order))
+        })
 }
 /// Negotiate the response format from an optional `Accept` header value.
 ///
@@ -1119,7 +1138,7 @@ pub(crate) fn select_response_format(
 
     let mut json: Option<Preference> = None;
     let mut norito: Option<Preference> = None;
-    for range in parse_accept_header(header)? {
+    parse_accept_header(header, |_, range| {
         for (format, best) in [
             (ResponseFormat::Json, &mut json),
             (ResponseFormat::Norito, &mut norito),
@@ -1135,7 +1154,7 @@ pub(crate) fn select_response_format(
                 });
             }
         }
-    }
+    })?;
     let json = json.filter(|candidate| candidate.quality > 0);
     let norito = norito.filter(|candidate| candidate.quality > 0);
     match (json, norito) {
@@ -1214,20 +1233,18 @@ pub fn ensure_response_media_type_acceptable(
     if header.as_bytes() == b"*/*" {
         return Ok(());
     }
-    let parsed_ranges = parse_accept_header(header).map_err(not_acceptable)?;
-    let mut effective: Option<(MediaSpecificity, usize, u16)> = None;
-    for (index, range) in parsed_ranges.iter().enumerate() {
+    let mut effective: Option<(MediaSpecificity, u16)> = None;
+    parse_accept_header(header, |_, range| {
         let Some(specificity) = native_range_specificity(&range.media_type, &actual) else {
-            continue;
+            return;
         };
-        if effective.is_none_or(|(current_specificity, current_index, _)| {
-            specificity > current_specificity
-                || (specificity == current_specificity && index < current_index)
-        }) {
-            effective = Some((specificity, index, range.quality));
+        // Equal specificity leaves the first matching range in effect.
+        if effective.is_none_or(|(current, _)| specificity > current) {
+            effective = Some((specificity, range.quality));
         }
-    }
-    if effective.is_some_and(|(_, _, quality)| quality > 0) {
+    })
+    .map_err(not_acceptable)?;
+    if effective.is_some_and(|(_, quality)| quality > 0) {
         return Ok(());
     }
     Err(not_acceptable(format!(
@@ -1250,20 +1267,18 @@ fn negotiate_single_typed_response(
     if matches!(header.as_bytes(), b"*/*" | b"application/*") || header == supported {
         return Ok(());
     }
-    let parsed_ranges = parse_accept_header(header).map_err(not_acceptable)?;
-    let mut effective: Option<(MediaSpecificity, usize, u16)> = None;
-    for (index, range) in parsed_ranges.iter().enumerate() {
+    let mut effective: Option<(MediaSpecificity, u16)> = None;
+    parse_accept_header(header, |_, range| {
         let Some(specificity) = typed_range_specificity(&range.media_type, format) else {
-            continue;
+            return;
         };
-        if effective.is_none_or(|(current_specificity, current_index, _)| {
-            specificity > current_specificity
-                || (specificity == current_specificity && index < current_index)
-        }) {
-            effective = Some((specificity, index, range.quality));
+        // Equal specificity leaves the first matching range in effect.
+        if effective.is_none_or(|(current, _)| specificity > current) {
+            effective = Some((specificity, range.quality));
         }
-    }
-    if effective.is_some_and(|(_, _, quality)| quality > 0) {
+    })
+    .map_err(not_acceptable)?;
+    if effective.is_some_and(|(_, quality)| quality > 0) {
         return Ok(());
     }
     Err(not_acceptable(format!(
@@ -3341,6 +3356,7 @@ pub mod extractors {
                 (format!("application/json, {C10}"), false),
                 ("*/*".to_owned(), false),
                 (format!("{C10};q=invalid"), false),
+                (format!("{C10}, text/plain;q=bad"), false),
             ] {
                 let media = HeaderValue::from_str(&header).unwrap();
                 assert_eq!(
@@ -3585,6 +3601,62 @@ pub mod extractors {
             assert_eq!(format, super::super::ResponseFormat::Json);
         }
         #[test]
+        fn accept_ranges_validate_the_tail_and_preserve_error_precedence() {
+            use super::super::{MediaParseError, parse_accept_ranges};
+            let mut seen = 0;
+            let mut ranges = "text/plain,,".repeat(1024);
+            ranges.push_str(r#"application/json;q=0.8;note="a,b", */*;q=bad"#);
+            let error = parse_accept_ranges(&ranges, &mut |index, range| {
+                assert_eq!(index, seen);
+                if index == 1024 {
+                    assert_eq!(range.quality, 800);
+                    assert!(range.media_type.parameters.is_empty());
+                }
+                seen += 1;
+            });
+            assert_eq!(seen, 1025);
+            assert_eq!(error, Err(MediaParseError::InvalidQuality));
+            ranges.push_str(r#", text/plain;note="unfinished"#);
+            assert_eq!(
+                parse_accept_ranges(&ranges, &mut |_, _| {}),
+                Err(MediaParseError::InvalidSyntax)
+            );
+        }
+        #[test]
+        fn media_parameter_duplicates_are_rejected_across_long_extension_lists() {
+            use super::super::{MediaParseError, parse_accept_range, parse_media_type};
+            let mut raw = "application/json;q=1".to_owned();
+            for index in 0..128 {
+                raw.push_str(&format!(";p{index}=a"));
+            }
+            let range = parse_accept_range(&raw).expect("unique extension names");
+            assert!(range.media_type.parameters.is_empty());
+            for duplicate in ["Q", "P0", "P6", "P7", "P8", "P127"] {
+                assert_eq!(
+                    parse_media_type(&format!("{raw};{duplicate}=1")),
+                    Err(MediaParseError::DuplicateParameter)
+                );
+            }
+        }
+        #[test]
+        fn single_representation_negotiation_checks_all_ranges() {
+            use super::super::{
+                ensure_response_media_type_acceptable, negotiate_json_only_response,
+            };
+            for raw in [
+                "application/json;q=0, application/json, */*",
+                "application/json, text/plain;q=bad",
+            ] {
+                let header = HeaderValue::from_static(raw);
+                for result in [
+                    negotiate_json_only_response(Some(&header)),
+                    ensure_response_media_type_acceptable(Some(&header), "application/json"),
+                ] {
+                    assert_eq!(result.unwrap_err().status(), StatusCode::NOT_ACCEPTABLE);
+                }
+            }
+        }
+        #[test]
         fn accept_parser_rejects_malformed_or_duplicate_parameters() {
             for raw in [
                 "application/json;profile",
@@ -3627,7 +3699,7 @@ pub mod extractors {
                 "application/json;profile=\"välue\"",
             ] {
                 assert!(
-                    super::super::parse_accept_ranges(raw).is_err(),
+                    super::super::parse_accept_ranges(raw, &mut |_, _| {}).is_err(),
                     "strict ASCII quoted-string parser must reject {raw:?}"
                 );
             }

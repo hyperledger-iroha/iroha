@@ -21,7 +21,7 @@ def verified (p : Profile) : Verified :=
   ⟨0, false, 7, ⟨some 7, some (codeRuntime.abiHash p), 0⟩, false⟩
 
 def codeVerify : Verifiers :=
-  ⟨fun _ => some 1, fun _ => false, fun p _ _ => some (verified p), fun _ _ _ => true⟩
+  ⟨fun _ => some 1, fun p _ _ => some (verified p), fun _ _ _ => true⟩
 
 def codeState : Iroha.Isi.Account.Code.State :=
   ⟨none, 2 ^ 64 - 1, false, 1000, 100, codeRuntime, codeVerify,

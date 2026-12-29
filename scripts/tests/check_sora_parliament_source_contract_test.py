@@ -2208,6 +2208,10 @@ def test_construction_guard_requires_each_exact_paired_cfg(
     (CONSTRUCTION_HYDRATION_PATH, '.try_read()\n            .is_some_and(|ready|',
      '.read()\n            .is_some_and(|ready|'),
     (CONSTRUCTION_HYDRATION_PATH, 'authenticate_native_da_body(block.as_ref(), height_u64, *expected_hash)?;', ''),
+    (CONSTRUCTION_HYDRATION_PATH, 'self.kura.taira_heights_without_da()', 'Some(u64::MAX)'),
+    (CONSTRUCTION_HYDRATION_PATH, 'if actual != *expected {', 'if false {'),
+    (CONSTRUCTION_HYDRATION_PATH, 'self.archived_taira_heights_without_da(&committed_hash_prefix)?',
+     'committed_hash_prefix.len()'),
     (CONSTRUCTION_HYDRATION_PATH, 'if header.da_commitments_hash()',
      'if foreign.header().da_commitments_hash()'),
     (CONSTRUCTION_HYDRATION_PATH, '|| header.da_pin_intents_hash()',
@@ -4273,6 +4277,8 @@ def test_sumeragi_driver_reads_no_parliament_state_and_is_connected() -> None:
     for path in (
         SUMERAGI_ROOT, guard.EPOCH_BEACON_PATH, guard.BEACON_PRODUCER_PATH,
         guard.BEACON_READINESS_PATH, LANE_EXECUTOR_PATH, guard.SCHEDULE_EXECUTION_PATH,
+        guard.SUMERAGI_SCCP_SOURCE,
+        "crates/iroha_core/src/sumeragi/certified_chain/taira_cut/parent_service.rs",
     ):
         assert path in modules
     for path in (
@@ -4292,6 +4298,8 @@ def test_sumeragi_driver_reads_no_parliament_state_and_is_connected() -> None:
     LANE_EXECUTOR_PATH, guard.SCHEDULE_EXECUTION_PATH, guard.BEACON_PRODUCER_PATH,
     guard.BEACON_READINESS_PATH, guard.EPOCH_BEACON_PATH, SUMERAGI_ROOT,
     "crates/iroha_core/src/sumeragi/epoch_beacon/control.rs",
+    guard.SUMERAGI_SCCP_SOURCE,
+    "crates/iroha_core/src/sumeragi/certified_chain/taira_cut/parent_service.rs",
 ))
 def test_sumeragi_driver_rejects_a_parliament_read_in_any_production_module(path: str) -> None:
     """A governance accessor, field or type in live driver code is refused wherever it is."""
@@ -4351,6 +4359,22 @@ def test_sumeragi_driver_scan_follows_declarations_not_file_names(
             guard.require_sumeragi_parliament_isolation(sources)
     else:
         guard.require_sumeragi_parliament_isolation(sources)
+
+
+@pytest.mark.parametrize("attribute", (
+    '#[path = "../state/absent.rs"]',
+    '#[path = "/outside.rs"]',
+    '#[path = "other.rs"]\n#[path = "hidden.rs"]',
+    '#[cfg_attr(feature = "taira-cut", path = "hidden.rs")]',
+    '#[path = "hi dden.rs"]',
+))
+def test_sumeragi_driver_refuses_unresolved_or_ambiguous_paths(attribute: str) -> None:
+    """Unreviewed paths must not silently fall back to a sibling module."""
+    sources = {SUMERAGI_ROOT: f"{attribute}\nmod other;",
+               guard.SUMERAGI_SOURCE_DIR + "/other.rs": "",
+               guard.SUMERAGI_SOURCE_DIR + "/hidden.rs": ""}
+    with pytest.raises(RuntimeError, match="production module"):
+        guard.sumeragi_production_modules(sources)
 
 
 def test_sumeragi_driver_scan_refuses_unresolved_modules_and_textual_includes() -> None:

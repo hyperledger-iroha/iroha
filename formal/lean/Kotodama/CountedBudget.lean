@@ -4,10 +4,11 @@ import Kotodama.LoopProgress
 # Counted-loop entry, progress and execution budget
 
 Refines the decoded scan in `koto/gas/counted.rs`. The preheader rows are
-the last at most 32 words, nearest first. Origins list every direct transfer
-to the header in scan order, counting duplicates. Assume faithful decoding
-of words, targets, literal integers and callable positions, no side entry
-into the body, and the validated unconditional backedge at the tail.
+listed nearest first. The scanner takes at most 32 rows. Assume faithful
+decoding of words, branches, literal integers, writes and callable positions,
+a four-word test, an unconditional backedge and a complete enumeration
+of direct transfers in scan order including duplicates. Absence of indirect
+or unlisted side entry remains a separate obligation.
 
 Successful iterations preserve the represented integer and its immutable
 storage outside the checked addition. Publication writes r10, a queued
@@ -91,6 +92,100 @@ theorem entryFacts (entry : Entry w k rows callable origins) :
     rows.length ≤ 32 ∧ incoming rows old = 0 ∧ callable = false ∧ origins = [w.tail] := by
   rw [entry.window]
   exact ⟨Nat.min_le_left _ _, startsZero _ _ entry.init, (singleBack _ _ _).mp entry.back⟩
+
+/-- At each word, the callable bit and every direct incoming source in scan
+order, preserving duplicates. This includes the test, body and tail. -/
+abbrev Edges := Nat → Bool × List Nat
+
+/-- Necessary conditions projected from the reviewed Rust entry and join
+scans. First find the nearest index write, barrier or intermediate join.
+A zero literal on the index itself can be a join. -/
+def rustInit (rows : List Before) : Bool :=
+  match rows.find? (fun row => match row with
+      | .other join => join
+      | _ => true) with
+  | some (.literal n) => n == 0
+  | _ => false
+
+def rustRecord (state : Bool × Option Nat) (pc : Nat) : Bool × Option Nat :=
+  (true, if !state.1 then some pc else none)
+
+def scanned (edges : Edges) (pc : Nat) : Bool × Option Nat :=
+  (edges pc).2.foldl rustRecord ((edges pc).1, none)
+
+def rustScan (w : Loop) (k : Nat) (pre : List Before) (edges : Edges) : Prop :=
+  ¬ (w.tail ≥ w.size ∨ w.tail < w.head + 11) ∧
+  (∀ i, w.head + 1 ≤ i → i ≤ w.tail → (scanned edges i).1 ≠ true) ∧
+  ((2 ≤ k ∧ k ≤ 9) ∨ (16 ≤ k ∧ k ≤ 30)) ∧
+  rustInit (pre.take 32) = true ∧
+  ¬ (w.dst ≤ w.tail ∨ w.dst ≥ w.size) ∧
+  (∀ row ∈ w.body, ∀ dest, row.branch = some dest → dest = w.dst) ∧
+  (scanned edges w.head).2 = some w.tail
+
+theorem initScan (rows : List Before) : rustInit rows = initialized rows := by
+  induction rows with
+  | nil => rfl
+  | cons row rest ih =>
+    cases row with
+    | literal _ => rfl
+    | barrier => rfl
+    | other join => cases join <;> first | rfl | exact ih
+
+theorem recordScan : rustRecord = record := by
+  funext state pc
+  cases state with
+  | mk joinedBefore _ => cases joinedBefore <;> rfl
+
+theorem clearTarget (edges : Edges) (pc : Nat) (clear : (scanned edges pc).1 ≠ true) :
+    edges pc = (false, []) := by
+  unfold scanned at clear
+  rw [recordScan] at clear
+  cases h : edges pc with
+  | mk callable sources =>
+    rw [h] at clear
+    cases sources with
+    | nil => cases callable <;> simp_all
+    | cons source rest => simp [List.foldl_cons, record, joined] at clear
+
+/-- The preheader lists every earlier word, nearest first. The four test
+words and branch destinations come from the decoded loop. No assumption
+about saved register choice, unique entry or common exit is needed. -/
+theorem recognized (pre : List Before) (edges : Edges)
+    (width : w.test.length = 4) (length : pre.length = w.head)
+    (accepted : rustScan w k pre edges) :
+    Entry w k (pre.take 32) (edges w.head).1 (edges w.head).2 ∧
+    ∀ i, w.head < i → i ≤ w.tail → edges i = (false, []) := by
+  obtain ⟨bounds, clear, saved, init, exit, branches, back⟩ := accepted
+  unfold scanned at back
+  rw [recordScan] at back
+  refine ⟨⟨?_, ?_, ?_, ?_, back⟩, ?_⟩
+  · simp only [valid, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
+    refine ⟨by omega, ?_⟩
+    intro row member
+    cases h : row.branch with
+    | none => exact Or.inl rfl
+    | some d => exact Or.inr (congrArg some (branches row member d h))
+  · unfold Moves.allowed
+    omega
+  · simp [List.length_take, length]
+  · exact (initScan _).symm.trans init
+  · intro i after before
+    exact clearTarget _ _ (clear i (by omega) before)
+
+/-- A successful decoded scan gives a zero initial counter and one backedge.
+Any taken body break lands strictly beyond the backedge at the guard exit. -/
+theorem scannedExit (pre : List Before) (edges : Edges)
+    (width : w.test.length = 4) (length : pre.length = w.head)
+    (accepted : rustScan w k pre edges) (old : Nat) :
+    incoming (pre.take 32) old = 0 ∧ (edges w.head).1 = false ∧
+    (edges w.head).2 = [w.tail] ∧
+    ∀ pc dst b, Taken w pc dst b → w.tail < dst ∧ dst = w.dst := by
+  have entry := (recognized pre edges width length accepted).1
+  obtain ⟨_, start, cold, back⟩ := entryFacts (old := old) entry
+  refine ⟨start, cold, back, ?_⟩
+  intro pc dst b taken
+  obtain ⟨_, _, beyond, _, same⟩ := selected entry.shape taken
+  exact ⟨beyond, same⟩
 
 /-- The reverse walk returns the register at the arithmetic reply. It
 cannot follow a value through r0, even if a prior copy writes r0. -/
@@ -218,5 +313,29 @@ theorem exits (entry : Entry w k rows callable origins)
       (.out w.dst kind) plan := by
   rw [startsZero rows old entry.init]
   exact progress entry.shape (unit entry.index) ready (Nat.zero_le _)
+
+/-- With successful local steps, a checked quote and a closed price graph,
+a decoded scan has an exiting visit. At full funding the continuation pays
+its own spend exactly once and determines the final success or trap. -/
+theorem scannedProgress {code : Code} {own total : Price} (pre : List Before) (edges : Edges)
+    (width : w.test.length = 4) (length : pre.length = w.head)
+    (accepted : rustScan w k pre edges) (old : Nat)
+    (ready : Ready w choice (transition k w.count))
+    (quote : w.shape.checked w.count = some (own w.head))
+    (closed : Closed code own total) (edge : code w.head = .next w.dst)
+    (range : total w.head ≤ Kotodama.NativeGas.ceiling) :
+    ∃ last kind t,
+      Visit w choice (transition k w.count) (incoming (pre.take 32) old) last (.out w.dst kind) t ∧
+      ∀ suffix, Trace code own w.dst suffix →
+        Funded (.seq t suffix) (total w.head) ∧
+        replay (total w.head) (.seq t suffix) (total w.head) =
+          ⟨total w.head - (measure t).spend - (measure suffix).spend,
+           if (measure suffix).ok then .success else .trap⟩ := by
+  have entry := (recognized pre edges width length accepted).1
+  obtain ⟨last, kind, t, visit⟩ := exits (old := old) entry ready
+  refine ⟨last, kind, t, visit, ?_⟩
+  rw [startsZero _ old entry.init] at visit
+  intro suffix trace
+  exact paysOnce entry.shape (unit entry.index) quote closed edge visit trace range
 
 end Kotodama.CountedBudget

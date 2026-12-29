@@ -85,6 +85,8 @@ pub struct LifecycleBindingOwners {
     pub lifecycle: definition::DefinitionId,
     /// Owner of all four anonymous Parliament interfaces after bootstrap.
     pub parliament: Option<definition::DefinitionId>,
+    /// Separate owner of account signing-key changes on the Parliament lifecycle profile.
+    pub signing_key: Option<definition::DefinitionId>,
     /// Owner of the three Spartan interfaces and rebound wallet ledger after enactment.
     pub spartan: Option<definition::DefinitionId>,
     /// Owner of both C10 registration interfaces.
@@ -103,9 +105,11 @@ pub struct LifecycleBindingOwners {
 pub fn lifecycle_binding_owners(
     selection: &definition::RootSelectionV1,
 ) -> Option<LifecycleBindingOwners> {
+    use crate::isi::account_signing_key::SetAccountSigningKeyV1;
     use crate::isi::kagemusha_wallet::KagemushaWalletLedgerV1;
     let mut lifecycle = None;
     let mut ledger = None;
+    let mut signing_key = None;
     let mut parliament = [None; PARLIAMENT_ANONYMOUS_WIRE_IDS.len()];
     let mut spartan = [None; KAGEMUSHA_SPARTAN_WIRE_IDS.len()];
     let mut c10 = [None; C10_WIRE_IDS.len()];
@@ -115,6 +119,8 @@ pub fn lifecycle_binding_owners(
     for binding in &selection.bindings {
         let slot = if binding.wire_id == KagemushaWalletLedgerV1::WIRE_ID {
             &mut ledger
+        } else if binding.wire_id == SetAccountSigningKeyV1::WIRE_ID {
+            &mut signing_key
         } else if let Some(i) = PARLIAMENT_ANONYMOUS_WIRE_IDS
             .iter()
             .position(|wire| *wire == binding.wire_id)
@@ -168,7 +174,8 @@ pub fn lifecycle_binding_owners(
     let kernel = kernel[0];
     let contract = contract[0];
     let stock = stock[0];
-    if spartan.is_some() && (parliament.is_none() || ledger != spartan)
+    if signing_key.is_some() && parliament.is_none()
+        || spartan.is_some() && (parliament.is_none() || ledger != spartan)
         || ledger.is_some_and(|owner| owner != spartan.unwrap_or(lifecycle))
         || (contract.is_some() || stock.is_some()) && kernel.is_none()
     {
@@ -177,6 +184,7 @@ pub fn lifecycle_binding_owners(
     let owners = [
         Some(lifecycle),
         parliament,
+        signing_key,
         spartan,
         c10,
         kernel,
@@ -193,6 +201,7 @@ pub fn lifecycle_binding_owners(
     Some(LifecycleBindingOwners {
         lifecycle,
         parliament,
+        signing_key,
         spartan,
         c10,
         kernel,
@@ -245,6 +254,7 @@ mod lifecycle_owner_tests {
             Some(LifecycleBindingOwners {
                 lifecycle: DefinitionId([7; 32]),
                 parliament: None,
+                signing_key: None,
                 spartan: None,
                 c10: None,
                 kernel: None,
@@ -264,6 +274,7 @@ mod lifecycle_owner_tests {
             Some(LifecycleBindingOwners {
                 lifecycle: DefinitionId([7; 32]),
                 parliament: Some(DefinitionId([9; 32])),
+                signing_key: None,
                 spartan: None,
                 c10: None,
                 kernel: None,
@@ -305,6 +316,36 @@ mod lifecycle_owner_tests {
     }
 
     #[test]
+    fn signing_key_requires_parliament_and_one_distinct_active_owner() {
+        let wire = crate::isi::account_signing_key::SetAccountSigningKeyV1::WIRE_ID;
+        let mut root = vec![binding("iroha.log", 7), binding(wire, 17)];
+        assert_eq!(lifecycle_binding_owners(&selection(root.clone())), None);
+        root.extend(PARLIAMENT_ANONYMOUS_WIRE_IDS.map(|id| binding(id, 9)));
+        let selected = selection(root.clone());
+        let encoded = norito::encode_canonical(&selected).unwrap();
+        let decoded = norito::decode_canonical::<RootSelectionV1>(&encoded).unwrap();
+        assert_eq!(decoded, selected);
+        let owners = lifecycle_binding_owners(&decoded).unwrap();
+        assert_eq!(owners.lifecycle, DefinitionId([7; 32]));
+        assert_eq!(owners.parliament, Some(DefinitionId([9; 32])));
+        assert_eq!(owners.signing_key, Some(DefinitionId([17; 32])));
+
+        let mut inactive = selected;
+        inactive.active.retain(|id| *id != DefinitionId([17; 32]));
+        assert_eq!(lifecycle_binding_owners(&inactive), None);
+        for owner in [7, 9] {
+            let mut shared = root.clone();
+            shared[1] = binding(wire, owner);
+            assert_eq!(lifecycle_binding_owners(&selection(shared)), None);
+        }
+        let mut duplicate = root.clone();
+        duplicate.push(binding(wire, 17));
+        assert_eq!(lifecycle_binding_owners(&selection(duplicate)), None);
+        root[1].wire_id.push_str(".unknown");
+        assert_eq!(lifecycle_binding_owners(&selection(root)), None);
+    }
+
+    #[test]
     fn spartan_requires_the_rebound_ledger_and_every_added_wire() {
         use crate::isi::kagemusha_wallet::KagemushaWalletLedgerV1;
         let ledger = KagemushaWalletLedgerV1::WIRE_ID;
@@ -325,6 +366,7 @@ mod lifecycle_owner_tests {
             Some(LifecycleBindingOwners {
                 lifecycle: DefinitionId([7; 32]),
                 parliament: Some(DefinitionId([9; 32])),
+                signing_key: None,
                 spartan: Some(DefinitionId([11; 32])),
                 c10: None,
                 kernel: None,
@@ -369,6 +411,7 @@ mod lifecycle_owner_tests {
                     let expected = (!contract || kernel).then_some(LifecycleBindingOwners {
                         lifecycle: DefinitionId([7; 32]),
                         parliament: None,
+                        signing_key: None,
                         spartan: None,
                         c10: c10.then_some(DefinitionId([12; 32])),
                         kernel: kernel.then_some(DefinitionId([13; 32])),
@@ -422,6 +465,7 @@ mod lifecycle_owner_tests {
             Some(LifecycleBindingOwners {
                 lifecycle: DefinitionId([7; 32]),
                 parliament: Some(DefinitionId([9; 32])),
+                signing_key: None,
                 spartan: Some(DefinitionId([11; 32])),
                 c10: Some(DefinitionId([12; 32])),
                 kernel: Some(DefinitionId([13; 32])),

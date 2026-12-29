@@ -34,7 +34,7 @@ theorem length_lt_of_vecFits {len size : Nat} (vec : VecFits len size) (pos : 0 
   have : len ≤ len * size := Nat.le_mul_of_pos_right len pos
   omega
 
-/-! ## `enter_height`: `4 * cfg.committee.n()` (round.rs:245)
+/-! ## `enter_height`: `4 * cfg.committee.n()` (round.rs:246)
 
 `CompiledEnter.Capacity c` is exactly `4 * c.committee.length < 2^64`. -/
 
@@ -184,7 +184,7 @@ theorem minimum_frame_fits (m : UInt32) :
   simp only [CompiledValidateHeight.minimumFrame]
   omega
 
-/-! ## `Core::report`: `3 * (3 * self.n() + 1)` (machine/mod.rs:867)
+/-! ## `Core::report`: `3 * (3 * self.n() + 1)` (machine/mod.rs:873)
 
 The pool translator checks `report`'s exact MIR and projects its effects away;
 no generated definition carries the cap. `n` is the committee vector's length. -/
@@ -273,7 +273,7 @@ theorem mod_eight_small (i : Nat) : i % 8 < 8 := Nat.mod_lt i (by decide)
 `self - rhs`, or `0` where that would go below zero. -/
 def usizeSaturatingSub (a b : UInt64) : UInt64 := if b ≤ a then a - b else 0
 
-/-- `restart::blank`'s `headers.len() - skip` (restart.rs:176), compiled as
+/-- `restart::blank`'s `headers.len() - skip` (restart.rs:182), compiled as
 bb12 `_31 = Vec::len(&_14)`, bb13 `_30 = usize::saturating_sub(_31, window)`,
 bb14 `_35 = Vec::len(&_14)` and bb15 `SubWithOverflow(_35, _30)`: both lengths
 read the same vector through shared borrows with nothing in between, so both

@@ -70,9 +70,9 @@ def require(test, detail):
 
 USED = {
     "Core": ("view", "high_pqc", "timeout_view", "safety", "mine", "height", "rnd", "stage", "hint",
-             "t_pqc", "resend_recorded", "high_tc", "cert_cache"),
+             "t_pqc", "resend_recorded", "high_tc", "alternate_tc", "cert_cache"),
     "SafetyRecord": ("lock", "prepare", "prepare_signature", "timeout", "proposal", "high_tc",
-                     "parent_commit_qc"),
+                     "alternate_tc", "parent_commit_qc"),
     "RecordedVote": ("view", "block_hash", "result"),
     "RecordedTimeout": ("view", "high_pqc"),
     "Mine": ("timeout",),
@@ -237,6 +237,7 @@ EFFECTS = {
     ("loan", ("cert_cache",)): 1,
     ("loan", ("high_pqc",)): 1,
     ("loan", ("high_tc",)): 1,
+    ("loan", ("alternate_tc",)): 1,
     ("write", ("timeout_view",)): 1,
     ("write", ("view",)): 1,
     ("write", ("rnd",)): 1,
@@ -385,6 +386,22 @@ def checked(mir):
     _, _, src = single_def(blocks, cl[1], r"&\(_2\.(\d+): std::option::Option<message::Qc>\);", "high_pqc source")
     high_field = name_of(lay, "SafetyRecord", int(src[1]))
     require(high_field == "lock", f"high_pqc source record.{high_field}")
+
+    # Both restored TC slots are cloned from the same field of the authenticated
+    # record, before the safety store. Check operands including the extra Box.
+    for field, inner, owner in (("high_tc", "TimeoutCert", "message::TimeoutCert"),
+                                ("alternate_tc", "Box<TimeoutCert>", "std::boxed::Box<message::TimeoutCert>")):
+        (bb, write), = [(b, r) for _, path, b, r in effects if path == (field,)]
+        require(bb in dom[sbb], f"{field} clone must dominate safety store")
+        target = write.split(" = ")[0]
+        require(write == f"{target} = &mut ((*_1).{core(field)}: std::option::Option<{owner}>);",
+                f"{field} clone target")
+        match = re.fullmatch(
+            rf"_\d+ = <std::option::Option<{inner}> as Clone>::clone_from\(move {target}, copy (_\d+)\) "
+            r"-> \[return: bb\d+, unwind: bb\d+\];", blocks[bb][-1])
+        require(match, f"{field} clone call")
+        source = f"{match[1]} = &(_2.{rec(field)}: std::option::Option<{owner}>);"
+        require(blocks[bb][:-1] == [write, source], f"{field} clone source")
 
     # --- timeout_view <- record.timeout_view() -----------------------------------
     (tbb, trow), = [(bb, row) for kind, path, bb, row in effects if path == ("timeout_view",)]

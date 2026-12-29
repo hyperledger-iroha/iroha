@@ -46,13 +46,13 @@ fn xor(micro: u128) -> Vec<u8> {
 /// A movement of a reserve that `account` asked for and `judge` decided.
 fn movement(account: &[u8], judge: &[u8], id: [u8; 32], words: &str) -> Vec<u8> {
     members::<ReserveMovementRecordV1>(&[
-        id.encode(),
+        id.to_vec(),
         ProviderId::new(id).encode(),
         ReserveMovementKindV1::TopUp.encode(),
         xor(3),
         account.to_vec(),
         1_u64.encode(),
-        [5_u8; 32].encode(),
+        vec![5; 32],
         ReserveMovementStatusV1::Approved.encode(),
         1_u64.encode(),
         some(judge.to_vec()),
@@ -83,7 +83,7 @@ fn rows(account: &AccountController, id: [u8; 32], words: &str) -> Vec<(StatePat
             ReserveDuration::Monthly.encode(),
             4_u64.encode(),
         ]),
-        [5_u8; 32].encode(),
+        vec![5; 32],
         1_u64.encode(),
         xor(0),
         xor(0),
@@ -113,7 +113,7 @@ fn rows(account: &AccountController, id: [u8; 32], words: &str) -> Vec<(StatePat
         },
     };
     let appeal = members::<ReserveAppealRecordV1>(&[
-        id.encode(),
+        id.to_vec(),
         provider.encode(),
         own.clone(),
         ReserveLifecycleStage::Active.encode(),
@@ -134,7 +134,7 @@ fn rows(account: &AccountController, id: [u8; 32], words: &str) -> Vec<(StatePat
         predecessor_id_bytes(account).unwrap(),
     ];
     let admission = members::<AdmissionHistoryRecordV1>(&[
-        [2_u8; 32].encode(),
+        vec![2; 32],
         none(),
         1_u64.encode(),
         none(),
@@ -149,7 +149,7 @@ fn rows(account: &AccountController, id: [u8; 32], words: &str) -> Vec<(StatePat
         RetailMonetaryPurposeV1::MintToReserve.encode(),
         none(),
         Quantity::from(100_u32).encode(),
-        id.encode(),
+        id.to_vec(),
     ]);
     let spent = norito::encode_canonical(&(
         RetailDailyUsageKeyV1 {
@@ -231,6 +231,21 @@ fn a_digest_or_an_address_that_a_caller_chose_stops_nothing() {
     }
 }
 
+/// Compare the masked contents and layout. The checksum authenticates the original row,
+/// so verify it before comparing the fields that remain after masking.
+fn comparable<'a>(original: &[u8], masked: &'a [u8]) -> (Option<([u8; 16], u8)>, &'a [u8]) {
+    use norito::core::{Header, from_bytes_view};
+    if !original.starts_with(b"NRT0") {
+        return (None, masked);
+    }
+    let frame = from_bytes_view(original).unwrap();
+    assert_eq!(&original[..Header::SIZE], &masked[..Header::SIZE]);
+    (
+        Some((frame.schema(), frame.flags())),
+        &masked[Header::SIZE..],
+    )
+}
+
 /// The places of the list are the fields that a caller chooses, and nothing beside them: the rest
 /// of a row does not depend on his choice, and it still names the account.
 #[test]
@@ -243,14 +258,19 @@ fn the_rest_of_a_row_is_all_that_the_caller_did_not_choose() {
     for (((at, one), (second, two)), (_, moved)) in one.iter().zip(&two).zip(&moved) {
         let (place, value) = chosen::rest(at, Some(one));
         let (next, same) = chosen::rest(second, Some(two));
-        assert_eq!(value, same, "{at}");
+        let value = comparable(one, value.as_deref().unwrap());
+        assert_eq!(value, comparable(two, same.as_deref().unwrap()), "{at}");
         // The path of a claim is a digest over the account and the choice.
         if !at.as_ref().starts_with(CLAIM) {
             assert_eq!(place, next, "{at}");
         }
-        let named = inside(value.as_deref().unwrap(), &account.encode());
-        let (_, moved) = chosen::rest(at, Some(moved));
-        assert_eq!(named, value != moved, "{at}");
+        let named = inside(value.1, &account.encode());
+        let (_, other) = chosen::rest(at, Some(moved));
+        assert_eq!(
+            named,
+            value != comparable(moved, other.as_deref().unwrap()),
+            "{at}"
+        );
         let kinds = [CLAIM, "sorafs_reserve_", "sorafs/provider_admission/"];
         let expected = kinds.iter().any(|kind| at.as_ref().starts_with(kind));
         assert_eq!(named, expected, "{at}");

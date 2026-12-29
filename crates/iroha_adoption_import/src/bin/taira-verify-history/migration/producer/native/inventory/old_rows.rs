@@ -533,11 +533,10 @@ impl<'a> Reader<'a> {
                 && each(game, "resources", |item| given(item, "released_at_height"));
             finished.then_some(true)
         })?;
-        let games: BTreeSet<String> = self
-            .found
-            .archived
-            .iter()
-            .filter(|row| row.table == GAMES.table)
+        // A returned item must refer to a game present at the cut.
+        let archived = self.found.archived.iter();
+        let games: BTreeSet<String> = archived
+            .filter(|row| row.table == GAMES.table && !row.undo)
             .map(|row| row.key.clone())
             .collect();
         self.table(&HELD, &|_, _, item| {

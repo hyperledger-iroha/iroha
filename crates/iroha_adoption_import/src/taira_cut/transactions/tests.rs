@@ -336,25 +336,24 @@ fn a_foreign_signature_is_refused() {
     let [first, second] = pair();
     let taira = network(TAIRA_NETWORK_ID_V1);
     let good = log(&text(Position::First, COMMIT));
-    let own = builder(taira)
-        .with_instructions([good.clone()])
-        .sign(key().private_key());
-    // The same content for a moment later. Its signature has the same length, so it can take
-    // the place of the right one in the file.
+    // Use a canonical wire so that the signature check itself must refuse it.
     let mut later = builder(taira);
     later.set_creation_time(Duration::from_millis(1_001));
-    let later = later.with_instructions([good]).sign(key().private_key());
-    let [own, foreign] =
-        [&own, &later].map(|signed| signed.signature().payload().payload().to_vec());
-    let at = first
-        .windows(own.len())
-        .position(|part| part == own)
+    let later = later
+        .with_instructions([good.clone()])
+        .sign(key().private_key());
+    let swapped = builder(taira)
+        .with_instructions([good])
+        .try_build_with_signature(later.signature().payload().clone(), key().public_key())
+        .unwrap()
+        .encode_wire_v1()
         .unwrap();
-    let mut swapped = first.clone();
-    swapped[at..at + foreign.len()].copy_from_slice(&foreign);
     assert_ne!(swapped, first);
     check([&first, &second], COMMIT).unwrap();
-    assert!(check([&swapped, &second], COMMIT).is_err());
+    assert_eq!(
+        check([&swapped, &second], COMMIT).unwrap_err().reason(),
+        "a transaction of the cut has no valid signature"
+    );
 }
 
 #[test]

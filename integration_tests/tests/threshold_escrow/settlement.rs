@@ -165,7 +165,7 @@ async fn paid_call(
     method: &str,
     payload: Option<Value>,
     expected_call: ExpectedCall,
-    action: Action,
+    trace: &str,
 ) -> Result<Paid> {
     let asset = iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id;
     let before = money(network, &asset).await?;
@@ -220,8 +220,7 @@ async fn paid_call(
         "{method}: balance and supply do not match the metered charge"
     );
     eprintln!(
-        "{}_SETTLED method={method} tx={hash} height={height} status={kind} validators=4 fee={expected} gas={}",
-        action.prefix(),
+        "{trace}_SETTLED method={method} tx={hash} height={height} status={kind} validators=4 fee={expected} gas={}",
         receipt.schedule.gas_used
     );
     Ok(Paid {
@@ -251,31 +250,11 @@ async fn check_principal(network: &SerializedNetwork, expected: [u32; 3]) -> Res
     Ok(())
 }
 
-async fn exercise_progress(network: &SerializedNetwork) -> Result<()> {
+async fn deploy_driver(network: &SerializedNetwork, driver: &[u8]) -> Result<ContractAddress> {
     let client = network.validators()[0].client();
-    let driver = read_on_dedicated_thread(proved_driver).await?;
-    // Independently identify the compiler and pricing assumptions of this
-    // harness. The release runner compares them to the deploy compiler's proof.
-    eprintln!(
-        "KOTODAMA_PROFILE abi={} schedule={} policy={} transfer={} codec={} arguments={} utility={} return_bytes={} pricing={}",
-        hex::encode(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1)),
-        ivm::gas::schedule_hash(),
-        CompilerSession::default().policy_fingerprint(),
-        ivm::gas::NATIVE_TRANSFER_GAS,
-        ivm::gas::STATE_VALUE_CODEC_BASE,
-        ivm::max_argument_record_gas(),
-        ivm::value_utilities::BASE_GAS,
-        ivm_abi::entrypoint::MAX_ENTRYPOINT_RETURN_RECORD_BYTES,
-        ivm::gas::prepared::hash(),
-    );
-    eprintln!(
-        "KOTODAMA_DRIVER image_hash={} gas_limit={}",
-        iroha_crypto::Hash::new(&driver),
-        contracts::CONTRACT_STATE_PROBE_GAS_LIMIT
-    );
     let (drain, _, _, deployment) = read_on_dedicated_thread({
         let client = client.clone();
-        let artifact = driver.clone();
+        let artifact = driver.to_vec();
         move || {
             contracts::deploy_contract_locally_signed_with_registration(
                 &client,
@@ -296,6 +275,31 @@ async fn exercise_progress(network: &SerializedNetwork) -> Result<()> {
     .await?;
     contracts::verify_contract_finality_everywhere(network, height, Some(deployment.into()))
         .await?;
+    Ok(drain)
+}
+
+async fn exercise_progress(network: &SerializedNetwork) -> Result<()> {
+    let driver = read_on_dedicated_thread(proved_driver).await?;
+    // Independently identify the compiler and pricing assumptions of this
+    // harness. The release runner compares them to the deploy compiler's proof.
+    eprintln!(
+        "KOTODAMA_PROFILE abi={} schedule={} policy={} transfer={} codec={} arguments={} utility={} return_bytes={} pricing={}",
+        hex::encode(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1)),
+        ivm::gas::schedule_hash(),
+        CompilerSession::default().policy_fingerprint(),
+        ivm::gas::NATIVE_TRANSFER_GAS,
+        ivm::gas::STATE_VALUE_CODEC_BASE,
+        ivm::max_argument_record_gas(),
+        ivm::value_utilities::BASE_GAS,
+        ivm_abi::entrypoint::MAX_ENTRYPOINT_RETURN_RECORD_BYTES,
+        ivm::gas::prepared::hash(),
+    );
+    eprintln!(
+        "KOTODAMA_DRIVER image_hash={} gas_limit={}",
+        iroha_crypto::Hash::new(&driver),
+        contracts::CONTRACT_STATE_PROBE_GAS_LIMIT
+    );
+    let drain = deploy_driver(network, &driver).await?;
     let http = integration_tests::http::client();
     use ExpectedCall::{Applied, Rejected};
     for (method, rank, expected_call) in [
@@ -319,7 +323,7 @@ async fn exercise_progress(network: &SerializedNetwork) -> Result<()> {
             method,
             None,
             expected_call,
-            Action::Release,
+            Action::Release.prefix(),
         )
         .await?;
         for peer in network.validators() {
@@ -398,10 +402,10 @@ async fn check_escrow(
 
 /// Subscribe immediately before the intentional full stop. A process flag
 /// alone cannot distinguish graceful termination from forced cleanup.
-async fn stop_validators(network: &SerializedNetwork) -> Result<()> {
+async fn stop_peers(network: &SerializedNetwork) -> Result<()> {
     use tokio::sync::broadcast::error::TryRecvError;
-    let peers = network.validators();
-    ensure!(peers.len() == 4 && peers.iter().all(NetworkPeer::is_running));
+    let peers = network.all_peers().cloned().collect::<Vec<_>>();
+    ensure!(network.validators().len() == 4 && peers.iter().all(NetworkPeer::is_running));
     let exits = peers.iter().map(NetworkPeer::events).collect::<Vec<_>>();
     network.shutdown().await;
     for (peer, mut events) in peers.iter().zip(exits) {
@@ -445,7 +449,7 @@ async fn recover(
         .ok_or_else(|| eyre!("empty recovery prefix"))?;
     let fee = iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id;
     let before = money(network, &fee).await?;
-    stop_validators(network).await?;
+    stop_peers(network).await?;
     for peer in network.validators() {
         let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
         tokio::time::timeout(
@@ -543,7 +547,7 @@ async fn exercise(network: &SerializedNetwork, action: Action) -> Result<()> {
             method,
             payload,
             expected_call,
-            action,
+            action.prefix(),
         )
         .await?;
         ensure!(
@@ -562,7 +566,7 @@ async fn exercise(network: &SerializedNetwork, action: Action) -> Result<()> {
     let payments = payments
         .try_into()
         .map_err(|_| eyre!("expected deposit, closure and charged duplicate"))?;
-    stop_validators(network).await?;
+    stop_peers(network).await?;
     replay::verify_payments(network, payments, artifact.as_ref(), action).await
 }
 
@@ -577,7 +581,7 @@ async fn paid_progress_and_escrow_settle_on_four_validators() -> Result<()> {
     .await
 }
 
-async fn run_paid_fixture(context: &str, action: Action) -> Result<()> {
+fn paid_builder(action: Action) -> Result<iroha_test_network::NetworkBuilder> {
     let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
     ensure!(fees.fee_asset_id != sample_asset_definition_id());
     fees.fee_sink_account_id = BOB_ID.clone();
@@ -623,7 +627,11 @@ async fn run_paid_fixture(context: &str, action: Action) -> Result<()> {
         )),
         Action::Refund => builder,
     };
-    let network = sandbox::start_network_async_or_skip(builder, context).await?;
+    Ok(builder)
+}
+
+async fn run_paid_fixture(context: &str, action: Action) -> Result<()> {
+    let network = sandbox::start_network_async_or_skip(paid_builder(action)?, context).await?;
     let network = sandbox::enforce_network_start_requirement(network, context)?
         .ok_or_else(|| eyre!("required paid network unavailable: {context}"))?;
     ensure!(network.validators().len() == 4 && network.all_peers().count() == 4);

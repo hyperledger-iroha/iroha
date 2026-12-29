@@ -412,6 +412,49 @@ fn under_caller(
 }
 
 #[test]
+fn original_taira_attestation_checks_pinned_genesis_and_current_certificate_separately() {
+    use test_fixtures::taira_cut::{LAST_ARCHIVED, TairaCutFixture};
+
+    const SCOPE: CertifiedResultScope = CertifiedResultScope::TairaGlobal;
+    let fixture = Fixture::new();
+    let mut statement = body(&fixture);
+    let bytes = include_bytes!("../../../../fixtures/sumeragi/taira-adoption/1.norito");
+    statement.genesis_finality_proof =
+        norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
+            .unwrap();
+    let origin =
+        taira_history::TairaOriginV1::authenticate(&statement.genesis_finality_proof).unwrap();
+    statement.genesis_block_hash = statement.genesis_finality_proof.block_header.hash();
+    statement.network_id = NetworkId::from_genesis_hash(statement.genesis_block_hash);
+    statement.status.instance = origin.instance().0;
+    statement.status.config_fingerprint = origin.config_fingerprint().unwrap();
+    // A valid current proof of an unrelated network cannot accompany the pinned status.
+    assert!(signed(&fixture, statement.clone()).verify(SCOPE).is_err());
+
+    let height = LAST_ARCHIVED + 1;
+    let cut = TairaCutFixture::new("attestation", height);
+    statement.finality_proof = cut.proof(height).clone();
+    statement.status.height = height + 1;
+    statement.status.committed_height = height;
+    statement.status.applied_height = height;
+    let signed_tip = signed(&fixture, statement.clone());
+    signed_tip.verify(SCOPE).unwrap();
+    assert!(matches!(
+        under_caller(1, || statement.validate_consistency(SCOPE)).0,
+        Err(ObservedError::Resource(..))
+    ));
+    under_caller(TEST_ALLOCATION_CEILING, || signed_tip.verify(SCOPE))
+        .0
+        .unwrap();
+
+    let mut changed = statement.clone();
+    changed.genesis_finality_proof.committee[0].proof_of_possession[0] ^= 1;
+    assert!(signed(&fixture, changed).verify(SCOPE).is_err());
+    corrupt_qc(&mut statement.finality_proof);
+    assert!(signed(&fixture, statement).verify(SCOPE).is_err());
+}
+
+#[test]
 fn active_attestation_keeps_both_original_decodes_charges_and_refusals() {
     let fixture = Fixture::new();
     let body = body(&fixture);

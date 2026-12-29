@@ -229,27 +229,40 @@ impl Actor {
         }
     }
 
-    /// Move the start of the walk behind the archived blocks of the original Taira network.
-    ///
-    /// Only the predecessor release can decode the blocks up to its cut A, so the first block
-    /// read there is A+1. The signed boundary proves height A and its hash, and the State journal
-    /// has to agree, so the block height starts at A and stays the true one. Every counter that
-    /// adds up blocks starts at zero there and counts from A+1 on: a working choice, owner
-    /// question 46. If totals up to A are carried over instead, this is the place to add them.
-    ///
-    /// Every other network can read block 1, and this changes nothing.
+    /// Anchor local counters at the authenticated cut of an adopted or portable store.
+    /// Height stays absolute. Work and transaction totals cover the complete suffix only.
+    /// A portable store retains genesis for uptime but omits bodies 2 through H.
+    /// This local counter boundary must never change the protocol's readable-height rule.
     fn begin_at_first_readable_height(
         &mut self,
         target: &TelemetryStatusTarget,
     ) -> Result<(), StatusSnapshotError> {
-        let archived = self.kura.first_readable_height().get() - 1;
-        if archived == 0 || self.last_sync_block != 0 {
+        if self.last_sync_block != 0 {
             return Ok(());
         }
-        let hash = self
-            .kura
-            .taira_encoding_boundary()
-            .map(|boundary| boundary.archived_block);
+        let (archived, hash, portable) = match (
+            self.kura.checkpoint_prefix_height(),
+            self.kura.taira_encoding_boundary(),
+        ) {
+            (None, None) => return Ok(()),
+            (Some(_), Some(_)) => return Err(StatusSnapshotError::JournalMismatch),
+            (None, Some(boundary)) => (
+                self.kura.first_readable_height().get() - 1,
+                Some(boundary.archived_block),
+                false,
+            ),
+            (Some(cut), None) => {
+                let at = usize::try_from(cut)
+                    .ok()
+                    .and_then(NonZeroUsize::new)
+                    .ok_or(StatusSnapshotError::CounterOverflow)?;
+                let hash = self
+                    .kura
+                    .get_block_hash(at)
+                    .ok_or(StatusSnapshotError::MissingBlock)?;
+                (at.get(), Some(hash), true)
+            }
+        };
         // A State that is shorter than the archive has no such position and is refused here.
         let journal = self
             .state
@@ -262,13 +275,25 @@ impl Actor {
             return Err(StatusSnapshotError::CounterMismatch);
         }
         let height = u64::try_from(archived).map_err(|_| StatusSnapshotError::CounterOverflow)?;
-        // The archive has no current genesis body. Keep the origin header's
-        // timestamp with the signed boundary once the journal agrees.
-        let origin = self
-            .kura
-            .taira_origin()
-            .ok_or(StatusSnapshotError::MissingBlock)?;
-        self.genesis_creation_time = Some(origin.header().creation_time());
+        let creation_time = if portable {
+            let genesis = self
+                .read_status_block(NonZeroUsize::MIN)?
+                .ok_or(StatusSnapshotError::MissingBlock)?;
+            if genesis.header().height().get() != 1
+                || &iroha_data_model::NetworkId::from_genesis_hash(genesis.hash())
+                    != self.state.network_id_ref()
+            {
+                return Err(StatusSnapshotError::JournalMismatch);
+            }
+            genesis.header().creation_time()
+        } else {
+            self.kura
+                .taira_origin()
+                .ok_or(StatusSnapshotError::MissingBlock)?
+                .header()
+                .creation_time()
+        };
+        self.genesis_creation_time = Some(creation_time);
         self.metrics.block_height.inc_by(height);
         self.last_sync_block = archived;
         self.last_sync_hash = hash;

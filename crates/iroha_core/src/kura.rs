@@ -6044,6 +6044,10 @@ impl Kura {
     #[cfg(any(test, feature = "iroha-core-tests"))]
     #[allow(dead_code)]
     pub fn corrupt_canonical_body_for_testing(&self, block_height: NonZeroUsize) -> Result<()> {
+        // An installed archive already has its canonical files. Reinitializing them here
+        // would run the ordinary genesis decoder over the predecessor's archived prefix
+        // before the test can remove a current body.
+        let adopted = self.taira_encoding_boundary().is_some();
         let idx = block_height.get().saturating_sub(1);
         let (block_hash, block_count) = {
             let mut data = self.block_data.lock();
@@ -6059,7 +6063,9 @@ impl Kura {
         };
         let _write_guard = self.block_store_write_lock.lock();
         let mut store = self.block_store.lock();
-        store.create_files_if_they_do_not_exist()?;
+        if !adopted {
+            store.create_files_if_they_do_not_exist()?;
+        }
         store.write_block_hash(u64::try_from(idx)?, block_hash)?;
         store.write_block_index(u64::try_from(idx)?, EVICTED_BLOCK_START, 0)?;
         store.publish_commit_marker(u64::try_from(block_count)?)?;

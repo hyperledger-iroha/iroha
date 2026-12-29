@@ -226,11 +226,121 @@ class MobileTests(unittest.TestCase):
         self.assertFalse((ordinary.parent / mobile.PACKAGE / "src/plonk/tensor").exists())
         self.assertFalse((ordinary / "tests/tensor_dot.rs").exists())
 
+    def test_monetary_study_isolated_from_the_other_builds(self):
+        study = self.exp / "mobile/monetary"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.out, monetary_study=True, power_sizing=True)
+        with self.assertRaisesRegex(ValueError, "regular monetary"):
+            mobile.stage(self.out, monetary_study=True)
+        self.assertFalse(self.out.exists())
+        study.mkdir()
+        (study / "wallet.patch").write_text(
+            "--- /dev/null\n+++ b/src/route.rs\n@@ -0,0 +1 @@\n+// Route\n"
+        )
+        names = ("kernel.rs", "graph.rs", "reduce.rs", "direct_lattice.rs", "tests.rs")
+        for name in ("direct.rs", *names):
+            (study / name).write_text(f"// {name}\n")
+        (study / "whole.rs").symlink_to(study / "direct.rs")
+        with self.assertRaisesRegex(ValueError, "whole.rs"):
+            mobile.stage(self.out, monetary_study=True)
+        self.assertFalse(self.out.exists())
+        (study / "whole.rs").unlink()
+        (study / "whole.rs").write_text("// Whole\n")
+        src = mobile.stage(self.out, monetary_study=True) / "src"
+        self.assertEqual((src / "route.rs").read_text(), "// Route\n")
+        self.assertEqual((src / "recursive/whole.rs").read_text(), "// Whole\n")
+        self.assertEqual((src / "relation/direct.rs").read_text(), "// direct.rs\n")
+        for name in names:
+            self.assertEqual((src / "relation/direct" / name).read_text(), f"// {name}\n")
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.base / "meter", monetary_sizing=True, monetary_study=True)
+        (study / "sizing.patch").write_text(
+            "--- /dev/null\n+++ b/src/measured.rs\n@@ -0,0 +1 @@\n+// Meter\n"
+        )
+        (study / "measure.rs").write_text("// Pair\n")
+        measured = mobile.stage(self.base / "meter", monetary_sizing=True) / "src"
+        self.assertTrue((measured / "measured.rs").is_file())
+        self.assertEqual((measured / "recursive/whole/measure.rs").read_text(), "// Pair\n")
+        self.assertFalse((src / "recursive/whole/measure.rs").exists())
+        self.assertFalse((src / "recursive/whole/point.rs").exists())
+
+        point = self.exp / "mobile/point"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.base / "point", point_study=True, point_sizing=True)
+        with self.assertRaisesRegex(ValueError, "regular point"):
+            mobile.stage(self.base / "point", point_study=True)
+        point.mkdir()
+        (point / "wallet.patch").write_text(
+            "--- /dev/null\n+++ b/src/terminal.rs\n@@ -0,0 +1 @@\n+// Terminal\n"
+        )
+        (point / "point.rs").write_text("// Point\n")
+        (point / "reference.rs").symlink_to(point / "point.rs")
+        with self.assertRaisesRegex(ValueError, "reference.rs"):
+            mobile.stage(self.base / "point", point_study=True)
+        self.assertFalse((self.base / "point").exists())
+        (point / "reference.rs").unlink()
+        (point / "reference.rs").write_text("// Independent\n")
+        isolated = mobile.stage(self.base / "point", point_study=True) / "src"
+        self.assertTrue((isolated / "terminal.rs").is_file())
+        folder = isolated / "recursive/whole"
+        self.assertEqual((folder / "point.rs").read_text(), "// Point\n")
+        self.assertEqual((folder / "reference.rs").read_text(), "// Independent\n")
+        self.assertFalse((folder / "measure.rs").exists())
+        self.assertFalse((folder / "project.rs").exists())
+        (point / "sizing.patch").write_text(
+            "--- a/src/recursive/whole/measure.rs\n+++ b/src/recursive/whole/measure.rs\n"
+            "@@ -1 +1 @@\n-// Pair\n+// Projection\n"
+        )
+        (point / "project.rs").write_text("// Compiler\n")
+        (point / "stride.rs").write_text("// Stride\n")
+        meter = mobile.stage(self.base / "both", point_sizing=True) / "src/recursive/whole"
+        self.assertEqual((meter / "measure.rs").read_text(), "// Projection\n")
+        self.assertTrue((meter / "stride.rs").is_file())
+        self.assertEqual((meter / "project.rs").read_text(), "// Compiler\n")
+        columns = self.exp / "mobile/columns"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.base / "columns", point_sizing=True, column_study=True)
+        with self.assertRaisesRegex(ValueError, "regular column"):
+            mobile.stage(self.base / "columns", column_study=True)
+        columns.mkdir()
+        (columns / "wallet.patch").write_text(
+            "--- /dev/null\n+++ b/src/body.rs\n@@ -0,0 +1 @@\n+// Body\n"
+        )
+        for name in ("column_packet.rs", "reader_suite.rs", "columns.rs", "seven.rs"):
+            (columns / name).write_text("// " + name + "\n")
+        reader = columns / "reader.rs"
+        reader.symlink_to(point / "reference.rs")
+        with self.assertRaisesRegex(ValueError, "reader.rs"):
+            mobile.stage(self.base / "columns", column_study=True)
+        self.assertFalse((self.base / "columns").exists())
+        reader.unlink()
+        reader.write_text("// Reader\n")
+        isolated = mobile.stage(self.base / "columns", column_study=True) / "src"
+        self.assertEqual((isolated / "reader.rs").read_text(), "// Reader\n")
+        self.assertEqual((isolated / "body.rs").read_text(), "// Body\n")
+        self.assertTrue((isolated / "recursive/whole/columns.rs").is_file())
+        self.assertFalse((isolated / "recursive/whole/scalar.rs").exists())
+        self.assertFalse((isolated / "recursive/whole/measure.rs").exists())
+        (columns / "sizing.patch").write_text(
+            "--- a/src/recursive/whole/measure.rs\n+++ b/src/recursive/whole/measure.rs\n"
+            "@@ -1 +1 @@\n-// Projection\n+// Checked scalar\n"
+        )
+        (columns / "scalar.rs").write_text("// Scalar\n")
+        sized = mobile.stage(self.base / "scalars", column_sizing=True) / "src/recursive/whole"
+        self.assertEqual((sized / "measure.rs").read_text(), "// Checked scalar\n")
+        self.assertEqual((sized / "scalar.rs").read_text(), "// Scalar\n")
+        self.assertTrue((sized / "project.rs").is_file())
+        self.assertFalse((meter / "scalar.rs").exists())
+        normal = mobile.stage(self.base / "default") / "src"
+        for name in ("route.rs", "relation/direct.rs", "recursive/whole.rs"):
+            self.assertFalse((normal / name).exists())
+
     def test_hiding_adds_only_verified_crate_to_an_isolated_tensor_stage(self):
         for option in ("opening_study", "path_study", "direct_study", "tensor_study",
                        "joint_study", "fold_study", "mask_study", "packed_study", "cycle_study",
                        "padded_study", "functional_study", "sealed_study", "affine_study", "setup_study",
-                       "rank_two_study", "line_study", "power_study", "power_sizing"):
+                       "rank_two_study", "line_study", "power_study", "power_sizing", "monetary_study",
+                       "monetary_sizing", "point_study", "point_sizing", "column_study", "column_sizing"):
             with self.assertRaisesRegex(ValueError, "only one"):
                 mobile.stage(self.out, hiding_study=True, **{option: True})
         tensor = self.exp / "mobile/tensor"

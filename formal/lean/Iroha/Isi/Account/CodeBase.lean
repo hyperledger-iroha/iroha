@@ -92,9 +92,6 @@ The artifact checker encompasses static IVM admission, including control flow, i
 literal validation. No theorem below establishes correctness of that checker. -/
 structure Verifiers where
   advertisedHash : Bytes → Option Nat
-  /-- `retired_host_profile::stamped_on` recognizes the fixed headers of retired code.
-  Only the stored bytes participate. Recognition never admits an artifact. -/
-  retiredStamp : Bytes → Bool
   artifact : Profile → Nat → Bytes → Option Verified
   signature : Bool → Nat → Manifest → Bool
 
@@ -128,7 +125,8 @@ def profile (s : State) (b : Bytes) : Profile :=
       s.runtime.selection.active.any (s.runtime.activates .lifecycle) then .lifecycle else .abiV1
 
 /-- The common header binds the selected host policy. Only a ZK trace declares a
-positive bound. Static admission also authenticates a predecessor used for schema comparison. -/
+positive bound. Upgrades authenticate both current-format artifacts. A retained
+predecessor with an exact retired stamp is recognized only for replacement. -/
 def State.admit (s : State) (p : Profile) (b : Bytes) : Option Verified := do
   guard (s.verify.advertisedHash b == some (s.runtime.abiHash p))
   let v ← s.verify.artifact p s.budget b

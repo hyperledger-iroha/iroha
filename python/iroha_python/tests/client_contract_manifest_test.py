@@ -1491,9 +1491,11 @@ def test_uid_holding_quote_exact_boundary_and_durable_shape() -> None:
     assert client_module._canonical_kotodama_state_type_name(durable(names, types))
     assert client_module._canonical_kotodama_state_type_name(f"Option<{durable(names, types)}>")
     for index in range(6):
-        fields = list(names); fields[index] = f"forged_{index}"
+        fields = list(names)
+        fields[index] = f"forged_{index}"
         assert not client_module._canonical_kotodama_state_type_name(durable(fields, types))
-        children = list(types); children[index] = "bool"
+        children = list(types)
+        children[index] = "bool"
         assert not client_module._canonical_kotodama_state_type_name(durable(names, children))
     assert not client_module._canonical_kotodama_state_type_name(
         f"kotodama::QueryPage{{items: List<{durable(names, types)}, 64>, next_offset: Option<int>}}"
@@ -1515,9 +1517,11 @@ def test_uid_holding_quote_rejects_exact_field_leaf_and_order_substitutions() ->
         bad["nodes"][0]["value"]["fields"][index] = f"forged_{index}"
         variants.append(bad)
     for index in (1, 2, 3, 4, 6, 7):
-        bad = _uid_holding_quote_payload(); bad["nodes"][index] = _leaf_node("Bool")
+        bad = _uid_holding_quote_payload()
+        bad["nodes"][index] = _leaf_node("Bool")
         variants.append(bad)
-    required = _uid_holding_quote_payload(); del required["nodes"][5]
+    required = _uid_holding_quote_payload()
+    del required["nodes"][5]
     variants.append(required)
     reordered = _uid_holding_quote_payload()
     reordered["nodes"][1], reordered["nodes"][2] = reordered["nodes"][2], reordered["nodes"][1]

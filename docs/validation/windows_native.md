@@ -16,6 +16,14 @@ link matches the stage-zero Git entry and its target blob. It needs no
 generated Swift output. A WSL share can expose a different reparse tag
 even when creating links on NTFS works.
 
+For the full Cargo workspace suite, install Python 3 in the default WSL
+distribution as well. The three CLI tests for the Inrou guest's startup
+checks run its exact embedded source through `wsl.exe --exec`. The guest
+imports `pwd` and `resource` before validating the service version and
+volume projection. Check that interpreter with
+`wsl.exe --exec env -i python3 -I -c "import pwd, resource"`. The Windows
+CLI and release packaging continue to run natively.
+
 A text file containing the Swift bridge target cannot establish native link
 identity. The native proof census also rejects removal of that tracked link.
 Both source readers check the exact native target spelling before hashing
@@ -427,6 +435,14 @@ and retains both handles after a failed post-rename barrier. Reopening must
 preserve consumed tickets and the clock high-water mark. Time fixtures
 use a representable subsecond tick on Windows.
 
+On Windows the relay holds a private `.lock` file beside its compliance log
+through recovery and rotation. A second writer must fail even while the
+active name is vacant. Incentive snapshot writers share a separate private
+`.iroha-incentives.lock` in their spool. Only an exclusive holder may
+reclaim abandoned incentive stages, identified by the
+`.iroha-incentive-snapshot-` prefix and 32 lowercase hexadecimal digits.
+Atomic stages belonging to other writers must survive recovery.
+
 Windows can run the Soracloud manager with Inrou hosting disabled and no
 local egress state. The manager pins its state directory, refuses residual
 egress checkpoints and replaces a previous process's published snapshot.
@@ -459,10 +475,10 @@ tests passed. The five-target supply chain check requires three packaged
 programs to pass the Windows smoke test and five on each Unix target.
 All 47 combined manifest and supply chain tests passed under WSL.
 
-The December 26 x64 MSVC packages use clean commit
-`c8466f0406e328f27a517b4e329128449e29cd38` on NTFS with LF line endings
+The December 27 x64 MSVC packages use clean commit
+`79d83ab0892f504f2f754b94cda049266b5d9251` on NTFS with LF line endings
 and real symlinks. Cargo.lock has SHA-256
-`ba0401893696d369bc7bae420ff53b09577f5d6537687ca74fad5aa50f8d14f1`.
+`5fe44d784470a3920f0a1b29700b041d843c416b51512d8dfdd5f8756a0a6b74`.
 The three CLI builds used separate locked Cargo invocations matching the
 [release job](../../.github/workflows/sorafs-cli-release.yml).
 Hash-verified copies of `iroha`, `iroha3d`, `kagami`, `sorafs_cli` and
@@ -479,16 +495,16 @@ SoraFS package executables passed the clean extraction smoke test.
 
 | Unsigned MSVC package | Archive SHA-256 |
 | --- | --- |
-| Iroha CLI | `57c1a55385f662cd39030ff328998b68068a80e0fe8a27d0a383a7fe31e68c10` |
-| SoraFS CLI | `a37bc7a0680c4fe773d3af36e29f559ee47498c0b429173442da5026792597c9` |
+| Iroha CLI | `77a1037ca3f123b0cb4675b121b355e731acdd4d1308ff38b789157ae71da301` |
+| SoraFS CLI | `65258795c43cc96ee842ecb1b2b85231433350232cfa9530ebcb9f64e0eefe9a` |
 
 Every packaged executable matched its build output. The local
-`dist/windows-c8466f04-qualification/` directory contains the source identity,
-test patch, executable inventory and a Python verifier. The authenticated
+`dist/windows-79d83ab0-qualification/` directory contains the source identity,
+build commands, executable inventory and a Python verifier. The authenticated
 release still requires independently trusted tools and a signed aggregate
 manifest.
 
-The staged SoraFS CLI packed the 44,061,826-byte Iroha archive into a CAR
+The staged SoraFS CLI packed the 44,704,749-byte Iroha archive into a CAR
 and built its manifest with an explicit pin retention epoch. Fetch
 refused a local provider without an advert.
 With implicit provider metadata explicitly enabled for this offline check,
@@ -499,7 +515,7 @@ SORA CARS website distribution still needs its own package check.
 The Windows release readers check reparse points and retain native
 file identity through validation. Version checks covered 13 packages
 and automation checks covered three workflows. The combined Windows
-selection passed 734 cases and 107 subtests. The 12 skips cover one
+selection passed 737 cases and 107 subtests. The 12 skips cover one
 Unix FIFO case and 11 physical JavaScript tree checks that require POSIX
 directory descriptors. Windows verifies refusal before opening the tree
 and checks member bounds independently. All 93 JavaScript qualification
@@ -507,29 +523,42 @@ source tests passed under WSL, including the physical checks. The Linux
 packager passed 33 cases on the native WSL filesystem.
 
 The Windows stage verified all 31 payload checksums. Syft 1.44.0 and
-Grype 0.112.0 with the December 25 database reported no high or critical
-findings. The source inventory
-contained 2,430 packages and three medium findings, two in `minimatch`
-and one in `semver`. The five-package platform scan returned no findings.
+Grype 0.112.0 with the December 25 database reported no findings in either
+the 2,441-package source inventory or the five-package platform inventory.
 The source scan warned about the unbuilt Swift bridge link and an
 unparseable Swift abseil package URL. The Windows stage supplies no
 evidence for other targets.
 
-The Windows relay library passed 454 tests. Private fixtures use protected
-directories and close writers before admission. The replay journal and
-recovery tests exercise retained NTFS originals. The authenticated VPN
+The updated Windows relay library passed 664 tests with two ignored. Both
+private-read integration tests passed. Private fixtures use protected
+directories and close writers before admission. The compliance rotation
+test attempts a second open while the log name is vacant. The incentive
+recovery test checks that unrelated stages survive. The authenticated VPN
 transport still requires Unix peer credentials. A separate native bridge
 run passed 354 KAGEMUSHA wallet tests with two ignores. The Windows checks
 require the sharing violation on attempted replacement of a retained root
 and detect replacement of an observed file with identical content.
+
+The Kaigi route tests create protected storage inside a temporary parent.
+An inherited Windows DACL had prevented the hub configuration and
+revocation fixtures from opening. All 107 library tests passed with this
+fixture, including an explicit reopen through `iroha_fs::PrivateDirectory`.
+
+All 57 focused Torii tests passed with the revised fixtures. The reserve
+and orderbook tests distinguish an absent finalized tip from an inactive
+policy after signed genesis. The deployment snapshot includes its audit
+event. Both DA routes refuse unsigned requests before reading the body
+and reject a signed request one byte over their respective limits. Hosted
+HTTP tests verify retry advice at the public middleware boundary, CORS on
+cataloged routes and a single owner of the private settlement sidecar.
 
 Windows replay accounts for all hard links to a reused tiered leaf before
 copying its bytes. The names must match the same segment and filename in
 distinct published generations under the store's `tiered_state` and
 `da_wsv_snapshots` directories. Each destination has its own private file.
 The replay tests reject unrelated or changing aliases and retain single-link
-checks on journals. The filesystem suite passed 322 unit tests and the
-separate admitted-read test.
+checks on journals. The filesystem suite passed 324 Windows unit tests and
+20 documentation tests. The Linux library on WSL passed 304 with two ignored.
 
 Kagami generated four distinct configurations for one loopback network.
 All passed offline admission. On a 69-code-unit temporary root, the
@@ -560,50 +589,47 @@ key and identity checks passed.
 The Windows snapshot writer publishes `current` through a retained
 same-directory stage. On NTFS a reader can still read the old pointer after
 replacement. The repeated-publication and checkpoint floor cases pass.
-The compiled layout inventories on `c8466f0406` match all seven reviewed
-storage changes. Of the 460 positions, another 16 keys and 13 values differ.
-Twenty-five of these 29 positions reach `SccpNetworkV1`. The registry
-contains 409 of the 410 frozen instruction IDs. It omits
-`soracloud::SetSoracloudRuntimeState` and changes 19 other layouts.
-The frozen inventories remain unchanged pending
-[protocol review](../../specs/runtime_upgrades.md#release-additions).
+On `79d83ab089`, all 460 storage positions match the installed inventory
+and its 36 reviewed fresh-genesis changes. All 410 instruction IDs are
+present. The 19 changed payload layouts match the
+[reviewed successors](../../specs/runtime_successor_instruction_layouts.tsv).
+The installed inventories remain pinned. These comparisons grant no
+authority to change the meaning of installed data on a running network.
 
 Windows now starts the SCCP keeper with a protected, single-link key.
-All 38 keeper tests passed. On the December 23 workspace candidate
-(`c0b26a3652`, patch `f5619e7bb6f0`), all 22 SCCP lane tests passed.
+All 38 keeper tests passed. On clean commit `79d83ab089`, all 22 SCCP
+lane tests passed.
 The four-validator run observed the mandatory one-hour heartbeat and its
 successor, sealed the signed metadata prefix through height 4,097 and
-verified the prior-generation forgery penalty at height 4,101.
+verified the prior-generation forgery penalty at height 4,100.
 
-The isolated paid disjoint-committee case failed before stopping a committee.
-All 12 peers reported both lanes at applied height 1 and the global setup
-blocks through height 3. In views 5 through 9 the proposer selected a merge
-for global height 4. No peer applied that block. Both merge frontiers stayed
-at zero through the 120-second observation window. The campaign still
-needs a successful merge and restart.
+On the clean daemon, the 12-peer disjoint-committee test stalled after
+both lanes applied height 1. All 209 observed builds of global height 4
+missed the 200 ms deadline. A private lock observation now checks its
+full ancestry before and after the leaf lookup, including on failure.
+Every link retains its two fresh ACL reads, with the effective user
+resolved once per synchronous walk. Median merge work at height 4 fell
+from 72 walks and 720 ancestor opens to 40 walks and 400 opens.
+The rebuilt daemon passed the paid merge, stopped-lane isolation, recovery,
+all-peer restart and fresh paid work checks. Only one of 83 observed builds
+of height 4 finished within 200 ms under concurrent load. The passing run
+does not establish sustained throughput.
 
 The full `cargo test --locked --workspace --no-fail-fast` run on MSVC
-Rust 1.99.1 reached the end of the documentation tests and exited 101.
-Its 525 test executables and 125 documentation targets reported 76,415
-passes, 1,725 failures and 1,098 ignores. Cargo reported 76 failed targets.
-These totals exclude 14 nested child results already counted by their
-parents. The workspace used base `0b866d2215` with a separate 257-file
-patch (`23d5393f73de610b82bf2e7924dcd3c22bf0f0b4daa4e4ff5ae1ced884d2e54c`)
-and the December 17 network programs. Host suspensions affected some live
-tests. The redirected monitor child required a timeout.
+Rust 1.99.1 with `c8466f0406` and test patch `b18da221402c` exited 101.
+Cargo started 540 test executables and 134 documentation targets and
+reported 19 failed targets. Completed summaries reported 80,102 passes,
+141 failures and 1,139 ignores. These counts exclude 13 nested probes
+and the CLI executable that aborted without a summary.
 
 Separate checks on the workspace test images passed seven required Intel
 instruction tests, including a 462-block SHA-NI receipt, and both isolated
-Kubo publication tests. The monitor now checks both streams before entering
+Kubo publication tests. The monitor checks both streams before entering
 raw mode. Its follow-up passed 67 tests with one benchmark ignored. Managed
 generation and reopening use the same private directory spelling, including
-the distinction between ordinary and verbatim Windows drive roots. Nine of
-ten focused deployment checks passed. Private-root reopening proceeded to a
-later decode-budget assertion that still failed. Across the deployment
-library and isolated reruns, 1,181 cases passed, 98 failed, eight were
-ignored and two provider-ingest projection tests timed out. The 64-body
-history test failed at body 15 during unsigned request retention. Follow-up
-runs do not replace the full-run results.
+the distinction between ordinary and verbatim Windows drive roots. The
+deployment library passed 1,298 tests, including private-root reopening
+and the provider-ingest projection checks. Eight tests were ignored.
 
 The native source-delivery helper passed eight tests. The delivery suites
 using Windows CPython 3.12.10 passed 305 tests and skipped 22 platform-specific

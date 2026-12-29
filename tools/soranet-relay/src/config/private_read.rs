@@ -160,18 +160,28 @@ mod tests {
     use super::*;
     use iroha_crypto::{Hash, HashOf};
 
+    fn absolute_path_json(name: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+        norito::json::to_string(&path).expect("encode absolute fixture path")
+    }
+
     fn json(extra: &str) -> String {
         let network =
             NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"genesis")));
         format!(
             r#"{{"listen": "0.0.0.0:4443",
-                "tls_certificate_path": "/etc/soranet/read.pem",
-                "tls_private_key_path": "/etc/soranet/read.key",
-                "tls_roots_path": "/etc/soranet/roots.pem",
+                "tls_certificate_path": {certificate},
+                "tls_private_key_path": {key},
+                "tls_roots_path": {roots},
                 "network_id": "{network}",
                 "chain_id": "test",
-                "directory_path": "/var/lib/soranet/directory",
-                "state_path": "/var/lib/soranet/reads"{extra}}}"#
+                "directory_path": {directory},
+                "state_path": {state}{extra}}}"#,
+            certificate = absolute_path_json("read.pem"),
+            key = absolute_path_json("read.key"),
+            roots = absolute_path_json("roots.pem"),
+            directory = absolute_path_json("directory"),
+            state = absolute_path_json("reads"),
         )
     }
 
@@ -211,6 +221,7 @@ mod tests {
 
     #[test]
     fn unusable_settings_are_refused() {
+        let pins = absolute_path_json("pins");
         for extra in [
             r#""max_circuits": 0"#,
             r#""max_circuits": 1025"#,
@@ -225,12 +236,12 @@ mod tests {
             r#""poll_secs": 3601"#,
             r#""drain_secs": 31"#,
             r#""pins_path": "relative""#,
-            r#""pins_path": "/pins", "max_pin_mib": 0"#,
+            &format!(r#""pins_path": {pins}, "max_pin_mib": 0"#),
         ] {
             let config = parse(&format!(", {extra}")).unwrap();
             assert!(config.validate().is_err(), "{extra}");
         }
-        let valid = parse(r#", "pins_path": "/pins", "drain_secs": 0"#).unwrap();
+        let valid = parse(&format!(r#", "pins_path": {pins}, "drain_secs": 0"#)).unwrap();
         valid.validate().unwrap();
         for change in [
             (|c: &mut PrivateReadConfig| c.listen = "localhost".to_owned()) as fn(&mut _),

@@ -61,16 +61,19 @@ theorem upgrade_rejects_unverified_predecessor :
 /-- Only a stored, recognized retired header can skip predecessor admission.
 The replacement must authenticate even when no schema comparison is possible. -/
 theorem retired_predecessor_requires_admitted_replacement :
+    let stamp := Activation.retiredStamps.head!
+    let header : Code.Bytes := [0x49, 0x56, 0x4d, 0] ++ List.replicate (stamp.1 - 37) 0
+    let retired := header ++ (1 :: stamp.2)
     let accepts := fun (prior : Option Code.Bytes) (next : Code.Bytes) =>
-      let verify := {instArtifacts.verify with retiredStamp := fun b => b == [6, 0]}
-      let artifacts := {instArtifacts with verify, code := fun k =>
+      let artifacts := {instArtifacts with code := fun k =>
         if k.hash == 6 then prior else some next}
       let core := {instCore with artifacts}
       match Activation.upgrade {instContext with core} 100 6 7 with
       | .ok () => true
       | .error _ => false
-    accepts (some [6, 0]) [7] = true ∧ accepts (some [6, 0]) [8] = false ∧
-    accepts (some [6, 1]) [7] = false ∧ accepts none [7] = false := by decide +kernel
+    accepts (some retired) [7] = true ∧ accepts (some retired) [8] = false ∧
+    accepts (some (header ++ (2 :: stamp.2))) [7] = false ∧ accepts none [7] = false := by
+  decide +kernel
 
 def activated (v : World Activation.Context) : Bool :=
   let s := v.fam

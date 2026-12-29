@@ -35,6 +35,37 @@ FOUNDATIONAL_DEPENDENCIES = frozenset(
 # implementation features remain available for focused tests
 # while callers depend on the smaller vocabulary below.
 EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
+    # The process campaign is opt-in. Pin the SDK transport and its helpers
+    # here so ordinary integration tests retain the telemetry-only default.
+    "integration_tests": {
+        "default": ("telemetry",),
+        "telemetry": ("iroha_core/telemetry",),
+        "atomic-private-settlement-release": ("iroha/test-network-private-settlement-evidence",),
+        "atomic-private-settlement-smoke": (
+            "atomic-private-settlement-release",
+            "iroha_torii/test-fixtures",
+        ),
+        "dev-tools": (),
+        "fault_injection": ("iroha_data_model/fault_injection",),
+        "js_host_parity": (),
+        "parliament-test-signers": ("iroha_core/test-network-parliament-signers",),
+        "quic": ("iroha_core/quic", "iroha_p2p/quic"),
+        "stark-network-tests": (
+            "iroha_data_model/privacy-exact12-conformance",
+            "dep:zk_ace_prover",
+        ),
+        "privacy-release-evidence": (
+            "iroha_core/privacy-release-evidence",
+            "iroha/kaigi-soranet",
+            "dep:iroha_kaigi_route",
+            "dep:ed25519-dalek",
+            "dep:futures",
+            "dep:rcgen",
+            "dep:rustls",
+            "dep:tokio-rustls",
+            "dep:tokio-tungstenite",
+        ),
+    },
     "norito": {
         "mutation-testing": (),
         "default": ("node-codec",),
@@ -126,7 +157,40 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "iroha_model_base/transparent_api",
         ),
     },
+    # The adoption tools have no default features. Pin each opt-in so the cut
+    # source cannot move into the signer, checkpoint check or successor builder.
+    "iroha_adoption_import": {
+        "adoption-tools": (),
+        "cut-run": (
+            "native-successor",
+            "dep:iroha_config",
+            "dep:iroha_config_base",
+            "dep:iroha_futures",
+            "dep:iroha_p2p",
+            "dep:rustix",
+            "dep:tempfile",
+            "dep:tokio",
+            "dep:tracing-subscriber",
+            "iroha_core/taira-cut",
+            "rustix/fs",
+        ),
+        "native-successor": (
+            "adoption-tools",
+            "dep:base64",
+            "dep:iroha_core",
+            "dep:iroha_core_privacy",
+            "dep:ivm_abi",
+            "dep:ivm_artifact_admission",
+        ),
+        "seat-sign": (
+            "adoption-tools",
+            "dep:iroha_config",
+            "dep:iroha_config_base",
+            "dep:rustix",
+        ),
+    },
     "iroha_core": {"default": ("node", "simd"),
+ "taira-cut": (),
  "runtime": ("json", "bls", "zk-ipa-native"),
  "node": ("runtime", "app_api", "gost", "sm", "telemetry", "zk-preverify"),
  "app_api": (),
@@ -387,6 +451,7 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
 # context. They remain exact-pinned in ``EXPECTED_FEATURES`` and must not drift
 # into the defining package's default closure without an explicit policy change.
 CONTEXTUAL_SHIPPING_FEATURES: dict[str, tuple[str, ...]] = {
+    "integration_tests": (),
     "norito": (),
     "iroha_crypto": ("p2p-accel",),
     "iroha_data_model": (
@@ -394,6 +459,7 @@ CONTEXTUAL_SHIPPING_FEATURES: dict[str, tuple[str, ...]] = {
         "privacy-exact12-conformance",
         "transparent_api",
     ),
+    "iroha_adoption_import": (),
     "iroha_core": ("expensive-telemetry",),
     "iroha_core_zk": (),
     "iroha_torii": (),
@@ -422,6 +488,17 @@ CONTEXTUAL_SHIPPING_FEATURES: dict[str, tuple[str, ...]] = {
 # optional dependency may create an implicit Cargo feature, and that new
 # feature must receive exactly one classification.
 EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
+    "integration_tests": (
+        "atomic-private-settlement-release",
+        "atomic-private-settlement-smoke",
+        "dev-tools",
+        "fault_injection",
+        "js_host_parity",
+        "parliament-test-signers",
+        "privacy-release-evidence",
+        "quic",
+        "stark-network-tests",
+    ),
     "norito": (
         "adaptive-telemetry",
         "adaptive-telemetry-log",
@@ -459,6 +536,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
         "test-fixtures",
         "trybuild-tests",
     ),
+    "iroha_adoption_import": ("adoption-tools", "cut-run", "native-successor", "seat-sign"),
     "iroha_core": ("bench",
  "cuda",
  "dev-tests",
@@ -472,6 +550,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
  "quic",
  "sm-ffi-openssl",
  "state-commitment-prototypes",
+ "taira-cut",
  "test-network-parliament-signers",
  "test-network-private-settlement-evidence",
  "zk-proof-tags",
@@ -574,12 +653,20 @@ NONSHIPPING_EXPLICIT_OPT_IN_DEPENDENCY_ALLOWLIST: tuple[
 # the forwarded opt-in is on only in a build that already opted in. A row
 # whose consumer feature is not such an opt-in is refused.
 EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
+    ("integration_tests", "atomic-private-settlement-release", "iroha/test-network-private-settlement-evidence"),
+    ("integration_tests", "fault_injection", "iroha_data_model/fault_injection"),
+    ("integration_tests", "privacy-release-evidence", "iroha/kaigi-soranet"),
     ("iroha", "test-fixtures", "iroha_data_model/test-fixtures"),
+    # Only the separately built offline cut runner may select the source at A.
+    ("iroha_adoption_import", "cut-run", "iroha_core/taira-cut"),
     ("iroha_cli", "cli_integration_harness", "iroha_cli_lib/cli_integration_harness"),
     ("iroha_config", "sm-ffi-openssl", "iroha_crypto/sm-ffi-openssl"),
     ("iroha_core", "iroha-core-tests", "iroha_core_privacy/test-utils"),
     ("iroha_core", "iroha-core-tests", "iroha_core_timed_ovn/test-utils"),
     ("iroha_core", "iroha-core-tests", "iroha_core_zk/test-utils"),
+    # Core is a normal library in daemon and Torii tests. Its Taira fixtures
+    # call test-only model methods, so Core's own dev-dependency cannot supply them.
+    ("iroha_core", "iroha-core-tests", "iroha_data_model/test-fixtures"),
     ("iroha_core", "kagemusha-simulator", "iroha_core_zk/kagemusha-simulator"),
     ("iroha_core", "privacy-release-evidence", "iroha_core_privacy/privacy-release-evidence"),
     ("iroha_core", "sm-ffi-openssl", "iroha_config/sm-ffi-openssl"),
@@ -630,8 +717,6 @@ EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
 # to the list above if its feature is an explicit opt-in) or whose feature
 # becomes reachable from `default` is refused.
 EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS: tuple[tuple[str, str, str], ...] = (
-    ("integration_tests", "atomic-private-settlement-release", "iroha/test-network-private-settlement-evidence"),
-    ("integration_tests", "fault_injection", "iroha_data_model/fault_injection"),
     ("iroha_musubi_service", "tls-native", "iroha/tls-native"),
     ("iroha_musubi_service", "tls-native-vendored", "iroha/tls-native-vendored"),
     ("iroha_musubi_service", "tls-rustls-webpki-roots", "iroha/tls-rustls-webpki-roots"),
