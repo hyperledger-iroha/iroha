@@ -14,7 +14,8 @@ authority exists in the node.
 An override for view e+1 uses a statement through at most e. This rules
 out retrospective use of a statement from view e+1 or later. It does not
 model receipt, verification time, persistence or availability before signing.
-The proposal rule is deliberately weaker than HonestRules.justified. The proofs
+This alternative uses a separate quorum statement instead of the second
+ordinary TC of HonestRules.justified. The proofs
 reuse signing, checked locks, persistence and quorum intersection. In particular
 they do not assume agreement or that a TC excludes a PrepareQC.
 -/

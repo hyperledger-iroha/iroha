@@ -3,9 +3,10 @@ import Iroha.Isi.Runtime.TairaActivation
 /-! The one-use SORA Parliament bootstrap certificate for each authorized Taira deployment. The signed boundary authenticates
 the deployment, four plan signatures, ordered roster, registered proposer and exact release
 addition. The deployment projection includes both Taira chain/ledger pairs for this instruction.
-For ledger 2536, `Crypto.certified` checks the chain, predecessor and proposer digest, then
-either the published authorization and notice or the historical authorization and exact plan.
-Only the historical schedule also requires the original signed transaction in block 2,282.
+For ledger 2536, `Crypto.certified` requires the pinned chain, predecessor and proposer digest.
+It checks either the published authorization and notice or the consumed authorization and
+exact original plan, including its notice. Only the latter requires the original signed
+block and instruction at execution. Neither authorizes other activation kinds on 2536.
 The handler consumes the matching kind/plan marker and stores the complete frame. -/
 
 namespace Iroha.Isi.Runtime.ChangeSets
@@ -63,20 +64,23 @@ theorem bootstrap_from_signed {c index who cert} {w after : World State} (fresh 
   exact ⟨global, account, certified, fun later => bootstrap_spent (s := { after.fam with boundary := none })
     (bootstrap_records ran).2.1 c later⟩
 
-/-- Even a certified historical plan can only arm and run at its original signed boundary. -/
+/-- The consumed authorization cannot enter the queue. A successful execution from a fresh
+overlay fixes both its plan and the original block, parent, intent and instruction. -/
 theorem bootstrap_original_history {c index who} {cert : Certificate} {w after : World State}
     (fresh : w.fam.boundary = none) (historical : cert.authorization = committed2536Authority)
     (ran : (scheduleBootstrap c index who cert).run
       { w with fam := arm c .parliamentBootstrap cert w.fam } = .ok ((), after)) :
-    cert.plan = committed2536Plan ∧ w.fam.height = 2282 ∧
-    w.fam.signedSchedule = some committed2536Context := by
-  have marker := bootstrap_authority ran
-  have armed : (arm c .parliamentBootstrap cert w.fam).boundary ≠ none := by
-    change (arm c .parliamentBootstrap cert w.fam).boundary = some _ at marker
-    simp [marker]
-  have checked := (arm_authority fresh armed).1
-  rw [boundaryOk, Bool.and_eq_true] at checked
-  simpa [signedHistory, historical] using checked.2
+    queueOriginAllowed .parliamentBootstrap cert = false ∧ cert.plan = committed2536Plan ∧
+      w.fam.height = 2282 ∧ w.fam.signedSchedule = some committed2536Context := by
+  have authorized := bootstrap_authority ran
+  have set : (arm c .parliamentBootstrap cert w.fam).boundary ≠ none := by
+    change (arm c .parliamentBootstrap cert w.fam).boundary = some _ at authorized
+    simp [authorized]
+  have allowed := (arm_authority fresh set).1
+  simp only [boundaryOk, Bool.and_eq_true] at allowed
+  have excluded : queueOriginAllowed .parliamentBootstrap cert = false := by
+    simp [queueOriginAllowed, historical]
+  exact ⟨excluded, by simpa [signedHistory, excluded] using allowed.2⟩
 
 /-- The authority read by a later transaction from the retained canonical certificate
 and the activated row. Its proposal identity and notice must still match that certificate. -/
@@ -126,6 +130,7 @@ isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
     "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
     "crates/iroha_core/src/runtime/taira_activation.rs::impl<'a> Schedule<'a> {",
     "crates/iroha_core/src/runtime/taira_activation.rs::fn sole_instruction(",
+    "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn queue_admits(",
     "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::pub(super) fn check(",
     "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::fn matches_history(",
     "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::const PARENT:",

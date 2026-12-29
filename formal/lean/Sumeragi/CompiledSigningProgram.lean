@@ -8,7 +8,9 @@ inductive Phase where | prepare | commit
   deriving DecidableEq, Repr
 
 /-- Projection at Core::persist. The opaque `other` includes the copied `first_prepare`
-field. The driver may add replay evidence later, at dispatch. -/
+field. The alternate TC is checked at its own clone and store sites and is
+outside this signer projection, including `other`. The driver may add replay
+evidence later, at dispatch. -/
 structure RecordImage where
   prepare : Option PrepareReservation.Vote := none
   signature : Option Nat := none
@@ -62,7 +64,7 @@ structure RecordResult where
   vote : Option OwnVote
   deriving DecidableEq
 
-/-- Copy the retained record into Core::persist's box. Each of its thirteen
+/-- Copy the retained record into Core::persist's box. Each of its fourteen
 aggregate operands comes from the corresponding field of the borrowed record. -/
 abbrev cloneSnapshot (r : RecordImage) : RecordImage :=
   ⟨r.prepare, r.signature, r.lock, r.timeout, r.highTc, r.other⟩

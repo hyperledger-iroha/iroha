@@ -137,6 +137,8 @@ pub struct Core {
     timeouts: Vec<Option<TimeoutVote>>,
     high_pqc: Option<Qc>,
     high_tc: Option<TimeoutCert>,
+    /// The greatest TC not naming the latest TC high's block (§7.4).
+    alternate_tc: Option<Box<TimeoutCert>>,
     cert_cache: CertCache,
     /// Evidence already emitted (§6.0 `reported`).
     reported: BTreeSet<EvKey>,
@@ -900,6 +902,7 @@ impl Core {
             record.lock.clone_from(&self.high_pqc);
             #[cfg(not(sumeragi_mutation = "ML9"))]
             record.high_tc.clone_from(&self.high_tc);
+            record.alternate_tc.clone_from(&self.alternate_tc);
             self.out
                 .push(Action::PersistSafety(Box::new(record.clone())));
         }

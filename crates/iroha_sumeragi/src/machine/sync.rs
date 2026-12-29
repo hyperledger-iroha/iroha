@@ -632,6 +632,7 @@ impl Core {
             .collect();
         for bh in due {
             self.fetch(bh);
+            self.retry_excluded_high(bh);
         }
     }
 

@@ -581,3 +581,74 @@ fn portable_bootstrap_original_refusal_and_quota_do_not_publish_an_intent() {
         assert!(!directory.path().join(DIRECTORY).join(INTENT).exists());
     });
 }
+
+#[test]
+fn portable_bootstrap_recheck_exact_window_retry_and_source_changes() {
+    run(|| {
+        use iroha_allocation::{AllocationBudget, AllocationRefusal};
+
+        let (directory, _, kura, fixture) = imported();
+        let chain = fixture.chain.state().chain_id_ref();
+        let network = fixture.chain.network_id();
+        let recheck = |window: &mut ProofWindow| {
+            window.recheck(&kura, chain, network, fixture.hashes.len(), &|index| {
+                fixture.hashes.get(index).copied()
+            })
+        };
+        let pool = AllocationBudget::new(journal_scan::BATCH_BYTES);
+        let loan = pool.try_reserve_bytes(1).unwrap();
+        let mut window = ProofWindow::new(&pool);
+        assert!(matches!(
+            recheck(&mut window),
+            Err(ExecutionAttemptError::Deferred(ref refusal))
+                if matches!(refusal.allocation_refusal(), Some(AllocationRefusal::Capacity { .. }))
+        ));
+        assert!(window.backing().is_none());
+        assert_eq!(pool.reserved_bytes(), 1);
+        drop(loan);
+        let denied = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 128);
+        assert!(matches!(
+            norito::core::with_decode_limits_scope(denied, || recheck(&mut window)),
+            Err(ExecutionAttemptError::Deferred(_))
+        ));
+        let tiny_field = norito::DecodeLimits::new(usize::MAX, 1, usize::MAX, usize::MAX, 128);
+        assert!(matches!(
+            norito::core::with_decode_limits_scope(tiny_field, || recheck(&mut window)),
+            Err(ExecutionAttemptError::Deferred(_))
+        ));
+        let original = window.backing().unwrap().as_ptr();
+        assert_eq!(pool.reserved_bytes(), journal_scan::BATCH_BYTES);
+        let sealed = recheck(&mut window).unwrap();
+        assert_eq!(sealed.checkpoint().header().hash(), fixture.hashes[1]);
+        assert_eq!(sealed.successor_header().height, 3);
+        assert!(matches!(
+            window.recheck(&kura, chain, network, 2, &|_| Some(fixture.hashes[0])),
+            Err(ExecutionAttemptError::Rejected(_))
+        ));
+        let directory = directory.path().join(DIRECTORY);
+        for name in [MANIFEST.to_owned(), frame_name(2), frame_name(3)] {
+            let path = directory.join(name);
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(matches!(
+                recheck(&mut window),
+                Err(ExecutionAttemptError::Rejected(_))
+            ));
+            bytes[0] ^= 1;
+            std::fs::write(&path, &bytes).unwrap();
+            recheck(&mut window).unwrap();
+            assert_eq!(window.backing().unwrap().as_ptr(), original);
+        }
+
+        // Recovery-only verification does not authorize lending, even if
+        // its model proof and every durable source match the previous cut.
+        kura.block_store.lock().checkpoint_prefix = Some(InstalledPrefix::recovering(sealed));
+        assert!(matches!(
+            recheck(&mut window),
+            Err(ExecutionAttemptError::Rejected(_))
+        ));
+        drop(window);
+        assert_eq!(pool.reserved_bytes(), 0);
+    });
+}

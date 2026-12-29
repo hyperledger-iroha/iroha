@@ -63,7 +63,7 @@ TEMPLATES = {
 2 ((*_1).35: u8) = copy _2; | _9 = &(((*_1).40: machine::Mine).@MINE@: std::option::Option<message::Vote>); | _8 = <std::option::Option<Vote> as Clone>::clone(move _9) -> [return: bb3, unwind continue];
 3 _11 = &(*_1); | _10 = {closure@crates/iroha_sumeragi/src/machine/votes.rs:507:25: 507:28} { self: move _11 }; | _7 = std::option::Option::<Vote>::filter::<{closure@crates/iroha_sumeragi/src/machine/votes.rs:507:25: 507:28}>(move _8, move _10) -> [return: bb4, unwind continue];
 4 _13 = &(((*_1).40: machine::Mine).@MINE@: std::option::Option<message::Vote>); | _12 = <std::option::Option<Vote> as Clone>::clone(move _13) -> [return: bb5, unwind: bb31];
-5 _46 = const true; | _6 = [move _7, move _12]; | _15 = &((*_1).64: pacemaker::Pacemaker); | _16 = copy ((*_1).21: u64); | _14 = Pacemaker::t_retx(move _15, move _16) -> [return: bb6, unwind: bb34];
+5 _46 = const true; | _6 = [move _7, move _12]; | _15 = &((*_1).65: pacemaker::Pacemaker); | _16 = copy ((*_1).21: u64); | _14 = Pacemaker::t_retx(move _15, move _16) -> [return: bb6, unwind: bb34];
 6 _18 = copy (((*_1).2: api::LocalParams).4: u64); | _17 = retransmit_spacing(const 1_u32, copy _14, move _18) -> [return: bb7, unwind: bb34];
 7 _46 = const false; | _22 = move _6; | _21 = <[std::option::Option<Vote>; 2] as IntoIterator>::into_iter(move _22) -> [return: bb8, unwind: bb34];
 8 _20 = <std::array::IntoIter<std::option::Option<Vote>, 2> as Iterator>::enumerate(move _21) -> [return: bb9, unwind: bb34];
@@ -90,7 +90,7 @@ TEMPLATES = {
 35 goto -> bb27;
 """,
     "retransmit_tick": """
-0 _3 = &((*_1).64: pacemaker::Pacemaker); | _4 = copy ((*_1).21: u64); | _2 = Pacemaker::t_retx(move _3, move _4) -> [return: bb1, unwind continue];
+0 _3 = &((*_1).65: pacemaker::Pacemaker); | _4 = copy ((*_1).21: u64); | _2 = Pacemaker::t_retx(move _3, move _4) -> [return: bb1, unwind continue];
 1 _5 = copy (((*_1).2: api::LocalParams).4: u64); | _7 = std::ops::Range::<usize> { start: const 0_usize, end: const 2_usize }; | _6 = <std::ops::Range<usize> as IntoIterator>::into_iter(move _7) -> [return: bb2, unwind continue];
 2 _8 = move _6; | goto -> bb3;
 3 _10 = &mut _8; | _9 = <std::ops::Range<usize> as Iterator>::next(copy _10) -> [return: bb4, unwind continue];
@@ -115,7 +115,7 @@ TEMPLATES = {
 22 ((*_1).41: [std::option::Option<machine::Retx>; 2])[_12] = move _38; | drop(_28) -> [return: bb3, unwind continue];
 """,
     "rebroadcast": """
-0 _54 = const false; | _53 = const false; | _52 = const false; | _2 = copy ((*_1).12: u64); | ((*_1).69: u64) = move _2; | _3 = copy ((*_1).19: bool); | switchInt(move _3) -> [0: bb1, otherwise: bb34];
+0 _54 = const false; | _53 = const false; | _52 = const false; | _2 = copy ((*_1).12: u64); | ((*_1).70: u64) = move _2; | _3 = copy ((*_1).19: bool); | switchInt(move _3) -> [0: bb1, otherwise: bb34];
 1 _4 = copy ((*_1).20: u64); | _5 = votes::<impl Core>::retry_certificates(copy _1) -> [return: bb2, unwind continue];
 2 _7 = &(*_1); | _6 = Core::same_height(move _7, copy _4) -> [return: bb3, unwind continue];
 3 switchInt(move _6) -> [0: bb34, otherwise: bb4];

@@ -117,12 +117,22 @@ fn terminal_amx_portable_join_retains_funded_parent_and_exact_native_successor()
             let context = decoder(&budget);
             let mut start = AmxChainInitialization::new(&view).unwrap();
             let mut reader = context.with(|| start.complete()).unwrap();
+            let foreign = AllocationBudget::new(budget.limit_bytes());
+            let mut foreign_window = crate::kura::checkpoint_prefix::ProofWindow::new(&foreign);
+            assert!(matches!(
+                context.with(|| reader.source.portable_checkpoint_in(3, &mut foreign_window)),
+                Err(ExecutionAttemptError::Deferred(_))
+            ));
+            assert_eq!(foreign.reserved_bytes(), 0);
             let loan = pressure(&mut reader, &budget);
             assert!(matches!(
                 context.with(|| reader.certified_terminal_amx(3)),
                 Err(ExecutionAttemptError::Deferred(ref cause))
                     if matches!(cause.allocation_refusal(), Some(AllocationRefusal::Capacity { .. }))
             ));
+            let window = &reader.terminal.as_ref().unwrap().portable;
+            assert!(window.belongs_to(&budget));
+            let window_ptr = window.backing().unwrap().as_ptr();
             let join = reader.terminal.as_mut().unwrap().join.as_mut().unwrap();
             let parent = join.parent.as_mut_slice()[0].borrowed();
             let PrefixAuthority::Funded(authority) = parent.authority else {
@@ -139,6 +149,8 @@ fn terminal_amx_portable_join_retains_funded_parent_and_exact_native_successor()
             assert!(terminal.belongs_to(&budget));
             assert_eq!(terminal.block_hash(), fixture.source.committed(3).block_hash());
             assert!(SharedSignedBlock::ptr_eq(terminal.block(), &target));
+            let window = &reader.terminal.as_ref().unwrap().portable;
+            assert_eq!(window.backing().unwrap().as_ptr(), window_ptr);
             let join = reader.terminal.as_mut().unwrap().join.as_mut().unwrap();
             let parent = join.parent.as_mut_slice()[0].borrowed();
             assert!(std::ptr::eq(authority_ptr, parent.authority.material()));
@@ -641,6 +653,7 @@ fn terminal_late_result_slot(gap: bool, cancel: bool) {
         target,
         gap: original_gap,
         join: None,
+        portable: crate::kura::checkpoint_prefix::ProofWindow::new(&budget),
         height: 3,
         delivered: false,
         budget: budget.clone(),
@@ -790,4 +803,64 @@ fn terminal_target_result_slot_refusal_keeps_original_wait_and_refunds_on_cancel
 fn terminal_gap_result_slot_refusal_keeps_original_wait_and_refunds_on_cancel() {
     terminal_late_result_slot(true, false);
     terminal_late_result_slot(true, true);
+}
+
+#[test]
+fn terminal_amx_portable_retry_after_native_gap_rechecks_original_proof() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            use crate::sumeragi::node::{PrepareInputs, prepare};
+            let mut fixture = crate::snapshot::tests::transferred_checkpoint_fixture();
+            fixture.source.commit(Vec::new());
+            fixture
+                .kura
+                .store_block(fixture.source.committed(4).block().clone())
+                .unwrap();
+            let (events, _) = tokio::sync::broadcast::channel(64);
+            let _node = prepare(PrepareInputs {
+                state: fixture.restored.clone(),
+                events,
+                genesis: None,
+                genesis_account: fixture.source.genesis_account().clone(),
+                consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+            })
+            .unwrap();
+            let view = fixture.restored.view();
+            let budget = view.execution_budget();
+            let context = decoder(&budget);
+            let mut start = AmxChainInitialization::new(&view).unwrap();
+            let mut reader = context.with(|| start.complete()).unwrap();
+            let loan = pressure(&mut reader, &budget);
+            assert!(matches!(
+                context.with(|| reader.certified_terminal_amx(4)),
+                Err(ExecutionAttemptError::Deferred(ref cause))
+                    if matches!(cause.allocation_refusal(), Some(AllocationRefusal::Capacity { .. }))
+            ));
+            assert_eq!(reader.prefix.lock().as_ref().unwrap().tip.height(), 3);
+            let target = target_pointer(&reader);
+            drop(loan.lock().unwrap().take());
+            let manifest = fixture
+                .kura_config
+                .store_dir
+                .resolve_relative_path()
+                .join("checkpoint_prefix")
+                .join("manifest.norito");
+            let mut bytes = std::fs::read(&manifest).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(&manifest, &bytes).unwrap();
+            assert!(matches!(
+                context.with(|| reader.certified_terminal_amx(4)),
+                Err(ExecutionAttemptError::Rejected(ChainReadError::Malformed { height: 2, .. }))
+            ));
+            assert_eq!(target_pointer(&reader), target);
+            bytes[0] ^= 1;
+            std::fs::write(&manifest, &bytes).unwrap();
+            let terminal = context.with(|| reader.certified_terminal_amx(4)).unwrap();
+            assert!(terminal.belongs_to(&budget));
+            assert_eq!(terminal.block_hash(), fixture.source.committed(4).block_hash());
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|err| std::panic::resume_unwind(err));
 }

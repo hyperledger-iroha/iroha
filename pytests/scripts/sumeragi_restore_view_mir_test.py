@@ -57,10 +57,10 @@ def test_check_flag_accepts_and_rejects(gate, mir, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("header,before,after", [
     # The view guard `view > self.view` with another comparison.
-    (MAIN, "_41 = Gt(copy _31, move _42);", "_41 = Lt(copy _31, move _42);"),
-    (MAIN, "_41 = Gt(copy _31, move _42);", "_41 = Ge(copy _31, move _42);"),
+    (MAIN, "_44 = Gt(copy _31, move _45);", "_44 = Lt(copy _31, move _45);"),
+    (MAIN, "_44 = Gt(copy _31, move _45);", "_44 = Ge(copy _31, move _45);"),
     # Its operands swapped.
-    (MAIN, "_41 = Gt(copy _31, move _42);", "_41 = Gt(move _42, copy _31);"),
+    (MAIN, "_44 = Gt(copy _31, move _45);", "_44 = Gt(move _45, copy _31);"),
     # The prepare filter `v.view == view` negated.
     (closure(3), "_0 = Eq(move _3, move _4);", "_0 = Ne(move _3, move _4);"),
     # The re-sign as a Commit.
@@ -81,26 +81,29 @@ def test_semantic_mutations_change_the_program(gate, mir, header, before, after)
 @pytest.mark.parametrize("header,before,after", [
     # `high_pqc` cloned from `record.parent_commit_qc` instead of `record.lock`.
     (MAIN, "_35 = &(_2.10: std::option::Option<message::Qc>);", "_35 = &(_2.4: std::option::Option<message::Qc>);"),
+    # Aliases cannot replace either source of the restored pair.
+    (MAIN, "_41 = &(_2.12:", "_41 = &(_2.11:"),
+    (MAIN, "_38 = &(_2.11:", "_38 = &(_2.12:"),
     # The view written from the current view instead of the resumed one.
-    (MAIN, "((*_1).21: u64) = copy _31;", "((*_1).21: u64) = copy _42;"),
+    (MAIN, "((*_1).21: u64) = copy _31;", "((*_1).21: u64) = copy _45;"),
     # The guard reads `Core.height` instead of `Core.view`.
-    (MAIN, "_42 = copy ((*_1).21: u64);", "_42 = copy ((*_1).20: u64);"),
+    (MAIN, "_45 = copy ((*_1).21: u64);", "_45 = copy ((*_1).20: u64);"),
     # The prepare filter against the current view instead of the resumed one.
-    (MAIN, "_73 = &_31;", "_73 = &_42;"),
+    (MAIN, "_76 = &_31;", "_76 = &_45;"),
     # The re-sign gated on the proposal signature.
-    (MAIN, "_75 = &(_2.8: std::option::Option<types::signatures::IndividualWire>);",
-     "_75 = &(_2.6: std::option::Option<types::signatures::IndividualWire>);"),
+    (MAIN, "_78 = &(_2.8: std::option::Option<types::signatures::IndividualWire>);",
+     "_78 = &(_2.6: std::option::Option<types::signatures::IndividualWire>);"),
     # The kept Prepare read from another record field.
-    (MAIN, "_71 = copy (_2.7: std::option::Option<safety::RecordedVote>);",
-     "_71 = copy (_2.5: std::option::Option<safety::RecordedVote>);"),
+    (MAIN, "_74 = copy (_2.7: std::option::Option<safety::RecordedVote>);",
+     "_74 = copy (_2.5: std::option::Option<safety::RecordedVote>);"),
     # A second view write before the guard.
-    (MAIN, "_42 = copy ((*_1).21: u64);", "((*_1).21: u64) = const 0_u64;\n        _42 = copy ((*_1).21: u64);"),
+    (MAIN, "_45 = copy ((*_1).21: u64);", "((*_1).21: u64) = const 0_u64;\n        _45 = copy ((*_1).21: u64);"),
     # A mutable borrow of the record.
-    (MAIN, "_40 = &_2;", "_40 = &mut _2;"),
+    (MAIN, "_43 = &_2;", "_43 = &mut _2;"),
     # The record copied instead of moved into `safety`.
-    (MAIN, "_82 = move _2;", "_82 = copy _2;"),
+    (MAIN, "_85 = move _2;", "_85 = copy _2;"),
     # An unknown callee for `timeout_view`.
-    (MAIN, "_39 = SafetyRecord::timeout_view(move _40)", "_39 = SafetyRecord::frob(move _40)"),
+    (MAIN, "_42 = SafetyRecord::timeout_view(move _43)", "_42 = SafetyRecord::frob(move _43)"),
     # A raw pointer to a Core field.
     (MAIN, "_34 = &mut ((*_1).56: std::option::Option<message::Qc>);",
      "_34 = &raw mut ((*_1).56: std::option::Option<message::Qc>);"),
@@ -108,8 +111,8 @@ def test_semantic_mutations_change_the_program(gate, mir, header, before, after)
     (closure(5), "_9 = machine::sync::<impl Core>::want(copy _16, move _10, move _11, move _12)",
      "_9 = propose::<impl Core>::propose(copy _16)"),
     # A call after the restoration writes that reaches the signer state.
-    (MAIN, "_97 = machine::sync::<impl Core>::want(copy _1, move _98, move _99, copy _94)",
-     "_97 = votes::<impl Core>::try_prepare(copy _1, move _98, move _99, copy _94)"),
+    (MAIN, "_100 = machine::sync::<impl Core>::want(copy _1, move _101, move _102, copy _97)",
+     "_100 = votes::<impl Core>::try_prepare(copy _1, move _101, move _102, copy _97)"),
     # The rebuilt timeout's view replaced by a constant.
     (closure(2), "_4 = copy (_2.0: u64);", "_4 = const 0_u64;"),
 ])

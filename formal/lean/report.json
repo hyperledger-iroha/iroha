@@ -47173,6 +47173,7 @@
     "crates/iroha_data_model/src/runtime/obligation.rs::pub fn check_registration(",
     "crates/iroha_data_model/src/runtime/obligation.rs::pub fn terminal_effects(",
     "crates/iroha_data_model/src/runtime/obligation.rs::pub fn capture(",
+    "crates/iroha_data_model/src/runtime/obligation.rs::fn capture_roots<",
     "crates/iroha_core/src/smartcontracts/ivm/host_profile.rs::pub(crate) fn ensure_new_capture(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn fetch_contract_lifecycle_binding"
    ],
@@ -47458,6 +47459,8 @@
     "crates/iroha_core/src/runtime/retirement/producer.rs::fn selected_needed(",
     "crates/iroha_core/src/runtime/retirement/producer.rs::pub(crate) fn validate_persistence(",
     "crates/iroha_core/src/runtime/retirement/producer.rs::pub(crate) fn record_block(",
+    "crates/iroha_core/src/runtime/native_amx_capture.rs::pub(super) fn retirement_pins(",
+    "crates/iroha_core/src/runtime/native_amx_capture.rs::fn validate_owners(",
     "crates/iroha_core/src/runtime/obligations.rs::pub(crate) fn required_definitions(",
     "crates/iroha_data_model/src/runtime/obligation.rs::pub fn closure("
    ],
@@ -47827,6 +47830,7 @@
     "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
     "crates/iroha_core/src/runtime/taira_activation.rs::impl<'a> Schedule<'a> {",
     "crates/iroha_core/src/runtime/taira_activation.rs::fn sole_instruction(",
+    "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn queue_admits(",
     "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::pub(super) fn check(",
     "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::fn matches_history(",
     "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::const PARENT:",
@@ -47914,7 +47918,7 @@
      "id": "Iroha.Isi.Runtime.ChangeSets.bootstrap_original_history",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {index : List Nat} {who : Iroha.AccountId}\n  {cert : Iroha.Isi.Runtime.ChangeSets.Certificate} {w after : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  w.fam.boundary = none →\n    cert.authorization = Iroha.Isi.Runtime.ChangeSets.committed2536Authority →\n      (Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap c index who cert).run\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                Iroha.Isi.Runtime.ChangeSets.arm c Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap cert\n                  w.fam } =\n          Except.ok ((), after) →\n        cert.plan = Iroha.Isi.Runtime.ChangeSets.committed2536Plan ∧\n          w.fam.height = 2282 ∧ w.fam.signedSchedule = some Iroha.Isi.Runtime.ChangeSets.committed2536Context",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {index : List Nat} {who : Iroha.AccountId}\n  {cert : Iroha.Isi.Runtime.ChangeSets.Certificate} {w after : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  w.fam.boundary = none →\n    cert.authorization = Iroha.Isi.Runtime.ChangeSets.committed2536Authority →\n      (Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap c index who cert).run\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                Iroha.Isi.Runtime.ChangeSets.arm c Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap cert\n                  w.fam } =\n          Except.ok ((), after) →\n        Iroha.Isi.Runtime.ChangeSets.queueOriginAllowed Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap\n              cert =\n            false ∧\n          cert.plan = Iroha.Isi.Runtime.ChangeSets.committed2536Plan ∧\n            w.fam.height = 2282 ∧ w.fam.signedSchedule = some Iroha.Isi.Runtime.ChangeSets.committed2536Context",
      "location": null,
      "axioms": [
       "Classical.choice",

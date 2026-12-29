@@ -347,7 +347,7 @@ fn tc_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     let parent = net.qc(VoteKind::Commit, H - 1, 0, 0, 0x16);
     for justify in [None, Some(&formed[0]), Some(&with_high)] {
         for parent in [None, Some(&parent)] {
-            let digest = att_digest(&net.crypto, justify, parent);
+            let digest = att_digest(&net.crypto, justify, parent, None);
             lines.push(format!(
                 "att {n} {} {} = {}",
                 justify.map_or_else(|| "-".to_owned(), |tc| hex(&enc(tc))),
@@ -507,7 +507,12 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     let fresh = SafetyRecord::fresh(I, epoch(), key.clone(), H, Some(parent.clone()));
     let sign_proposal = |r: &mut SafetyRecord| {
         let p = r.proposal.as_ref().unwrap();
-        let ad = att_digest(crypto, p.justify.as_ref(), r.parent_commit_qc.as_ref());
+        let ad = att_digest(
+            crypto,
+            p.justify.as_ref(),
+            r.parent_commit_qc.as_ref(),
+            p.exclusion.as_deref(),
+        );
         let pre = prop_preimage(&I, &epoch(), H, p.view, &p.block_hash, &ad);
         r.proposal_signature = Some(Signature(net.sign(1, &pre)));
     };
@@ -529,6 +534,7 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     r.proposal = Some(RecordedProposal {
         view: 0,
         block_hash: Hash32([0x51; 32]),
+        exclusion: None,
         justify: None,
     });
     sign_proposal(&mut r);
@@ -548,6 +554,7 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     r.proposal = Some(RecordedProposal {
         view: V + 1,
         block_hash: block,
+        exclusion: None,
         justify: Some(with_high.clone()),
     });
     sign_proposal(&mut r);
@@ -595,6 +602,7 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     x.proposal = Some(RecordedProposal {
         view: 0,
         block_hash: block,
+        exclusion: None,
         justify: Some(with_high.clone()),
     });
     bad.push(x);

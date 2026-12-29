@@ -57,7 +57,7 @@ impl Core {
             // TC rule: re-propose Q's block unchanged, fetching the body if needed.
             Some(q) => {
                 if let Some(block) = self.blocks.get(&q.block_hash).cloned() {
-                    self.propose_block(block, Some(tc));
+                    self.propose_block(block, Some(tc), None);
                 } else {
                     self.repropose = true;
                     let sources = self.signer_keys(q);
@@ -65,6 +65,27 @@ impl Core {
                 }
             }
             None => self.request_build(),
+        }
+    }
+
+    /// Prefer the certified body. After an unanswered fetch, a second verified
+    /// quorum can permit fresh work while the fetch continues. A timer alone
+    /// cannot authorize a replacement. The first successful reservation wins.
+    pub(super) fn retry_excluded_high(&mut self, hash: Hash32) {
+        if self.repropose
+            && self.build == Build::Idle
+            && self.now >= self.t_enter.saturating_add(self.local.fetch_retry)
+            && self.high_tc.as_ref().is_some_and(|tc| {
+                tc.view.checked_add(1) == Some(self.view)
+                    && tc.high_pqc.as_ref().is_some_and(|q| q.block_hash == hash)
+                    && self
+                        .alternate_tc
+                        .as_deref()
+                        .is_some_and(|w| tc.permits_fresh_with(w))
+            })
+            && !cfg!(sumeragi_mutation = "ML44")
+        {
+            self.request_build();
         }
     }
 
@@ -380,11 +401,31 @@ impl Core {
             return;
         }
         self.proposal_admission = Some((body.hash(&*self.crypto), admission));
-        self.propose_block(body, justify);
+        let exclusion = if let Some(tc) = justify.as_ref().filter(|tc| tc.high_pqc.is_some()) {
+            let Some(witness) = self
+                .alternate_tc
+                .as_ref()
+                .filter(|w| tc.permits_fresh_with(w))
+            else {
+                if !cfg!(sumeragi_mutation = "MS10a") {
+                    return;
+                }
+                return self.propose_block(body, justify, None);
+            };
+            Some(witness.clone())
+        } else {
+            None
+        };
+        self.propose_block(body, justify, exclusion);
     }
 
     /// Record, sign and broadcast a proposal of `block`, then accept it (§6.10 rule 3, SR1).
-    fn propose_block(&mut self, block: AvailableBody, justify: Option<TimeoutCert>) {
+    fn propose_block(
+        &mut self,
+        block: AvailableBody,
+        justify: Option<TimeoutCert>,
+        exclusion: Option<Box<TimeoutCert>>,
+    ) {
         let Some(me) = self.leader_eligible() else {
             return;
         };
@@ -399,6 +440,7 @@ impl Core {
                 previous.view != self.view
                     || previous.block_hash != bh
                     || previous.justify != justify
+                    || previous.exclusion != exclusion
             }) {
                 record.proposal_signature = None;
             }
@@ -406,21 +448,33 @@ impl Core {
                 view: self.view,
                 block_hash: bh,
                 justify: justify.clone(),
+                exclusion: exclusion.clone(),
             });
         }
         self.persist();
-        self.send_proposal(me, block, justify);
+        self.send_proposal(me, block, justify, exclusion);
     }
 
     /// Sign and broadcast the proposal of `block` in `(h, view)` (after its record), then
     /// handle it as an accepted proposal.
-    fn send_proposal(&mut self, me: Me, block: AvailableBody, justify: Option<TimeoutCert>) {
+    fn send_proposal(
+        &mut self,
+        me: Me,
+        block: AvailableBody,
+        justify: Option<TimeoutCert>,
+        exclusion: Option<Box<TimeoutCert>>,
+    ) {
         let parent_qc = self
             .safety
             .as_ref()
             .and_then(|record| record.parent_commit_qc.clone());
         let bh = block.hash(&*self.crypto);
-        let ad = preimage::att_digest(&*self.crypto, justify.as_ref(), parent_qc.as_ref());
+        let ad = preimage::att_digest(
+            &*self.crypto,
+            justify.as_ref(),
+            parent_qc.as_ref(),
+            exclusion.as_deref(),
+        );
         let msg = preimage::prop_preimage(
             &self.instance,
             &self.cfg.epoch.id,
@@ -437,6 +491,7 @@ impl Core {
                     proposal.view == self.view
                         && proposal.block_hash == bh
                         && proposal.justify == justify
+                        && proposal.exclusion == exclusion
                 })
             })
             .and_then(|record| record.proposal_signature.clone());
@@ -518,6 +573,7 @@ impl Core {
             view: self.view,
             header: block.header().clone(),
             justify,
+            exclusion,
             parent_qc,
             sig,
         };
@@ -609,7 +665,7 @@ impl Core {
         let Some(block) = self.blocks.get(&bh).cloned() else {
             return;
         };
-        self.send_proposal(me, block, recorded.justify);
+        self.send_proposal(me, block, recorded.justify, recorded.exclusion);
     }
 
     /// The re-proposal's body arrived (§6.10 rule 2).
@@ -626,7 +682,7 @@ impl Core {
             return;
         };
         if tc.view.checked_add(1) == Some(self.view) {
-            self.propose_block(block, Some(tc));
+            self.propose_block(block, Some(tc), None);
         }
     }
 }

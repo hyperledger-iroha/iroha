@@ -251,7 +251,7 @@ def insert_callers(mir):
 
 INSERT_CALLERS = [
     "on_timeout bb27 | move _59",
-    "restore_round bb62 | copy _125",
+    "restore_round bb63 | copy _128",
     "sign_timeout bb35 | move _62",
 ]
 
@@ -271,15 +271,15 @@ OWN_PROGRAMS = {
 }
 FREE_PROGRAMS = {"usizeOf": ("usize_of", "_1: u32")}
 RESTORE = ("restart.rs", "restore_round", "_1: &mut Core, _2: SafetyRecord")
-RESTORE_BLOCKS = ("bb5", "bb36", "bb37", "bb60", "bb61", "bb62")
+RESTORE_BLOCKS = ("bb5", "bb37", "bb38", "bb61", "bb62", "bb63")
 # Every use of the locals carrying the restored timeout, by block.
 RESTORE_LOCALS = {
-    "_8": ("bb5", "bb37", "bb45"),
-    "_65": ("bb37", "bb43", "bb60"),
-    "_66": ("bb36", "bb37"),
-    "_119": ("bb60", "bb61", "bb62"),
-    "_120": ("bb60",),
-    "_125": ("bb62",),
+    "_8": ("bb5", "bb38", "bb46"),
+    "_68": ("bb38", "bb44", "bb61"),
+    "_69": ("bb37", "bb38"),
+    "_122": ("bb61", "bb62", "bb63"),
+    "_123": ("bb61",),
+    "_128": ("bb63",),
 }
 ENTER = ("round.rs", "enter_height", "_1: &mut Core, _2: u64, _3: bool")
 ENTER_BLOCKS = ("bb33", "bb35", "bb36", "bb37")
@@ -327,7 +327,7 @@ RAW_ROWS = {
         "bb7": ("_18 = move _2;",),
     },
     ("restart.rs", "restore_round", "_1: &mut Core, _2: SafetyRecord"): {
-        "bb36": ("_67 = &(_2.9: std::option::Option<safety::RecordedTimeout>);",),
+        "bb37": ("_70 = &(_2.9: std::option::Option<safety::RecordedTimeout>);",),
     },
     ("restart.rs", "blank", None): {
         "bb22": ("_50 = &(_7.1: types::Committee);",),
@@ -339,8 +339,8 @@ RAW_ROWS = {
     # `on_verified_tc(tc, _)` hands `tc.high_pqc` to `on_qc` and computes from `tc.view`.
     ("timeout.rs", "on_verified_tc", "_1: &mut Core, _2: TimeoutCert, _3: bool"): {
         "bb0": ("_6 = copy (_2.3: u64);",),
-        "bb10": ("_17 = &(_2.6: std::option::Option<message::Qc>);",),
-        "bb13": ("_23 = copy (_2.3: u64);",),
+        "bb29": ("_37 = &(_2.6: std::option::Option<message::Qc>);",),
+        "bb32": ("_43 = copy (_2.3: u64);",),
     },
 }
 # Parameters never assigned or mutably borrowed in these functions (normal and cleanup blocks).
@@ -494,14 +494,14 @@ bb0: _2 = <usize as TryFrom<u32>>::try_from(copy _1) => bb1;
 bb1: _0 = std::result::Result::<usize, TryFromIntError>::unwrap_or(move _2, const core::num::<impl usize>::MAX) => bb2;
 bb2: return;""",
     'restoreInsert': """bb5: _8 = copy ((_9 as Some).0: machine::Me); _15 = &SafetyRecord.lock; _14 = @Option::<Qc>::iter(move _15) => bb6;
-bb36: _67 = &SafetyRecord.timeout; _66 = <@Option<RecordedTimeout> as Clone>::clone(move _67) => bb37;
-bb37: _69 = &_8; _68 = {closure restore_round::{closure#2}} { self: copy _1, me: move _69 }; _65 = @Option::<RecordedTimeout>::and_then::<TimeoutVote, {closure restore_round::{closure#2}}>(move _66, move _68) => bb38;
-bb60: _133 = const false; _120 = move _65; _122 = &(*_1); _123 = &_100; _121 = {closure restore_round::{closure#7}} { self: move _122, h0: move _123 }; _119 = @Option::<TimeoutVote>::filter::<{closure restore_round::{closure#7}}>(move _120, move _121) => bb61;
-bb61: _124 = discriminant(_119); switchInt(move _124) -> [1: bb62, 0: bb63, otherwise: bb12];
-bb62: _125 = move ((_119 as Some).0: message::TimeoutVote); _126 = timeout::<impl Core>::timeout_insert(copy _1, copy _125) => bb89;""",
-    'enterReset': """bb33: Core.votes = move _54; _103 = const true; _58 = @Option::<TimeoutVote>::None; _60 = &HeightConfig.committee; _59 = Committee::n(move _60) => bb35;
-bb35: _103 = const false; _57 = std::vec::from_elem::<@Option<TimeoutVote>>(move _58, move _59) => bb36;
-bb36: _103 = const false; drop(Core.timeouts) => bb37;
+bb37: _70 = &SafetyRecord.timeout; _69 = <@Option<RecordedTimeout> as Clone>::clone(move _70) => bb38;
+bb38: _72 = &_8; _71 = {closure restore_round::{closure#2}} { self: copy _1, me: move _72 }; _68 = @Option::<RecordedTimeout>::and_then::<TimeoutVote, {closure restore_round::{closure#2}}>(move _69, move _71) => bb39;
+bb61: _136 = const false; _123 = move _68; _125 = &(*_1); _126 = &_103; _124 = {closure restore_round::{closure#7}} { self: move _125, h0: move _126 }; _122 = @Option::<TimeoutVote>::filter::<{closure restore_round::{closure#7}}>(move _123, move _124) => bb62;
+bb62: _127 = discriminant(_122); switchInt(move _127) -> [1: bb63, 0: bb64, otherwise: bb12];
+bb63: _128 = move ((_122 as Some).0: message::TimeoutVote); _129 = timeout::<impl Core>::timeout_insert(copy _1, copy _128) => bb90;""",
+    'enterReset': """bb33: Core.votes = move _54; _104 = const true; _58 = @Option::<TimeoutVote>::None; _60 = &HeightConfig.committee; _59 = Committee::n(move _60) => bb35;
+bb35: _104 = const false; _57 = std::vec::from_elem::<@Option<TimeoutVote>>(move _58, move _59) => bb36;
+bb36: _104 = const false; drop(Core.timeouts) => bb37;
 bb37: Core.timeouts = move _57; _61 = @Option::<Qc>::None; drop(Core.high_pqc) => bb39;""",
     'blankPool': """bb22: _50 = &HeightConfig.committee; _49 = Committee::n(move _50) => bb23;
 bb37: _113 = @Option::<TimeoutVote>::None; _112 = std::vec::from_elem::<@Option<TimeoutVote>>(move _113, copy _49) => bb38;

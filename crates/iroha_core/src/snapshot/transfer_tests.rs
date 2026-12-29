@@ -80,22 +80,6 @@ fn transferred_checkpoint_fixture_with_da(include_da: bool) -> TransferredCheckp
         source
     };
     let key = checked_random_snapshot_keypair();
-    try_write_snapshot(source.state(), &snapshot_store, &key, TEST_CHUNK_SIZE).unwrap();
-    let original_snapshot = canonical_state_snapshot_bytes_for_tests(source.state());
-    let name = std::fs::read_to_string(snapshot_store.join(SNAPSHOT_CURRENT_FILE_NAME)).unwrap();
-    let committed_ms = source.committed(2).block_time_ms();
-    checkpoint_store::keep(
-        &snapshot_store,
-        &snapshot_store
-            .join(SNAPSHOT_GENERATIONS_DIR_NAME)
-            .join(name.trim_end()),
-        2,
-        committed_ms,
-        defaults::snapshot::MAX_PAYLOAD_BYTES,
-        TEST_CHUNK_SIZE,
-    )
-    .unwrap();
-    source.commit(Vec::new());
     let mut snapshot_config = Config {
         mode: Mode::ReadWrite,
         create_every_ms: defaults::snapshot::CREATE_EVERY.into(),
@@ -108,6 +92,11 @@ fn transferred_checkpoint_fixture_with_da(include_da: bool) -> TransferredCheckp
         signing_private_key: None,
         upgrade_checkpoint: iroha_config::parameters::user::SnapshotUpgradeCheckpoint::default(),
     };
+    source
+        .retain_snapshot_for_transfer_test(&snapshot_config, &key)
+        .unwrap();
+    let original_snapshot = canonical_state_snapshot_bytes_for_tests(source.state());
+    source.commit(Vec::new());
     let output = directory.path().join("transfer");
     let mut kura_config = kura_config_for_snapshot_test(&output.join("kura"), nonzero!(1_usize));
     let manifest = transfer::export_checkpoint(

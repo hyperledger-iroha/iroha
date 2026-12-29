@@ -2,6 +2,7 @@
 //! Fund each array before its first element. The nested buffers and their
 //! charges move into the retained graph without a second payload copy.
 
+mod fixed;
 mod space;
 
 use super::*;
@@ -14,7 +15,12 @@ use space::space;
 type Ledger = ChargedBuffer<AllocationCharge>;
 
 fn invalid() -> json::Error {
-    json::Error::Message("unknown, repeated or noncanonical Global AMX field".into())
+    json::Error::WithPos {
+        msg: "unknown, repeated or noncanonical Global AMX field",
+        byte: 0,
+        line: 1,
+        col: 1,
+    }
 }
 
 fn next_key<'a>(map: &mut json::MapVisitor<'a, '_>) -> Result<Option<&'a str>, json::Error> {
@@ -35,20 +41,6 @@ fn digest(parser: &mut Parser<'_>) -> Result<[u8; 32], json::Error> {
     let text =
         parser.parse_string_with_buffer(|n| (n == 64).then_some([0u8; 64]).ok_or_else(invalid))?;
     <[u8; 32]>::from_json_key_text(std::str::from_utf8(&text).map_err(|_| invalid())?)
-}
-
-// Closed fields own no backing storage. Bound the model decoders' temporary
-// strings and byte sequences before parsing. The longest string is a checked
-// NetworkId literal and the largest sequence is a 32-byte authorization digest.
-const NETWORK_BYTES: usize = "hash:".len() + 2 * iroha_crypto::Hash::LENGTH + "#".len() + 4;
-fn fixed<T: JsonDeserialize + Copy>(parser: &mut Parser<'_>) -> Result<T, json::Error> {
-    let mut lookahead = *parser;
-    let raw = lookahead.raw_value_slice()?;
-    let n = raw.len();
-    let limits =
-        json::JsonPreflightLimits::new(n, n, NETWORK_BYTES + 2, NETWORK_BYTES, n, 32, n, n, n, n);
-    json::preflight_slice(raw.as_bytes(), limits).map_err(|_| invalid())?;
-    T::json_deserialize(parser)
 }
 
 fn destination<T>(
@@ -229,7 +221,7 @@ fn transaction(
                 })?);
             }
             "decided" if decided.is_none() => {
-                decided = Some(map.parse_value_with_parser(fixed::<Option<AmxDecidedV1>>)?)
+                decided = Some(map.parse_value_with_parser(fixed::decision)?)
             }
             _ => return Err(invalid().into()),
         }

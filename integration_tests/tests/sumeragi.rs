@@ -1,7 +1,11 @@
 //! Sumeragi on real peers (`specs/sumeragi_goals.md` S4): four validators over P2P commit
 //! transactions, restart, survive a crashed leader, and recover a held observer transport.
+#[path = "sumeragi/full_capacity.rs"]
+mod full_capacity;
 #[path = "kagemusha_network_setup.rs"]
 mod kagemusha_network_setup;
+#[path = "sumeragi/portable_recovery.rs"]
+mod portable_recovery;
 
 use std::time::{Duration, Instant};
 

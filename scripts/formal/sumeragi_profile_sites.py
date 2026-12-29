@@ -1565,7 +1565,7 @@ def _replay_footprint(item: Item, row: dict) -> str | None:
     prefix = {
         "bb0": ["_4 = &((*_1).54: machine::votes::Pools);",
                 "_3 = Pools::len(move _4) -> [return: bb1, unwind continue];"],
-        "bb1": ["_6 = &(((*_1).70: machine::prepare_replay::PrepareReplay).0: std::vec::Vec<message::Vote>);",
+        "bb1": ["_6 = &(((*_1).71: machine::prepare_replay::PrepareReplay).0: std::vec::Vec<message::Vote>);",
                 "_5 = std::vec::Vec::<Vote>::len(move _6) -> [return: bb2, unwind continue];"],
         "bb2": ["_7 = AddWithOverflow(copy _3, copy _5);",
                 'assert(!move (_7.1: bool), "attempt to compute `{} + {}`, which would overflow", '

@@ -1,0 +1,8 @@
+_5 = InstructionExecutionProfile::Runtime;
+_6 = std::option::Option::<&executor::ContractRuntimeExecutionContext>::None;
+_0 = executor::Executor::execute_instruction_with_profile_and_contract_runtime_context(copy _1, copy _2, copy _3, copy _4, move _5, move _6) -> [return: bb1, unwind continue];
+return;
+_7 = std::option::Option::<AttachmentExecution<'_, '_, '_>>::None;
+_8 = std::option::Option::<SignedSwapDebit>::None;
+_0 = executor::Executor::execute_instruction_with_policy_context(copy _1, copy _2, copy _3, copy _4, copy _5, copy _6, move _7, move _8) -> [return: bb1, unwind continue];
+return;

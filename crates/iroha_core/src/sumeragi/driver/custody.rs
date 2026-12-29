@@ -23,8 +23,8 @@
 //! (1 GiB). The store's own limit is `B + M` and is shared with it through [`BodyCapacity`], so
 //! its check (a defence against foreign writers) never fires before the ledger's.
 //!
-//! A stored body is kept until its height is applied, with one exception: the lock-superseded
-//! release (§7.4 body durability, [`releasable`]). When a safety record of height `h` carrying the
+//! A body stays until its height is applied or a durable record permits release
+//! (§7.4 body durability, [`releasable`]). When a safety record of height `h` carrying the
 //! lock `L` is durable, a stored body of height `h` is released if it is not `L`'s block, not the
 //! block of the record's TC high `PrepareQC`, not a body the core still keeps
 //! ([`Core::keeps_body`]), and this node signed it (as proposer or Prepare voter, with any key) at
@@ -35,12 +35,14 @@
 //! (a reservation counts, signed or not). A restored body counts as signed at an unknown view
 //! unless the sole signing key's authenticated record bounds all reservations at its height.
 //! The release is queued only once the record is
-//! durable, so a crash never leaves this node a signer above its durable lock without the body.
+//! durable, so the release evidence survives a crash.
 //! Every later lock certifies a committed block (§7.5), so its commit-view Prepare signers never
 //! release it (`formal/lean/Sumeragi/BodyRetention.lean`).
 //!
-//! TODO(EX): bodies signed above the lock at a height that forms no certificate are retained
-//! until apply; a per-height bound needs the exclusion rule (`specs/sumeragi.md` §15 Q2).
+//! Under sustained pressure a durable timeout quorum also covers finite signing views
+//! through its own view, except for its high block. An earlier commit would require
+//! that very high block. Core retains the latest and contrary timeout certificates
+//! so a delayed PrepareQC cannot force a released block (§7.4, TimeoutExclusion).
 //! TODO: while a class has no room the core still re-fetches its refused bodies on every fetch
 //! retry; dropping those `FetchPayload`/`AcquirePayload` effects would save bulk bandwidth.
 
@@ -166,6 +168,7 @@ pub struct RecordLock {
     height: u64,
     lock: Option<(u64, Hash32)>,
     tc_high: Option<Hash32>,
+    tc_view: Option<u64>,
 }
 
 impl RecordLock {
@@ -179,6 +182,23 @@ impl RecordLock {
                 .as_ref()
                 .filter(|qc| qc.height == height)
                 .map(|qc| (qc.view, qc.block_hash)),
+            tc_view: record
+                .high_tc
+                .as_ref()
+                .filter(|tc| {
+                    tc.instance == record.instance
+                        && tc.epoch == record.epoch
+                        && tc.height == height
+                        && tc.view != UNKNOWN_VIEW
+                        && tc.high_pqc.as_ref().is_none_or(|q| {
+                            q.kind == iroha_sumeragi::message::VoteKind::Prepare
+                                && q.height == height
+                                && q.instance == record.instance
+                                && q.epoch == record.epoch
+                                && q.view <= tc.view
+                        })
+                })
+                .map(|tc| tc.view),
             tc_high: record
                 .high_tc
                 .as_ref()
@@ -237,6 +257,9 @@ pub struct BodyLedger {
     entries: BTreeMap<(u64, Hash32), u64>,
     total: u64,
     refused: u64,
+    /// Height and earliest TC view for pressure recovery. Give delayed collectors
+    /// one committee rotation after the first actual admission refusal.
+    pressure: Option<(u64, u64)>,
     /// An upper bound on the signed view of each stored body that may have been signed.
     signed: BTreeMap<(u64, Hash32), u64>,
     /// An upper bound on signed views of absent bodies, one entry per unapplied height.
@@ -262,6 +285,7 @@ impl BodyLedger {
             entries: BTreeMap::new(),
             total: 0,
             refused: 0,
+            pressure: None,
             signed: BTreeMap::new(),
             absent_signed: BTreeMap::new(),
             locks: BTreeMap::new(),
@@ -385,6 +409,9 @@ impl BodyLedger {
             entry.remove();
         }
         self.absent_signed.retain(|h, _| *h > height);
+        if self.pressure.is_some_and(|(h, _)| h <= height) {
+            self.pressure = None;
+        }
     }
 
     /// A safety record was queued at `seq`, replacing the queued record `superseded` of its
@@ -423,7 +450,7 @@ impl BodyLedger {
         self.locks.remove(&seq);
     }
 
-    /// Every write up to `durable` is durable: apply the lock-superseded release (§7.4 body
+    /// Every write up to `durable` is durable: apply the lock and timeout releases (§7.4 body
     /// durability) its records allow. `keeps` is the core's [`Core::keeps_body`]. Returns
     /// `(height, hashes)` per release, credited now (it is ahead of every later body write).
     pub fn durable(
@@ -441,16 +468,30 @@ impl BodyLedger {
             if lock.height <= applied {
                 continue;
             }
+            let through = lock.tc_view.filter(|view| {
+                !cfg!(all(test, sumeragi_core_mutation = "HC1111"))
+                    && self
+                        .pressure
+                        .is_some_and(|(height, first)| height == lock.height && *view >= first)
+            });
             let hashes: Vec<Hash32> = self
                 .entries
                 .range((lock.height, Hash32([0; 32]))..=(lock.height, Hash32([u8::MAX; 32])))
                 .map(|(&(_, hash), _)| hash)
                 .filter(|hash| {
+                    let signed = self.signed.get(&(lock.height, *hash)).copied();
+                    // A timeout quorum covers only known reservations through
+                    // its own view. All three pins in releasable still apply.
+                    let uncovered = signed.filter(|view| {
+                        through.is_none_or(|end| {
+                            !cfg!(all(test, sumeragi_core_mutation = "HC1112")) && *view > end
+                        })
+                    });
                     releasable(
                         lock.lock,
                         lock.tc_high,
                         keeps(lock.height, hash),
-                        self.signed.get(&(lock.height, *hash)).copied(),
+                        uncovered,
                         hash,
                     )
                 })
@@ -512,7 +553,7 @@ impl BodyLedger {
         self.refused
     }
 
-    /// Bodies dropped so far by the lock-superseded release (§7.4 body durability).
+    /// Bodies dropped so far on a durable record (§7.4 body durability).
     pub fn released(&self) -> u64 {
         self.released
     }
@@ -583,6 +624,14 @@ fn refuses(
     let certified = ledger.held_bytes(&core.certified_bodies());
     let admitted = ledger.admits(class, height == applied.saturating_add(1), len, certified);
     if !admitted {
+        if class == CustodyClass::Proposal && ledger.pressure.is_none() {
+            let status = core.status();
+            if height == status.height && !status.awaiting {
+                let rotation =
+                    u64::try_from(core.height_config().committee.n()).unwrap_or(u64::MAX);
+                ledger.pressure = Some((height, status.view.saturating_add(rotation)));
+            }
+        }
         iroha_logger::debug!(
             height,
             ?class,
@@ -799,6 +848,103 @@ mod tests {
         );
     }
 
+    /// An earlier or failed record cannot free space. A covering timeout
+    /// preserves reservations beyond its view, unknown views, and all live pins.
+    #[test]
+    fn pressure_requires_durable_coverage_and_keeps_pins() {
+        let mut ledger = ledger(16 * M);
+        let peers = iroha_sumeragi::testing::FakeValidators::new(4, 1, None);
+        let (old, future, unknown, high, locked, kept) = (h(1), h(2), h(3), h(4), h(5), h(6));
+        for (i, (hash, view)) in [
+            (old, 7),
+            (future, 8),
+            (unknown, UNKNOWN_VIEW),
+            (high, 5),
+            (locked, 4),
+            (kept, 6),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ledger.store(5, hash, M);
+            route(
+                &mut ledger,
+                i as u64 + 1,
+                None,
+                &record(5, Some((view, hash)), None),
+            );
+        }
+        let mut r = record(5, None, Some((4, locked)));
+        let certificate = |view| {
+            peers.tc(
+                &Hash32::ZERO,
+                5,
+                view,
+                &[(0, Some(qc(5, 5, high))), (1, None), (2, None)],
+            )
+        };
+        let keep = |_: u64, hash: &Hash32| *hash == kept;
+        r.high_tc = Some(certificate(7));
+        route(&mut ledger, 7, None, &r);
+        assert!(ledger.durable(7, 0, keep).is_empty());
+        ledger.pressure = Some((5, 7));
+        r.high_tc = Some(certificate(6));
+        route(&mut ledger, 8, None, &r);
+        assert!(ledger.durable(8, 0, keep).is_empty());
+        r.high_tc = Some(certificate(7));
+        r.high_tc.as_mut().unwrap().height += 1;
+        route(&mut ledger, 9, None, &r);
+        assert!(ledger.durable(9, 0, keep).is_empty());
+        r.high_tc = Some(certificate(7));
+        route(&mut ledger, 10, None, &r);
+        ledger.superseded(10);
+        route(&mut ledger, 11, None, &r);
+        assert!(ledger.durable(10, 0, keep).is_empty());
+        assert_eq!(
+            ledger.durable(11, 0, keep),
+            vec![(5, vec![old])],
+            "timeout release must retain newer and unknown reservations and all pins"
+        );
+        assert_eq!(ledger.total(), 5 * M);
+        ledger.retire_through(5);
+        assert!(ledger.pressure.is_none());
+    }
+
+    /// Repeated complete fills at the production entry limit leave the same
+    /// certified reserve and reclaim space without extending the byte limit.
+    #[test]
+    fn repeated_full_entry_pressure_reclaims_only_covered_reservations() {
+        let mut ledger = ledger(24 * M);
+        let peers = iroha_sumeragi::testing::FakeValidators::new(4, 1, None);
+        let slots = MAX_STORED_BODIES - RESERVE_RECORDS as usize;
+        let mut seq = 0;
+        ledger.pressure = Some((5, 4));
+        for view in 4..7 {
+            for i in 0..slots {
+                let mut hash = Hash32::ZERO;
+                hash.0[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                assert!(ledger.admits(CustodyClass::Proposal, true, 1, 0));
+                ledger.store(5, hash, 1);
+                seq += 1;
+                route(
+                    &mut ledger,
+                    seq,
+                    Some(seq - 1),
+                    &record(5, Some((view, hash)), None),
+                );
+            }
+            assert!(!ledger.admits(CustodyClass::Proposal, true, 1, 0));
+            assert!(ledger.admits(CustodyClass::Certified, true, M, 0));
+            let mut r = record(5, None, None);
+            r.high_tc = Some(peers.tc(&Hash32::ZERO, 5, view, &[(0, None), (1, None), (2, None)]));
+            seq += 1;
+            route(&mut ledger, seq, Some(seq - 1), &r);
+            assert_eq!(ledger.durable(seq, 0, |_, _| false)[0].1.len(), slots);
+            assert!(ledger.is_empty());
+            assert_eq!(ledger.limit(), 24 * M);
+        }
+    }
+
     /// The lock-superseded release (§7.4 body durability) spares the lock and TC blocks and kept
     /// bodies; a signed body goes only under a lock above its signed views; an unsigned one goes.
     #[test]
@@ -873,6 +1019,7 @@ mod tests {
         proposal.proposal = Some(RecordedProposal {
             view: 0,
             block_hash: y,
+            exclusion: None,
             justify: None,
         });
         route(&mut ledger, 7, None, &proposal);

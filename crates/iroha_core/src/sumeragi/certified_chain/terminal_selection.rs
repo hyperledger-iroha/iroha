@@ -245,11 +245,32 @@ pub(super) struct TerminalSelection<'kura> {
     target: OriginalReceipt<'kura>,
     gap: Option<OriginalReceipt<'kura>>,
     join: Option<SealedJoin>,
+    portable: crate::kura::checkpoint_prefix::ProofWindow,
     height: u64,
     delivered: bool,
     budget: AllocationBudget,
 }
 impl<'kura> TerminalSelection<'kura> {
+    // After H+1 moves into the native cursor the parent slot is empty. The
+    // immutable proof inputs still have to survive a later terminal retry.
+    #[inline(never)]
+    fn recheck_portable<V: StateReadOnly + ?Sized>(
+        &mut self,
+        view: &'kura V,
+    ) -> Result<(), ExecutionAttemptError<ChainReadError>> {
+        let Some(join) = &self.join else {
+            return Ok(());
+        };
+        let height = self.height;
+        let sealed = ChainSource::State(view)
+            .portable_checkpoint_in(height, &mut self.portable)?
+            .ok_or(ChainReadError::NotInView { height })?;
+        if portable_proof_source(&sealed) != join.identity {
+            return Err(ChainReadError::HeaderMismatch { height }.into());
+        }
+        Ok(())
+    }
+
     /// Rewalk a portable proof on every retry, or use the original audited archive.
     /// The first native successor is the target or the first gap, decoded only once.
     #[inline(never)]
@@ -276,7 +297,7 @@ impl<'kura> TerminalSelection<'kura> {
             )
         } else {
             sealed = ChainSource::State(view)
-                .portable_checkpoint(self.height)?
+                .portable_checkpoint_in(self.height, &mut self.portable)?
                 .ok_or(ChainReadError::NotInView {
                     height: self.height,
                 })?;
@@ -540,6 +561,7 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
                 target: OriginalReceipt::new(view, height, budget)?,
                 gap: None,
                 join: None,
+                portable: crate::kura::checkpoint_prefix::ProofWindow::new(budget),
                 height,
                 delivered: false,
                 budget: budget.clone(),
@@ -583,6 +605,11 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
             } else {
                 self.install_genesis_prefix(&mut cursor)?;
             }
+        } else if self.root.archived().is_none()
+            && let Some(terminal) = &mut self.terminal
+            && terminal.join.is_some()
+        {
+            terminal.recheck_portable(view)?;
         }
         let prefix = cursor.as_mut().expect("authenticated original cursor");
         self.terminal
