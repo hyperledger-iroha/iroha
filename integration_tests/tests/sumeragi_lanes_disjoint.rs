@@ -163,15 +163,19 @@ fn disjoint_genesis(
 }
 
 /// Check signer ownership on the original observed processes, including global lane observers.
-fn ready_frontiers(network: &Network, peers: &[&NetworkPeer]) -> Result<[u64; 2]> {
+fn ready_frontiers(
+    network: &Network,
+    peers: &[(&NetworkPeer, iroha::client::Client)],
+) -> Result<[u64; 2]> {
     ensure!(!peers.is_empty(), "no peers selected for lane progress");
     let mut minimum = [u64::MAX; 2];
     let mut expected_records = [None, None];
-    for peer in peers {
+    let observations = poll_lane_participants(peers, |(_, client)| client.get_sumeragi_lanes());
+    for ((peer, _), statuses) in peers.iter().zip(observations) {
         let key = peer
             .bls_public_key()
             .ok_or_else(|| eyre!("missing BLS key"))?;
-        let statuses = peer.client().client().get_sumeragi_lanes()?;
+        let statuses = statuses?;
         ensure!(statuses.len() == LANES.len(), "unexpected lane population");
         for (ordinal, lane) in LANES.into_iter().enumerate() {
             let status = statuses
@@ -232,26 +236,30 @@ fn wait_frontiers_with_stopped(
     at_least: [u64; 2],
     stopped: &[NetworkPeer],
 ) -> Result<[u64; 2]> {
+    let deadline = Instant::now() + Duration::from_secs(120);
     let peers: Vec<_> = network
         .all_peers()
         .filter(|peer| !stopped.iter().any(|stopped| stopped.id() == peer.id()))
+        .map(|peer| (peer, peer.client().client().with_request_deadline(deadline)))
         .collect();
     ensure!(!peers.is_empty(), "no peers selected for lane progress");
-    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         match ready_frontiers(network, &peers) {
             Ok(frontiers)
-                if frontiers
-                    .iter()
-                    .zip(at_least)
-                    .all(|(actual, required)| *actual >= required) =>
+                if Instant::now() < deadline
+                    && frontiers
+                        .iter()
+                        .zip(at_least)
+                        .all(|(actual, required)| *actual >= required) =>
             {
                 return Ok(frontiers);
             }
             observation if Instant::now() >= deadline => {
                 bail!("disjoint lane progress failed: {observation:?}; required {at_least:?}")
             }
-            _ => std::thread::sleep(Duration::from_millis(200)),
+            _ => std::thread::sleep(
+                Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())),
+            ),
         }
     }
 }
@@ -574,6 +582,14 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         )) {
             started?;
         }
+        // A restarted Torii listener can serve the pre-stop State while Kura
+        // catches up. Require every returning seat to install the independent
+        // payment before measuring progress on the original pending carrier.
+        wait_for_applied(
+            &network,
+            independent_height,
+            Instant::now() + network.sync_timeout(),
+        )?;
         let recovered = wait_frontiers(&network, [after[0] + 1, after[1]])?;
         // Finality is for the exact original pending carrier, with no replay submission.
         running_peer(&network)?
