@@ -899,9 +899,9 @@ fn hosted_http_concurrency_limit_uses_single_portable_vm_budget() {
     assert_eq!(manager.hosted_http_concurrency_limit(), 1);
 }
 #[test]
-fn inrou_startup_qualification_rejects_configuration_drift() {
-    let mut config =
-        test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime-prequalified"));
+fn inrou_startup_qualification_rejects_configuration_drift() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let mut config = test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?);
     config.production_mode = false;
     config.inrou = iroha_config::parameters::actual::SoracloudRuntimeInrou::default();
     let mut manager = SoracloudRuntimeManager::new(config.clone(), test_state())
@@ -920,6 +920,7 @@ fn inrou_startup_qualification_rejects_configuration_drift() {
             .contains("changed after startup qualification")
     );
     assert_eq!(manager.inrou_startup_checked_config, Some(config));
+    Ok(())
 }
 #[test]
 fn inrou_startup_qualification_failure_never_publishes_a_qualification() {
@@ -1539,7 +1540,7 @@ async fn the_reconcile_task_checks_unproven_custody_again() -> Result<()> {
 fn a_refused_submission_is_the_condition_of_the_node_while_it_lasts() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
     let mut config = test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?);
-    config.inrou.enabled = false;
+    config.inrou = iroha_config::parameters::actual::SoracloudRuntimeInrou::default();
     let manager = SoracloudRuntimeManager::new(config, test_state())
         .with_mutation_sink(Arc::new(RefusingRuntimeMutationSink));
     let condition_after_pass = || -> Result<Option<String>> {
@@ -3009,6 +3010,7 @@ struct LocalInrouWorkerFixture {
     _temp_dir: tempfile::TempDir,
 }
 
+#[cfg(unix)]
 impl LocalInrouWorkerFixture {
     fn child_is_running(&self) -> Result<bool> {
         Ok(Command::new("sh")
@@ -3032,6 +3034,7 @@ impl LocalInrouWorkerFixture {
     }
 }
 
+#[cfg(unix)]
 fn local_inrou_worker_fixture() -> Result<LocalInrouWorkerFixture> {
     let mut state = test_state();
     let bundle = sample_inrou_test_bundle()?;
@@ -3158,6 +3161,7 @@ fn local_inrou_worker_fixture() -> Result<LocalInrouWorkerFixture> {
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn reconcile_error_quarantines_existing_inrou_worker_and_snapshot_plan() -> Result<()> {
     let fixture = local_inrou_worker_fixture()?;
@@ -3176,6 +3180,13 @@ fn reconcile_error_quarantines_existing_inrou_worker_and_snapshot_plan() -> Resu
             .expect_err("terminal reporting requires proven cgroup teardown");
         assert!(format!("{error:#}").contains("lifetime cgroup"));
         assert!(sink.submitted_service_lease_usage().is_empty());
+        // Withdrawal persisted the snapshot before the unproven stop.
+        // Move it aside so the next pass encounters the intended obstruction.
+        assert!(manager.runtime_snapshot_path().is_file());
+        fs::rename(
+            state_dir,
+            state_dir.with_file_name("withdrawn-runtime-state"),
+        )?;
     }
     fs::write(state_dir, b"not a directory")?;
 
@@ -3201,6 +3212,7 @@ fn reconcile_error_quarantines_existing_inrou_worker_and_snapshot_plan() -> Resu
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn shutdown_unpublishes_local_plans_and_stops_every_worker() -> Result<()> {
     let fixture = local_inrou_worker_fixture()?;
@@ -3249,6 +3261,7 @@ fn shutdown_unpublishes_local_plans_and_stops_every_worker() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconcile_task_ends_only_after_local_workers_stopped() -> Result<()> {
     let LocalInrouWorkerFixture {

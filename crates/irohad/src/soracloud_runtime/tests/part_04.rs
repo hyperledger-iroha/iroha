@@ -745,7 +745,7 @@ fn startup_discards_what_an_earlier_process_published() -> Result<()> {
     let path = temp_dir.path().join("runtime_snapshot.json");
     let start = || {
         let manager = Arc::new(SoracloudRuntimeManager::new(
-            test_runtime_manager_config(temp_dir.path().to_path_buf()),
+            test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
             test_state(),
         ));
         (manager.initialize_for_startup(), manager)
@@ -2543,13 +2543,14 @@ fn small_inrou_responses_share_one_durable_write_and_a_restart_never_undercharge
         read_inrou_durable_egress_checkpoint(&path, &durable.reporter_key_digest)
     };
     let mut writes = 0;
-    // Every write replaces the file, so it changes the inode.
-    let mut inode = fs::metadata(&path)?.ino();
+    // Hold the previous file open so the filesystem cannot reuse its inode
+    // across the clean stop and the next response's atomic replacement.
+    let mut previous = fs::File::open(&path)?;
     let mut respond = |bytes: u64| -> Result<u32> {
         assert_eq!(accounting.precharge(bytes)?, bytes);
-        let current = fs::metadata(&path)?.ino();
-        writes += u32::from(current != inode);
-        inode = current;
+        let current = fs::File::open(&path)?;
+        writes += u32::from(current.metadata()?.ino() != previous.metadata()?.ino());
+        previous = current;
         assert!(
             on_disk()? >= accounting.reporter_accounted_egress_bytes(),
             "a response must be covered before it is sent"
