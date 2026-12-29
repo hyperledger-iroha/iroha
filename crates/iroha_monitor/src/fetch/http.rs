@@ -23,6 +23,8 @@ pub(crate) struct PollResponse {
 pub(crate) struct PollError {
     kind: PollErrorKind,
     source: Option<reqwest::Error>,
+    /// Receiving headers establishes reachability even if the body never completes.
+    pub(crate) responded: bool,
 }
 
 #[derive(Debug)]
@@ -34,7 +36,8 @@ enum PollErrorKind {
 }
 
 impl PollError {
-    /// An HTTP response confirms reachability even when access is restricted.
+    /// Only an HTTP status rejection has a code. A failed body read must
+    /// retain its own diagnostic even if the headers said 200 OK.
     pub(crate) fn http_status(&self) -> Option<StatusCode> {
         match self.kind {
             PollErrorKind::Status(code) => Some(code),
@@ -43,10 +46,11 @@ impl PollError {
         }
     }
 
-    fn transport(source: reqwest::Error) -> Self {
+    fn transport(source: reqwest::Error, responded: bool) -> Self {
         Self {
             kind: PollErrorKind::Transport,
             source: Some(source),
+            responded,
         }
     }
 
@@ -83,13 +87,18 @@ impl PollError {
         } else {
             PollErrorKind::Status(status)
         };
-        Self { kind, source: None }
+        Self {
+            kind,
+            source: None,
+            responded: true,
+        }
     }
 
-    fn deadline() -> Self {
+    fn deadline(responded: bool) -> Self {
         Self {
             kind: PollErrorKind::Deadline,
             source: None,
+            responded,
         }
     }
 }
@@ -97,6 +106,9 @@ impl PollError {
 impl fmt::Display for PollError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(error) = &self.source {
+            if error.is_connect() {
+                return f.write_str("connection failed");
+            }
             return error.fmt(f);
         }
         match self.kind {
@@ -160,9 +172,7 @@ impl PollingClient {
             .get(url)
             .headers(headers)
             .header(reqwest::header::ACCEPT, "application/json");
-        tokio::time::timeout(timeout, Self::get_inner(request, limit, None))
-            .await
-            .map_err(|_| PollError::deadline())?
+        Self::get_inner(request, limit, timeout, None).await
     }
 
     /// Retain one designated error response for typed inspection by the caller.
@@ -174,22 +184,37 @@ impl PollingClient {
         timeout: Duration,
         inspect: Option<StatusCode>,
     ) -> Result<PollResponse, PollError> {
-        tokio::time::timeout(
-            timeout,
-            Self::get_inner(self.client.get(url), limit, inspect),
-        )
-        .await
-        .map_err(|_| PollError::deadline())?
+        Self::get_inner(self.client.get(url), limit, timeout, inspect).await
     }
 
     async fn get_inner(
         request: reqwest::RequestBuilder,
         limit: usize,
+        timeout: Duration,
         inspect: Option<StatusCode>,
     ) -> Result<PollResponse, PollError> {
         let start = Instant::now();
-        let mut response = request.send().await.map_err(PollError::transport)?;
-        let latency = start.elapsed();
+        // Use the same absolute deadline for both stages. A peer going away
+        // mid-response has already answered this poll.
+        let deadline = start + timeout;
+        let response = tokio::time::timeout_at(deadline, request.send())
+            .await
+            .map_err(|_| PollError::deadline(false))?
+            .map_err(|err| PollError::transport(err, false))?;
+        tokio::time::timeout_at(
+            deadline,
+            Self::read_body(response, limit, inspect, start.elapsed()),
+        )
+        .await
+        .map_err(|_| PollError::deadline(true))?
+    }
+
+    async fn read_body(
+        mut response: reqwest::Response,
+        limit: usize,
+        inspect: Option<StatusCode>,
+        latency: Duration,
+    ) -> Result<PollResponse, PollError> {
         let status = response.status();
         let limit = if status.is_success() {
             limit
@@ -209,7 +234,11 @@ impl PollingClient {
         }
         let capacity = declared_length.map_or(0, |length| length as usize);
         let mut body = Vec::with_capacity(capacity);
-        while let Some(chunk) = response.chunk().await.map_err(PollError::transport)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| PollError::transport(err, true))?
+        {
             if chunk.len() > limit - body.len() {
                 return Ok(PollResponse {
                     status,

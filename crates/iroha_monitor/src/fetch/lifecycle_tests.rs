@@ -339,6 +339,21 @@ async fn empty_partial_or_scalar_uptime_status_is_invalid_not_offline() {
 }
 
 #[tokio::test]
+async fn closed_listener_reports_a_connection_failure_without_repeating_the_url() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/status", listener.local_addr().unwrap());
+    drop(listener);
+    let notice = fetch_status(&PollingClient::new().unwrap(), &url)
+        .await
+        .unwrap_err();
+    assert_eq!(notice.kind, NoticeKind::StatusFetchFailed);
+    assert_eq!(
+        notice.message,
+        format!("GET {url} failed: connection failed")
+    );
+}
+
+#[tokio::test]
 async fn transport_failure_is_distinct_from_an_http_error_response() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/status", listener.local_addr().unwrap());
@@ -353,6 +368,67 @@ async fn transport_failure_is_distinct_from_an_http_error_response() {
     assert_eq!(notice.kind, NoticeKind::StatusFetchFailed);
     assert_eq!(notice.level, NoticeLevel::Critical);
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_interrupted_body_on_any_route_still_establishes_reachability() {
+    for route in [
+        "/status",
+        "/metrics",
+        "/v1/sumeragi/status",
+        "/v1/sumeragi/lanes",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = request_headers(&mut stream).await;
+                if request.split_whitespace().nth(1) == Some(route) {
+                    // The last working endpoint returns headers and starts
+                    // its body. The other requests end before headers arrive.
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let op = crate::operator::tests::fixture();
+        let mut fetcher =
+            PeerFetcher::new(vec![endpoint], Duration::from_secs(60), Some(op)).unwrap();
+        let update = tokio::time::timeout(Duration::from_secs(5), fetcher.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+        let sample = update.snapshot;
+        assert!(sample.received_response(), "{route}: {sample:?}");
+        assert!(sample.status.is_none());
+        assert!(sample.details.global.is_none() && sample.details.lanes.is_none());
+        assert_eq!(sample.details.responded, route.starts_with("/v1/"));
+        assert_eq!(
+            sample.notices[0].kind,
+            if route == "/status" {
+                NoticeKind::StatusUnavailable
+            } else {
+                NoticeKind::StatusFetchFailed
+            }
+        );
+        assert_eq!(
+            sample.notices[1].kind,
+            if route == "/metrics" {
+                NoticeKind::MetricsFetchFailed
+            } else {
+                NoticeKind::MetricsTransportFailed
+            }
+        );
+        for reason in [sample.details.global_error, sample.details.lanes_error] {
+            assert!(!reason.unwrap().contains("200 OK"));
+        }
+    }
 }
 
 #[tokio::test]

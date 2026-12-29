@@ -15,7 +15,7 @@ use ratatui::{
 use super::{
     AppState, MONITOR_THEME as THEME, PeerHealth, PeerSlot,
     analysis::Assessment,
-    consensus::{Lane, Round},
+    consensus::{Lane, LaneRounds, Round},
     fee_amount,
     fetch::PeerSnapshot,
     panel_block, render_gas_trend,
@@ -137,12 +137,12 @@ impl Report {
         if let Some((_, slot)) = app.selected_peer() {
             if slot.health > PeerHealth::Pending {
                 border = slot.health.color();
-                if title.len() + slot.health.label().len() + 8 < self.width {
+                if title.len() + slot.health.label().len() + 10 < self.width {
                     title.push_str(slot.health.label());
                     title.push_str("  ");
                 }
             }
-            title.push_str(&slot.short_name(self.width.saturating_sub(title.len())));
+            title.push_str(&slot.short_name(self.width.saturating_sub(title.len() + 2)));
         }
         let visible: Vec<_> = self.lines.into_iter().skip(start).take(height).collect();
         frame.render_widget(
@@ -384,6 +384,18 @@ fn inspect_peer(
     let sample = &slot.assessment;
     if snapshot.status.is_none() {
         report.heading("Status unavailable", THEME.warning);
+        if let Some(since) = slot.outage {
+            report.fields([(
+                "No status for",
+                format!("{}s", app.now.saturating_duration_since(since).as_secs()),
+            )]);
+        }
+        if let Some(height) = slot.last_height {
+            report.fields([
+                ("Last height", height.to_string()),
+                ("Last seen", age(sample.age)),
+            ]);
+        }
     } else if sample.stale {
         report.heading(format!("Stale sample · {}", age(sample.age)), THEME.warning);
     }
@@ -432,6 +444,7 @@ fn consensus_report(
         let role = match round.signer.as_deref() {
             Some(signer) if !round.abstaining => ("Validator key", key(signer)),
             Some(signer) => ("Abstaining key", key(signer)),
+            None if round.awaiting || round.unanchored => ("Role", UNKNOWN.into()),
             None if round.abstaining => ("Role", "Observer · abstaining".into()),
             None => ("Role", "Observer".into()),
         };
@@ -454,10 +467,21 @@ fn consensus_report(
     }
     // This compares same-round signer reports. Votes and certificates are
     // outside the scope of the peer observations.
-    if details.global.is_some() && snapshot.status.is_some() && !sample.stale {
-        report.heading(format!("Selected round  ·  {}", app.quorum()), THEME.accent);
-    } else {
-        report.heading(app.quorum(), THEME.muted);
+    if !mixed {
+        if snapshot.status.is_none() || sample.stale {
+            report.heading("Quorum unknown • no fresh status", THEME.muted);
+        } else if let Some(round) = &details.global {
+            let observation =
+                super::consensus::quorum(round, app.fresh_rounds(), app.committee_size);
+            let color = if observation.warning.is_some() {
+                THEME.warning
+            } else {
+                THEME.accent
+            };
+            report.heading(format!("Selected round  ·  {}", observation.text), color);
+        } else {
+            report.heading("Quorum unknown • no round", THEME.muted);
+        }
     }
     if let Some(status) = &snapshot.status {
         let since_block = (status.last_block_committed_at_ms != 0)
@@ -573,7 +597,13 @@ impl Route<'_> {
             .or_else(|| self.schedule.and_then(|s| s.dataspace_alias.as_deref()))
     }
 
-    fn append(&self, report: &mut Report, id: u32, global: Option<&Round>) {
+    fn append(
+        &self,
+        report: &mut Report,
+        id: u32,
+        global: Option<&Round>,
+        observations: Option<&LaneRounds<'_>>,
+    ) {
         let alias = self
             .catalog
             .map(|c| c.lane_alias.as_str())
@@ -622,7 +652,9 @@ impl Route<'_> {
                     ),
                     (
                         "Role",
-                        if round.signer.is_none() {
+                        if round.unanchored || round.awaiting {
+                            UNKNOWN
+                        } else if round.signer.is_none() {
                             "Observer"
                         } else if round.abstaining {
                             "Abstaining"
@@ -637,6 +669,14 @@ impl Route<'_> {
                     ("Applied", round.applied_height.to_string()),
                     ("Merged", lane.merged.to_string()),
                 ]);
+                if let Some(observation) = observations.and_then(|all| all.compare(lane)) {
+                    let color = if observation.warning.is_some() {
+                        THEME.warning
+                    } else {
+                        THEME.muted
+                    };
+                    report.heading(observation.text, color);
+                }
             } else {
                 report.fields([("Merged", lane.merged.to_string())]);
             }
@@ -675,7 +715,12 @@ impl Route<'_> {
     }
 }
 
-fn data_spaces_report(report: &mut Report, snapshot: &PeerSnapshot, sample: &Assessment) {
+fn data_spaces_report(
+    report: &mut Report,
+    snapshot: &PeerSnapshot,
+    sample: &Assessment,
+    app: &AppState,
+) {
     // Keep all joins scoped to this reporting peer and to both identifiers.
     let mut spaces = BTreeMap::<u64, BTreeMap<u32, Route<'_>>>::new();
     if let Some(status) = &snapshot.status {
@@ -736,9 +781,10 @@ fn data_spaces_report(report: &mut Report, snapshot: &PeerSnapshot, sample: &Ass
             }
         }
     }
-    if spaces.is_empty() {
+    if spaces.is_empty() && snapshot.status.is_some() && snapshot.details.lanes_error.is_none() {
         report.heading("No data space routes reported by this peer", THEME.muted);
     }
+    let observations = (snapshot.status.is_some() && !sample.stale).then(|| app.lane_rounds());
     for (id, lanes) in spaces {
         let alias = lanes
             .values()
@@ -762,14 +808,21 @@ fn data_spaces_report(report: &mut Report, snapshot: &PeerSnapshot, sample: &Ass
         }
         report.heading(heading, THEME.accent);
         for (lane, route) in lanes {
-            route.append(report, lane, snapshot.details.global.as_ref());
+            route.append(
+                report,
+                lane,
+                snapshot.details.global.as_ref(),
+                observations.as_ref(),
+            );
         }
     }
 }
 
 pub(super) fn render_data_spaces(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let mut report = Report::new(area);
-    inspect_peer(&mut report, app, data_spaces_report);
+    inspect_peer(&mut report, app, |report, snapshot, sample| {
+        data_spaces_report(report, snapshot, sample, app)
+    });
     report.render(frame, area, app);
 }
 
@@ -874,6 +927,27 @@ mod tests {
     }
 
     #[test]
+    fn rejoining_without_a_signer_does_not_imply_observer_status() {
+        for (awaiting, unanchored) in [(true, false), (false, true)] {
+            let mut snapshot = PeerSnapshot {
+                status: Some(StatusPayload::default()),
+                ..Default::default()
+            };
+            snapshot.details.global = Some(Round {
+                awaiting,
+                unanchored,
+                abstaining: true,
+                ..Default::default()
+            });
+            let text = screen(&app_with(snapshot), 100, 22, render_consensus);
+            assert!(
+                text.contains("Role —") && !text.contains("Observer"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn mixed_instances_never_show_one_shared_tip_or_signer_set() {
         let mut app = AppState::new(
             vec!["http://a".into(), "http://b".into()],
@@ -901,7 +975,7 @@ mod tests {
         assert!(text.contains("Selected instance east"), "{text}");
         assert!(text.contains("Validator key signer-0"), "{text}");
         assert!(text.contains("Lag to observed tip —"), "{text}");
-        assert!(!text.contains("2 signers"), "{text}");
+        assert!(!text.contains(" observed /"), "{text}");
     }
 
     #[test]
