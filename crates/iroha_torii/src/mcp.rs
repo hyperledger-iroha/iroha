@@ -484,7 +484,8 @@ fn is_tool_allowed_by_policy(
         ToriiMcpProfile::ReadOnly => {
             matches!(tool.method, Method::GET | Method::HEAD | Method::OPTIONS)
                 || is_musubi_pre_signing_instruction_tool(&tool.name)
-                || tool.name.contains(".query")
+                || is_read_only_projection_tool(&tool.name)
+                || tool.name.ends_with(".query")
                 || tool.name.ends_with(".get")
                 || tool.name.ends_with(".list")
                 || tool.name.ends_with(".status")
@@ -523,6 +524,10 @@ fn is_tool_allowed_by_policy(
         .map(String::as_str)
         .map(str::trim)
         .any(|prefix| !prefix.is_empty() && tool.name.starts_with(prefix))
+}
+
+fn is_read_only_projection_tool(name: &str) -> bool {
+    matches!(name, "iroha.node.query_projection_checkpoint_plan")
 }
 
 fn is_offline_v2_compatibility_tool(name: &str) -> bool {
@@ -13844,6 +13849,32 @@ mod tests {
         assert!(is_tool_allowed_by_policy(&cfg, &read_tool));
         assert!(is_tool_allowed_by_policy(&cfg, &instruction_builder_tool));
         assert!(!is_tool_allowed_by_policy(&cfg, &write_tool));
+    }
+
+    #[test]
+    fn read_only_policy_blocks_query_projection_checkpoint_publish() {
+        let mut cfg = iroha_config::parameters::actual::ToriiMcp::default();
+        cfg.profile = ToriiMcpProfile::ReadOnly;
+        let publish_tool = iroha_node_query_projection_checkpoint_publish_tool();
+        assert_eq!(publish_tool.method, Method::POST);
+        assert!(!is_tool_allowed_by_policy(&cfg, &publish_tool));
+        assert!(is_tool_allowed_by_policy(
+            &cfg,
+            &iroha_node_query_projection_checkpoint_plan_tool()
+        ));
+        assert!(is_tool_allowed_by_policy(
+            &cfg,
+            &iroha_node_query_projection_checkpoint_tool()
+        ));
+        assert!(is_tool_allowed_by_policy(
+            &cfg,
+            &iroha_node_query_projection_shard_catalog_tool()
+        ));
+        assert!(is_tool_allowed_by_policy(
+            &cfg,
+            &iroha_accounts_query_tool()
+        ));
+        assert!(is_tool_allowed_by_policy(&cfg, &iroha_domains_query_tool()));
     }
 
     #[test]
