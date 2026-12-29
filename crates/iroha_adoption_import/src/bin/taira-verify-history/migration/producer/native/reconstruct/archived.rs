@@ -19,8 +19,6 @@ pub(in crate::migration::producer::native) struct Old<'a> {
     pub(in crate::migration::producer::native) world: &'a Parts<'a>,
     /// The new text of every account of this State, by its old text.
     pub(in crate::migration::producer::native) addresses: &'a BTreeMap<String, String>,
-    /// The height of A.
-    pub(in crate::migration::producer::native) height: u64,
     /// What the settlement of the stakes took out of the tables.
     pub(in crate::migration::producer::native) settled: &'a stakes::Settlement,
 }

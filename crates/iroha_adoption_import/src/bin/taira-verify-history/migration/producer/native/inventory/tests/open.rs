@@ -87,7 +87,6 @@ pub(super) fn listed(
     module(&reconstruct::archived::Old {
         addresses,
         world: &world,
-        height: HEIGHT,
         settled: &settled,
     })
     .unwrap()

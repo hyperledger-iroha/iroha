@@ -65,8 +65,13 @@ def _copy_fixture_tree(destination: Path) -> Path:
 def test_checked_in_inventory_seals_current_consumers() -> None:
     stats = checker.validate_manifest(ROOT, MANIFEST)
     assert stats.fixtures == 317
-    assert stats.tests == 723
+    assert stats.tests == 726
     entries = json.loads(MANIFEST.read_text(encoding="utf-8"))["source_files"]
+    assert {row["path"]: len(row["test_names"]) for row in entries} == {
+        "crates/kotodama_lang/src/compiler.rs": 333,
+        "crates/kotodama_lang/src/semantic.rs": 279,
+        "crates/kotodama_lang/src/ir.rs": 114,
+    }
     for boundary_test in (
         "data_refs_retain_canonical_decimal_text_across_the_host_word_boundary",
         "list_stores_keep_leaf_handles_and_flatten_even_single_field_products",

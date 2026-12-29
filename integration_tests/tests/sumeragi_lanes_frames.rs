@@ -75,6 +75,11 @@ impl AvailabilitySchedule for PinnedLane {
     ) -> Result<Option<SourceConfig>, ExecutionAttemptError<io::Error>> {
         Ok(Some(self.config.clone().into()))
     }
+
+    fn lane_cut_tip(&self) -> Option<iroha_core::sumeragi::lanes::original::LaneCutTip> {
+        // This fixture starts at its own signed genesis and has no archived Taira frames.
+        None
+    }
 }
 
 /// `q = n - f` for `n = 3f + 1` (`specs/sumeragi.md` §1), computed apart from the code under test.
@@ -177,6 +182,10 @@ fn inspect(
         instance,
         config: lane_height_config(record)?,
     });
+    ensure!(
+        schedule.lane_cut_tip().is_none(),
+        "a lane created at the test network's genesis must contain only current frames"
+    );
     let directory = peer
         .kura_store_dir()
         .join("lanes")

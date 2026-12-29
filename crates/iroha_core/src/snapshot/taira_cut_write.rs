@@ -652,10 +652,11 @@ mod tests {
         .unwrap();
 
         let folder = root.join("native-contexts");
-        let name = names(&folder)
-            .into_iter()
-            .find(|name| name.starts_with(&format!("{:020}-", 2)) && name.ends_with(".nrt"))
-            .unwrap();
+        let name = format!(
+            "{:020}-{}.nrt",
+            context.height,
+            hex::encode(context.block.as_ref())
+        );
         std::fs::remove_file(folder.join(name)).unwrap();
         assert!(read_record().is_err());
         assert!(restore().is_err(), "the record of the last block is needed");

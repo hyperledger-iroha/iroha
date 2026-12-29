@@ -350,7 +350,6 @@ pub(crate) fn archived_rows(source: &str, height: u64) -> Result<(Vec<ArchivedRo
         let rows = reconstruct::archived::collect(&reconstruct::archived::Old {
             world: &world,
             addresses: &addresses,
-            height,
             settled: &returned,
         })
         .map_err(|causes| {

@@ -13,15 +13,14 @@ fn with_old<T>(source: &str, read: impl FnOnce(&Old<'_>) -> T) -> T {
     read(&Old {
         world: &world,
         addresses: &addresses,
-        height: HEIGHT,
         settled: &settled,
     })
 }
 
-fn row(old: &Old<'_>, key: &str) -> Archived {
+fn row(key: &str) -> Archived {
     Archived {
         table: "triggers",
-        key: format!("{key} at {}", old.height),
+        key: format!("{key} at {HEIGHT}"),
         owner: "somebody".to_owned(),
         why: "a synthetic reason",
         signed: true,
@@ -35,9 +34,9 @@ fn row(old: &Old<'_>, key: &str) -> Archived {
 /// Every module gives its rows, and one that refuses does not hide the causes of the others.
 #[test]
 fn the_list_has_the_rows_of_every_module_or_every_cause() {
-    let two: Module = |old| Ok(vec![row(old, "one"), row(old, "two")]);
+    let two: Module = |_| Ok(vec![row("one"), row("two")]);
     let none: Module = |_| Ok(Vec::new());
-    let last: Module = |old| Ok(vec![row(old, "three")]);
+    let last: Module = |_| Ok(vec![row("three")]);
     let bad: Module = |_| Err(vec!["1 in triggers".to_owned(), "2 in triggers".to_owned()]);
     let worse: Module = |old| Err(vec![format!("3 of {}", old.addresses.len().min(1))]);
     with_old(&fixture::pair().source, |old| {

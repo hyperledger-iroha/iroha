@@ -29,7 +29,6 @@ use crate::{
 };
 use iroha_crypto::{Algorithm, KeyPair, PublicKey};
 use iroha_data_model::{
-    IntoKeyValue as _, Registrable as _,
     account::{Account, AccountId, address::ChainDiscriminantGuard},
     asset::{AssetBalancePolicy, AssetDefinition},
     block::{BlockPayload, CommitCertificate, SignedBlock, consensus::SumeragiRootScope},

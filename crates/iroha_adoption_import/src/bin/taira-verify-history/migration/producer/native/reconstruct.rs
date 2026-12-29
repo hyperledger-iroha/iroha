@@ -1414,7 +1414,6 @@ fn materialize(
     let old = archived::Old {
         world: &old_world,
         addresses: &census.addresses,
-        height: g.height,
         settled: &settled,
     };
     // The permissions on a trigger that stays in the archive end with it. If this refuses, the

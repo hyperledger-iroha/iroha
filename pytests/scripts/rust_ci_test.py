@@ -370,6 +370,11 @@ def test_operation_journal_foundation_change_selects_real_storage_consumers(chan
     assert document["has_binary_free_rust"]
     selected = tuple(package for packages in result.lane_packages.values() for package in packages)
     for command in rust_ci.commands_for_checks(selected, ("clippy", "build", "test", "doc")):
+        if command.count("-p") == 1:
+            assert command[1] in ("clippy", "doc") and "--workspace" not in command
+            owner = command[command.index("-p") + 1]
+            assert owner in {"iroha_core", "iroha_adoption_import"} and owner in selected
+            continue
         assert "iroha_cli" in command and "iroha_wallet" in command
         assert "irohad" not in command and "irohad_lib" not in command
         assert "iroha_test_network" not in command and "integration_tests" not in command
@@ -1054,6 +1059,11 @@ def test_known_foundation_changes_defer_network_reverse_dependants(tmp_path: Pat
     selected = tuple(package for packages in result.lane_packages.values() for package in packages)
     commands = rust_ci.commands_for_checks(selected, ("clippy", "build", "test", "doc"))
     for command in commands:
+        if command.count("-p") == 1:
+            assert command[1] in ("clippy", "doc") and "--workspace" not in command
+            owner = command[command.index("-p") + 1]
+            assert owner in {"iroha_core", "iroha_adoption_import"} and owner in selected
+            continue
         assert "irohad" not in command and "--workspace" not in command
         assert "iroha_cli" in command and "iroha_core" in command
 
@@ -1327,13 +1337,50 @@ def test_supported_feature_matrix_preserves_all_current_nonmutation_features() -
         assert not {"zk-stark", "proofs-stark", "proofs-full"} & set(inventory[package]), package
     assert "sim" in inventory["iroha_sumeragi"]
     assert "test-network-disposable-broker" in inventory["irohad_lib"]
-    for command in rust_ci.commands_for_checks(tuple(sorted(inventory)), ("clippy", "doc"),
-                                               features_by_package=inventory, workspace=True):
-        assert "--workspace" in command and "-p" not in command
-        selected = set(command[command.index("--features") + 1].split(","))
-        assert selected == {f"{package}/{feature}" for package, names in inventory.items()
-                            for feature in names}
-        assert not any(feature.endswith("/mutation-testing") for feature in selected)
+    expected = {f"{package}/{feature}" for package, names in inventory.items() for feature in names}
+    offline = {"iroha_core/taira-cut", "iroha_adoption_import/cut-run"}
+    assert offline <= expected
+    for check in ("clippy", "doc"):
+        shared, core, runner = rust_ci.commands_for_checks(
+            tuple(sorted(inventory)), (check,), features_by_package=inventory, workspace=True,
+        )
+        assert "--workspace" in shared and "-p" not in shared
+        assert set(shared[shared.index("--features") + 1].split(",")) == expected - offline
+        for command, owner in ((core, "iroha_core"), (runner, "iroha_adoption_import")):
+            assert "--workspace" not in command and command.count("-p") == 1
+            assert command[command.index("-p") + 1] == owner
+            assert set(command[command.index("--features") + 1].split(",")) == {
+                f"{owner}/{feature}" for feature in inventory[owner]
+            }
+        for command in (shared, core, runner):
+            selected = command[command.index("--features") + 1].split(",")
+            assert not any(feature.endswith("/mutation-testing") for feature in selected)
+
+
+@pytest.mark.parametrize("owner,feature", [
+    ("iroha_core", "taira-cut"), ("iroha_adoption_import", "cut-run"),
+])
+def test_cut_diagnostics_are_separate_even_for_indirect_node_dependencies(owner, feature):
+    """Preserve lint, rustdoc and ordinary test coverage without a cut-enabled node."""
+    packages = (owner, "iroha_test_network")
+    inventory = {owner: (feature, "ordinary"), "iroha_test_network": ()}
+    lint, cut_lint, build, test, doc, cut_doc = rust_ci.commands_for_checks(
+        packages, ("clippy", "build", "test", "doc"), features_by_package=inventory,
+    )
+    for command in (lint, doc):
+        assert command[command.index("--features") + 1] == f"{owner}/ordinary"
+        assert command.count("-p") == 2 and "iroha_test_network" in command
+    assert [cut_lint, cut_doc] == rust_ci.commands_for_checks(
+        (owner,), ("clippy", "doc"), features_by_package=inventory,
+    )
+    assert "--all-targets" in cut_lint and cut_lint[-3:] == ["--", "-D", "warnings"]
+    assert "--no-deps" in cut_doc
+    for command in (cut_lint, cut_doc):
+        assert command.count("-p") == 1 and "iroha_test_network" not in command
+        assert f"{owner}/{feature}" in command[command.index("--features") + 1].split(",")
+    assert [build, test] == rust_ci.commands_for_checks(
+        packages, ("build", "test"), features_by_package=inventory,
+    )
 
 
 def test_feature_matrix_includes_implicit_optional_and_explicit_dep_aliases(tmp_path: Path) -> None:
