@@ -3,10 +3,19 @@
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     account::AccountId,
-    governance::types::{BallotAttemptId, GovernanceAttemptId},
+    governance::{
+        anonymous_ballot::{
+            AnonymousParliamentTransitionV1, CredentialCommitmentV1, CredentialRegistrationV1,
+            RegistrationAuthorizationV1, RegistrationProofBytesV1,
+        },
+        types::{BallotAttemptId, BodyElectionAttemptId, GovernanceAttemptId, ParliamentBody},
+    },
     isi::{
         framed_instruction_payload,
-        governance::{ParliamentLifecycleTransitionV1, ParliamentRecordBallotDropoutV1},
+        governance::{
+            ParliamentInvitationDecisionV1, ParliamentLifecycleTransitionV1,
+            ParliamentRecordBallotDropoutV1, ParliamentRecordInvitationResponseV1,
+        },
     },
 };
 
@@ -25,6 +34,32 @@ fn member_transitions() -> Value {
     .expect("shared member-transition fixture")
 }
 
+fn accept(body: ParliamentBody) -> SubmitAnonymousParliamentTransitionV1 {
+    SubmitAnonymousParliamentTransitionV1 {
+        governance_attempt_id: GovernanceAttemptId::new([1; 32]),
+        transition: AnonymousParliamentTransitionV1::RecordInvitationResponse(
+            ParliamentRecordInvitationResponseV1 {
+                election_attempt_id: BodyElectionAttemptId::new([2; 32]),
+                body,
+                decision: ParliamentInvitationDecisionV1::Accept,
+            },
+        ),
+    }
+}
+
+// Structural fixture. Only Core can verify a registration against an open election.
+fn registration() -> RegisterParliamentCredentialV1 {
+    RegisterParliamentCredentialV1 {
+        governance_attempt_id: GovernanceAttemptId::new([1; 32]),
+        election_attempt_id: BodyElectionAttemptId::new([2; 32]),
+        registration: CredentialRegistrationV1 {
+            commitment: CredentialCommitmentV1::new([3; 128]),
+            authorization: RegistrationAuthorizationV1::new([4; 64]),
+            proof: RegistrationProofBytesV1::new(vec![5; 160_148]).unwrap(),
+        },
+    }
+}
+
 fn instructions() -> Vec<(&'static str, InstructionBox)> {
     let owner = AccountId::new(
         KeyPair::try_from_seed(vec![0x41; 32], Algorithm::Ed25519)
@@ -41,6 +76,11 @@ fn instructions() -> Vec<(&'static str, InstructionBox)> {
         end_height: u64::MAX,
     };
     vec![
+        (
+            "SubmitAnonymousParliamentTransitionV1",
+            accept(ParliamentBody::RulesCommittee).into(),
+        ),
+        ("RegisterParliamentCredentialV1", registration().into()),
         ("UnregisterCitizen", UnregisterCitizen { owner }.into()),
         ("CreateCitizenReferendumV1", referendum(None).into()),
         (
@@ -70,6 +110,11 @@ fn every_envelope_round_trips_through_json_and_frames() {
         assert_eq!(
             fields.keys().map(String::as_str).collect::<Vec<_>>(),
             [name]
+        );
+        let (wire, payload) = framed_instruction_payload(&native).expect("draft");
+        assert_eq!(
+            instruction_json_from_wire_pair(wire, &payload).expect("draft JSON"),
+            value
         );
         assert_eq!(value_to_instruction(value.clone()).expect("parse"), native);
         let text = json::to_json(&value).expect("text");
@@ -124,6 +169,29 @@ fn rules_that_need_no_ledger_state_are_checked_at_admission() {
         let error = value_to_instruction(value).expect_err(name).to_string();
         assert!(error.contains(reason), "{name}: {error}");
     };
+    refused(
+        "direct jury acceptance",
+        accept(ParliamentBody::PolicyJury).into(),
+        "registering its credential",
+    );
+    refused(
+        "missing attempt",
+        RegisterParliamentCredentialV1 {
+            governance_attempt_id: GovernanceAttemptId::new([0; 32]),
+            ..registration()
+        }
+        .into(),
+        "governance attempt id must be non-zero",
+    );
+    refused(
+        "missing election",
+        RegisterParliamentCredentialV1 {
+            election_attempt_id: BodyElectionAttemptId::new([0; 32]),
+            ..registration()
+        }
+        .into(),
+        "body election attempt id must be non-zero",
+    );
     let referendum = |referendum_id: &str, title: &str| CreateCitizenReferendumV1 {
         referendum_id: referendum_id.to_owned(),
         title: title.to_owned(),
