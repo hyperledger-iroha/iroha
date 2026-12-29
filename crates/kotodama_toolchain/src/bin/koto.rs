@@ -174,6 +174,8 @@ struct CheckArgs {
     #[command(flatten)]
     lints: LintArgs,
     #[command(flatten)]
+    target: HostProfileArgs,
+    #[command(flatten)]
     capabilities: CompileCapabilities,
     #[command(flatten)]
     selection: SourceSelection,
@@ -230,10 +232,15 @@ impl LintArgs {
 #[derive(Args, Clone, Debug)]
 struct HostProfileArgs {
     /// ABI V1 host profile required by the contract. Defaults to `iroha.ivm.c10.v1`.
-    /// Select `iroha.ivm.runtime_lifecycle.v1` for lifecycle operations.
+    /// Select `iroha.ivm.runtime_lifecycle.v1` for lifecycle operations or
+    /// `iroha.ivm.axt_pair.v1` for paired AXT spends.
     #[arg(
         long,
-        value_parser = [C10_HOST_PROFILE, ivm::syscalls::RUNTIME_LIFECYCLE_HOST_PROFILE],
+        value_parser = [
+            C10_HOST_PROFILE,
+            ivm::syscalls::RUNTIME_LIFECYCLE_HOST_PROFILE,
+            ivm::syscalls::AXT_PAIR_HOST_PROFILE,
+        ],
         default_value = C10_HOST_PROFILE
     )]
     host_profile: String,
@@ -709,6 +716,7 @@ fn check(args: CheckArgs) -> Result<(), KotoError> {
     let CheckArgs {
         format,
         lints,
+        target,
         capabilities,
         selection,
         sources,
@@ -727,7 +735,9 @@ fn check(args: CheckArgs) -> Result<(), KotoError> {
         )));
     }
     let chain_discriminant = capabilities.chain_discriminant();
+    let profile = target.profile();
     let session = CompilerSession::new(CompilerOptions {
+        host_policy: profile.policy(),
         force_zk: capabilities.zk,
         chain_discriminant,
         ..CompilerOptions::default()
@@ -753,6 +763,7 @@ fn check(args: CheckArgs) -> Result<(), KotoError> {
             selection.source_root.as_deref(),
             chain_discriminant,
             capabilities.zk,
+            profile,
         ) {
             Ok(target) => {
                 test_targets.push((module.clone(), target));
@@ -767,10 +778,15 @@ fn check(args: CheckArgs) -> Result<(), KotoError> {
         }
     }
     if format == DiagnosticFormat::Human {
+        let host_flag = if target.host_profile == C10_HOST_PROFILE {
+            String::new()
+        } else {
+            format!(" --host-profile {}", target.host_profile)
+        };
         for path in &checked {
             match test_targets.iter().find(|(module, _)| module == path) {
                 Some((_, target)) => println!(
-                    "checked {} (test module for {}; run `koto test {}`)",
+                    "checked {} (test module for {}; run `koto test{host_flag} {}`)",
                     display_path(path),
                     display_path(target),
                     display_path(path)
@@ -1054,6 +1070,7 @@ fn host_profile_target(name: &str) -> Option<ivm::IvmProfileId> {
         ivm::syscalls::RUNTIME_LIFECYCLE_HOST_PROFILE => {
             Some(ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE)
         }
+        ivm::syscalls::AXT_PAIR_HOST_PROFILE => Some(ivm::IvmProfileId::C10_AXT_PAIR),
         _ => None,
     }
 }
@@ -3286,6 +3303,10 @@ mod tests {
                 ivm::syscalls::RUNTIME_LIFECYCLE_HOST_PROFILE,
                 ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE,
             ),
+            (
+                ivm::syscalls::AXT_PAIR_HOST_PROFILE,
+                ivm::IvmProfileId::C10_AXT_PAIR,
+            ),
         ] {
             assert_eq!(
                 build_args(&["--host-profile", name, "a.ko"])
@@ -3317,6 +3338,7 @@ mod tests {
         for policy in [
             ivm::SyscallPolicy::AbiV1,
             ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
+            ivm::SyscallPolicy::AbiV1AxtPair,
         ] {
             let session = CompilerSession::new(CompilerOptions {
                 host_policy: policy,

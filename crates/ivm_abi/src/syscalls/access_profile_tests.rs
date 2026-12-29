@@ -100,6 +100,7 @@ fn axt_syscall_classifier_is_exact() {
         SYSCALL_AXT_COMMIT,
         SYSCALL_VERIFY_DS_PROOF,
         SYSCALL_AXT_STAGE_ANCHORED_SPEND,
+        SYSCALL_AXT_STAGE_ANCHORED_PAIR,
     ] {
         assert!(is_axt_syscall(syscall));
     }

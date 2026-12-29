@@ -2,7 +2,7 @@
 """Compare the Lean linker inputs to the checked Core and dependency records.
 
 Run FastpqDispatchSitesReplay.lean with the payment runner's LEAN_PATH.
-The five archive checkers validate the retained records independently.
+The six archive checkers validate the retained records independently.
 The program counter in a window is relative to one object's text section.
 Every branch offset is relative to the beginning of its owning symbol.
 The two callback address pairs and the indirect BLRs are separate from
@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import fastpq_dispatch_digest as digest
 import fastpq_dispatch_iterator as iterator
 import fastpq_dispatch_provider as provider
 import fastpq_dispatch_unwind as unwind
@@ -24,7 +25,7 @@ require = native.require
 
 
 def expected() -> list[str]:
-    """Join the five record sets by symbol, including cross-object calls."""
+    """Join the six record sets by symbol, including cross-object calls."""
     rows: list[str] = []
 
     def window(owner: str, base: int, pc: int, words: tuple[int, ...],
@@ -62,6 +63,34 @@ def expected() -> list[str]:
         if key in imports:
             require(caller.EXTERNAL[key] == symbol, f"wrong provider symbol for {key}")
         window(key, pc, part.pc, part.words, part.calls, {})
+
+    # The digest setup and the existing selector branches share an owner.
+    # All three equality wrappers call the same external memcmp symbol.
+    for symbol in ("origin", "entryHash"):
+        require(digest.SYMBOLS[symbol] == caller.SYMBOLS[symbol],
+                f"wrong digest selector symbol {symbol}")
+    require(digest.EXTERNAL == {"memcmp": "_memcmp"}, "wrong digest comparison import")
+    neighbors = {
+        "entryPrep": ("originRejected", "originEntryHash"),
+        "callPrep": ("originEntryHash", "originCallHash"),
+        "txPrep": ("originCallHash", "originTxHash"),
+    }
+    helpers = {target for part in digest.RETAINED.values() for _, target in part.calls
+               if target != "txHash" and target not in digest.EXTERNAL}
+    require(digest.RETAINED.keys() == helpers | neighbors.keys(), "wrong digest window set")
+    for key, part in digest.RETAINED.items():
+        if key in neighbors:
+            left, right = (caller.RETAINED[name] for name in neighbors[key])
+            require(part.owner == left.owner == right.owner == "origin"
+                    and left.pc + 4 * len(left.words) == part.pc
+                    and part.pc + 4 * len(part.words) == right.pc,
+                    f"misplaced digest setup {key}")
+            base = caller.SYMBOLS["origin"][0]
+        else:
+            base, size, _ = digest.SYMBOLS[key]
+            require(part.owner == key and base == part.pc and size == 4 * len(part.words),
+                    f"incomplete digest helper {key}")
+        window(part.owner, base, part.pc, part.words, part.calls, {})
 
     # Join mangled destinations to the actual owner of each data-model region.
     names = {part.owner: key for key, part in iterator.RETAINED.items()
@@ -105,8 +134,9 @@ def main() -> None:
     calls = [line.split() for line in text.splitlines() if line.startswith("call ")]
     words = sum(len(row) - 3 for row in windows)
     copies = sum(row[3] == "memcpy" for row in calls)
+    comparisons = sum(row[3] == "memcmp" for row in calls)
     print(f"Matched {len(windows)} windows, {words} arm64 words and all {len(calls)} "
-          f"owner-relative BL sites, including {copies} memcpy calls.")
+          f"owner-relative BL sites, including {copies} memcpy and {comparisons} memcmp calls.")
 
 
 if __name__ == "__main__":

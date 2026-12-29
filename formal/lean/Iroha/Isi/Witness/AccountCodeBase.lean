@@ -14,8 +14,9 @@ def codeBytes : Bytes := [1, 2, 3]
 
 def codeRuntime : Runtime :=
   ⟨[1], ⟨0, 0, 1, [], [10, 11, 12, 13], [⟨codeWire, 10, 11⟩, ⟨triggerWire, 12, 13⟩], [], []⟩,
-   [11, 13], fun _ => none, fun p => if p = .abiV1 then 3 else 4,
-   fun p => if p = .abiV1 then 1 else 2, 5⟩
+   [11, 13], fun _ => none, fun p => if p = .abiV1 then 3 else if p = .lifecycle then 4 else 7,
+   fun p => if p = .abiV1 then 1 else if p = .lifecycle then 2 else 3,
+   fun p => if p = .axtPair then 6 else 5, [], ⟨8, 9, 14⟩⟩
 
 def verified (p : Profile) : Verified :=
   ⟨0, false, 7, ⟨some 7, some (codeRuntime.abiHash p), 0⟩, false⟩

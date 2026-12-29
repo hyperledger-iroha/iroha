@@ -21,14 +21,14 @@ enum Operation {
 
 impl Operation {
     fn resolve(policy: SyscallPolicy, tag: u64) -> Option<Self> {
-        use SyscallPolicy::{AbiV1, AbiV1Oracle, AbiV1RuntimeLifecycle};
+        use SyscallPolicy::{AbiV1, AbiV1AxtPair, AbiV1Oracle, AbiV1RuntimeLifecycle};
         match (policy, tag) {
             (
-                AbiV1 | AbiV1Oracle | AbiV1RuntimeLifecycle,
+                AbiV1 | AbiV1AxtPair | AbiV1Oracle | AbiV1RuntimeLifecycle,
                 syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT,
             ) => Some(Self::SubmitBallot),
             (
-                AbiV1 | AbiV1Oracle | AbiV1RuntimeLifecycle,
+                AbiV1 | AbiV1AxtPair | AbiV1Oracle | AbiV1RuntimeLifecycle,
                 syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509,
             ) => Some(Self::PresentX509),
             (
@@ -158,7 +158,9 @@ mod tests {
 
     #[test]
     fn only_the_lifecycle_host_grants_obligation_operations() {
-        use SyscallPolicy::{AbiV1, AbiV1GenericCarrier, AbiV1Oracle, AbiV1RuntimeLifecycle};
+        use SyscallPolicy::{
+            AbiV1, AbiV1AxtPair, AbiV1GenericCarrier, AbiV1Oracle, AbiV1RuntimeLifecycle,
+        };
         for (tag, ordinary, lifecycle) in [
             (0, None, None),
             (
@@ -178,6 +180,7 @@ mod tests {
         ] {
             assert_eq!(Operation::resolve(AbiV1, tag), ordinary);
             assert_eq!(Operation::resolve(AbiV1Oracle, tag), ordinary);
+            assert_eq!(Operation::resolve(AbiV1AxtPair, tag), ordinary);
             assert_eq!(Operation::resolve(AbiV1RuntimeLifecycle, tag), lifecycle);
             assert_eq!(Operation::resolve(AbiV1GenericCarrier, tag), None);
         }

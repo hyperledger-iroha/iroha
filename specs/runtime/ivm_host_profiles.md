@@ -1,7 +1,8 @@
 # First-release IVM host profiles
 
 All installed profiles use [header 1.1](../ivm_header.md), the [same 58 opcodes](../../crates/ivm/docs/opcodes.md),
-32 registers, one 24-bit `SCALL` and one gas schedule. The caller supplies gas.
+32 registers and one 24-bit `SCALL`. Each profile binds its gas schedule.
+The caller supplies gas.
 Only ZK mode declares a nonzero trace length. The committed pipeline policy
 bounds that length. Host acceleration has no effect on the result or charge.
 
@@ -14,9 +15,9 @@ Recompile source and sign a new manifest when changing the ABI.
 ## Host selection
 
 The [profile registry](../../crates/ivm_abi/src/profile.rs) maps each named policy
-to its descriptor. Runtime lifecycle and generic carrier operations require
-the corresponding committed selection. The lifecycle host requires a deployable
-contract with a `CNTR` interface. The generic carrier host accepts only raw
+to its descriptor. Each host requires the corresponding committed selection.
+The lifecycle and AXT pair hosts require a deployable contract with a `CNTR`
+interface. The generic carrier host accepts only raw
 programs without `CNTR` or `DBG1`. Kotodama test harnesses use the ordinary
 host. A declared hash alone grants no permission.
 A nested call requires the same policy at both ends. A prepared cache entry for
@@ -52,6 +53,27 @@ terminal layouts at maximum permitted trigger growth. C10 terminal capacity
 remains necessary while a registered C10 contract or trigger can execute,
 including after closure. An unsupported node stops before publishing the
 block. This check leaves the governed outcome and the committed limits intact.
+
+## Paired AXT spending
+
+`iroha.ivm.axt_pair.v1` requires [separate activation after keyed AXT source
+receipts](../live_runtime_upgrades.md#51-complete-state-selected-by-history).
+Use `koto build --host-profile iroha.ivm.axt_pair.v1` or set Kotodama's
+`CompilerOptions.host_policy` to `SyscallPolicy::AbiV1AxtPair`
+for a contract that stages [two signed spends](../amx.md#remote-spend-availability)
+with one shared proof. The header, `CNTR` and manifest must all bind the
+pair profile's ABI hash.
+
+The [descriptor](../../crates/ivm_abi/src/syscalls/axt_pair.rs) adds one
+contract-only operation to the ordinary surface. `0xB6 AXT_STAGE_ANCHORED_PAIR`
+reads a single `Blob` in `r10`. Its [gas schedule](../../crates/ivm/src/gas.rs)
+charges the full argument record and materialization. For a prepared root with
+one `bytes` argument, the interpreter reuses the validation of the freshly
+installed Blob before any guest instruction runs. It charges the fixed pointer
+cost for checking ownership, address, length, privacy and ABI policy. Captured
+tables, nested calls and results still pay for full validation. Staging checks
+the Blob again and charges 16 plus one per pair payload byte. Output reservations
+cover both expanded spends. Existing profiles reject `0xB6`.
 
 ## Oracle candidate gas
 

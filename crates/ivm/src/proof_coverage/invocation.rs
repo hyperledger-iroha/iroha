@@ -173,7 +173,7 @@ pub const INVOCATION_OBLIGATIONS: &[InvocationObligation] = &[
         ),
         cite(
             "crates/ivm/src/argument_record.rs",
-            "pub fn install_call_arguments(",
+            "pub(crate) fn install_root_arguments(",
         ),
     ]),
     partial(

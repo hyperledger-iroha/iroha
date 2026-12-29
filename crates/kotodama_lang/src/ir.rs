@@ -1209,6 +1209,10 @@ pub enum Instr {
     StageAnchoredSpend {
         spend: Temp,
     },
+    /// Stage the canonical shared-proof pair from its public bytes pointer.
+    StageAnchoredPair {
+        pair: Temp,
+    },
     /// Attach or clear a dataspace proof for the active AXT.
     VerifyDsProof {
         dsid: Temp,
@@ -6297,6 +6301,11 @@ fn lower_surface_builtin_call(
         Builtin::StageAnchoredSpend => {
             let spend = lower_expr(ctx, &args[0], vars);
             ctx.current_instr(Instr::StageAnchoredSpend { spend });
+            emit_i64_const(ctx, 0)
+        }
+        Builtin::StageAnchoredPair => {
+            let pair = lower_expr(ctx, &args[0], vars);
+            ctx.current_instr(Instr::StageAnchoredPair { pair });
             emit_i64_const(ctx, 0)
         }
         Builtin::VerifyDsProof => {

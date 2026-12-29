@@ -65,8 +65,8 @@ Validation
   hash. Admission requires the header's `abi_version`/`abi_hash` and the
   embedded `CNTR.abi_hash` to resolve to the same runtime descriptor, so both
   the fixed header and `CNTR` bind the artifact to the ABI. The on-chain manifest
-  must match too. The runtime lifecycle host profile requires deployable `CNTR`
-  metadata and is unavailable to generic programs and local test-harness artifacts.
+  must match too. The runtime lifecycle and paired AXT host profiles require deployable
+  `CNTR` metadata. Generic programs and local test harnesses cannot claim either profile.
 - Every first-release execution profile requires `version_major = 1` and
   `version_minor = 1`. Header `1.0` is rejected before section decoding. Generic
   programs and explicit local test harnesses share this header; CNTR presence and
@@ -135,6 +135,7 @@ closed.
 | ABI v1 | 53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5 |
 | iroha.ivm.runtime_lifecycle.v1 | cc25d2003769746ef7968ac4456a8953cc65473077be378b08daf45d97fd696d |
 | iroha.ivm.generic_carrier.v1 | 1f351d6530e7ae18c79f000a677539d081b365d9d733122b1283f89f657f8f47 |
+| iroha.ivm.axt_pair.v1 | b56d20345a4d84a7c61a383dd2f9bdf0844b764264a617a8bdbf5d211db239f1 |
 <!-- END GENERATED ABI HASHES -->
 
 - ABI V1 fixes the instruction and pointer encodings for every policy. Its
@@ -143,7 +144,7 @@ closed.
   post-release encoding break requires an explicit protocol/ABI upgrade; it
   must not silently reinterpret ABI-v1 opcode space.
 - Syscall ranges are stable; unknown for the active `abi_version` yields `E_SCALL_UNKNOWN`.
-- Gas schedules are committed independently by `ivm::gas::schedule_hash()` and
+- Gas schedules are committed independently by `ivm::gas::schedule_hash_for_policy()` and
   require golden vectors on change.
 
 Inspecting artifacts
