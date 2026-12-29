@@ -504,7 +504,7 @@ def test_minimal_environment_is_closed_and_cargo_pinned(
     monkeypatch.setenv("RUSTFLAGS", "must-not-leak")
 
     environment = MODULE.minimal_environment(
-        root, root, target, 3, cargo_home, rustup_home, state, rustc
+        root, root, target, 3, cargo_home, rustup_home, state, rustc, "a" * 40
     )
 
     assert "UNREVIEWED_PROFILE_INPUT" not in environment
@@ -517,6 +517,8 @@ def test_minimal_environment_is_closed_and_cargo_pinned(
     assert environment["HOME"] == str(state / "home")
     assert environment["TMPDIR"] == str(state / "tmp")
     assert environment["RUSTC"] == str(rustc)
+    assert environment["IROHA_GIT_COMMIT_HASH"] == "a" * 40
+    assert environment["VERGEN_GIT_SHA"] == "a" * 40
     assert environment["GIT_OPTIONAL_LOCKS"] == "0"
     assert environment["GIT_CONFIG_NOSYSTEM"] == "1"
     assert environment["GIT_CONFIG_GLOBAL"] == MODULE.os.devnull

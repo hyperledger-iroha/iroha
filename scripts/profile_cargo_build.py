@@ -1757,6 +1757,7 @@ def minimal_environment(
     rustup_home: Path,
     state_dir: Path,
     rustc: Path,
+    sealed_revision: str,
 ) -> dict[str, str]:
     """Return the closed, source-safe environment used for one Cargo profile."""
 
@@ -1765,7 +1766,9 @@ def minimal_environment(
         environment["CARGO_BUILD_JOBS"] = str(jobs)
     environment["CARGO_TARGET_DIR"] = str(target_dir)
     environment["GIT_CEILING_DIRECTORIES"] = str(source_root.parent)
+    environment["IROHA_GIT_COMMIT_HASH"] = sealed_revision
     environment["RUSTC"] = str(rustc)
+    environment["VERGEN_GIT_SHA"] = sealed_revision
     return environment
 
 
@@ -3042,9 +3045,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             state.rustup_home,
             state.root,
             Path(compiler),
+            git_revision,
         )
-        environment["IROHA_GIT_COMMIT_HASH"] = git_revision
-        environment["VERGEN_GIT_SHA"] = git_revision
         expose_private_tools(
             state,
             {"cargo": tools["cargo"], "git": git_tool},
